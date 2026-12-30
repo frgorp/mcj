@@ -1,4 +1,5 @@
 #include "native/aot_compiler.h"
+#include "native/aot_verifier.h"
 #include "native/aot_dispatch.h"
 #include "native/aot_indy.h"
 #include "native/aot_llvm.h"
@@ -647,6 +648,13 @@ bool compile_program_to_native(
         return false;
     }
 
+    // Pass 0 (fail-fast): JVMS §4.10 Pass 3 compile-time bytecode verification (0 runtime overhead)
+    Timer t_verify;
+    if (!verify_aot_program(program, err_out)) {
+        return false;
+    }
+    double ms_verify = t_verify.elapsed_ms();
+
     // Pass 1 (early, fail-fast): Context, Indy discovery, closed-world forbidden API refusal & dep detection
     AotContext ctx(program);
     aot_discover_indy_sites(ctx);
@@ -1119,7 +1127,7 @@ bool compile_program_to_native(
                   << " -> " << opts.output_path << " (" << opts.target
                   << (opts.shared_lib ? " .so" : " elf") << ", gc=" << opts.gc_mode << ")"
                   << " in " << t_total.elapsed_ms() << " ms"
-                  << " (ir-gen=" << ms_gen << "ms, rt-lib=" << ms_rt << "ms, tu-cc=" << ms_cc << "ms";
+                  << " (verify=" << ms_verify << "ms, ir-gen=" << ms_gen << "ms, rt-lib=" << ms_rt << "ms, tu-cc=" << ms_cc << "ms";
         if (!straggler_name.empty()) {
             std::cerr << " [straggler=" << straggler_name << ":" << straggler_ms << "ms]";
         }

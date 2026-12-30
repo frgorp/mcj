@@ -34,6 +34,7 @@ add_executable(mcj
   src/android/test_runner.cpp
   src/android/lint_runner.cpp
   src/native/aot_loader.cpp
+  src/native/aot_verifier.cpp
   src/native/aot_dispatch.cpp
   src/native/aot_indy.cpp
   src/native/aot_llvm_bc.cpp
