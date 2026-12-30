@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <queue>
 #include <set>
@@ -819,309 +820,609 @@ struct LoaderState {
     }
 
     // Method-level Rapid Type Analysis (when shake_methods == true).
+    // Uses dense integer node/signature IDs, memoized ancestor sets, inverted
+    // instantiated/dispatch indexes, 128-bit runtime-hook masks, and default-method
+    // existence flags to stay near-linear even on 6,500+-class JARs like d8.jar/r8.jar.
     void tree_shake_methods_rta() {
         const BuiltinHierarchy& builtins = builtin_hierarchy();
-        auto find_cls = [&](const std::string& name) -> const ParsedClass* {
-            auto it = class_index.find(name);
-            return (it == class_index.end()) ? nullptr : &loaded_classes[it->second].cls;
-        };
 
-        auto is_subtype = [&](const std::string& sub, const std::string& sup) -> bool {
-            if (sub == sup || sup == "java/lang/Object") return true;
-            std::unordered_set<std::string> vis;
-            std::queue<std::string> q;
-            q.push(sub);
-            while (!q.empty()) {
-                std::string cur = std::move(q.front());
-                q.pop();
-                if (cur == sup) return true;
-                if (!vis.insert(cur).second) continue;
-                if (const ParsedClass* pc = find_cls(cur)) {
-                    if (!pc->super_name.empty()) q.push(pc->super_name);
-                    for (const auto& ifc : pc->interfaces) q.push(ifc);
-                } else {
-                    if (auto sit = builtins.super_of.find(cur); sit != builtins.super_of.end()) {
-                        q.push(sit->second);
-                    }
-                    if (auto iit = builtins.ifaces_of.find(cur); iit != builtins.ifaces_of.end()) {
-                        for (const auto& ifc : iit->second) q.push(ifc);
-                    }
-                }
+        static constexpr uint32_t kInvalidId = 0xFFFFFFFFU;
+        static constexpr std::pair<const char*, const char*> kRuntimeHooks[] = {
+            // Object / Comparable / Comparator / Runnable / Closeable / Iterable / Iterator / CharSequence
+            {"toString", "()Ljava/lang/String;"},
+            {"equals", "(Ljava/lang/Object;)Z"},
+            {"hashCode", "()I"},
+            {"clone", "()Ljava/lang/Object;"},
+            {"compareTo", "(Ljava/lang/Object;)I"},
+            {"compare", "(Ljava/lang/Object;Ljava/lang/Object;)I"},
+            {"run", "()V"},
+            {"close", "()V"},
+            {"iterator", "()Ljava/util/Iterator;"},
+            {"hasNext", "()Z"},
+            {"next", "()Ljava/lang/Object;"},
+            {"length", "()I"},
+            {"charAt", "(I)C"},
+            {"finalize", "()V"},
+            // java.util.function.* hooks (object + primitive SAMs)
+            {"apply", "(Ljava/lang/Object;)Ljava/lang/Object;"},
+            {"apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"},
+            {"apply", "(I)Ljava/lang/Object;"},
+            {"apply", "(J)Ljava/lang/Object;"},
+            {"apply", "(D)Ljava/lang/Object;"},
+            {"applyAsInt", "(I)I"},
+            {"applyAsInt", "(II)I"},
+            {"applyAsInt", "(Ljava/lang/Object;)I"},
+            {"applyAsInt", "(J)I"},
+            {"applyAsInt", "(D)I"},
+            {"applyAsLong", "(J)J"},
+            {"applyAsLong", "(JJ)J"},
+            {"applyAsLong", "(Ljava/lang/Object;)J"},
+            {"applyAsLong", "(I)J"},
+            {"applyAsLong", "(D)J"},
+            {"applyAsDouble", "(D)D"},
+            {"applyAsDouble", "(DD)D"},
+            {"applyAsDouble", "(Ljava/lang/Object;)D"},
+            {"applyAsDouble", "(I)D"},
+            {"applyAsDouble", "(J)D"},
+            {"test", "(Ljava/lang/Object;)Z"},
+            {"test", "(I)Z"},
+            {"test", "(J)Z"},
+            {"test", "(D)Z"},
+            {"accept", "(Ljava/lang/Object;)V"},
+            {"accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"},
+            {"accept", "(I)V"},
+            {"accept", "(J)V"},
+            {"accept", "(D)V"},
+            {"accept", "(Ljava/lang/Object;I)V"},
+            {"accept", "(Ljava/lang/Object;J)V"},
+            {"accept", "(Ljava/lang/Object;D)V"},
+            {"get", "()Ljava/lang/Object;"},
+            {"getAsInt", "()I"},
+            {"getAsLong", "()J"},
+            {"getAsDouble", "()D"},
+            {"getAsBoolean", "()Z"},
+            // java.util.LinkedHashMap hook
+            {"removeEldestEntry", "(Ljava/util/Map$Entry;)Z"},
+            // java.util.stream.Collector hooks (invoked via McjMethodInfo::invoke)
+            {"supplier", "()Ljava/util/function/Supplier;"},
+            {"accumulator", "()Ljava/util/function/BiConsumer;"},
+            {"combiner", "()Ljava/util/function/BinaryOperator;"},
+            {"finisher", "()Ljava/util/function/Function;"},
+            {"characteristics", "()Ljava/util/Set;"},
+            // java.util.List / Collection hooks (invoked via McjMethodInfo::invoke)
+            {"size", "()I"},
+            {"get", "(I)Ljava/lang/Object;"},
+            {"add", "(ILjava/lang/Object;)V"},
+            // java.util.concurrent.Callable hook (invoked via McjMethodInfo::invoke)
+            {"call", "()Ljava/lang/Object;"},
+            // java.lang.Number hooks
+            {"intValue", "()I"},
+            {"longValue", "()J"},
+            {"floatValue", "()F"},
+            {"doubleValue", "()D"},
+            // java.io.InputStream / OutputStream / Reader / Writer hooks
+            {"read", "()I"},
+            {"read", "([BII)I"},
+            {"read", "([CII)I"},
+            {"skip", "(J)J"},
+            {"available", "()I"},
+            {"mark", "(I)V"},
+            {"reset", "()V"},
+            {"markSupported", "()Z"},
+            {"ready", "()Z"},
+            {"write", "(I)V"},
+            {"write", "([BII)V"},
+            {"write", "([CII)V"},
+            {"write", "(Ljava/lang/String;II)V"},
+            {"flush", "()V"},
+            // java.util.Random hook
+            {"next", "(I)I"},
+        };
+        static constexpr size_t kNumHooks = sizeof(kRuntimeHooks) / sizeof(kRuntimeHooks[0]);
+        static_assert(kNumHooks <= 128, "HookBits supports up to 128 hooks");
+
+        struct HookBits {
+            uint64_t w0 = 0;
+            uint64_t w1 = 0;
+            void set(size_t b) {
+                if (b < 64) w0 |= (uint64_t(1) << b);
+                else w1 |= (uint64_t(1) << (b - 64));
             }
-            return false;
+            void or_with(const HookBits& o) { w0 |= o.w0; w1 |= o.w1; }
         };
 
-        auto find_declared_method = [](const ParsedClass* pc, const std::string& name,
-                                       const std::string& desc) -> const ParsedMethod* {
-            if (!pc) return nullptr;
-            for (const auto& m : pc->methods) {
-                if (m.name == name && m.descriptor == desc) return &m;
+        struct SvPair {
+            std::string_view name;
+            std::string_view desc;
+            bool operator==(const SvPair& o) const { return name == o.name && desc == o.desc; }
+        };
+        struct SvPairHash {
+            size_t operator()(const SvPair& p) const {
+                uint64_t h = fnv1a_64(p.name);
+                h ^= 0x9e3779b97f4a7c15ULL;
+                return static_cast<size_t>(fnv1a_64(p.desc, h));
             }
-            return nullptr;
         };
 
-        auto package_of = [](std::string_view cls) -> std::string_view {
+        struct NodeInfo {
+            std::string name;
+            const ParsedClass* pc = nullptr;
+            uint32_t super_id = kInvalidId;
+            uint32_t pkg_id = 0;
+            std::vector<uint32_t> iface_ids;
+            std::vector<std::pair<uint32_t, const ParsedMethod*>> methods_by_sig;
+            std::vector<uint32_t> all_ancestors; // sorted, unique, includes self + java/lang/Object
+            std::vector<uint32_t> default_iface_ancestors; // loaded interfaces declaring any default method
+            HookBits own_hooks;
+            HookBits anc_hooks;
+            bool ancestors_ready = false;
+            bool is_reachable = false;
+            bool is_instantiated = false;
+            std::vector<uint32_t> instantiated_subtypes;
+            std::vector<uint32_t> dispatched_sigs;
+        };
+
+        std::vector<NodeInfo> nodes;
+        nodes.reserve(loaded_classes.size() + 512);
+        std::unordered_map<std::string, uint32_t> node_id_map;
+        node_id_map.reserve(loaded_classes.size() * 2 + 512);
+
+        std::unordered_map<std::string, uint32_t> pkg_map;
+        auto get_pkg_id = [&](std::string_view cls) -> uint32_t {
             size_t slash = cls.rfind('/');
-            return (slash == std::string_view::npos) ? std::string_view{} : cls.substr(0, slash);
+            std::string pkg(slash == std::string_view::npos ? std::string_view{} : cls.substr(0, slash));
+            auto [it, inserted] = pkg_map.emplace(std::move(pkg), static_cast<uint32_t>(pkg_map.size()));
+            return it->second;
         };
 
-        auto is_subclass_of = [&](const std::string& sub, const std::string& sup) -> bool {
-            if (sub == sup || sup == "java/lang/Object") return true;
-            std::string cur = sub;
-            std::unordered_set<std::string> vis;
-            while (!cur.empty() && vis.insert(cur).second) {
-                if (cur == sup) return true;
-                if (const ParsedClass* pc = find_cls(cur)) {
-                    cur = pc->super_name;
-                } else if (auto sit = builtins.super_of.find(cur); sit != builtins.super_of.end()) {
-                    cur = sit->second;
-                } else {
-                    break;
+        auto ensure_node = [&](const std::string& name) -> uint32_t {
+            auto it = node_id_map.find(name);
+            if (it != node_id_map.end()) return it->second;
+            uint32_t id = static_cast<uint32_t>(nodes.size());
+            node_id_map.emplace(name, id);
+            NodeInfo ni;
+            ni.name = name;
+            ni.pkg_id = get_pkg_id(name);
+            nodes.push_back(std::move(ni));
+            return id;
+        };
+
+        // Pre-populate node 0 as java/lang/Object and all loaded classes first (preserving order)
+        const uint32_t obj_id = ensure_node("java/lang/Object");
+        for (const auto& e : loaded_classes) {
+            uint32_t id = ensure_node(e.cls.name);
+            nodes[id].pc = &e.cls;
+        }
+        // Register hierarchy edges for loaded classes and transitively reachable builtins
+        std::vector<uint32_t> init_queue;
+        init_queue.reserve(nodes.size());
+        for (uint32_t id = 0; id < nodes.size(); ++id) init_queue.push_back(id);
+        for (size_t qi = 0; qi < init_queue.size(); ++qi) {
+            uint32_t id = init_queue[qi];
+            size_t prev_sz = nodes.size();
+            if (nodes[id].pc) {
+                const ParsedClass* pc = nodes[id].pc;
+                uint32_t sup = pc->super_name.empty() ? kInvalidId : ensure_node(pc->super_name);
+                std::vector<uint32_t> ifcs;
+                ifcs.reserve(pc->interfaces.size());
+                for (const auto& iname : pc->interfaces) {
+                    ifcs.push_back(ensure_node(iname));
                 }
+                nodes[id].super_id = sup;
+                nodes[id].iface_ids = std::move(ifcs);
+            } else {
+                std::string nm = nodes[id].name;
+                uint32_t sup = kInvalidId;
+                if (auto sit = builtins.super_of.find(nm); sit != builtins.super_of.end()) {
+                    sup = ensure_node(sit->second);
+                }
+                std::vector<uint32_t> ifcs;
+                if (auto iit = builtins.ifaces_of.find(nm); iit != builtins.ifaces_of.end()) {
+                    ifcs.reserve(iit->second.size());
+                    for (const auto& iname : iit->second) ifcs.push_back(ensure_node(iname));
+                }
+                nodes[id].super_id = sup;
+                nodes[id].iface_ids = std::move(ifcs);
+            }
+            for (size_t nid = prev_sz; nid < nodes.size(); ++nid) {
+                init_queue.push_back(static_cast<uint32_t>(nid));
+            }
+        }
+
+        auto find_node = [&](const std::string& name) -> uint32_t {
+            auto it = node_id_map.find(name);
+            return (it == node_id_map.end()) ? kInvalidId : it->second;
+        };
+
+        // Intern all method signatures into dense uint32_t IDs.
+        // std::deque keeps element addresses stable across push_back so SvPair views remain valid.
+        std::deque<std::pair<std::string, std::string>> sig_table;
+        std::unordered_map<SvPair, uint32_t, SvPairHash> sig_to_id;
+        sig_to_id.reserve(nodes.size() * 8 + 256);
+        std::vector<uint8_t> sig_has_default;
+        std::vector<int16_t> sig_hook_idx;
+
+        auto intern_sig = [&](const std::string& name, const std::string& desc) -> uint32_t {
+            auto it = sig_to_id.find(SvPair{name, desc});
+            if (it != sig_to_id.end()) return it->second;
+            uint32_t id = static_cast<uint32_t>(sig_table.size());
+            sig_table.emplace_back(name, desc);
+            sig_to_id.emplace(SvPair{sig_table.back().first, sig_table.back().second}, id);
+            sig_has_default.push_back(0);
+            sig_hook_idx.push_back(-1);
+            return id;
+        };
+        auto find_sig = [&](std::string_view name, std::string_view desc) -> uint32_t {
+            auto it = sig_to_id.find(SvPair{name, desc});
+            return (it == sig_to_id.end()) ? kInvalidId : it->second;
+        };
+
+        // Register all kRuntimeHooks signatures first
+        uint32_t hook_sig_ids[kNumHooks];
+        for (size_t h = 0; h < kNumHooks; ++h) {
+            hook_sig_ids[h] = intern_sig(kRuntimeHooks[h].first, kRuntimeHooks[h].second);
+            sig_hook_idx[hook_sig_ids[h]] = static_cast<int16_t>(h);
+        }
+        const uint32_t sig_clinit = intern_sig("<clinit>", "()V");
+        const uint32_t sig_init_void = intern_sig("<init>", "()V");
+        const uint32_t sig_main = intern_sig("main", "([Ljava/lang/String;)V");
+
+        // Index every loaded class's declared methods (keeping first occurrence on duplicates)
+        // and track which signatures have any default interface implementation.
+        std::vector<uint8_t> iface_has_any_default(nodes.size(), 0);
+        for (uint32_t id = 0; id < nodes.size(); ++id) {
+            const ParsedClass* pc = nodes[id].pc;
+            if (!pc) continue;
+            bool is_ifc = (pc->access_flags & ACC_INTERFACE) != 0;
+            auto& mlist = nodes[id].methods_by_sig;
+            mlist.reserve(pc->methods.size());
+            for (const auto& m : pc->methods) {
+                uint32_t sid = intern_sig(m.name, m.descriptor);
+                mlist.emplace_back(sid, &m);
+                if (is_ifc && !(m.access_flags & (ACC_STATIC | ACC_PRIVATE | ACC_ABSTRACT))) {
+                    sig_has_default[sid] = 1;
+                    iface_has_any_default[id] = 1;
+                }
+                int16_t hidx = sig_hook_idx[sid];
+                if (hidx >= 0 && !(m.access_flags & (ACC_STATIC | ACC_PRIVATE))) {
+                    nodes[id].own_hooks.set(static_cast<size_t>(hidx));
+                }
+            }
+            std::stable_sort(mlist.begin(), mlist.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+            // Keep only the first method for any duplicate sig_id (matching linear scan semantics)
+            size_t wr = 0;
+            for (size_t rd = 0; rd < mlist.size(); ++rd) {
+                if (wr == 0 || mlist[rd].first != mlist[wr - 1].first) {
+                    mlist[wr++] = mlist[rd];
+                }
+            }
+            mlist.resize(wr);
+        }
+
+        auto find_declared_method = [&](uint32_t cid, uint32_t sid) -> const ParsedMethod* {
+            if (cid == kInvalidId || sid == kInvalidId || !nodes[cid].pc) return nullptr;
+            const auto& mlist = nodes[cid].methods_by_sig;
+            auto it = std::lower_bound(mlist.begin(), mlist.end(), sid,
+                                       [](const auto& p, uint32_t s) { return p.first < s; });
+            return (it != mlist.end() && it->first == sid) ? it->second : nullptr;
+        };
+
+        // Reusable stamp array for allocation-free BFS/DFS inside RTA
+        std::vector<uint32_t> vis_stamp(nodes.size(), 0);
+        uint32_t cur_stamp = 0;
+        auto next_stamp = [&]() -> uint32_t {
+            if (++cur_stamp == 0) {
+                std::fill(vis_stamp.begin(), vis_stamp.end(), 0);
+                cur_stamp = 1;
+            }
+            return cur_stamp;
+        };
+        std::vector<uint32_t> bfs_q;
+        bfs_q.reserve(64);
+
+        auto ensure_ancestors = [&](uint32_t id) {
+            if (nodes[id].ancestors_ready) return;
+            uint32_t st = next_stamp();
+            bfs_q.clear();
+            auto push = [&](uint32_t x) {
+                if (x != kInvalidId && vis_stamp[x] != st) {
+                    vis_stamp[x] = st;
+                    bfs_q.push_back(x);
+                }
+            };
+            push(id);
+            push(obj_id);
+            HookBits hb;
+            std::vector<uint32_t> def_ifcs;
+            for (size_t i = 0; i < bfs_q.size(); ++i) {
+                uint32_t c = bfs_q[i];
+                hb.or_with(nodes[c].own_hooks);
+                if (iface_has_any_default[c]) def_ifcs.push_back(c);
+                push(nodes[c].super_id);
+                for (uint32_t ifc : nodes[c].iface_ids) push(ifc);
+            }
+            std::sort(bfs_q.begin(), bfs_q.end());
+            nodes[id].all_ancestors = bfs_q;
+            nodes[id].default_iface_ancestors = std::move(def_ifcs);
+            nodes[id].anc_hooks = hb;
+            nodes[id].ancestors_ready = true;
+        };
+
+        auto is_subtype_id = [&](uint32_t sub, uint32_t sup) -> bool {
+            if (sub == sup || sup == obj_id) return true;
+            if (sub == kInvalidId || sup == kInvalidId) return false;
+            ensure_ancestors(sub);
+            const auto& anc = nodes[sub].all_ancestors;
+            return std::binary_search(anc.begin(), anc.end(), sup);
+        };
+
+        auto is_subclass_of_id = [&](uint32_t sub, uint32_t sup) -> bool {
+            if (sub == sup || sup == obj_id) return true;
+            if (sub == kInvalidId || sup == kInvalidId) return false;
+            uint32_t cur = sub;
+            uint32_t st = next_stamp();
+            while (cur != kInvalidId && vis_stamp[cur] != st) {
+                vis_stamp[cur] = st;
+                if (cur == sup) return true;
+                cur = nodes[cur].super_id;
             }
             return false;
         };
 
         // JVMS §5.4.5 Method Overriding (including transitive package-private chains)
-        std::function<bool(const ParsedClass&, const ParsedMethod&,
-                           const ParsedClass&, const ParsedMethod&)> method_overrides;
-        method_overrides = [&](const ParsedClass& sub_cls, const ParsedMethod& sub_m,
-                               const ParsedClass& sup_cls, const ParsedMethod& sup_m) -> bool {
-            if (&sub_cls == &sup_cls) return true;
-            if (sub_m.name != sup_m.name || sub_m.descriptor != sup_m.descriptor) return false;
-            if ((sub_m.access_flags & (ACC_PRIVATE | ACC_STATIC)) ||
-                (sup_m.access_flags & (ACC_PRIVATE | ACC_STATIC))) return false;
-            if (!is_subclass_of(sub_cls.name, sup_cls.name)) return false;
-            if (sup_m.access_flags & (ACC_PUBLIC | ACC_PROTECTED)) return true;
-            if (package_of(sub_cls.name) == package_of(sup_cls.name)) return true;
+        std::function<bool(uint32_t, const ParsedMethod*, uint32_t, const ParsedMethod*)> method_overrides;
+        method_overrides = [&](uint32_t sub_id, const ParsedMethod* sub_m,
+                               uint32_t sup_id, const ParsedMethod* sup_m) -> bool {
+            if (sub_id == sup_id) return true;
+            if ((sub_m->access_flags & (ACC_PRIVATE | ACC_STATIC)) ||
+                (sup_m->access_flags & (ACC_PRIVATE | ACC_STATIC))) return false;
+            if (!is_subclass_of_id(sub_id, sup_id)) return false;
+            if (sup_m->access_flags & (ACC_PUBLIC | ACC_PROTECTED)) return true;
+            if (nodes[sub_id].pkg_id == nodes[sup_id].pkg_id) return true;
 
-            std::string cur = sub_cls.super_name;
-            std::unordered_set<std::string> vis;
-            while (!cur.empty() && cur != sup_cls.name && vis.insert(cur).second) {
-                const ParsedClass* mid = find_cls(cur);
-                if (!mid) break;
-                for (const auto& mid_m : mid->methods) {
-                    if (mid_m.name == sup_m.name && mid_m.descriptor == sup_m.descriptor &&
-                        !(mid_m.access_flags & (ACC_PRIVATE | ACC_STATIC))) {
-                        if (method_overrides(sub_cls, sub_m, *mid, mid_m) &&
-                            method_overrides(*mid, mid_m, sup_cls, sup_m)) {
-                            return true;
-                        }
+            uint32_t sid = find_sig(sup_m->name, sup_m->descriptor);
+            uint32_t cur = nodes[sub_id].super_id;
+            while (cur != kInvalidId && cur != sup_id && nodes[cur].pc) {
+                const ParsedMethod* mid_m = find_declared_method(cur, sid);
+                if (mid_m && !(mid_m->access_flags & (ACC_PRIVATE | ACC_STATIC))) {
+                    if (method_overrides(sub_id, sub_m, cur, mid_m) &&
+                        method_overrides(cur, mid_m, sup_id, sup_m)) {
+                        return true;
                     }
                 }
-                cur = mid->super_name;
+                cur = nodes[cur].super_id;
             }
             return false;
         };
 
-        // Resolve method(s) per JVMS §5.4.3.3 / §5.4.3.4 / §5.4.5:
-        // - Filters ACC_STATIC and ACC_PRIVATE according to invocation kind
-        // - Enforces JVMS §5.4.5 package-private override checks relative to declared_owner
-        // - Uses maximally-specific superinterface resolution for default methods
         enum class ResolveKind : uint8_t { VIRTUAL, STATIC, SPECIAL };
-        using ResolvedMethod = std::pair<const ParsedClass*, const ParsedMethod*>;
+        using ResolvedMethod = std::pair<uint32_t, uint32_t>; // (owner_id, sig_id)
 
-        auto resolve_methods = [&](const std::string& start_cls, const std::string& name,
-                                   const std::string& desc, ResolveKind kind,
-                                   const std::string& declared_owner = "") -> std::vector<ResolvedMethod> {
-            std::vector<ResolvedMethod> result;
-            const ParsedClass* start_pc = find_cls(start_cls);
-            if (!start_pc) return result;
+        auto resolve_methods = [&](uint32_t start_id, uint32_t sid, ResolveKind kind,
+                                   uint32_t declared_owner_id,
+                                   std::vector<ResolvedMethod>& result) {
+            result.clear();
+            if (start_id == kInvalidId || sid == kInvalidId || !nodes[start_id].pc) return;
+            const ParsedClass* start_pc = nodes[start_id].pc;
 
             if (kind == ResolveKind::STATIC) {
-                // Interface static methods are never inherited (JVMS §5.4.3.4)
                 if (start_pc->access_flags & ACC_INTERFACE) {
-                    const ParsedMethod* m = find_declared_method(start_pc, name, desc);
-                    if (m && (m->access_flags & ACC_STATIC)) result.push_back({start_pc, m});
-                    return result;
+                    const ParsedMethod* m = find_declared_method(start_id, sid);
+                    if (m && (m->access_flags & ACC_STATIC)) result.emplace_back(start_id, sid);
+                    return;
                 }
-                std::string cur = start_cls;
-                std::unordered_set<std::string> vis;
-                while (!cur.empty() && vis.insert(cur).second) {
-                    const ParsedClass* pc = find_cls(cur);
-                    if (!pc) break;
-                    const ParsedMethod* m = find_declared_method(pc, name, desc);
+                uint32_t cur = start_id;
+                uint32_t st = next_stamp();
+                while (cur != kInvalidId && vis_stamp[cur] != st && nodes[cur].pc) {
+                    vis_stamp[cur] = st;
+                    const ParsedMethod* m = find_declared_method(cur, sid);
                     if (m && (m->access_flags & ACC_STATIC)) {
-                        result.push_back({pc, m});
-                        return result;
+                        result.emplace_back(cur, sid);
+                        return;
                     }
-                    cur = pc->super_name;
+                    cur = nodes[cur].super_id;
                 }
-                return result;
+                return;
             }
 
             if (kind == ResolveKind::SPECIAL && (start_pc->access_flags & ACC_INTERFACE)) {
-                const ParsedMethod* m = find_declared_method(start_pc, name, desc);
+                const ParsedMethod* m = find_declared_method(start_id, sid);
                 if (m && !(m->access_flags & ACC_STATIC) && !(m->access_flags & ACC_ABSTRACT)) {
-                    result.push_back({start_pc, m});
-                    return result;
+                    result.emplace_back(start_id, sid);
+                    return;
                 }
             } else if (!(start_pc->access_flags & ACC_INTERFACE)) {
-                // For VIRTUAL dispatch, check if declared_owner resolves to a package-private method
-                const ParsedClass* decl_cls = nullptr;
+                uint32_t decl_id = kInvalidId;
                 const ParsedMethod* decl_m = nullptr;
-                if (kind == ResolveKind::VIRTUAL && !declared_owner.empty()) {
-                    std::string dcur = declared_owner;
-                    std::unordered_set<std::string> dvis;
-                    while (!dcur.empty() && dvis.insert(dcur).second) {
-                        const ParsedClass* dc = find_cls(dcur);
-                        if (!dc) break;
-                        const ParsedMethod* dm = find_declared_method(dc, name, desc);
+                if (kind == ResolveKind::VIRTUAL && declared_owner_id != kInvalidId) {
+                    uint32_t dcur = declared_owner_id;
+                    uint32_t dst = next_stamp();
+                    while (dcur != kInvalidId && vis_stamp[dcur] != dst && nodes[dcur].pc) {
+                        vis_stamp[dcur] = dst;
+                        const ParsedMethod* dm = find_declared_method(dcur, sid);
                         if (dm && !(dm->access_flags & (ACC_STATIC | ACC_PRIVATE))) {
-                            decl_cls = dc;
+                            decl_id = dcur;
                             decl_m = dm;
                             break;
                         }
-                        dcur = dc->super_name;
+                        dcur = nodes[dcur].super_id;
                     }
                 }
 
-                std::string cur = start_cls;
-                std::unordered_set<std::string> vis;
-                while (!cur.empty() && vis.insert(cur).second) {
-                    const ParsedClass* pc = find_cls(cur);
-                    if (!pc) break;
-                    const ParsedMethod* m = find_declared_method(pc, name, desc);
+                uint32_t cur = start_id;
+                uint32_t st = next_stamp();
+                while (cur != kInvalidId && vis_stamp[cur] != st && nodes[cur].pc) {
+                    vis_stamp[cur] = st;
+                    const ParsedMethod* m = find_declared_method(cur, sid);
                     if (m && !(m->access_flags & ACC_STATIC)) {
                         bool is_priv = (m->access_flags & ACC_PRIVATE) != 0;
-                        // Private methods never participate in virtual dispatch or superclass lookup
-                        if (is_priv && (kind == ResolveKind::VIRTUAL || cur != start_cls)) {
-                            cur = pc->super_name;
+                        if (is_priv && (kind == ResolveKind::VIRTUAL || cur != start_id)) {
+                            cur = nodes[cur].super_id;
                             continue;
                         }
-                        if (decl_cls && decl_m && !(decl_m->access_flags & (ACC_PUBLIC | ACC_PROTECTED)) &&
-                            !method_overrides(*pc, *m, *decl_cls, *decl_m)) {
-                            cur = pc->super_name;
+                        if (decl_id != kInvalidId && decl_m &&
+                            !(decl_m->access_flags & (ACC_PUBLIC | ACC_PROTECTED)) &&
+                            !method_overrides(cur, m, decl_id, decl_m)) {
+                            cur = nodes[cur].super_id;
                             continue;
                         }
                         if (!(m->access_flags & ACC_ABSTRACT)) {
-                            result.push_back({pc, m});
+                            result.emplace_back(cur, sid);
                         }
-                        return result;
+                        return;
                     }
-                    cur = pc->super_name;
+                    cur = nodes[cur].super_id;
                 }
             }
 
-            // Collect all non-abstract, non-private, non-static superinterface methods
-            std::unordered_set<std::string> vis_ifc;
-            std::queue<std::string> q;
-            q.push(start_cls);
-            std::vector<ResolvedMethod> candidates;
-            while (!q.empty()) {
-                std::string c = std::move(q.front());
-                q.pop();
-                if (!vis_ifc.insert(c).second) continue;
-                const ParsedClass* pc = find_cls(c);
-                if (!pc) continue;
-                if (pc->access_flags & ACC_INTERFACE) {
-                    const ParsedMethod* m = find_declared_method(pc, name, desc);
-                    if (m && !(m->access_flags & ACC_STATIC) && !(m->access_flags & ACC_PRIVATE) &&
-                        !(m->access_flags & ACC_ABSTRACT)) {
-                        candidates.push_back({pc, m});
+            // Fast skip when no interface anywhere in the program defines a default method for `sid`
+            if (!sig_has_default[sid]) return;
+
+            ensure_ancestors(start_id);
+            const auto& def_ifcs = nodes[start_id].default_iface_ancestors;
+            if (def_ifcs.empty()) return;
+
+            uint32_t candidates_buf[32];
+            std::vector<uint32_t> candidates_vec;
+            uint32_t ncand = 0;
+            for (uint32_t cid : def_ifcs) {
+                const ParsedMethod* m = find_declared_method(cid, sid);
+                if (m && !(m->access_flags & (ACC_STATIC | ACC_PRIVATE | ACC_ABSTRACT))) {
+                    if (ncand < 32) {
+                        candidates_buf[ncand++] = cid;
+                    } else {
+                        if (candidates_vec.empty()) candidates_vec.assign(candidates_buf, candidates_buf + 32);
+                        candidates_vec.push_back(cid);
+                        ++ncand;
                     }
                 }
-                if (!pc->super_name.empty()) q.push(pc->super_name);
-                for (const auto& ifc : pc->interfaces) q.push(ifc);
             }
-
-            // Keep only maximally-specific superinterfaces (not dominated by any strict subinterface)
-            for (size_t i = 0; i < candidates.size(); ++i) {
+            if (ncand == 0) return;
+            const uint32_t* cands = candidates_vec.empty() ? candidates_buf : candidates_vec.data();
+            for (uint32_t i = 0; i < ncand; ++i) {
                 bool dominated = false;
-                for (size_t j = 0; j < candidates.size(); ++j) {
-                    if (i != j && is_subtype(candidates[j].first->name, candidates[i].first->name)) {
+                for (uint32_t j = 0; j < ncand; ++j) {
+                    if (i != j && is_subtype_id(cands[j], cands[i])) {
                         dominated = true;
                         break;
                     }
                 }
-                if (!dominated) result.push_back(candidates[i]);
+                if (!dominated) result.emplace_back(cands[i], sid);
             }
-            return result;
         };
 
-        auto resolve_field_owner = [&](const std::string& start_cls, const std::string& name) -> std::string {
-            std::unordered_set<std::string> vis;
-            std::queue<std::string> q;
-            q.push(start_cls);
-            while (!q.empty()) {
-                std::string c = std::move(q.front());
-                q.pop();
-                if (!vis.insert(c).second) continue;
-                const ParsedClass* pc = find_cls(c);
+        auto resolve_field_owner = [&](uint32_t start_id, std::string_view fname) -> uint32_t {
+            if (start_id == kInvalidId) return kInvalidId;
+            uint32_t st = next_stamp();
+            bfs_q.clear();
+            auto push = [&](uint32_t x) {
+                if (x != kInvalidId && vis_stamp[x] != st) {
+                    vis_stamp[x] = st;
+                    bfs_q.push_back(x);
+                }
+            };
+            push(start_id);
+            for (size_t i = 0; i < bfs_q.size(); ++i) {
+                uint32_t c = bfs_q[i];
+                const ParsedClass* pc = nodes[c].pc;
                 if (!pc) continue;
                 for (const auto& f : pc->fields) {
-                    if (f.name == name) return pc->name;
+                    if (f.name == fname) return c;
                 }
-                if (!pc->super_name.empty()) q.push(pc->super_name);
-                for (const auto& ifc : pc->interfaces) q.push(ifc);
+                push(nodes[c].super_id);
+                for (uint32_t ifc : nodes[c].iface_ids) push(ifc);
             }
-            return start_cls;
+            return start_id;
         };
 
-        auto method_key = [](const std::string& owner, const std::string& name, const std::string& desc) {
-            return owner + "#" + name + "#" + desc;
+        std::unordered_set<uint64_t> reachable_method_keys;
+        reachable_method_keys.reserve(nodes.size() * 8);
+        std::unordered_set<uint64_t> dispatched_keys;
+        dispatched_keys.reserve(nodes.size() * 4);
+        std::vector<ResolvedMethod> method_worklist;
+        method_worklist.reserve(nodes.size() * 8);
+        std::vector<ResolvedMethod> res_tmp;
+        res_tmp.reserve(8);
+
+        auto pack_key = [](uint32_t a, uint32_t b) -> uint64_t {
+            return (uint64_t(a) << 32) | uint64_t(b);
         };
 
-        struct MethodRef {
-            std::string owner;
-            std::string name;
-            std::string desc;
-        };
+        std::function<void(uint32_t)> mark_class_id;
+        std::function<void(uint32_t)> mark_instantiated_id;
+        std::function<void(uint32_t, uint32_t)> mark_method_id;
+        std::function<void(uint32_t, uint32_t)> mark_virtual_dispatch_id;
+        std::function<void(uint32_t)> mark_all_methods_of_id;
 
-        std::unordered_set<std::string> reachable_classes;
-        std::unordered_set<std::string> instantiated_classes;
-        std::vector<std::string> instantiated_list;
-        std::unordered_set<std::string> dispatched_keys;
-        std::vector<MethodRef> dispatched_virtuals;
-        std::queue<MethodRef> method_worklist;
-
-        std::function<void(const std::string&)> mark_class;
-        std::function<void(const std::string&)> mark_instantiated;
-        std::function<void(const std::string&, const std::string&, const std::string&)> mark_method;
-        std::function<void(const std::string&, const std::string&, const std::string&)> mark_virtual_dispatch;
-        std::function<void(const std::string&)> mark_all_methods_of;
-
-        mark_method = [&](const std::string& owner, const std::string& name, const std::string& desc) {
-            const ParsedClass* pc = find_cls(owner);
-            if (!pc) return;
-            const ParsedMethod* pm = find_declared_method(pc, name, desc);
-            if (!pm) return;
-            std::string key = method_key(owner, name, desc);
-            if (out.reachable_methods.insert(key).second) {
-                mark_class(owner);
-                method_worklist.push({owner, name, desc});
+        auto mark_class = [&](const std::string& name) {
+            if (name.empty()) return;
+            uint32_t id = find_node(name);
+            if (id != kInvalidId) {
+                mark_class_id(id);
+            } else {
+                auto sit = out.service_providers.find(name);
+                if (sit != out.service_providers.end()) {
+                    for (const auto& prov : sit->second) {
+                        uint32_t pid = find_node(prov);
+                        if (pid != kInvalidId) mark_all_methods_of_id(pid);
+                    }
+                }
             }
         };
 
-        mark_all_methods_of = [&](const std::string& cls_name) {
-            const ParsedClass* pc = find_cls(cls_name);
-            if (!pc) return;
-            mark_instantiated(cls_name);
+        auto mark_instantiated = [&](const std::string& name) {
+            if (name.empty()) return;
+            uint32_t id = find_node(name);
+            if (id != kInvalidId) mark_instantiated_id(id);
+        };
+
+        mark_method_id = [&](uint32_t owner_id, uint32_t sid) {
+            if (owner_id == kInvalidId || sid == kInvalidId || !nodes[owner_id].pc) return;
+            if (!find_declared_method(owner_id, sid)) return;
+            if (reachable_method_keys.insert(pack_key(owner_id, sid)).second) {
+                mark_class_id(owner_id);
+                method_worklist.emplace_back(owner_id, sid);
+            }
+        };
+
+        mark_all_methods_of_id = [&](uint32_t cid) {
+            if (cid == kInvalidId || !nodes[cid].pc) return;
+            mark_instantiated_id(cid);
+            const ParsedClass* pc = nodes[cid].pc;
             for (const auto& m : pc->methods) {
-                mark_method(pc->name, m.name, m.descriptor);
+                uint32_t sid = find_sig(m.name, m.descriptor);
+                mark_method_id(cid, sid);
             }
         };
 
-        mark_class = [&](const std::string& cls_name) {
-            if (cls_name.empty()) return;
-            const ParsedClass* pc = find_cls(cls_name);
+        mark_class_id = [&](uint32_t cid) {
+            if (cid == kInvalidId) return;
+            const ParsedClass* pc = nodes[cid].pc;
             if (!pc) {
                 // Even if service interface is a JDK type not in loaded_classes, check service_providers!
-                auto sit = out.service_providers.find(cls_name);
-                if (sit != out.service_providers.end()) {
-                    for (const auto& prov : sit->second) mark_all_methods_of(prov);
+                if (!nodes[cid].is_reachable) {
+                    nodes[cid].is_reachable = true;
+                    auto sit = out.service_providers.find(nodes[cid].name);
+                    if (sit != out.service_providers.end()) {
+                        for (const auto& prov : sit->second) {
+                            uint32_t pid = find_node(prov);
+                            if (pid != kInvalidId) mark_all_methods_of_id(pid);
+                        }
+                    }
                 }
                 return;
             }
-            if (!reachable_classes.insert(cls_name).second) return;
+            if (nodes[cid].is_reachable) return;
+            nodes[cid].is_reachable = true;
 
-            mark_class(pc->super_name);
-            for (const auto& ifc : pc->interfaces) mark_class(ifc);
+            if (nodes[cid].super_id != kInvalidId) mark_class_id(nodes[cid].super_id);
+            for (uint32_t ifc : nodes[cid].iface_ids) mark_class_id(ifc);
             if (pc->enclosing_method.present) mark_class(pc->enclosing_method.class_name);
             mark_class(pc->nest_host);
 
             // Always keep <clinit> on reachable classes
-            mark_method(pc->name, "<clinit>", "()V");
+            mark_method_id(cid, sig_clinit);
 
             // Enum classes frequently have values()/valueOf(String) called reflectively
             if ((pc->access_flags & ACC_ENUM) || pc->super_name == "java/lang/Enum") {
@@ -1129,7 +1430,7 @@ struct LoaderState {
                     if ((m.access_flags & ACC_STATIC) &&
                         ((m.name == "values" && starts_with(m.descriptor, "()")) ||
                          (m.name == "valueOf" && starts_with(m.descriptor, "(Ljava/lang/String;)")))) {
-                        mark_method(pc->name, m.name, m.descriptor);
+                        mark_method_id(cid, find_sig(m.name, m.descriptor));
                     }
                 }
             }
@@ -1181,209 +1482,133 @@ struct LoaderState {
                     for_each_anno_value_class(m.annotation_default, mark_class);
                 }
                 if (keep_m) {
-                    mark_method(pc->name, m.name, m.descriptor);
+                    mark_method_id(cid, find_sig(m.name, m.descriptor));
                 }
             }
             if (has_reflective_member_anno && !(pc->access_flags & (ACC_ABSTRACT | ACC_INTERFACE))) {
-                const ParsedMethod* ctor = find_declared_method(pc, "<init>", "()V");
+                const ParsedMethod* ctor = find_declared_method(cid, sig_init_void);
                 if (ctor && (ctor->access_flags & ACC_PUBLIC)) {
-                    mark_instantiated(pc->name);
-                    mark_method(pc->name, "<init>", "()V");
+                    mark_instantiated_id(cid);
+                    mark_method_id(cid, sig_init_void);
                 }
             }
 
             // Trigger ServiceLoader providers for this class/interface
-            auto sit = out.service_providers.find(cls_name);
+            auto sit = out.service_providers.find(nodes[cid].name);
             if (sit != out.service_providers.end()) {
-                for (const auto& prov : sit->second) mark_all_methods_of(prov);
+                for (const auto& prov : sit->second) {
+                    uint32_t pid = find_node(prov);
+                    if (pid != kInvalidId) mark_all_methods_of_id(pid);
+                }
             }
         };
 
-        mark_instantiated = [&](const std::string& cls_name) {
-            if (cls_name.empty()) return;
-            const ParsedClass* pc = find_cls(cls_name);
-            if (!pc) return;
-            mark_class(cls_name);
-            if (!instantiated_classes.insert(cls_name).second) return;
-            instantiated_list.push_back(cls_name);
+        auto mark_resolved = [&](uint32_t start_id, uint32_t sid, ResolveKind kind, uint32_t decl_owner_id) {
+            std::vector<ResolvedMethod> local_res;
+            resolve_methods(start_id, sid, kind, decl_owner_id, local_res);
+            for (const auto& rm : local_res) {
+                mark_method_id(rm.first, rm.second);
+            }
+        };
 
+        mark_instantiated_id = [&](uint32_t cid) {
+            if (cid == kInvalidId || !nodes[cid].pc) return;
+            mark_class_id(cid);
+            if (nodes[cid].is_instantiated) return;
+            nodes[cid].is_instantiated = true;
+
+            const ParsedClass* pc = nodes[cid].pc;
             // Keep all fields' types on instantiated classes (struct layout needs them)
             for (const auto& f : pc->fields) {
                 for_each_desc_class(f.descriptor, mark_class);
                 for (const auto& a : f.annotations) for_each_anno_class(a, mark_class);
             }
 
-            // Always preserve standard Object / runtime virtual hooks overridden on this class
-            // (kept in sync with kObjHooks, kBaseHooks, and kNumHooks in aot_dispatch.cpp).
-            static const std::pair<const char*, const char*> kRuntimeHooks[] = {
-                // Object / Comparable / Comparator / Runnable / Closeable / Iterable / Iterator / CharSequence
-                {"toString", "()Ljava/lang/String;"},
-                {"equals", "(Ljava/lang/Object;)Z"},
-                {"hashCode", "()I"},
-                {"clone", "()Ljava/lang/Object;"},
-                {"compareTo", "(Ljava/lang/Object;)I"},
-                {"compare", "(Ljava/lang/Object;Ljava/lang/Object;)I"},
-                {"run", "()V"},
-                {"close", "()V"},
-                {"iterator", "()Ljava/util/Iterator;"},
-                {"hasNext", "()Z"},
-                {"next", "()Ljava/lang/Object;"},
-                {"length", "()I"},
-                {"charAt", "(I)C"},
-                {"finalize", "()V"},
-                // java.util.function.* hooks (object + primitive SAMs)
-                {"apply", "(Ljava/lang/Object;)Ljava/lang/Object;"},
-                {"apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"},
-                {"apply", "(I)Ljava/lang/Object;"},
-                {"apply", "(J)Ljava/lang/Object;"},
-                {"apply", "(D)Ljava/lang/Object;"},
-                {"applyAsInt", "(I)I"},
-                {"applyAsInt", "(II)I"},
-                {"applyAsInt", "(Ljava/lang/Object;)I"},
-                {"applyAsInt", "(J)I"},
-                {"applyAsInt", "(D)I"},
-                {"applyAsLong", "(J)J"},
-                {"applyAsLong", "(JJ)J"},
-                {"applyAsLong", "(Ljava/lang/Object;)J"},
-                {"applyAsLong", "(I)J"},
-                {"applyAsLong", "(D)J"},
-                {"applyAsDouble", "(D)D"},
-                {"applyAsDouble", "(DD)D"},
-                {"applyAsDouble", "(Ljava/lang/Object;)D"},
-                {"applyAsDouble", "(I)D"},
-                {"applyAsDouble", "(J)D"},
-                {"test", "(Ljava/lang/Object;)Z"},
-                {"test", "(I)Z"},
-                {"test", "(J)Z"},
-                {"test", "(D)Z"},
-                {"accept", "(Ljava/lang/Object;)V"},
-                {"accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"},
-                {"accept", "(I)V"},
-                {"accept", "(J)V"},
-                {"accept", "(D)V"},
-                {"accept", "(Ljava/lang/Object;I)V"},
-                {"accept", "(Ljava/lang/Object;J)V"},
-                {"accept", "(Ljava/lang/Object;D)V"},
-                {"get", "()Ljava/lang/Object;"},
-                {"getAsInt", "()I"},
-                {"getAsLong", "()J"},
-                {"getAsDouble", "()D"},
-                {"getAsBoolean", "()Z"},
-                // java.util.LinkedHashMap hook
-                {"removeEldestEntry", "(Ljava/util/Map$Entry;)Z"},
-                // java.util.stream.Collector hooks (invoked via McjMethodInfo::invoke)
-                {"supplier", "()Ljava/util/function/Supplier;"},
-                {"accumulator", "()Ljava/util/function/BiConsumer;"},
-                {"combiner", "()Ljava/util/function/BinaryOperator;"},
-                {"finisher", "()Ljava/util/function/Function;"},
-                {"characteristics", "()Ljava/util/Set;"},
-                // java.util.List / Collection hooks (invoked via McjMethodInfo::invoke)
-                {"size", "()I"},
-                {"get", "(I)Ljava/lang/Object;"},
-                {"add", "(ILjava/lang/Object;)V"},
-                // java.util.concurrent.Callable hook (invoked via McjMethodInfo::invoke)
-                {"call", "()Ljava/lang/Object;"},
-                // java.lang.Number hooks
-                {"intValue", "()I"},
-                {"longValue", "()J"},
-                {"floatValue", "()F"},
-                {"doubleValue", "()D"},
-                // java.io.InputStream / OutputStream / Reader / Writer hooks
-                {"read", "()I"},
-                {"read", "([BII)I"},
-                {"read", "([CII)I"},
-                {"skip", "(J)J"},
-                {"available", "()I"},
-                {"mark", "(I)V"},
-                {"reset", "()V"},
-                {"markSupported", "()Z"},
-                {"ready", "()Z"},
-                {"write", "(I)V"},
-                {"write", "([BII)V"},
-                {"write", "([CII)V"},
-                {"write", "(Ljava/lang/String;II)V"},
-                {"flush", "()V"},
-                // java.util.Random hook
-                {"next", "(I)I"},
-            };
-            for (const auto& hk : kRuntimeHooks) {
-                for (const auto& [impl_cls, impl_m] :
-                     resolve_methods(cls_name, hk.first, hk.second, ResolveKind::VIRTUAL, cls_name)) {
-                    mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
-                }
+            ensure_ancestors(cid);
+            // Copy ancestor IDs so re-entrant mark_instantiated calls can never invalidate references
+            std::vector<uint32_t> ancs = nodes[cid].all_ancestors;
+            for (uint32_t anc_id : ancs) {
+                nodes[anc_id].instantiated_subtypes.push_back(cid);
             }
 
-            // Satisfy all previously recorded virtual/interface dispatches
-            for (const auto& vd : dispatched_virtuals) {
-                if (is_subtype(cls_name, vd.owner)) {
-                    for (const auto& [impl_cls, impl_m] :
-                         resolve_methods(cls_name, vd.name, vd.desc, ResolveKind::VIRTUAL, vd.owner)) {
-                        mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
-                    }
+            // Always preserve standard Object / runtime virtual hooks present in cid's hierarchy
+            // (checked in O(1) via 128-bit HookBits mask).
+            HookBits hb = nodes[cid].anc_hooks;
+            uint64_t w0 = hb.w0;
+            while (w0 != 0) {
+                int b = __builtin_ctzll(w0);
+                w0 &= (w0 - 1);
+                mark_resolved(cid, hook_sig_ids[b], ResolveKind::VIRTUAL, cid);
+            }
+            uint64_t w1 = hb.w1;
+            while (w1 != 0) {
+                int b = __builtin_ctzll(w1);
+                w1 &= (w1 - 1);
+                mark_resolved(cid, hook_sig_ids[64 + b], ResolveKind::VIRTUAL, cid);
+            }
+
+            // Satisfy only virtual/interface dispatches whose declared owner is an ancestor of cid
+            for (uint32_t anc_id : ancs) {
+                size_t dsz = nodes[anc_id].dispatched_sigs.size();
+                for (size_t k = 0; k < dsz; ++k) {
+                    uint32_t sid = nodes[anc_id].dispatched_sigs[k];
+                    mark_resolved(cid, sid, ResolveKind::VIRTUAL, anc_id);
                 }
             }
         };
 
-        mark_virtual_dispatch = [&](const std::string& owner, const std::string& name, const std::string& desc) {
-            mark_class(owner);
+        mark_virtual_dispatch_id = [&](uint32_t owner_id, uint32_t sid) {
+            if (owner_id == kInvalidId) return;
+            mark_class_id(owner_id);
+            if (sid == kInvalidId) return;
+
             // Java 11+ nestmate private invocations use invokevirtual/invokeinterface directly
-            if (const ParsedClass* owner_pc = find_cls(owner)) {
-                const ParsedMethod* priv_m = find_declared_method(owner_pc, name, desc);
+            if (nodes[owner_id].pc) {
+                const ParsedMethod* priv_m = find_declared_method(owner_id, sid);
                 if (priv_m && (priv_m->access_flags & ACC_PRIVATE) && !(priv_m->access_flags & ACC_STATIC)) {
-                    mark_method(owner_pc->name, priv_m->name, priv_m->descriptor);
+                    mark_method_id(owner_id, sid);
                     return;
                 }
             }
-            std::string key = method_key(owner, name, desc);
-            if (!dispatched_keys.insert(key).second) return;
-            dispatched_virtuals.push_back({owner, name, desc});
+            if (!dispatched_keys.insert(pack_key(owner_id, sid)).second) return;
+            nodes[owner_id].dispatched_sigs.push_back(sid);
 
-            for (const auto& inst : instantiated_list) {
-                if (is_subtype(inst, owner)) {
-                    for (const auto& [impl_cls, impl_m] :
-                         resolve_methods(inst, name, desc, ResolveKind::VIRTUAL, owner)) {
-                        mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
-                    }
-                }
+            // Satisfy only instantiated classes that actually derive from owner_id
+            size_t isz = nodes[owner_id].instantiated_subtypes.size();
+            for (size_t k = 0; k < isz; ++k) {
+                uint32_t inst_id = nodes[owner_id].instantiated_subtypes[k];
+                mark_resolved(inst_id, sid, ResolveKind::VIRTUAL, owner_id);
             }
         };
 
         auto trace_method_handle = [&](const CpMethodHandle& mh) {
             if (!mh.valid()) return;
-            mark_class(mh.owner);
+            uint32_t owner_id = find_node(mh.owner);
+            if (owner_id != kInvalidId) mark_class_id(owner_id);
             for_each_desc_class(mh.desc, mark_class);
+            uint32_t sid = find_sig(mh.name, mh.desc);
             switch (mh.ref_kind) {
                 case REF_GET_FIELD:
                 case REF_PUT_FIELD:
                 case REF_GET_STATIC:
-                case REF_PUT_STATIC:
-                    mark_class(resolve_field_owner(mh.owner, mh.name));
-                    break;
-                case REF_INVOKE_STATIC: {
-                    for (const auto& [ic, im] :
-                         resolve_methods(mh.owner, mh.name, mh.desc, ResolveKind::STATIC)) {
-                        mark_method(ic->name, im->name, im->descriptor);
-                    }
+                case REF_PUT_STATIC: {
+                    uint32_t fowner = resolve_field_owner(owner_id, mh.name);
+                    if (fowner != kInvalidId) mark_class_id(fowner);
                     break;
                 }
-                case REF_INVOKE_SPECIAL: {
-                    for (const auto& [ic, im] :
-                         resolve_methods(mh.owner, mh.name, mh.desc, ResolveKind::SPECIAL)) {
-                        mark_method(ic->name, im->name, im->descriptor);
-                    }
+                case REF_INVOKE_STATIC:
+                    mark_resolved(owner_id, sid, ResolveKind::STATIC, kInvalidId);
                     break;
-                }
-                case REF_NEW_INVOKE_SPECIAL: {
-                    mark_instantiated(mh.owner);
-                    for (const auto& [ic, im] :
-                         resolve_methods(mh.owner, mh.name, mh.desc, ResolveKind::SPECIAL)) {
-                        mark_method(ic->name, im->name, im->descriptor);
-                    }
+                case REF_INVOKE_SPECIAL:
+                    mark_resolved(owner_id, sid, ResolveKind::SPECIAL, kInvalidId);
                     break;
-                }
+                case REF_NEW_INVOKE_SPECIAL:
+                    if (owner_id != kInvalidId) mark_instantiated_id(owner_id);
+                    mark_resolved(owner_id, sid, ResolveKind::SPECIAL, kInvalidId);
+                    break;
                 case REF_INVOKE_VIRTUAL:
                 case REF_INVOKE_INTERFACE:
-                    mark_virtual_dispatch(mh.owner, mh.name, mh.desc);
+                    mark_virtual_dispatch_id(owner_id, sid);
                     break;
                 default:
                     break;
@@ -1451,22 +1676,27 @@ struct LoaderState {
 
         // Seed roots
         if (!out.main_class.empty()) {
-            mark_instantiated(out.main_class);
-            mark_method(out.main_class, "main", "([Ljava/lang/String;)V");
+            uint32_t mid = find_node(out.main_class);
+            if (mid != kInvalidId) {
+                mark_instantiated_id(mid);
+                mark_method_id(mid, sig_main);
+            }
         }
         for (const auto& pat : opts.keep_patterns) {
             for (const auto& e : loaded_classes) {
-                if (match_keep_pattern(pat, e.cls.name)) mark_all_methods_of(e.cls.name);
+                if (match_keep_pattern(pat, e.cls.name)) {
+                    mark_all_methods_of_id(find_node(e.cls.name));
+                }
             }
         }
 
         // Fixed-point worklist
-        while (!method_worklist.empty()) {
-            MethodRef mr = std::move(method_worklist.front());
-            method_worklist.pop();
-
-            const ParsedClass* pc = find_cls(mr.owner);
-            const ParsedMethod* pm = find_declared_method(pc, mr.name, mr.desc);
+        std::vector<uint16_t> method_str_idxs;
+        method_str_idxs.reserve(16);
+        for (size_t wi = 0; wi < method_worklist.size(); ++wi) {
+            auto [owner_id, sid] = method_worklist[wi];
+            const ParsedClass* pc = nodes[owner_id].pc;
+            const ParsedMethod* pm = find_declared_method(owner_id, sid);
             if (!pc || !pm) continue;
 
             for_each_desc_class(pm->descriptor, mark_class);
@@ -1482,7 +1712,7 @@ struct LoaderState {
 
             const auto& bc = pm->code.bytecode;
             bool calls_class_for_name = false;
-            std::vector<std::string> method_str_lits;
+            method_str_idxs.clear();
 
             for (size_t pc_off = 0; pc_off < bc.size(); ) {
                 uint8_t op = bc[pc_off];
@@ -1493,7 +1723,7 @@ struct LoaderState {
                     case 0x12: { // ldc
                         uint16_t idx = bc[pc_off + 1];
                         if (idx > 0 && idx < pc->cp.size() && pc->cp[idx].tag == CP_STRING) {
-                            method_str_lits.push_back(pc->cp_string(idx));
+                            method_str_idxs.push_back(idx);
                         } else {
                             trace_cp_loadable(*pc, idx);
                         }
@@ -1503,7 +1733,7 @@ struct LoaderState {
                     case 0x14: { // ldc2_w
                         uint16_t idx = bc_u2(bc, pc_off + 1);
                         if (idx > 0 && idx < pc->cp.size() && pc->cp[idx].tag == CP_STRING) {
-                            method_str_lits.push_back(pc->cp_string(idx));
+                            method_str_idxs.push_back(idx);
                         } else {
                             trace_cp_loadable(*pc, idx);
                         }
@@ -1528,8 +1758,12 @@ struct LoaderState {
                     case 0xB5: { // putfield
                         auto ref = pc->cp_member_ref(bc_u2(bc, pc_off + 1));
                         if (ref.valid()) {
-                            mark_class(ref.owner);
-                            mark_class(resolve_field_owner(ref.owner, ref.name));
+                            uint32_t rid = find_node(ref.owner);
+                            if (rid != kInvalidId) {
+                                mark_class_id(rid);
+                                uint32_t fowner = resolve_field_owner(rid, ref.name);
+                                if (fowner != kInvalidId) mark_class_id(fowner);
+                            }
                             for_each_desc_class(ref.desc, mark_class);
                         }
                         break;
@@ -1538,16 +1772,15 @@ struct LoaderState {
                     case 0xB8: { // invokestatic
                         auto ref = pc->cp_member_ref(bc_u2(bc, pc_off + 1));
                         if (ref.valid()) {
-                            mark_class(ref.owner);
+                            uint32_t rid = find_node(ref.owner);
+                            if (rid != kInvalidId) mark_class_id(rid);
                             for_each_desc_class(ref.desc, mark_class);
                             if ((ref.owner == "java/lang/Class" && ref.name == "forName") ||
                                 (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass")) {
                                 calls_class_for_name = true;
                             }
                             ResolveKind rkind = (op == 0xB8) ? ResolveKind::STATIC : ResolveKind::SPECIAL;
-                            for (const auto& [ic, im] : resolve_methods(ref.owner, ref.name, ref.desc, rkind)) {
-                                mark_method(ic->name, im->name, im->descriptor);
-                            }
+                            mark_resolved(rid, find_sig(ref.name, ref.desc), rkind, kInvalidId);
                         }
                         break;
                     }
@@ -1559,7 +1792,7 @@ struct LoaderState {
                             if (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass") {
                                 calls_class_for_name = true;
                             }
-                            mark_virtual_dispatch(ref.owner, ref.name, ref.desc);
+                            mark_virtual_dispatch_id(find_node(ref.owner), find_sig(ref.name, ref.desc));
                         }
                         break;
                     }
@@ -1575,17 +1808,35 @@ struct LoaderState {
             }
 
             if (calls_class_for_name) {
-                for (const auto& lit : method_str_lits) {
-                    std::string cand = dot_to_slash(lit);
-                    if (find_cls(cand)) mark_all_methods_of(cand);
+                for (uint16_t sidx : method_str_idxs) {
+                    std::string cand = dot_to_slash(pc->cp_string(sidx));
+                    uint32_t cid = find_node(cand);
+                    if (cid != kInvalidId && nodes[cid].pc) mark_all_methods_of_id(cid);
                 }
             }
         }
 
+        // Materialize reachable_methods strings once at the end
+        out.reachable_methods.reserve(reachable_method_keys.size());
+        for (uint64_t key : reachable_method_keys) {
+            uint32_t oid = static_cast<uint32_t>(key >> 32);
+            uint32_t sid = static_cast<uint32_t>(key & 0xFFFFFFFFU);
+            const auto& sp = sig_table[sid];
+            std::string full;
+            full.reserve(nodes[oid].name.size() + sp.first.size() + sp.second.size() + 2);
+            full += nodes[oid].name;
+            full.push_back('#');
+            full += sp.first;
+            full.push_back('#');
+            full += sp.second;
+            out.reachable_methods.insert(std::move(full));
+        }
+
         // Preserve deterministic load order
-        out.classes.reserve(reachable_classes.size());
+        out.classes.reserve(loaded_classes.size());
         for (auto& e : loaded_classes) {
-            if (reachable_classes.count(e.cls.name)) {
+            uint32_t id = find_node(e.cls.name);
+            if (id != kInvalidId && nodes[id].is_reachable) {
                 out.classes.push_back(std::move(e.cls));
             }
         }

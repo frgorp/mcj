@@ -28,7 +28,7 @@ void print_usage() {
         "\n"
         "Usage:\n"
         "  mcj [options] <source.java|source.kt ...>\n"
-        "  mcj build <project-dir> [--debug|--release] [--no-dex] [--apk <out.apk>] [--bump-version] [--clean] [--check]\n"
+        "  mcj build <project-dir> [--debug|--release] [--no-dex] [--apk <out.apk>] [--bump-version] [--clean] [--check] [--no-java-fallback]\n"
         "  mcj test <project-dir> [--filter <pattern>] [--compile-only] [--clean] [-Dkey=value ...]\n"
         "  mcj lint <project-dir> [--strict] [--sdk-lint]\n"
         "  mcj dex <input.class|dir|jar ...> -o <classes.dex>\n"
@@ -607,6 +607,7 @@ int run_build_subcommand(int argc, char** argv) {
         else if (a == "--check") opts.check_only = true;
         else if (a == "-q" || a == "--quiet") opts.quiet = true;
         else if (a == "--offline") opts.offline = true;
+        else if (a == "--no-java-fallback") setenv("MCJ_NO_JAVA_FALLBACK", "1", 1);
         else if (a == "--bump-version") opts.bump_version = true;
         else if (a == "--version-code" && i + 1 < argc) opts.version_code = std::atoi(argv[++i]);
         else if (a == "--version-name" && i + 1 < argc) opts.version_name = argv[++i];
