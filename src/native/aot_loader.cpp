@@ -1229,6 +1229,32 @@ struct LoaderState {
             for (uint16_t arg_idx : bm.args) {
                 trace_cp_loadable(c, arg_idx);
             }
+            // LambdaMetafactory synthesizes a concrete class implementing the returned
+            // functional interface (plus any altMetafactory FLAG_MARKERS extra interfaces),
+            // so mark them instantiated to retain their default methods and virtual hooks.
+            if (bm.owner == "java/lang/invoke/LambdaMetafactory" &&
+                (bm.name == "metafactory" || bm.name == "altMetafactory")) {
+                size_t rparen = dyn.desc.rfind(')');
+                if (rparen != std::string::npos) {
+                    for_each_desc_class(std::string_view(dyn.desc).substr(rparen + 1), mark_instantiated);
+                }
+                if (bm.name == "altMetafactory" && bm.args.size() >= 5) {
+                    uint16_t flags_idx = bm.args[3];
+                    uint16_t count_idx = bm.args[4];
+                    if (flags_idx > 0 && flags_idx < c.cp.size() && c.cp[flags_idx].tag == CP_INTEGER &&
+                        count_idx > 0 && count_idx < c.cp.size() && c.cp[count_idx].tag == CP_INTEGER) {
+                        int32_t flags = c.cp[flags_idx].int_val;
+                        int32_t marker_count = c.cp[count_idx].int_val;
+                        if ((flags & 2) != 0 && marker_count > 0) { // FLAG_MARKERS = 1 << 1
+                            for (int32_t k = 0; k < marker_count; ++k) {
+                                size_t ai = 5 + size_t(k);
+                                if (ai >= bm.args.size()) break;
+                                mark_instantiated(extract_class_from_cp_class(c.cp_class(bm.args[ai])));
+                            }
+                        }
+                    }
+                }
+            }
         };
 
         trace_cp_loadable = [&](const ParsedClass& c, uint16_t idx) {
