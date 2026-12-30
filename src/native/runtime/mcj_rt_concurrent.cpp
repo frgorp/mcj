@@ -1,0 +1,1180 @@
+#include "mcj_rt.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+bool mcj_monitor_is_held_by_current_thread(McjObj* obj);
+
+namespace mcj_rt_internal {
+std::atomic<int32_t>& active_threads();
+bool thread_check_and_clear_interrupt();
+bool thread_is_interrupted();
+void thread_set_interrupted(bool v);
+void thread_set_waiting_cv(std::condition_variable* cv);
+std::atomic<bool>* current_thread_interrupt_flag_ptr();
+std::atomic<std::condition_variable*>* current_thread_waiting_cv_ptr();
+void register_gc_root_callback(void (*cb)(McjGcVisitor&));
+} // namespace mcj_rt_internal
+
+namespace {
+
+static std::atomic<int64_t> g_next_tid{1};
+static std::atomic<int32_t> g_next_thread_num{0};
+static std::atomic<uint64_t> g_next_tl_id{1};
+
+thread_local McjThread* tl_current_thread = nullptr;
+thread_local std::mutex tl_sleep_mu;
+thread_local std::condition_variable tl_sleep_cv;
+thread_local std::unordered_map<uint64_t, McjObj*>* tl_locals_map = nullptr;
+
+// Keep live worker McjThread objects & ThreadLocal roots visible to GC.
+struct ThreadRegistry {
+    std::mutex mu;
+    std::unordered_set<McjObj*> live_threads;
+    std::unordered_set<std::unordered_map<uint64_t, McjObj*>*> local_maps;
+};
+
+ThreadRegistry& thread_registry() {
+    static ThreadRegistry reg;
+    return reg;
+}
+
+void ensure_thread_gc_hook() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        mcj_rt_internal::register_gc_root_callback([](McjGcVisitor& v) {
+            auto& reg = thread_registry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            for (McjObj* t : reg.live_threads) v.visit(t);
+            for (auto* m : reg.local_maps) {
+                for (const auto& kv : *m) v.visit(kv.second);
+            }
+        });
+    });
+}
+
+struct ThreadLocalCleaner {
+    ~ThreadLocalCleaner() {
+        if (tl_locals_map) {
+            auto& reg = thread_registry();
+            {
+                std::lock_guard<std::mutex> lk(reg.mu);
+                reg.local_maps.erase(tl_locals_map);
+            }
+            delete tl_locals_map;
+            tl_locals_map = nullptr;
+        }
+    }
+};
+thread_local ThreadLocalCleaner tl_locals_cleaner;
+
+std::unordered_map<uint64_t, McjObj*>& get_tl_map() {
+    if (!tl_locals_map) {
+        ensure_thread_gc_hook();
+        tl_locals_map = new std::unordered_map<uint64_t, McjObj*>();
+        auto& reg = thread_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.local_maps.insert(tl_locals_map);
+    }
+    return *tl_locals_map;
+}
+
+// Saturating multiplication for TimeUnit conversions
+int64_t sat_mul_i64(int64_t d, int64_t factor) {
+    if (d > std::numeric_limits<int64_t>::max() / factor) return std::numeric_limits<int64_t>::max();
+    if (d < std::numeric_limits<int64_t>::min() / factor) return std::numeric_limits<int64_t>::min();
+    return d * factor;
+}
+
+int64_t timeunit_to_nanos_raw(McjObj* unit, int64_t d) {
+    if (!unit) return d;
+    int32_t ord = static_cast<McjEnumBase*>(unit)->enum_ordinal;
+    switch (ord) {
+        case 0: return d; // NANOSECONDS
+        case 1: return sat_mul_i64(d, 1000LL); // MICROSECONDS
+        case 2: return sat_mul_i64(d, 1000000LL); // MILLISECONDS
+        case 3: return sat_mul_i64(d, 1000000000LL); // SECONDS
+        case 4: return sat_mul_i64(d, 60LL * 1000000000LL); // MINUTES
+        case 5: return sat_mul_i64(d, 3600LL * 1000000000LL); // HOURS
+        case 6: return sat_mul_i64(d, 86400LL * 1000000000LL); // DAYS
+        default: return d;
+    }
+}
+
+[[noreturn]] void throw_execution_exception(McjObj* cause) {
+    auto* ex = mcj_alloc<McjThrowable>(&MCJ_CLS_java_util_concurrent_ExecutionException,
+                                       cause ? cause->j_toString() : nullptr, cause);
+    mcj_throw(ex);
+}
+
+} // namespace
+
+// ===========================================================================
+// 1. java.lang.Thread
+// ===========================================================================
+struct McjThreadImpl {
+    std::mutex mu;
+    std::condition_variable done_cv;
+    std::thread worker;
+    McjObj* target = nullptr;
+    McjString* name = nullptr;
+    int64_t tid = 0;
+    int32_t priority = 5;
+    bool daemon = false;
+    bool started = false;
+    bool alive = false;
+    bool finished = false;
+    std::atomic<bool> interrupted_shadow{false};
+    std::atomic<bool>* interrupt_flag_ptr = nullptr;
+    std::atomic<std::condition_variable*>* waiting_cv_ptr = nullptr;
+};
+
+McjThread::McjThread(const McjClassInfo* k) : McjObj(k), impl(new McjThreadImpl()) {
+    ensure_thread_gc_hook();
+    impl->tid = g_next_tid.fetch_add(1, std::memory_order_relaxed);
+    if (impl->tid == 1 && !tl_current_thread) {
+        // Reserve id 1 if the very first thread object happens to be main
+        impl->tid = g_next_tid.fetch_add(1, std::memory_order_relaxed);
+    }
+    int32_t num = g_next_thread_num.fetch_add(1, std::memory_order_relaxed);
+    impl->name = mcj_str_from_utf8("Thread-" + std::to_string(num));
+}
+
+McjThread::~McjThread() {
+    if (impl) {
+        if (impl->worker.joinable()) {
+            impl->worker.detach();
+        }
+        delete impl;
+        impl = nullptr;
+    }
+}
+
+void McjThread::j_run() {
+    if (impl && impl->target) {
+        impl->target->j_run();
+    }
+}
+
+McjString* McjThread::j_toString() {
+    std::string nm = "Thread";
+    int32_t prio = 5;
+    if (impl) {
+        std::lock_guard<std::mutex> lk(impl->mu);
+        if (impl->name) nm = impl->name->to_utf8();
+        prio = impl->priority;
+    }
+    return mcj_str_from_utf8("Thread[" + nm + "," + std::to_string(prio) + ",main]");
+}
+
+void McjThread::mcj_trace(McjGcVisitor& v) {
+    if (!impl) return;
+    std::lock_guard<std::mutex> lk(impl->mu);
+    v.visit(impl->target);
+    v.visit(impl->name);
+}
+
+McjObj* mcj_new_Thread() { return mcj_alloc<McjThread>(); }
+
+void rt_Thread_init(McjObj* self) {
+    mcj_check_null(self);
+}
+
+void rt_Thread_init_R(McjObj* self, McjObj* target) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    t->impl->target = target;
+}
+
+void rt_Thread_init_S(McjObj* self, McjObj* name) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    if (!name) mcj_throw_npe("name cannot be null");
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    t->impl->name = static_cast<McjString*>(name);
+}
+
+void rt_Thread_init_RS(McjObj* self, McjObj* target, McjObj* name) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    if (!name) mcj_throw_npe("name cannot be null");
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    t->impl->target = target;
+    t->impl->name = static_cast<McjString*>(name);
+}
+
+void rt_Thread_start(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjThreadImpl* imp = t->impl;
+    {
+        std::lock_guard<std::mutex> lk(imp->mu);
+        if (imp->started) {
+            mcj_throw_iae("thread already started");
+        }
+        imp->started = true;
+        imp->alive = true;
+    }
+
+    mcj_rt_internal::active_threads().fetch_add(1, std::memory_order_acq_rel);
+    {
+        auto& reg = thread_registry();
+        std::lock_guard<std::mutex> rlk(reg.mu);
+        reg.live_threads.insert(t);
+    }
+
+    imp->worker = std::thread([t, imp]() {
+        tl_current_thread = t;
+        auto* flag_ptr = mcj_rt_internal::current_thread_interrupt_flag_ptr();
+        auto* cv_ptr = mcj_rt_internal::current_thread_waiting_cv_ptr();
+        {
+            std::lock_guard<std::mutex> lk(imp->mu);
+            imp->interrupt_flag_ptr = flag_ptr;
+            imp->waiting_cv_ptr = cv_ptr;
+            if (imp->interrupted_shadow.load(std::memory_order_acquire)) {
+                flag_ptr->store(true, std::memory_order_release);
+            }
+        }
+        try {
+            t->j_run();
+        } catch (McjObj* ex) {
+            mcj_print_uncaught_exception(ex);
+        } catch (...) {
+        }
+        {
+            std::lock_guard<std::mutex> lk(imp->mu);
+            imp->alive = false;
+            imp->finished = true;
+            imp->interrupt_flag_ptr = nullptr;
+            imp->waiting_cv_ptr = nullptr;
+        }
+        imp->done_cv.notify_all();
+        tl_current_thread = nullptr;
+        {
+            auto& reg = thread_registry();
+            std::lock_guard<std::mutex> rlk(reg.mu);
+            reg.live_threads.erase(t);
+        }
+        mcj_rt_internal::active_threads().fetch_sub(1, std::memory_order_acq_rel);
+    });
+}
+
+void rt_Thread_run(McjObj* self) {
+    mcj_check_null(self)->j_run();
+}
+
+void rt_Thread_join_J(McjObj* self, int64_t ms) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    if (ms < 0) mcj_throw_iae("timeout value is negative");
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        mcj_throw_interrupted();
+    }
+    McjThreadImpl* imp = t->impl;
+    std::unique_lock<std::mutex> lk(imp->mu);
+    if (!imp->started || imp->finished) {
+        if (imp->worker.joinable() && imp->worker.get_id() != std::this_thread::get_id()) {
+            lk.unlock();
+            imp->worker.join();
+        }
+        return;
+    }
+
+    mcj_rt_internal::thread_set_waiting_cv(&imp->done_cv);
+    if (ms == 0) {
+        imp->done_cv.wait(lk, [&]() {
+            return imp->finished || mcj_rt_internal::thread_is_interrupted();
+        });
+    } else {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        imp->done_cv.wait_until(lk, deadline, [&]() {
+            return imp->finished || mcj_rt_internal::thread_is_interrupted();
+        });
+    }
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+
+    bool interrupted = mcj_rt_internal::thread_check_and_clear_interrupt();
+    bool can_join = imp->finished && imp->worker.joinable() &&
+                    imp->worker.get_id() != std::this_thread::get_id();
+    lk.unlock();
+    if (can_join) imp->worker.join();
+    if (interrupted) mcj_throw_interrupted();
+}
+
+void rt_Thread_join(McjObj* self) { rt_Thread_join_J(self, 0); }
+
+void rt_Thread_interrupt(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjThreadImpl* imp = t->impl;
+    std::condition_variable* cv_to_wake = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(imp->mu);
+        if (!imp->alive && imp->started && imp->finished) return;
+        if (imp->interrupt_flag_ptr) {
+            imp->interrupt_flag_ptr->store(true, std::memory_order_release);
+        } else {
+            imp->interrupted_shadow.store(true, std::memory_order_release);
+        }
+        if (imp->waiting_cv_ptr) {
+            cv_to_wake = imp->waiting_cv_ptr->load(std::memory_order_acquire);
+        }
+    }
+    if (cv_to_wake) cv_to_wake->notify_all();
+}
+
+int32_t rt_Thread_isInterrupted(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    if (t->impl->interrupt_flag_ptr) {
+        return t->impl->interrupt_flag_ptr->load(std::memory_order_acquire) ? 1 : 0;
+    }
+    return t->impl->interrupted_shadow.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+int32_t rt_Thread_interrupted() {
+    return mcj_rt_internal::thread_check_and_clear_interrupt() ? 1 : 0;
+}
+
+int32_t rt_Thread_isAlive(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    return t->impl->alive ? 1 : 0;
+}
+
+McjObj* rt_Thread_getName(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    return t->impl->name;
+}
+
+void rt_Thread_setName(McjObj* self, McjObj* name) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    if (!name) mcj_throw_npe("name cannot be null");
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    t->impl->name = static_cast<McjString*>(name);
+}
+
+int64_t rt_Thread_getId(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    return t->impl->tid;
+}
+
+void rt_Thread_setDaemon(McjObj* self, int32_t on) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    if (t->impl->alive) mcj_throw_iae("cannot setDaemon on active thread");
+    t->impl->daemon = (on != 0);
+}
+
+int32_t rt_Thread_isDaemon(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    return t->impl->daemon ? 1 : 0;
+}
+
+void rt_Thread_setPriority(McjObj* self, int32_t p) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    if (p < 1 || p > 10) mcj_throw_iae("priority out of range");
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    t->impl->priority = p;
+}
+
+int32_t rt_Thread_getPriority(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    return t->impl->priority;
+}
+
+McjObj* rt_Thread_currentThread() {
+    if (!tl_current_thread) {
+        auto* main_t = mcj_alloc<McjThread>();
+        static std::atomic<bool> main_claimed{false};
+        bool is_main = !main_claimed.exchange(true, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lk(main_t->impl->mu);
+            if (is_main) {
+                main_t->impl->tid = 1;
+                main_t->impl->name = mcj_str_from_utf8("main");
+            }
+            main_t->impl->started = true;
+            main_t->impl->alive = true;
+            main_t->impl->interrupt_flag_ptr = mcj_rt_internal::current_thread_interrupt_flag_ptr();
+            main_t->impl->waiting_cv_ptr = mcj_rt_internal::current_thread_waiting_cv_ptr();
+        }
+        mcj_gc_pin_object(main_t);
+        tl_current_thread = main_t;
+    }
+    return tl_current_thread;
+}
+
+void rt_Thread_sleep_JI(int64_t ms, int32_t ns) {
+    if (ms < 0) mcj_throw_iae("timeout value is negative");
+    if (ns < 0 || ns > 999999) mcj_throw_iae("nanosecond timeout value out of range");
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        mcj_throw_interrupted("sleep interrupted");
+    }
+    if (ms == 0 && ns == 0) return;
+
+    auto dur = std::chrono::milliseconds(ms) + std::chrono::nanoseconds(ns);
+    std::unique_lock<std::mutex> lk(tl_sleep_mu);
+    mcj_rt_internal::thread_set_waiting_cv(&tl_sleep_cv);
+    tl_sleep_cv.wait_for(lk, dur, []() {
+        return mcj_rt_internal::thread_is_interrupted();
+    });
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    lk.unlock();
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        mcj_throw_interrupted("sleep interrupted");
+    }
+}
+
+void rt_Thread_sleep_J(int64_t ms) { rt_Thread_sleep_JI(ms, 0); }
+void rt_Thread_yield() { std::this_thread::yield(); }
+int32_t rt_Thread_holdsLock(McjObj* obj) {
+    mcj_check_null(obj);
+    return mcj_monitor_is_held_by_current_thread(obj) ? 1 : 0;
+}
+
+// ===========================================================================
+// 2. java.lang.ThreadLocal
+// ===========================================================================
+struct McjThreadLocalObj : McjObj {
+    uint64_t id = 0;
+    McjObj* supplier = nullptr;
+    McjThreadLocalObj() : McjObj(&MCJ_CLS_java_lang_ThreadLocal), id(g_next_tl_id.fetch_add(1)) {}
+    void mcj_trace(McjGcVisitor& v) override { v.visit(supplier); }
+};
+
+McjObj* mcj_new_ThreadLocal() { return mcj_alloc<McjThreadLocalObj>(); }
+void rt_ThreadLocal_init(McjObj* self) { mcj_check_null(self); }
+
+McjObj* rt_ThreadLocal_get(McjObj* self) {
+    auto* tl = static_cast<McjThreadLocalObj*>(mcj_check_null(self));
+    auto& m = get_tl_map();
+    auto it = m.find(tl->id);
+    if (it != m.end()) return it->second;
+    McjObj* init_val = tl->supplier ? tl->supplier->j_get() : nullptr;
+    m[tl->id] = init_val;
+    return init_val;
+}
+
+void rt_ThreadLocal_set(McjObj* self, McjObj* v) {
+    auto* tl = static_cast<McjThreadLocalObj*>(mcj_check_null(self));
+    get_tl_map()[tl->id] = v;
+}
+
+void rt_ThreadLocal_remove(McjObj* self) {
+    auto* tl = static_cast<McjThreadLocalObj*>(mcj_check_null(self));
+    if (tl_locals_map) tl_locals_map->erase(tl->id);
+}
+
+McjObj* rt_ThreadLocal_withInitial(McjObj* supplier) {
+    mcj_check_null(supplier);
+    auto* tl = mcj_alloc<McjThreadLocalObj>();
+    tl->supplier = supplier;
+    return tl;
+}
+
+// ===========================================================================
+// 3. java.util.concurrent.atomic.*
+// ===========================================================================
+struct McjAtomicIntObj : McjNumber {
+    std::atomic<int32_t> val{0};
+    McjAtomicIntObj() : McjNumber(&MCJ_CLS_java_util_concurrent_atomic_AtomicInteger) {}
+    int32_t num_int_value() const override { return val.load(std::memory_order_seq_cst); }
+    int64_t num_long_value() const override { return val.load(std::memory_order_seq_cst); }
+    float num_float_value() const override { return static_cast<float>(val.load(std::memory_order_seq_cst)); }
+    double num_double_value() const override { return static_cast<double>(val.load(std::memory_order_seq_cst)); }
+    McjString* j_toString() override { return mcj_val_str_i(val.load(std::memory_order_seq_cst)); }
+};
+
+struct McjAtomicLongObj : McjNumber {
+    std::atomic<int64_t> val{0};
+    McjAtomicLongObj() : McjNumber(&MCJ_CLS_java_util_concurrent_atomic_AtomicLong) {}
+    int32_t num_int_value() const override { return static_cast<int32_t>(val.load(std::memory_order_seq_cst)); }
+    int64_t num_long_value() const override { return val.load(std::memory_order_seq_cst); }
+    float num_float_value() const override { return static_cast<float>(val.load(std::memory_order_seq_cst)); }
+    double num_double_value() const override { return static_cast<double>(val.load(std::memory_order_seq_cst)); }
+    McjString* j_toString() override { return mcj_val_str_j(val.load(std::memory_order_seq_cst)); }
+};
+
+struct McjAtomicBoolObj : McjObj {
+    std::atomic<int32_t> val{0};
+    McjAtomicBoolObj() : McjObj(&MCJ_CLS_java_util_concurrent_atomic_AtomicBoolean) {}
+    McjString* j_toString() override { return mcj_val_str_z(val.load(std::memory_order_seq_cst)); }
+};
+
+struct McjAtomicRefObj : McjObj {
+    std::atomic<McjObj*> val{nullptr};
+    McjAtomicRefObj() : McjObj(&MCJ_CLS_java_util_concurrent_atomic_AtomicReference) {}
+    McjString* j_toString() override { return mcj_val_str_r(val.load(std::memory_order_seq_cst)); }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(val.load(std::memory_order_acquire)); }
+};
+
+McjObj* mcj_new_AtomicInteger() { return mcj_alloc<McjAtomicIntObj>(); }
+void rt_AtomicInteger_init(McjObj* self) { mcj_check_null(self); }
+void rt_AtomicInteger_init_I(McjObj* self, int32_t v) { static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.store(v); }
+int32_t rt_AtomicInteger_get(McjObj* self) { return static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.load(); }
+void rt_AtomicInteger_set(McjObj* self, int32_t v) { static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.store(v); }
+int32_t rt_AtomicInteger_getAndSet(McjObj* self, int32_t v) { return static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.exchange(v); }
+int32_t rt_AtomicInteger_compareAndSet(McjObj* self, int32_t exp, int32_t upd) {
+    return static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.compare_exchange_strong(exp, upd) ? 1 : 0;
+}
+int32_t rt_AtomicInteger_getAndIncrement(McjObj* self) { return static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.fetch_add(1); }
+int32_t rt_AtomicInteger_getAndDecrement(McjObj* self) { return static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.fetch_sub(1); }
+int32_t rt_AtomicInteger_getAndAdd(McjObj* self, int32_t d) { return static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.fetch_add(d); }
+int32_t rt_AtomicInteger_incrementAndGet(McjObj* self) { return static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.fetch_add(1) + 1; }
+int32_t rt_AtomicInteger_decrementAndGet(McjObj* self) { return static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.fetch_sub(1) - 1; }
+int32_t rt_AtomicInteger_addAndGet(McjObj* self, int32_t d) { return static_cast<McjAtomicIntObj*>(mcj_check_null(self))->val.fetch_add(d) + d; }
+
+McjObj* mcj_new_AtomicLong() { return mcj_alloc<McjAtomicLongObj>(); }
+void rt_AtomicLong_init(McjObj* self) { mcj_check_null(self); }
+void rt_AtomicLong_init_J(McjObj* self, int64_t v) { static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.store(v); }
+int64_t rt_AtomicLong_get(McjObj* self) { return static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.load(); }
+void rt_AtomicLong_set(McjObj* self, int64_t v) { static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.store(v); }
+int64_t rt_AtomicLong_getAndSet(McjObj* self, int64_t v) { return static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.exchange(v); }
+int32_t rt_AtomicLong_compareAndSet(McjObj* self, int64_t exp, int64_t upd) {
+    return static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.compare_exchange_strong(exp, upd) ? 1 : 0;
+}
+int64_t rt_AtomicLong_getAndIncrement(McjObj* self) { return static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.fetch_add(1); }
+int64_t rt_AtomicLong_getAndDecrement(McjObj* self) { return static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.fetch_sub(1); }
+int64_t rt_AtomicLong_getAndAdd(McjObj* self, int64_t d) { return static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.fetch_add(d); }
+int64_t rt_AtomicLong_incrementAndGet(McjObj* self) { return static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.fetch_add(1) + 1; }
+int64_t rt_AtomicLong_decrementAndGet(McjObj* self) { return static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.fetch_sub(1) - 1; }
+int64_t rt_AtomicLong_addAndGet(McjObj* self, int64_t d) { return static_cast<McjAtomicLongObj*>(mcj_check_null(self))->val.fetch_add(d) + d; }
+
+McjObj* mcj_new_AtomicBoolean() { return mcj_alloc<McjAtomicBoolObj>(); }
+void rt_AtomicBoolean_init(McjObj* self) { mcj_check_null(self); }
+void rt_AtomicBoolean_init_Z(McjObj* self, int32_t v) { static_cast<McjAtomicBoolObj*>(mcj_check_null(self))->val.store(v ? 1 : 0); }
+int32_t rt_AtomicBoolean_get(McjObj* self) { return static_cast<McjAtomicBoolObj*>(mcj_check_null(self))->val.load(); }
+void rt_AtomicBoolean_set(McjObj* self, int32_t v) { static_cast<McjAtomicBoolObj*>(mcj_check_null(self))->val.store(v ? 1 : 0); }
+int32_t rt_AtomicBoolean_getAndSet(McjObj* self, int32_t v) { return static_cast<McjAtomicBoolObj*>(mcj_check_null(self))->val.exchange(v ? 1 : 0); }
+int32_t rt_AtomicBoolean_compareAndSet(McjObj* self, int32_t exp, int32_t upd) {
+    int32_t e = exp ? 1 : 0;
+    return static_cast<McjAtomicBoolObj*>(mcj_check_null(self))->val.compare_exchange_strong(e, upd ? 1 : 0) ? 1 : 0;
+}
+
+McjObj* mcj_new_AtomicReference() { return mcj_alloc<McjAtomicRefObj>(); }
+void rt_AtomicReference_init(McjObj* self) { mcj_check_null(self); }
+void rt_AtomicReference_init_Obj(McjObj* self, McjObj* v) { static_cast<McjAtomicRefObj*>(mcj_check_null(self))->val.store(v); }
+McjObj* rt_AtomicReference_get(McjObj* self) { return static_cast<McjAtomicRefObj*>(mcj_check_null(self))->val.load(); }
+void rt_AtomicReference_set(McjObj* self, McjObj* v) { static_cast<McjAtomicRefObj*>(mcj_check_null(self))->val.store(v); }
+McjObj* rt_AtomicReference_getAndSet(McjObj* self, McjObj* v) { return static_cast<McjAtomicRefObj*>(mcj_check_null(self))->val.exchange(v); }
+int32_t rt_AtomicReference_compareAndSet(McjObj* self, McjObj* exp, McjObj* upd) {
+    return static_cast<McjAtomicRefObj*>(mcj_check_null(self))->val.compare_exchange_strong(exp, upd) ? 1 : 0;
+}
+
+// ===========================================================================
+// 4. ReentrantLock, CountDownLatch, Semaphore, TimeUnit, LinkedBlockingQueue
+// ===========================================================================
+struct McjReentrantLockObj : McjObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread::id owner{};
+    int32_t hold_count = 0;
+    bool fair = false;
+    McjReentrantLockObj() : McjObj(&MCJ_CLS_java_util_concurrent_locks_ReentrantLock) {}
+};
+
+McjObj* mcj_new_ReentrantLock() { return mcj_alloc<McjReentrantLockObj>(); }
+void rt_ReentrantLock_init(McjObj* self) { mcj_check_null(self); }
+void rt_ReentrantLock_init_Z(McjObj* self, int32_t fair) {
+    static_cast<McjReentrantLockObj*>(mcj_check_null(self))->fair = (fair != 0);
+}
+void rt_ReentrantLock_lock(McjObj* self) {
+    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    auto me = std::this_thread::get_id();
+    std::unique_lock<std::mutex> lk(rl->mu);
+    if (rl->hold_count > 0 && rl->owner == me) {
+        ++rl->hold_count;
+        return;
+    }
+    rl->cv.wait(lk, [&]() { return rl->hold_count == 0; });
+    rl->owner = me;
+    rl->hold_count = 1;
+}
+int32_t rt_ReentrantLock_tryLock(McjObj* self) {
+    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    auto me = std::this_thread::get_id();
+    std::lock_guard<std::mutex> lk(rl->mu);
+    if (rl->hold_count == 0) {
+        rl->owner = me;
+        rl->hold_count = 1;
+        return 1;
+    }
+    if (rl->owner == me) {
+        ++rl->hold_count;
+        return 1;
+    }
+    return 0;
+}
+void rt_ReentrantLock_unlock(McjObj* self) {
+    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    auto me = std::this_thread::get_id();
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lk(rl->mu);
+        if (rl->hold_count == 0 || rl->owner != me) {
+            mcj_throw_illegal_monitor_state("current thread is not owner");
+        }
+        --rl->hold_count;
+        if (rl->hold_count == 0) {
+            rl->owner = std::thread::id{};
+            notify = true;
+        }
+    }
+    if (notify) rl->cv.notify_one();
+}
+int32_t rt_ReentrantLock_isHeldByCurrentThread(McjObj* self) {
+    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(rl->mu);
+    return (rl->hold_count > 0 && rl->owner == std::this_thread::get_id()) ? 1 : 0;
+}
+int32_t rt_ReentrantLock_isLocked(McjObj* self) {
+    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(rl->mu);
+    return rl->hold_count > 0 ? 1 : 0;
+}
+int32_t rt_ReentrantLock_getHoldCount(McjObj* self) {
+    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(rl->mu);
+    return (rl->hold_count > 0 && rl->owner == std::this_thread::get_id()) ? rl->hold_count : 0;
+}
+
+struct McjCountDownLatchObj : McjObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    int32_t count = 0;
+    McjCountDownLatchObj() : McjObj(&MCJ_CLS_java_util_concurrent_CountDownLatch) {}
+};
+
+McjObj* mcj_new_CountDownLatch() { return mcj_alloc<McjCountDownLatchObj>(); }
+void rt_CountDownLatch_init(McjObj* self, int32_t count) {
+    auto* l = static_cast<McjCountDownLatchObj*>(mcj_check_null(self));
+    if (count < 0) mcj_throw_iae("count < 0");
+    l->count = count;
+}
+void rt_CountDownLatch_await(McjObj* self) {
+    auto* l = static_cast<McjCountDownLatchObj*>(mcj_check_null(self));
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    std::unique_lock<std::mutex> lk(l->mu);
+    mcj_rt_internal::thread_set_waiting_cv(&l->cv);
+    l->cv.wait(lk, [&]() { return l->count <= 0 || mcj_rt_internal::thread_is_interrupted(); });
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    bool intr = mcj_rt_internal::thread_check_and_clear_interrupt();
+    lk.unlock();
+    if (intr) mcj_throw_interrupted();
+}
+int32_t rt_CountDownLatch_await_JTU(McjObj* self, int64_t timeout, McjObj* unit) {
+    auto* l = static_cast<McjCountDownLatchObj*>(mcj_check_null(self));
+    mcj_check_null(unit);
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    int64_t nanos = timeunit_to_nanos_raw(unit, timeout);
+    if (nanos < 0) nanos = 0;
+    std::unique_lock<std::mutex> lk(l->mu);
+    if (l->count <= 0) return 1;
+    mcj_rt_internal::thread_set_waiting_cv(&l->cv);
+    auto dur = std::chrono::nanoseconds(nanos);
+    bool ok = l->cv.wait_for(lk, dur, [&]() {
+        return l->count <= 0 || mcj_rt_internal::thread_is_interrupted();
+    });
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    bool zero = (l->count <= 0);
+    bool intr = mcj_rt_internal::thread_check_and_clear_interrupt();
+    lk.unlock();
+    if (intr) mcj_throw_interrupted();
+    return (ok && zero) ? 1 : 0;
+}
+void rt_CountDownLatch_countDown(McjObj* self) {
+    auto* l = static_cast<McjCountDownLatchObj*>(mcj_check_null(self));
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lk(l->mu);
+        if (l->count > 0) {
+            --l->count;
+            if (l->count == 0) wake = true;
+        }
+    }
+    if (wake) l->cv.notify_all();
+}
+int64_t rt_CountDownLatch_getCount(McjObj* self) {
+    auto* l = static_cast<McjCountDownLatchObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(l->mu);
+    return l->count;
+}
+
+struct McjSemaphoreObj : McjObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    int32_t permits = 0;
+    McjSemaphoreObj() : McjObj(&MCJ_CLS_java_util_concurrent_Semaphore) {}
+};
+
+McjObj* mcj_new_Semaphore() { return mcj_alloc<McjSemaphoreObj>(); }
+void rt_Semaphore_init_I(McjObj* self, int32_t permits) {
+    static_cast<McjSemaphoreObj*>(mcj_check_null(self))->permits = permits;
+}
+void rt_Semaphore_init_IZ(McjObj* self, int32_t permits, int32_t /*fair*/) {
+    static_cast<McjSemaphoreObj*>(mcj_check_null(self))->permits = permits;
+}
+void rt_Semaphore_acquire_I(McjObj* self, int32_t permits) {
+    auto* s = static_cast<McjSemaphoreObj*>(mcj_check_null(self));
+    if (permits < 0) mcj_throw_iae("permits < 0");
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    std::unique_lock<std::mutex> lk(s->mu);
+    mcj_rt_internal::thread_set_waiting_cv(&s->cv);
+    s->cv.wait(lk, [&]() { return s->permits >= permits || mcj_rt_internal::thread_is_interrupted(); });
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        lk.unlock();
+        mcj_throw_interrupted();
+    }
+    s->permits -= permits;
+}
+void rt_Semaphore_acquire(McjObj* self) { rt_Semaphore_acquire_I(self, 1); }
+int32_t rt_Semaphore_tryAcquire(McjObj* self) {
+    auto* s = static_cast<McjSemaphoreObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (s->permits > 0) {
+        --s->permits;
+        return 1;
+    }
+    return 0;
+}
+void rt_Semaphore_release_I(McjObj* self, int32_t permits) {
+    auto* s = static_cast<McjSemaphoreObj*>(mcj_check_null(self));
+    if (permits < 0) mcj_throw_iae("permits < 0");
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        s->permits += permits;
+    }
+    s->cv.notify_all();
+}
+void rt_Semaphore_release(McjObj* self) { rt_Semaphore_release_I(self, 1); }
+int32_t rt_Semaphore_availablePermits(McjObj* self) {
+    auto* s = static_cast<McjSemaphoreObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(s->mu);
+    return s->permits;
+}
+
+// TimeUnit enum singletons
+McjObj* mcj_time_unit(int32_t ordinal) {
+    static std::once_flag once;
+    static McjEnumBase* units[7] = {};
+    static const char* names[7] = {
+        "NANOSECONDS", "MICROSECONDS", "MILLISECONDS", "SECONDS", "MINUTES", "HOURS", "DAYS"
+    };
+    std::call_once(once, []() {
+        for (int32_t i = 0; i < 7; ++i) {
+            units[i] = new McjEnumBase(&MCJ_CLS_java_util_concurrent_TimeUnit);
+            units[i]->enum_name = mcj_str_from_utf8(names[i]);
+            units[i]->enum_ordinal = i;
+            mcj_gc_pin_object(units[i]->enum_name);
+        }
+    });
+    if (ordinal < 0 || ordinal >= 7) return units[2];
+    return units[ordinal];
+}
+
+int64_t rt_TimeUnit_toNanos(McjObj* self, int64_t d) {
+    return timeunit_to_nanos_raw(mcj_check_null(self), d);
+}
+int64_t rt_TimeUnit_toMicros(McjObj* self, int64_t d) {
+    return timeunit_to_nanos_raw(mcj_check_null(self), d) / 1000LL;
+}
+int64_t rt_TimeUnit_toMillis(McjObj* self, int64_t d) {
+    int32_t ord = static_cast<McjEnumBase*>(mcj_check_null(self))->enum_ordinal;
+    switch (ord) {
+        case 0: return d / 1000000LL;
+        case 1: return d / 1000LL;
+        case 2: return d;
+        case 3: return sat_mul_i64(d, 1000LL);
+        case 4: return sat_mul_i64(d, 60000LL);
+        case 5: return sat_mul_i64(d, 3600000LL);
+        case 6: return sat_mul_i64(d, 86400000LL);
+        default: return d;
+    }
+}
+int64_t rt_TimeUnit_toSeconds(McjObj* self, int64_t d) {
+    int32_t ord = static_cast<McjEnumBase*>(mcj_check_null(self))->enum_ordinal;
+    switch (ord) {
+        case 0: return d / 1000000000LL;
+        case 1: return d / 1000000LL;
+        case 2: return d / 1000LL;
+        case 3: return d;
+        case 4: return sat_mul_i64(d, 60LL);
+        case 5: return sat_mul_i64(d, 3600LL);
+        case 6: return sat_mul_i64(d, 86400LL);
+        default: return d;
+    }
+}
+void rt_TimeUnit_sleep(McjObj* self, int64_t timeout) {
+    if (timeout <= 0) return;
+    int64_t ms = rt_TimeUnit_toMillis(self, timeout);
+    int64_t ns = 0;
+    int32_t ord = static_cast<McjEnumBase*>(mcj_check_null(self))->enum_ordinal;
+    if (ord == 0) ns = timeout - ms * 1000000LL;
+    else if (ord == 1) ns = (timeout - ms * 1000LL) * 1000LL;
+    if (ns < 0) ns = 0;
+    if (ns > 999999) ns = 999999;
+    rt_Thread_sleep_JI(ms, static_cast<int32_t>(ns));
+}
+
+// LinkedBlockingQueue
+struct McjLbqObj : McjObj {
+    std::mutex mu;
+    std::condition_variable not_empty;
+    std::condition_variable not_full;
+    std::deque<McjObj*> q;
+    int32_t capacity = std::numeric_limits<int32_t>::max();
+    McjLbqObj() : McjObj(&MCJ_CLS_java_util_concurrent_LinkedBlockingQueue) {}
+    void mcj_trace(McjGcVisitor& v) override {
+        std::lock_guard<std::mutex> lk(mu);
+        for (McjObj* e : q) v.visit(e);
+    }
+};
+
+McjObj* mcj_new_LinkedBlockingQueue() { return mcj_alloc<McjLbqObj>(); }
+void rt_LBQ_init(McjObj* self) { mcj_check_null(self); }
+void rt_LBQ_init_I(McjObj* self, int32_t cap) {
+    auto* lbq = static_cast<McjLbqObj*>(mcj_check_null(self));
+    if (cap <= 0) mcj_throw_iae("capacity must be positive");
+    lbq->capacity = cap;
+}
+void rt_LBQ_put(McjObj* self, McjObj* e) {
+    auto* lbq = static_cast<McjLbqObj*>(mcj_check_null(self));
+    mcj_check_null(e);
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    std::unique_lock<std::mutex> lk(lbq->mu);
+    mcj_rt_internal::thread_set_waiting_cv(&lbq->not_full);
+    lbq->not_full.wait(lk, [&]() {
+        return static_cast<int32_t>(lbq->q.size()) < lbq->capacity ||
+               mcj_rt_internal::thread_is_interrupted();
+    });
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        lk.unlock();
+        mcj_throw_interrupted();
+    }
+    lbq->q.push_back(e);
+    lk.unlock();
+    lbq->not_empty.notify_one();
+}
+McjObj* rt_LBQ_take(McjObj* self) {
+    auto* lbq = static_cast<McjLbqObj*>(mcj_check_null(self));
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    std::unique_lock<std::mutex> lk(lbq->mu);
+    mcj_rt_internal::thread_set_waiting_cv(&lbq->not_empty);
+    lbq->not_empty.wait(lk, [&]() {
+        return !lbq->q.empty() || mcj_rt_internal::thread_is_interrupted();
+    });
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        lk.unlock();
+        mcj_throw_interrupted();
+    }
+    McjObj* e = lbq->q.front();
+    lbq->q.pop_front();
+    lk.unlock();
+    lbq->not_full.notify_one();
+    return e;
+}
+
+namespace mcj_rt_internal {
+bool is_lbq(McjObj* o) {
+    return o && o->klass && o->klass->cls_id == MCJ_CID_LINKED_BLOCKING_QUEUE;
+}
+int32_t lbq_size(McjObj* o) {
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    std::lock_guard<std::mutex> lk(lbq->mu);
+    return static_cast<int32_t>(lbq->q.size());
+}
+bool lbq_offer(McjObj* o, McjObj* e) {
+    mcj_check_null(e);
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    {
+        std::lock_guard<std::mutex> lk(lbq->mu);
+        if (static_cast<int32_t>(lbq->q.size()) >= lbq->capacity) return false;
+        lbq->q.push_back(e);
+    }
+    lbq->not_empty.notify_one();
+    return true;
+}
+McjObj* lbq_poll(McjObj* o) {
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    McjObj* e = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(lbq->mu);
+        if (lbq->q.empty()) return nullptr;
+        e = lbq->q.front();
+        lbq->q.pop_front();
+    }
+    lbq->not_full.notify_one();
+    return e;
+}
+McjObj* lbq_peek(McjObj* o) {
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    std::lock_guard<std::mutex> lk(lbq->mu);
+    return lbq->q.empty() ? nullptr : lbq->q.front();
+}
+void lbq_clear(McjObj* o) {
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    {
+        std::lock_guard<std::mutex> lk(lbq->mu);
+        lbq->q.clear();
+    }
+    lbq->not_full.notify_all();
+}
+} // namespace mcj_rt_internal
+
+// ===========================================================================
+// 5. Executors / ExecutorService / Future
+// ===========================================================================
+struct McjFutureObj : McjObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool cancelled = false;
+    McjObj* result = nullptr;
+    McjObj* exception = nullptr;
+    McjFutureObj() : McjObj(&MCJ_CLS_java_util_concurrent_Future) {}
+    void mcj_trace(McjGcVisitor& v) override {
+        std::lock_guard<std::mutex> lk(mu);
+        v.visit(result);
+        v.visit(exception);
+    }
+};
+
+struct McjExecutorTask {
+    McjObj* runnable = nullptr;
+    McjObj* callable = nullptr;
+    McjFutureObj* future = nullptr;
+};
+
+struct McjExecutorObj : McjObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable term_cv;
+    std::deque<McjExecutorTask> tasks;
+    std::vector<std::thread> workers;
+    int32_t max_workers = 1;
+    int32_t active_workers = 0;
+    bool shutdown_flag = false;
+    bool terminated = false;
+
+    explicit McjExecutorObj(int32_t n)
+        : McjObj(&MCJ_CLS_java_util_concurrent_ExecutorService), max_workers(n) {
+        ensure_thread_gc_hook();
+    }
+
+    ~McjExecutorObj() override {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            shutdown_flag = true;
+        }
+        cv.notify_all();
+        for (auto& w : workers) {
+            if (w.joinable()) w.detach();
+        }
+    }
+
+    void mcj_trace(McjGcVisitor& v) override {
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& t : tasks) {
+            v.visit(t.runnable);
+            v.visit(t.callable);
+            v.visit(t.future);
+        }
+    }
+};
+
+static McjObj* invoke_callable(McjObj* callable) {
+    if (!callable) mcj_throw_npe();
+    for (const McjClassInfo* ci = callable->klass; ci; ci = ci->super_class) {
+        for (uint32_t i = 0; i < ci->method_count; ++i) {
+            const auto& m = ci->methods[i];
+            if (m.invoke && std::strcmp(m.name, "call") == 0 &&
+                std::strcmp(m.desc, "()Ljava/lang/Object;") == 0) {
+                return m.invoke(callable, nullptr, 0).r;
+            }
+        }
+    }
+    return callable->j_get();
+}
+
+static void spawn_executor_worker(McjExecutorObj* ex) {
+    mcj_rt_internal::active_threads().fetch_add(1, std::memory_order_acq_rel);
+    ++ex->active_workers;
+    ex->workers.emplace_back([ex]() {
+        while (true) {
+            McjExecutorTask task;
+            {
+                std::unique_lock<std::mutex> lk(ex->mu);
+                ex->cv.wait(lk, [&]() { return ex->shutdown_flag || !ex->tasks.empty(); });
+                if (ex->tasks.empty() && ex->shutdown_flag) {
+                    --ex->active_workers;
+                    if (ex->active_workers == 0) {
+                        ex->terminated = true;
+                        ex->term_cv.notify_all();
+                    }
+                    break;
+                }
+                task = ex->tasks.front();
+                ex->tasks.pop_front();
+            }
+            if (task.future) {
+                std::lock_guard<std::mutex> flk(task.future->mu);
+                if (task.future->cancelled) continue;
+            }
+            McjObj* res = nullptr;
+            McjObj* err = nullptr;
+            try {
+                if (task.runnable) {
+                    task.runnable->j_run();
+                } else if (task.callable) {
+                    res = invoke_callable(task.callable);
+                }
+            } catch (McjObj* e) {
+                err = e;
+            } catch (...) {
+            }
+            if (task.future) {
+                {
+                    std::lock_guard<std::mutex> flk(task.future->mu);
+                    if (!task.future->done) {
+                        task.future->result = res;
+                        task.future->exception = err;
+                        task.future->done = true;
+                    }
+                }
+                task.future->cv.notify_all();
+            } else if (err) {
+                mcj_print_uncaught_exception(err);
+            }
+        }
+        mcj_rt_internal::active_threads().fetch_sub(1, std::memory_order_acq_rel);
+    });
+}
+
+static McjObj* enqueue_task(McjObj* self, McjObj* runnable, McjObj* callable, bool make_future) {
+    auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
+    if (!runnable && !callable) mcj_throw_npe();
+    McjFutureObj* fut = make_future ? mcj_alloc<McjFutureObj>() : nullptr;
+    {
+        std::lock_guard<std::mutex> lk(ex->mu);
+        if (ex->shutdown_flag) mcj_throw_ise("ExecutorService has been shut down");
+        ex->tasks.push_back(McjExecutorTask{runnable, callable, fut});
+        if (static_cast<int32_t>(ex->workers.size()) < ex->max_workers) {
+            spawn_executor_worker(ex);
+        }
+    }
+    ex->cv.notify_one();
+    return fut;
+}
+
+McjObj* rt_Executors_newFixedThreadPool(int32_t n) {
+    if (n <= 0) mcj_throw_iae("nThreads <= 0");
+    return mcj_alloc<McjExecutorObj>(n);
+}
+McjObj* rt_Executors_newSingleThreadExecutor() { return mcj_alloc<McjExecutorObj>(1); }
+McjObj* rt_Executors_newCachedThreadPool() { return mcj_alloc<McjExecutorObj>(32); }
+
+void rt_ExecutorService_execute(McjObj* self, McjObj* runnable) {
+    enqueue_task(self, runnable, nullptr, false);
+}
+McjObj* rt_ExecutorService_submit_R(McjObj* self, McjObj* runnable) {
+    return enqueue_task(self, runnable, nullptr, true);
+}
+McjObj* rt_ExecutorService_submit_C(McjObj* self, McjObj* callable) {
+    return enqueue_task(self, nullptr, callable, true);
+}
+void rt_ExecutorService_shutdown(McjObj* self) {
+    auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
+    {
+        std::lock_guard<std::mutex> lk(ex->mu);
+        ex->shutdown_flag = true;
+        if (ex->active_workers == 0 && ex->tasks.empty()) {
+            ex->terminated = true;
+            ex->term_cv.notify_all();
+        }
+    }
+    ex->cv.notify_all();
+}
+int32_t rt_ExecutorService_awaitTermination(McjObj* self, int64_t timeout, McjObj* unit) {
+    auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
+    mcj_check_null(unit);
+    int64_t nanos = timeunit_to_nanos_raw(unit, timeout);
+    if (nanos < 0) nanos = 0;
+    std::unique_lock<std::mutex> lk(ex->mu);
+    mcj_rt_internal::thread_set_waiting_cv(&ex->term_cv);
+    ex->term_cv.wait_for(lk, std::chrono::nanoseconds(nanos), [&]() {
+        return ex->terminated || mcj_rt_internal::thread_is_interrupted();
+    });
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    bool done = ex->terminated;
+    bool intr = mcj_rt_internal::thread_check_and_clear_interrupt();
+    std::vector<std::thread> to_join;
+    if (done) to_join.swap(ex->workers);
+    lk.unlock();
+    for (auto& w : to_join) {
+        if (w.joinable()) w.join();
+    }
+    if (intr) mcj_throw_interrupted();
+    return done ? 1 : 0;
+}
+int32_t rt_ExecutorService_isShutdown(McjObj* self) {
+    auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(ex->mu);
+    return ex->shutdown_flag ? 1 : 0;
+}
+int32_t rt_ExecutorService_isTerminated(McjObj* self) {
+    auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(ex->mu);
+    return ex->terminated ? 1 : 0;
+}
+
+McjObj* rt_Future_get(McjObj* self) {
+    auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    std::unique_lock<std::mutex> lk(f->mu);
+    mcj_rt_internal::thread_set_waiting_cv(&f->cv);
+    f->cv.wait(lk, [&]() { return f->done || mcj_rt_internal::thread_is_interrupted(); });
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        lk.unlock();
+        mcj_throw_interrupted();
+    }
+    bool cancelled = f->cancelled;
+    McjObj* res = f->result;
+    McjObj* err = f->exception;
+    lk.unlock();
+    if (cancelled) mcj_throw_ise("Task was cancelled");
+    if (err) throw_execution_exception(err);
+    return res;
+}
+int32_t rt_Future_isDone(McjObj* self) {
+    auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(f->mu);
+    return f->done ? 1 : 0;
+}
+int32_t rt_Future_cancel(McjObj* self, int32_t /*may_interrupt*/) {
+    auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(f->mu);
+        if (!f->done) {
+            f->cancelled = true;
+            f->done = true;
+            ok = true;
+        }
+    }
+    if (ok) f->cv.notify_all();
+    return ok ? 1 : 0;
+}

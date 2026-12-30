@@ -1,0 +1,2202 @@
+#include "mcj_rt.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <csetjmp>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <pthread.h>
+#include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
+extern char** environ;
+
+// ===========================================================================
+// Internal Helpers & Global State
+// ===========================================================================
+namespace {
+
+uint64_t current_tid_u64() {
+    static std::atomic<uint64_t> next_id{1};
+    thread_local uint64_t tid = next_id.fetch_add(1, std::memory_order_relaxed);
+    return tid;
+}
+
+// Track live threads & interrupt flags (shared with mcj_rt_concurrent.cpp)
+std::atomic<int32_t> g_active_threads{1};
+thread_local McjStackFrame* tl_stack_top = nullptr;
+thread_local int32_t tl_stack_depth = 0;
+
+// Thread interrupt state — exported via internal hooks for mcj_rt_concurrent.cpp
+thread_local std::atomic<bool> tl_interrupted{false};
+thread_local std::atomic<std::condition_variable*> tl_waiting_cv{nullptr};
+
+} // namespace
+
+// Internal hooks used by other mcj_rt_*.cpp translation units
+namespace mcj_rt_internal {
+
+std::atomic<int32_t>& active_threads() { return g_active_threads; }
+bool thread_check_and_clear_interrupt() {
+    return tl_interrupted.exchange(false, std::memory_order_acq_rel);
+}
+bool thread_is_interrupted() {
+    return tl_interrupted.load(std::memory_order_acquire);
+}
+void thread_set_interrupted(bool v) {
+    tl_interrupted.store(v, std::memory_order_release);
+}
+void thread_set_waiting_cv(std::condition_variable* cv) {
+    tl_waiting_cv.store(cv, std::memory_order_release);
+}
+std::atomic<bool>* current_thread_interrupt_flag_ptr() { return &tl_interrupted; }
+std::atomic<std::condition_variable*>* current_thread_waiting_cv_ptr() { return &tl_waiting_cv; }
+
+// Resource storage
+struct ResourceStore {
+    std::mutex mu;
+    std::unordered_map<std::string, std::pair<const uint8_t*, size_t>> entries;
+};
+ResourceStore& resource_store() {
+    static ResourceStore s;
+    return s;
+}
+
+// GC root hooks for runtime subsystems (e.g. interned strings)
+std::vector<void (*)(McjGcVisitor&)>& gc_root_callbacks() {
+    static std::vector<void (*)(McjGcVisitor&)> cbs;
+    return cbs;
+}
+void register_gc_root_callback(void (*cb)(McjGcVisitor&)) {
+    gc_root_callbacks().push_back(cb);
+}
+
+// Shutdown hooks
+std::mutex& shutdown_hooks_mu() {
+    static std::mutex m;
+    return m;
+}
+std::vector<McjObj*>& shutdown_hooks() {
+    static std::vector<McjObj*> v;
+    return v;
+}
+
+// System properties map
+std::mutex& sys_props_mu() {
+    static std::mutex m;
+    return m;
+}
+std::unordered_map<std::string, std::string>& sys_props() {
+    static std::unordered_map<std::string, std::string> p;
+    return p;
+}
+
+// Global System.in / out / err pointers
+std::atomic<McjObj*> g_sys_in_ptr{nullptr};
+std::atomic<McjObj*> g_sys_out_ptr{nullptr};
+std::atomic<McjObj*> g_sys_err_ptr{nullptr};
+
+// Forward-declared helpers implemented in mcj_rt_io.cpp / mcj_rt_util.cpp
+McjObj* create_default_sys_in();
+McjObj* create_default_sys_out();
+McjObj* create_default_sys_err();
+McjObj* create_properties_from_map(const std::unordered_map<std::string, std::string>& m);
+McjObj* create_string_map_from_env(const std::unordered_map<std::string, std::string>& m);
+
+} // namespace mcj_rt_internal
+
+// ===========================================================================
+// 1. Memory Allocator & Stop-the-World Mark-Sweep GC
+// ===========================================================================
+namespace {
+
+struct GcState {
+    std::mutex mu;
+    std::unordered_set<McjObj*> live_objects;
+    std::vector<McjObj**> static_roots;
+    size_t total_allocated = 0;
+    size_t bytes_since_gc = 0;
+    size_t gc_threshold = 128ULL * 1024ULL * 1024ULL; // 128 MB default
+    bool enabled = true;
+    bool collecting = false;
+    uintptr_t main_stack_high = 0;
+    uintptr_t main_stack_low = 0;
+    pthread_t main_pthread{};
+    bool main_stack_known = false;
+};
+
+GcState& gc_state() {
+    static GcState s;
+    return s;
+}
+
+void gc_init_stack_bounds() {
+    auto& st = gc_state();
+    if (const char* env = std::getenv("MCJ_GC_THRESHOLD_MB")) {
+        long mb = std::strtol(env, nullptr, 10);
+        if (mb <= 0) {
+            st.enabled = false;
+        } else {
+            st.gc_threshold = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
+        }
+    }
+#if defined(__SANITIZE_ADDRESS__)
+    // Under ASan, conservative stack scanning can hit stack redzones.
+    st.enabled = false;
+#endif
+#if defined(__linux__)
+    st.main_pthread = pthread_self();
+    pthread_attr_t attr;
+    if (pthread_getattr_np(st.main_pthread, &attr) == 0) {
+        void* addr = nullptr;
+        size_t sz = 0;
+        if (pthread_attr_getstack(&attr, &addr, &sz) == 0 && addr && sz > 0) {
+            st.main_stack_low = reinterpret_cast<uintptr_t>(addr);
+            st.main_stack_high = st.main_stack_low + sz;
+            st.main_stack_known = true;
+        }
+        pthread_attr_destroy(&attr);
+    }
+#endif
+}
+
+struct MarkVisitor : McjGcVisitor {
+    std::unordered_set<McjObj*>* live;
+    std::vector<McjObj*> worklist;
+    explicit MarkVisitor(std::unordered_set<McjObj*>* l) : live(l) {}
+    void visit(McjObj* obj) override {
+        if (!obj) return;
+        if ((obj->gc_bits & MCJ_GC_MARKED) != 0) return;
+        obj->gc_bits |= MCJ_GC_MARKED;
+        worklist.push_back(obj);
+    }
+};
+
+#if !defined(__SANITIZE_ADDRESS__)
+__attribute__((noinline))
+void gc_scan_current_stack(MarkVisitor& visitor, uintptr_t stack_high) {
+    jmp_buf regs;
+    std::memset(&regs, 0, sizeof(regs));
+    (void)setjmp(regs);
+    volatile uintptr_t sp_marker = 0;
+    uintptr_t low = reinterpret_cast<uintptr_t>(&sp_marker);
+    if (low >= stack_high) return;
+    low = (low + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1);
+    uintptr_t high = stack_high & ~(sizeof(uintptr_t) - 1);
+    if (high - low > 16ULL * 1024ULL * 1024ULL) high = low + 16ULL * 1024ULL * 1024ULL;
+    for (uintptr_t p = low; p + sizeof(uintptr_t) <= high; p += sizeof(uintptr_t)) {
+        uintptr_t word = 0;
+        std::memcpy(&word, reinterpret_cast<const void*>(p), sizeof(word));
+        if (word == 0 || (word & (alignof(void*) - 1)) != 0) continue;
+        auto* cand = reinterpret_cast<McjObj*>(word);
+        if (visitor.live->find(cand) != visitor.live->end()) {
+            visitor.visit(cand);
+        }
+    }
+}
+#endif
+
+} // namespace
+
+void mcj_gc_register_object(McjObj* obj, size_t approx_bytes) {
+    if (!obj) return;
+    obj->gc_bits |= MCJ_GC_MANAGED;
+    auto& st = gc_state();
+    bool trigger = false;
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.live_objects.insert(obj);
+        st.total_allocated += approx_bytes;
+        st.bytes_since_gc += approx_bytes;
+        if (st.enabled && !st.collecting && st.bytes_since_gc >= st.gc_threshold &&
+            g_active_threads.load(std::memory_order_acquire) <= 1 &&
+            std::uncaught_exceptions() == 0) {
+            trigger = true;
+        }
+    }
+    if (trigger) {
+        mcj_gc_collect();
+    }
+}
+
+void mcj_gc_pin_object(McjObj* obj) {
+    if (!obj) return;
+    obj->gc_bits |= MCJ_GC_PINNED;
+}
+
+void mcj_register_static_root(McjObj** root_ptr) {
+    if (!root_ptr) return;
+    auto& st = gc_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.static_roots.push_back(root_ptr);
+}
+
+void mcj_gc_collect() {
+#if defined(__SANITIZE_ADDRESS__)
+    return;
+#else
+    auto& st = gc_state();
+    if (!st.enabled || !st.main_stack_known) return;
+    if (g_active_threads.load(std::memory_order_acquire) > 1) return;
+    if (std::uncaught_exceptions() > 0) return;
+    if (!pthread_equal(pthread_self(), st.main_pthread)) return;
+
+    std::vector<McjObj*> to_delete;
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.collecting) return;
+        st.collecting = true;
+        st.bytes_since_gc = 0;
+
+        MarkVisitor visitor(&st.live_objects);
+
+        // 1. Pinned objects
+        for (McjObj* obj : st.live_objects) {
+            if ((obj->gc_bits & MCJ_GC_PINNED) != 0) {
+                visitor.visit(obj);
+            }
+        }
+        // 2. Registered static roots
+        for (McjObj** rp : st.static_roots) {
+            if (rp && *rp) visitor.visit(*rp);
+        }
+        // 3. System globals & runtime callbacks
+        if (McjObj* p = mcj_rt_internal::g_sys_in_ptr.load()) visitor.visit(p);
+        if (McjObj* p = mcj_rt_internal::g_sys_out_ptr.load()) visitor.visit(p);
+        if (McjObj* p = mcj_rt_internal::g_sys_err_ptr.load()) visitor.visit(p);
+        for (auto cb : mcj_rt_internal::gc_root_callbacks()) {
+            if (cb) cb(visitor);
+        }
+        {
+            std::lock_guard<std::mutex> hlk(mcj_rt_internal::shutdown_hooks_mu());
+            for (McjObj* h : mcj_rt_internal::shutdown_hooks()) visitor.visit(h);
+        }
+        // 4. Conservative stack scan of main thread
+        gc_scan_current_stack(visitor, st.main_stack_high);
+
+        // 5. Mark closure: exact mcj_trace + conservative scan of user object body fields
+        while (!visitor.worklist.empty()) {
+            McjObj* cur = visitor.worklist.back();
+            visitor.worklist.pop_back();
+            cur->mcj_trace(visitor);
+            if (cur->klass && cur->klass->instance_size > sizeof(McjObj)) {
+                const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
+                size_t sz = cur->klass->instance_size;
+                for (size_t off = sizeof(McjObj); off + sizeof(uintptr_t) <= sz; off += sizeof(uintptr_t)) {
+                    uintptr_t word = 0;
+                    std::memcpy(&word, base + off, sizeof(word));
+                    if (word == 0 || (word & (alignof(void*) - 1)) != 0) continue;
+                    auto* cand = reinterpret_cast<McjObj*>(word);
+                    if (st.live_objects.find(cand) != st.live_objects.end()) {
+                        visitor.visit(cand);
+                    }
+                }
+            }
+        }
+
+        // 6. Sweep
+        for (auto it = st.live_objects.begin(); it != st.live_objects.end(); ) {
+            McjObj* obj = *it;
+            if ((obj->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) == 0) {
+                to_delete.push_back(obj);
+                it = st.live_objects.erase(it);
+            } else {
+                obj->gc_bits &= ~MCJ_GC_MARKED;
+                ++it;
+            }
+        }
+        st.collecting = false;
+    }
+
+    for (McjObj* dead : to_delete) {
+        delete dead;
+    }
+#endif
+}
+
+size_t mcj_gc_live_object_count() {
+    auto& st = gc_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return st.live_objects.size();
+}
+
+size_t mcj_gc_total_allocated_bytes() {
+    auto& st = gc_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return st.total_allocated;
+}
+
+void* mcj_alloc_bytes(size_t n) {
+    return std::calloc(1, n > 0 ? n : 1);
+}
+
+void mcj_free_bytes(void* p) {
+    std::free(p);
+}
+
+// ===========================================================================
+// 2. Monitors (JVMS monitorenter / monitorexit / Object.wait / notify)
+// ===========================================================================
+struct McjMonitor {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread::id owner{};
+    uint32_t recursion_count = 0;
+};
+
+static McjMonitor* get_or_create_monitor(McjObj* obj) {
+    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    if (m) return m;
+    auto* fresh = new McjMonitor();
+    McjMonitor* expected = nullptr;
+    if (obj->monitor.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+        return fresh;
+    }
+    delete fresh;
+    return expected;
+}
+
+void mcj_monitorenter(McjObj* obj) {
+    mcj_check_null(obj);
+    McjMonitor* m = get_or_create_monitor(obj);
+    std::thread::id self = std::this_thread::get_id();
+    std::unique_lock<std::mutex> lk(m->mu);
+    if (m->recursion_count > 0 && m->owner == self) {
+        ++m->recursion_count;
+        return;
+    }
+    m->cv.wait(lk, [&] { return m->recursion_count == 0; });
+    m->owner = self;
+    m->recursion_count = 1;
+}
+
+void mcj_monitorexit(McjObj* obj) {
+    mcj_check_null(obj);
+    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
+    std::thread::id self = std::this_thread::get_id();
+    std::unique_lock<std::mutex> lk(m->mu);
+    if (m->recursion_count == 0 || m->owner != self) {
+        mcj_throw_illegal_monitor_state("current thread is not owner");
+    }
+    --m->recursion_count;
+    if (m->recursion_count == 0) {
+        m->owner = std::thread::id{};
+        lk.unlock();
+        m->cv.notify_one();
+    }
+}
+
+bool mcj_monitor_is_held_by_current_thread(McjObj* obj) {
+    if (!obj) return false;
+    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    if (!m) return false;
+    std::lock_guard<std::mutex> lk(m->mu);
+    return m->recursion_count > 0 && m->owner == std::this_thread::get_id();
+}
+
+// Separate waiter condvar per monitor for wait/notify vs mutex contention
+namespace {
+struct WaitQueue {
+    std::mutex mu;
+    std::unordered_map<McjMonitor*, std::condition_variable*> map;
+    std::condition_variable* get(McjMonitor* m) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto& cv = map[m];
+        if (!cv) cv = new std::condition_variable();
+        return cv;
+    }
+    void erase(McjMonitor* m) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = map.find(m);
+        if (it != map.end()) {
+            delete it->second;
+            map.erase(it);
+        }
+    }
+};
+WaitQueue& wait_queue() {
+    static WaitQueue wq;
+    return wq;
+}
+} // namespace
+
+void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
+    mcj_check_null(obj);
+    if (timeout_ms < 0) mcj_throw_iae("timeout value is negative");
+    if (nanos < 0 || nanos > 999999) mcj_throw_iae("nanosecond timeout value out of range");
+
+    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
+
+    std::thread::id self = std::this_thread::get_id();
+    std::condition_variable* wcv = wait_queue().get(m);
+
+    std::unique_lock<std::mutex> lk(m->mu);
+    if (m->recursion_count == 0 || m->owner != self) {
+        mcj_throw_illegal_monitor_state("current thread is not owner");
+    }
+
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        mcj_throw_interrupted();
+    }
+
+    uint32_t saved_count = m->recursion_count;
+    m->recursion_count = 0;
+    m->owner = std::thread::id{};
+    m->cv.notify_one(); // release monitor for other threads
+
+    mcj_rt_internal::thread_set_waiting_cv(wcv);
+    if (timeout_ms == 0 && nanos == 0) {
+        wcv->wait(lk);
+    } else {
+        auto dur = std::chrono::milliseconds(timeout_ms) + std::chrono::nanoseconds(nanos);
+        wcv->wait_for(lk, dur);
+    }
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+
+    // Reacquire monitor with exact saved recursion depth
+    m->cv.wait(lk, [&] { return m->recursion_count == 0; });
+    m->owner = self;
+    m->recursion_count = saved_count;
+
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        mcj_throw_interrupted();
+    }
+}
+
+void mcj_object_notify(McjObj* obj) {
+    mcj_check_null(obj);
+    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
+    std::lock_guard<std::mutex> lk(m->mu);
+    if (m->recursion_count == 0 || m->owner != std::this_thread::get_id()) {
+        mcj_throw_illegal_monitor_state("current thread is not owner");
+    }
+    wait_queue().get(m)->notify_one();
+}
+
+void mcj_object_notify_all(McjObj* obj) {
+    mcj_check_null(obj);
+    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
+    std::lock_guard<std::mutex> lk(m->mu);
+    if (m->recursion_count == 0 || m->owner != std::this_thread::get_id()) {
+        mcj_throw_illegal_monitor_state("current thread is not owner");
+    }
+    wait_queue().get(m)->notify_all();
+}
+
+// ===========================================================================
+// 3. Thread-Safe <clinit> Initialization (JVMS §5.5)
+// ===========================================================================
+namespace {
+std::mutex& clinit_mu() {
+    static std::mutex m;
+    return m;
+}
+std::condition_variable& clinit_cv() {
+    static std::condition_variable cv;
+    return cv;
+}
+} // namespace
+
+void mcj_clinit_exec_slow(McjClinitState* st, const McjClassInfo* cls, void (*body)()) {
+    uint64_t tid = current_tid_u64();
+    std::unique_lock<std::mutex> lk(clinit_mu());
+    while (true) {
+        int32_t cur = st->state.load(std::memory_order_acquire);
+        if (cur == 2) return; // already initialized
+        if (cur == 1) {
+            if (st->owner_tid.load(std::memory_order_acquire) == tid) {
+                return; // recursive init by same thread (JVMS §5.5 step 3)
+            }
+            clinit_cv().wait(lk, [&] { return st->state.load(std::memory_order_acquire) != 1; });
+            continue;
+        }
+        if (cur == 3) {
+            lk.unlock();
+            std::string msg = "Could not initialize class ";
+            msg += (cls && cls->dot_name) ? cls->dot_name : "<unknown>";
+            mcj_throw_no_class_def(msg.c_str());
+        }
+        // Claim initialization
+        st->owner_tid.store(tid, std::memory_order_release);
+        st->state.store(1, std::memory_order_release);
+        break;
+    }
+    lk.unlock();
+
+    try {
+        if (body) body();
+    } catch (McjObj* ex) {
+        {
+            std::lock_guard<std::mutex> glk(clinit_mu());
+            st->owner_tid.store(0, std::memory_order_release);
+            st->state.store(3, std::memory_order_release);
+        }
+        clinit_cv().notify_all();
+        if (ex && ex->klass && mcj_is_assignable_from(&MCJ_CLS_java_lang_Error, ex->klass)) {
+            throw ex;
+        }
+        auto* eiie = mcj_alloc<McjThrowable>(&MCJ_CLS_java_lang_ExceptionInInitializerError, nullptr, ex);
+        throw static_cast<McjObj*>(eiie);
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> glk(clinit_mu());
+            st->owner_tid.store(0, std::memory_order_release);
+            st->state.store(3, std::memory_order_release);
+        }
+        clinit_cv().notify_all();
+        throw;
+    }
+
+    {
+        std::lock_guard<std::mutex> glk(clinit_mu());
+        st->owner_tid.store(0, std::memory_order_release);
+        st->state.store(2, std::memory_order_release);
+    }
+    clinit_cv().notify_all();
+}
+
+// ===========================================================================
+// 4. Lightweight Thread-Local Stack Trace Frames
+// ===========================================================================
+McjStackFrame::McjStackFrame(const McjMethodMeta* m, const int32_t* pc)
+    : meta(m), pc_ptr(pc), prev(tl_stack_top) {
+    if (++tl_stack_depth > 4096) {
+        --tl_stack_depth;
+        mcj_throw_stack_overflow();
+    }
+    tl_stack_top = this;
+}
+
+McjStackFrame::~McjStackFrame() {
+    tl_stack_top = prev;
+    --tl_stack_depth;
+}
+
+static int32_t resolve_line_for_pc(const McjMethodMeta* meta, int32_t pc) {
+    if (!meta || !meta->lines || meta->line_count == 0 || pc < 0) return -1;
+    int32_t best = -1;
+    for (uint32_t i = 0; i < meta->line_count; ++i) {
+        if (static_cast<int32_t>(meta->lines[i].start_pc) <= pc) {
+            best = static_cast<int32_t>(meta->lines[i].line);
+        } else {
+            break;
+        }
+    }
+    return best;
+}
+
+// ===========================================================================
+// 5. McjObj Default Methods
+// ===========================================================================
+McjObj::~McjObj() {
+    McjMonitor* m = monitor.exchange(nullptr, std::memory_order_acq_rel);
+    if (m) {
+        wait_queue().erase(m);
+        delete m;
+    }
+}
+
+static uint32_t compute_identity_hash(McjObj* obj) {
+    if (obj->identity_hash != 0) return obj->identity_hash;
+    // Fast xorshift mix of pointer address (guaranteed non-zero)
+    uint64_t x = reinterpret_cast<uintptr_t>(obj);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    uint32_t h = static_cast<uint32_t>(x & 0x7fffffffULL);
+    if (h == 0) h = 1;
+    obj->identity_hash = h;
+    return h;
+}
+
+McjString* McjObj::j_toString() {
+    const char* cname = (klass && klass->dot_name) ? klass->dot_name : "java.lang.Object";
+    uint32_t h = static_cast<uint32_t>(j_hashCode());
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "%s@%x", cname, h);
+    return mcj_str_from_utf8(buf);
+}
+
+bool McjObj::j_equals(McjObj* other) { return this == other; }
+
+int32_t McjObj::j_hashCode() { return static_cast<int32_t>(compute_identity_hash(this)); }
+
+McjObj* McjObj::j_clone() {
+    if (!klass || !mcj_is_assignable_from(&MCJ_CLS_java_lang_Cloneable, klass)) {
+        mcj_throw_clone_not_supported(klass ? klass->dot_name : nullptr);
+    }
+    if (klass->clone_fn) {
+        return klass->clone_fn(this);
+    }
+    mcj_throw_clone_not_supported(klass->dot_name);
+}
+
+int32_t McjObj::j_compareTo(McjObj* /*other*/) {
+    mcj_throw_class_cast(klass, &MCJ_CLS_java_lang_Comparable);
+}
+
+int32_t McjObj::j_compare(McjObj* /*a*/, McjObj* /*b*/) {
+    mcj_throw_class_cast(klass, &MCJ_CLS_java_util_Comparator);
+}
+
+void McjObj::j_run() {}
+void McjObj::j_close() {}
+
+McjObj* McjObj::j_iterator() {
+    mcj_throw_uoe("iterator() not supported");
+}
+
+bool McjObj::j_hasNext() { return false; }
+
+McjObj* McjObj::j_next() {
+    mcj_throw_nsee();
+}
+
+int32_t McjObj::j_charSequenceLength() {
+    McjString* s = j_toString();
+    return s ? s->length() : 0;
+}
+
+uint16_t McjObj::j_charSequenceCharAt(int32_t idx) {
+    McjString* s = j_toString();
+    return s ? s->j_charSequenceCharAt(idx) : 0;
+}
+
+McjObj* McjObj::j_apply(McjObj* /*arg*/) { mcj_throw_uoe("Function.apply not implemented"); }
+McjObj* McjObj::j_biApply(McjObj* /*a*/, McjObj* /*b*/) { mcj_throw_uoe("BiFunction.apply not implemented"); }
+bool McjObj::j_test(McjObj* /*arg*/) { mcj_throw_uoe("Predicate.test not implemented"); }
+void McjObj::j_accept(McjObj* /*arg*/) { mcj_throw_uoe("Consumer.accept not implemented"); }
+void McjObj::j_biAccept(McjObj* /*a*/, McjObj* /*b*/) { mcj_throw_uoe("BiConsumer.accept not implemented"); }
+McjObj* McjObj::j_get() { mcj_throw_uoe("Supplier.get not implemented"); }
+void McjObj::mcj_trace(McjGcVisitor& /*v*/) {}
+
+// ===========================================================================
+// 6. Builtin McjClassInfo Definitions
+// ===========================================================================
+#define MCJ_DEFINE_CLASS_INFO(sym, cid, iname, dname, flgs, sup, ifaces, niface, comp, elem, dims, pkind, isz, cfn, nfn) \
+    const McjClassInfo sym = {                                                                                         \
+        cid, iname, dname, flgs, sup, ifaces, niface, comp, elem, dims, pkind, isz, cfn, nfn, nullptr, 0, nullptr, 0, \
+        nullptr                                                                                                        \
+    }
+
+// Primitive types
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_PRIM_Z, MCJ_CID_PRIM_Z, "Z", "boolean", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT | MCJ_CLS_PRIMITIVE, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_BOOL, 1, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_PRIM_B, MCJ_CID_PRIM_B, "B", "byte", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT | MCJ_CLS_PRIMITIVE, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_BYTE, 1, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_PRIM_C, MCJ_CID_PRIM_C, "C", "char", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT | MCJ_CLS_PRIMITIVE, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_CHAR, 2, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_PRIM_S, MCJ_CID_PRIM_S, "S", "short", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT | MCJ_CLS_PRIMITIVE, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_SHORT, 2, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_PRIM_I, MCJ_CID_PRIM_I, "I", "int", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT | MCJ_CLS_PRIMITIVE, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_INT, 4, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_PRIM_J, MCJ_CID_PRIM_J, "J", "long", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT | MCJ_CLS_PRIMITIVE, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_LONG, 8, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_PRIM_F, MCJ_CID_PRIM_F, "F", "float", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT | MCJ_CLS_PRIMITIVE, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_FLOAT, 4, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_PRIM_D, MCJ_CID_PRIM_D, "D", "double", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT | MCJ_CLS_PRIMITIVE, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_DOUBLE, 8, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_PRIM_V, MCJ_CID_PRIM_V, "V", "void", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT | MCJ_CLS_PRIMITIVE, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_VOID, 0, nullptr, nullptr);
+
+// Core Object & interfaces
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Object, MCJ_CID_OBJECT, "java/lang/Object", "java.lang.Object", MCJ_ACC_PUBLIC, nullptr, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Object);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Cloneable, MCJ_CID_CLONEABLE, "java/lang/Cloneable", "java.lang.Cloneable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Serializable, MCJ_CID_SERIALIZABLE, "java/io/Serializable", "java.io.Serializable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_CharSequence, MCJ_CID_CHARSEQUENCE, "java/lang/CharSequence", "java.lang.CharSequence", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Comparable, MCJ_CID_COMPARABLE, "java/lang/Comparable", "java.lang.Comparable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Iterable, MCJ_CID_ITERABLE, "java/lang/Iterable", "java.lang.Iterable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Runnable, MCJ_CID_RUNNABLE, "java/lang/Runnable", "java.lang.Runnable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_AutoCloseable, MCJ_CID_AUTOCLOSEABLE, "java/lang/AutoCloseable", "java.lang.AutoCloseable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfaceAutoCloseable[] = { &MCJ_CLS_java_lang_AutoCloseable };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Closeable, MCJ_CID_CLOSEABLE, "java/io/Closeable", "java.io.Closeable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfaceAutoCloseable, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Appendable, MCJ_CID_APPENDABLE, "java/lang/Appendable", "java.lang.Appendable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Flushable, MCJ_CID_FLUSHABLE, "java/io/Flushable", "java.io.Flushable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+
+static const McjClassInfo* const kArrayIfaces[] = { &MCJ_CLS_java_lang_Cloneable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kSerIfaces[] = { &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kCmpSerIfaces[] = { &MCJ_CLS_java_lang_Comparable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kStrIfaces[] = { &MCJ_CLS_java_lang_CharSequence, &MCJ_CLS_java_lang_Comparable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kSbIfaces[] = { &MCJ_CLS_java_lang_CharSequence, &MCJ_CLS_java_lang_Appendable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kRunnableIfaces[] = { &MCJ_CLS_java_lang_Runnable };
+
+// Core arrays
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_Z, MCJ_CID_ARR_Z, "[Z", "[Z", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_PRIM_Z, &MCJ_CLS_PRIM_Z, 1, MCJ_PRIM_REF, sizeof(McjBoolArray), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_B, MCJ_CID_ARR_B, "[B", "[B", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_PRIM_B, &MCJ_CLS_PRIM_B, 1, MCJ_PRIM_REF, sizeof(McjByteArray), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_C, MCJ_CID_ARR_C, "[C", "[C", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_PRIM_C, &MCJ_CLS_PRIM_C, 1, MCJ_PRIM_REF, sizeof(McjCharArray), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_S, MCJ_CID_ARR_S, "[S", "[S", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_PRIM_S, &MCJ_CLS_PRIM_S, 1, MCJ_PRIM_REF, sizeof(McjShortArray), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_I, MCJ_CID_ARR_I, "[I", "[I", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_PRIM_I, &MCJ_CLS_PRIM_I, 1, MCJ_PRIM_REF, sizeof(McjIntArray), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_J, MCJ_CID_ARR_J, "[J", "[J", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_PRIM_J, &MCJ_CLS_PRIM_J, 1, MCJ_PRIM_REF, sizeof(McjLongArray), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_F, MCJ_CID_ARR_F, "[F", "[F", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_PRIM_F, &MCJ_CLS_PRIM_F, 1, MCJ_PRIM_REF, sizeof(McjFloatArray), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_D, MCJ_CID_ARR_D, "[D", "[D", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_PRIM_D, &MCJ_CLS_PRIM_D, 1, MCJ_PRIM_REF, sizeof(McjDoubleArray), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_OBJECT, MCJ_CID_ARR_OBJECT, "[Ljava/lang/Object;", "[Ljava.lang.Object;", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_java_lang_Object, &MCJ_CLS_java_lang_Object, 1, MCJ_PRIM_REF, sizeof(McjObjArray), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_STRING, MCJ_CID_ARR_STRING, "[Ljava/lang/String;", "[Ljava.lang.String;", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_java_lang_String, &MCJ_CLS_java_lang_String, 1, MCJ_PRIM_REF, sizeof(McjObjArray), nullptr, nullptr);
+
+// Core java.lang classes
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Class, MCJ_CID_CLASS, "java/lang/Class", "java.lang.Class", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjClass), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_String, MCJ_CID_STRING, "java/lang/String", "java.lang.String", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kStrIfaces, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjString), nullptr, mcj_new_String);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_StringBuilder, MCJ_CID_STRINGBUILDER, "java/lang/StringBuilder", "java.lang.StringBuilder", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSbIfaces, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjStringBuilder), nullptr, mcj_new_StringBuilder);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_StringBuffer, MCJ_CID_STRINGBUFFER, "java/lang/StringBuffer", "java.lang.StringBuffer", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSbIfaces, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjStringBuffer), nullptr, mcj_new_StringBuffer);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Enum, MCJ_CID_ENUM, "java/lang/Enum", "java.lang.Enum", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Number, MCJ_CID_NUMBER, "java/lang/Number", "java.lang.Number", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjNumber), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Boolean, MCJ_CID_BOOLEAN, "java/lang/Boolean", "java.lang.Boolean", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjBoxBool), nullptr, mcj_new_Boolean);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Byte, MCJ_CID_BYTE, "java/lang/Byte", "java.lang.Byte", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Number, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjBoxByte), nullptr, mcj_new_Byte);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Character, MCJ_CID_CHARACTER, "java/lang/Character", "java.lang.Character", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjBoxChar), nullptr, mcj_new_Character);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Short, MCJ_CID_SHORT, "java/lang/Short", "java.lang.Short", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Number, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjBoxShort), nullptr, mcj_new_Short);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Integer, MCJ_CID_INTEGER, "java/lang/Integer", "java.lang.Integer", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Number, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjBoxInt), nullptr, mcj_new_Integer);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Long, MCJ_CID_LONG, "java/lang/Long", "java.lang.Long", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Number, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjBoxLong), nullptr, mcj_new_Long);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Float, MCJ_CID_FLOAT, "java/lang/Float", "java.lang.Float", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Number, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjBoxFloat), nullptr, mcj_new_Float);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Double, MCJ_CID_DOUBLE, "java/lang/Double", "java.lang.Double", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Number, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjBoxDouble), nullptr, mcj_new_Double);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Void, MCJ_CID_VOID, "java/lang/Void", "java.lang.Void", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_StackTraceElement, MCJ_CID_STACK_TRACE_ELEMENT, "java/lang/StackTraceElement", "java.lang.StackTraceElement", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_StackTraceElement);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_System, MCJ_CID_SYSTEM, "java/lang/System", "java.lang.System", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Runtime, MCJ_CID_RUNTIME, "java/lang/Runtime", "java.lang.Runtime", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Math, MCJ_CID_MATH, "java/lang/Math", "java.lang.Math", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_StrictMath, MCJ_CID_STRICT_MATH, "java/lang/StrictMath", "java.lang.StrictMath", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Thread, MCJ_CID_THREAD, "java/lang/Thread", "java.lang.Thread", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kRunnableIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjThread), nullptr, mcj_new_Thread);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ThreadLocal, MCJ_CID_THREAD_LOCAL, "java/lang/ThreadLocal", "java.lang.ThreadLocal", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_ThreadLocal);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ClassLoader, MCJ_CID_CLASS_LOADER, "java/lang/ClassLoader", "java.lang.ClassLoader", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Record, MCJ_CID_RECORD, "java/lang/Record", "java.lang.Record", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_runtime_ObjectMethods, MCJ_CID_OBJECT_METHODS, "java/lang/runtime/ObjectMethods", "java.lang.runtime.ObjectMethods", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+
+// Throwable hierarchy
+#define MCJ_DEF_EX(sym, cid, iname, dname, sup, fn) \
+    MCJ_DEFINE_CLASS_INFO(sym, cid, iname, dname, MCJ_ACC_PUBLIC, &sup, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjThrowable), nullptr, fn)
+
+MCJ_DEF_EX(MCJ_CLS_java_lang_Throwable, MCJ_CID_THROWABLE, "java/lang/Throwable", "java.lang.Throwable", MCJ_CLS_java_lang_Object, mcj_new_Throwable);
+MCJ_DEF_EX(MCJ_CLS_java_lang_Error, MCJ_CID_ERROR, "java/lang/Error", "java.lang.Error", MCJ_CLS_java_lang_Throwable, mcj_new_Error);
+MCJ_DEF_EX(MCJ_CLS_java_lang_AssertionError, MCJ_CID_ASSERTION_ERROR, "java/lang/AssertionError", "java.lang.AssertionError", MCJ_CLS_java_lang_Error, mcj_new_AssertionError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_VirtualMachineError, MCJ_CID_VIRTUAL_MACHINE_ERROR, "java/lang/VirtualMachineError", "java.lang.VirtualMachineError", MCJ_CLS_java_lang_Error, mcj_new_VirtualMachineError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_StackOverflowError, MCJ_CID_STACK_OVERFLOW_ERROR, "java/lang/StackOverflowError", "java.lang.StackOverflowError", MCJ_CLS_java_lang_VirtualMachineError, mcj_new_StackOverflowError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_OutOfMemoryError, MCJ_CID_OUT_OF_MEMORY_ERROR, "java/lang/OutOfMemoryError", "java.lang.OutOfMemoryError", MCJ_CLS_java_lang_VirtualMachineError, mcj_new_OutOfMemoryError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_LinkageError, MCJ_CID_LINKAGE_ERROR, "java/lang/LinkageError", "java.lang.LinkageError", MCJ_CLS_java_lang_Error, mcj_new_LinkageError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_NoClassDefFoundError, MCJ_CID_NO_CLASS_DEF_FOUND_ERROR, "java/lang/NoClassDefFoundError", "java.lang.NoClassDefFoundError", MCJ_CLS_java_lang_LinkageError, mcj_new_NoClassDefFoundError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_IncompatibleClassChangeError, MCJ_CID_INCOMPATIBLE_CLASS_CHANGE_ERROR, "java/lang/IncompatibleClassChangeError", "java.lang.IncompatibleClassChangeError", MCJ_CLS_java_lang_LinkageError, mcj_new_IncompatibleClassChangeError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_NoSuchMethodError, MCJ_CID_NO_SUCH_METHOD_ERROR, "java/lang/NoSuchMethodError", "java.lang.NoSuchMethodError", MCJ_CLS_java_lang_IncompatibleClassChangeError, mcj_new_NoSuchMethodError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_NoSuchFieldError, MCJ_CID_NO_SUCH_FIELD_ERROR, "java/lang/NoSuchFieldError", "java.lang.NoSuchFieldError", MCJ_CLS_java_lang_IncompatibleClassChangeError, mcj_new_NoSuchFieldError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_AbstractMethodError, MCJ_CID_ABSTRACT_METHOD_ERROR, "java/lang/AbstractMethodError", "java.lang.AbstractMethodError", MCJ_CLS_java_lang_IncompatibleClassChangeError, mcj_new_AbstractMethodError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_ExceptionInInitializerError, MCJ_CID_EXCEPTION_IN_INITIALIZER_ERROR, "java/lang/ExceptionInInitializerError", "java.lang.ExceptionInInitializerError", MCJ_CLS_java_lang_LinkageError, mcj_new_ExceptionInInitializerError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_UnsatisfiedLinkError, MCJ_CID_UNSATISFIED_LINK_ERROR, "java/lang/UnsatisfiedLinkError", "java.lang.UnsatisfiedLinkError", MCJ_CLS_java_lang_LinkageError, mcj_new_UnsatisfiedLinkError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_VerifyError, MCJ_CID_VERIFY_ERROR, "java/lang/VerifyError", "java.lang.VerifyError", MCJ_CLS_java_lang_LinkageError, mcj_new_VerifyError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_BootstrapMethodError, MCJ_CID_BOOTSTRAP_METHOD_ERROR, "java/lang/BootstrapMethodError", "java.lang.BootstrapMethodError", MCJ_CLS_java_lang_LinkageError, mcj_new_BootstrapMethodError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_ClassFormatError, MCJ_CID_CLASS_FORMAT_ERROR, "java/lang/ClassFormatError", "java.lang.ClassFormatError", MCJ_CLS_java_lang_LinkageError, mcj_new_ClassFormatError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_IllegalAccessError, MCJ_CID_ILLEGAL_ACCESS_ERROR, "java/lang/IllegalAccessError", "java.lang.IllegalAccessError", MCJ_CLS_java_lang_IncompatibleClassChangeError, mcj_new_IllegalAccessError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_InstantiationError, MCJ_CID_INSTANTIATION_ERROR, "java/lang/InstantiationError", "java.lang.InstantiationError", MCJ_CLS_java_lang_IncompatibleClassChangeError, mcj_new_InstantiationError);
+
+MCJ_DEF_EX(MCJ_CLS_java_lang_Exception, MCJ_CID_EXCEPTION, "java/lang/Exception", "java.lang.Exception", MCJ_CLS_java_lang_Throwable, mcj_new_Exception);
+MCJ_DEF_EX(MCJ_CLS_java_lang_RuntimeException, MCJ_CID_RUNTIME_EXCEPTION, "java/lang/RuntimeException", "java.lang.RuntimeException", MCJ_CLS_java_lang_Exception, mcj_new_RuntimeException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_NullPointerException, MCJ_CID_NULL_POINTER_EXCEPTION, "java/lang/NullPointerException", "java.lang.NullPointerException", MCJ_CLS_java_lang_RuntimeException, mcj_new_NullPointerException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_ArithmeticException, MCJ_CID_ARITHMETIC_EXCEPTION, "java/lang/ArithmeticException", "java.lang.ArithmeticException", MCJ_CLS_java_lang_RuntimeException, mcj_new_ArithmeticException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_ClassCastException, MCJ_CID_CLASS_CAST_EXCEPTION, "java/lang/ClassCastException", "java.lang.ClassCastException", MCJ_CLS_java_lang_RuntimeException, mcj_new_ClassCastException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_IndexOutOfBoundsException, MCJ_CID_INDEX_OUT_OF_BOUNDS_EXCEPTION, "java/lang/IndexOutOfBoundsException", "java.lang.IndexOutOfBoundsException", MCJ_CLS_java_lang_RuntimeException, mcj_new_IndexOutOfBoundsException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_ArrayIndexOutOfBoundsException, MCJ_CID_ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "java/lang/ArrayIndexOutOfBoundsException", "java.lang.ArrayIndexOutOfBoundsException", MCJ_CLS_java_lang_IndexOutOfBoundsException, mcj_new_ArrayIndexOutOfBoundsException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_StringIndexOutOfBoundsException, MCJ_CID_STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION, "java/lang/StringIndexOutOfBoundsException", "java.lang.StringIndexOutOfBoundsException", MCJ_CLS_java_lang_IndexOutOfBoundsException, mcj_new_StringIndexOutOfBoundsException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_ArrayStoreException, MCJ_CID_ARRAY_STORE_EXCEPTION, "java/lang/ArrayStoreException", "java.lang.ArrayStoreException", MCJ_CLS_java_lang_RuntimeException, mcj_new_ArrayStoreException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_NegativeArraySizeException, MCJ_CID_NEGATIVE_ARRAY_SIZE_EXCEPTION, "java/lang/NegativeArraySizeException", "java.lang.NegativeArraySizeException", MCJ_CLS_java_lang_RuntimeException, mcj_new_NegativeArraySizeException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_IllegalArgumentException, MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, "java/lang/IllegalArgumentException", "java.lang.IllegalArgumentException", MCJ_CLS_java_lang_RuntimeException, mcj_new_IllegalArgumentException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_NumberFormatException, MCJ_CID_NUMBER_FORMAT_EXCEPTION, "java/lang/NumberFormatException", "java.lang.NumberFormatException", MCJ_CLS_java_lang_IllegalArgumentException, mcj_new_NumberFormatException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_IllegalStateException, MCJ_CID_ILLEGAL_STATE_EXCEPTION, "java/lang/IllegalStateException", "java.lang.IllegalStateException", MCJ_CLS_java_lang_RuntimeException, mcj_new_IllegalStateException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_UnsupportedOperationException, MCJ_CID_UNSUPPORTED_OPERATION_EXCEPTION, "java/lang/UnsupportedOperationException", "java.lang.UnsupportedOperationException", MCJ_CLS_java_lang_RuntimeException, mcj_new_UnsupportedOperationException);
+MCJ_DEF_EX(MCJ_CLS_java_util_ConcurrentModificationException, MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, "java/util/ConcurrentModificationException", "java.util.ConcurrentModificationException", MCJ_CLS_java_lang_RuntimeException, mcj_new_ConcurrentModificationException);
+MCJ_DEF_EX(MCJ_CLS_java_util_NoSuchElementException, MCJ_CID_NO_SUCH_ELEMENT_EXCEPTION, "java/util/NoSuchElementException", "java.util.NoSuchElementException", MCJ_CLS_java_lang_RuntimeException, mcj_new_NoSuchElementException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_SecurityException, MCJ_CID_SECURITY_EXCEPTION, "java/lang/SecurityException", "java.lang.SecurityException", MCJ_CLS_java_lang_RuntimeException, mcj_new_SecurityException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_IllegalMonitorStateException, MCJ_CID_ILLEGAL_MONITOR_STATE_EXCEPTION, "java/lang/IllegalMonitorStateException", "java.lang.IllegalMonitorStateException", MCJ_CLS_java_lang_RuntimeException, mcj_new_IllegalMonitorStateException);
+MCJ_DEF_EX(MCJ_CLS_java_util_regex_PatternSyntaxException, MCJ_CID_PATTERN_SYNTAX_EXCEPTION, "java/util/regex/PatternSyntaxException", "java.util.regex.PatternSyntaxException", MCJ_CLS_java_lang_IllegalArgumentException, mcj_new_PatternSyntaxException);
+MCJ_DEF_EX(MCJ_CLS_java_nio_BufferOverflowException, MCJ_CID_BUFFER_OVERFLOW_EXCEPTION, "java/nio/BufferOverflowException", "java.nio.BufferOverflowException", MCJ_CLS_java_lang_RuntimeException, mcj_new_BufferOverflowException);
+MCJ_DEF_EX(MCJ_CLS_java_nio_BufferUnderflowException, MCJ_CID_BUFFER_UNDERFLOW_EXCEPTION, "java/nio/BufferUnderflowException", "java.nio.BufferUnderflowException", MCJ_CLS_java_lang_RuntimeException, mcj_new_BufferUnderflowException);
+MCJ_DEF_EX(MCJ_CLS_java_nio_ReadOnlyBufferException, MCJ_CID_READ_ONLY_BUFFER_EXCEPTION, "java/nio/ReadOnlyBufferException", "java.nio.ReadOnlyBufferException", MCJ_CLS_java_lang_UnsupportedOperationException, mcj_new_ReadOnlyBufferException);
+MCJ_DEF_EX(MCJ_CLS_java_util_concurrent_CompletionException, MCJ_CID_COMPLETION_EXCEPTION, "java/util/concurrent/CompletionException", "java.util.concurrent.CompletionException", MCJ_CLS_java_lang_RuntimeException, mcj_new_CompletionException);
+MCJ_DEF_EX(MCJ_CLS_java_nio_charset_IllegalCharsetNameException, MCJ_CID_ILLEGAL_CHARSET_NAME_EXCEPTION, "java/nio/charset/IllegalCharsetNameException", "java.nio.charset.IllegalCharsetNameException", MCJ_CLS_java_lang_IllegalArgumentException, mcj_new_IllegalCharsetNameException);
+MCJ_DEF_EX(MCJ_CLS_java_nio_charset_UnsupportedCharsetException, MCJ_CID_UNSUPPORTED_CHARSET_EXCEPTION, "java/nio/charset/UnsupportedCharsetException", "java.nio.charset.UnsupportedCharsetException", MCJ_CLS_java_lang_IllegalArgumentException, mcj_new_UnsupportedCharsetException);
+
+MCJ_DEF_EX(MCJ_CLS_java_lang_InterruptedException, MCJ_CID_INTERRUPTED_EXCEPTION, "java/lang/InterruptedException", "java.lang.InterruptedException", MCJ_CLS_java_lang_Exception, mcj_new_InterruptedException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_CloneNotSupportedException, MCJ_CID_CLONE_NOT_SUPPORTED_EXCEPTION, "java/lang/CloneNotSupportedException", "java.lang.CloneNotSupportedException", MCJ_CLS_java_lang_Exception, mcj_new_CloneNotSupportedException);
+MCJ_DEF_EX(MCJ_CLS_java_io_IOException, MCJ_CID_IO_EXCEPTION, "java/io/IOException", "java.io.IOException", MCJ_CLS_java_lang_Exception, mcj_new_IOException);
+MCJ_DEF_EX(MCJ_CLS_java_io_FileNotFoundException, MCJ_CID_FILE_NOT_FOUND_EXCEPTION, "java/io/FileNotFoundException", "java.io.FileNotFoundException", MCJ_CLS_java_io_IOException, mcj_new_FileNotFoundException);
+MCJ_DEF_EX(MCJ_CLS_java_io_EOFException, MCJ_CID_EOF_EXCEPTION, "java/io/EOFException", "java.io.EOFException", MCJ_CLS_java_io_IOException, mcj_new_EOFException);
+MCJ_DEF_EX(MCJ_CLS_java_io_UnsupportedEncodingException, MCJ_CID_UNSUPPORTED_ENCODING_EXCEPTION, "java/io/UnsupportedEncodingException", "java.io.UnsupportedEncodingException", MCJ_CLS_java_io_IOException, mcj_new_UnsupportedEncodingException);
+MCJ_DEF_EX(MCJ_CLS_java_util_zip_ZipException, MCJ_CID_ZIP_EXCEPTION, "java/util/zip/ZipException", "java.util.zip.ZipException", MCJ_CLS_java_io_IOException, mcj_new_ZipException);
+MCJ_DEF_EX(MCJ_CLS_java_util_zip_DataFormatException, MCJ_CID_DATA_FORMAT_EXCEPTION, "java/util/zip/DataFormatException", "java.util.zip.DataFormatException", MCJ_CLS_java_lang_Exception, mcj_new_DataFormatException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_ReflectiveOperationException, MCJ_CID_REFLECTIVE_OPERATION_EXCEPTION, "java/lang/ReflectiveOperationException", "java.lang.ReflectiveOperationException", MCJ_CLS_java_lang_Exception, mcj_new_ReflectiveOperationException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_ClassNotFoundException, MCJ_CID_CLASS_NOT_FOUND_EXCEPTION, "java/lang/ClassNotFoundException", "java.lang.ClassNotFoundException", MCJ_CLS_java_lang_ReflectiveOperationException, mcj_new_ClassNotFoundException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_NoSuchMethodException, MCJ_CID_NO_SUCH_METHOD_EXCEPTION, "java/lang/NoSuchMethodException", "java.lang.NoSuchMethodException", MCJ_CLS_java_lang_ReflectiveOperationException, mcj_new_NoSuchMethodException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_NoSuchFieldException, MCJ_CID_NO_SUCH_FIELD_EXCEPTION, "java/lang/NoSuchFieldException", "java.lang.NoSuchFieldException", MCJ_CLS_java_lang_ReflectiveOperationException, mcj_new_NoSuchFieldException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_IllegalAccessException, MCJ_CID_ILLEGAL_ACCESS_EXCEPTION, "java/lang/IllegalAccessException", "java.lang.IllegalAccessException", MCJ_CLS_java_lang_ReflectiveOperationException, mcj_new_IllegalAccessException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_InstantiationException, MCJ_CID_INSTANTIATION_EXCEPTION, "java/lang/InstantiationException", "java.lang.InstantiationException", MCJ_CLS_java_lang_ReflectiveOperationException, mcj_new_InstantiationException);
+MCJ_DEF_EX(MCJ_CLS_java_lang_reflect_InvocationTargetException, MCJ_CID_INVOCATION_TARGET_EXCEPTION, "java/lang/reflect/InvocationTargetException", "java.lang.reflect.InvocationTargetException", MCJ_CLS_java_lang_ReflectiveOperationException, mcj_new_InvocationTargetException);
+MCJ_DEF_EX(MCJ_CLS_java_util_concurrent_ExecutionException, MCJ_CID_EXECUTION_EXCEPTION, "java/util/concurrent/ExecutionException", "java.util.concurrent.ExecutionException", MCJ_CLS_java_lang_Exception, mcj_new_ExecutionException);
+MCJ_DEF_EX(MCJ_CLS_java_util_concurrent_TimeoutException, MCJ_CID_TIMEOUT_EXCEPTION, "java/util/concurrent/TimeoutException", "java.util.concurrent.TimeoutException", MCJ_CLS_java_lang_Exception, mcj_new_TimeoutException);
+MCJ_DEF_EX(MCJ_CLS_java_nio_file_NoSuchFileException, MCJ_CID_NO_SUCH_FILE_EXCEPTION, "java/nio/file/NoSuchFileException", "java.nio.file.NoSuchFileException", MCJ_CLS_java_io_IOException, mcj_new_NoSuchFileException);
+#undef MCJ_DEF_EX
+
+// Collections & Util interfaces/classes
+static const McjClassInfo* const kIfIterable[] = { &MCJ_CLS_java_lang_Iterable };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Collection, MCJ_CID_COLLECTION, "java/util/Collection", "java.util.Collection", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfIterable, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfCollection[] = { &MCJ_CLS_java_util_Collection };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_List, MCJ_CID_LIST, "java/util/List", "java.util.List", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCollection, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Set, MCJ_CID_SET, "java/util/Set", "java.util.Set", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCollection, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfSet[] = { &MCJ_CLS_java_util_Set };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_SortedSet, MCJ_CID_SORTED_SET, "java/util/SortedSet", "java.util.SortedSet", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfSet, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfSortedSet[] = { &MCJ_CLS_java_util_SortedSet };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_NavigableSet, MCJ_CID_NAVIGABLE_SET, "java/util/NavigableSet", "java.util.NavigableSet", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfSortedSet, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Queue, MCJ_CID_QUEUE, "java/util/Queue", "java.util.Queue", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCollection, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfQueue[] = { &MCJ_CLS_java_util_Queue };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Deque, MCJ_CID_DEQUE, "java/util/Deque", "java.util.Deque", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfQueue, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Map, MCJ_CID_MAP, "java/util/Map", "java.util.Map", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfMap[] = { &MCJ_CLS_java_util_Map };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_SortedMap, MCJ_CID_SORTED_MAP, "java/util/SortedMap", "java.util.SortedMap", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfSortedMap[] = { &MCJ_CLS_java_util_SortedMap };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_NavigableMap, MCJ_CID_NAVIGABLE_MAP, "java/util/NavigableMap", "java.util.NavigableMap", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfSortedMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Map_Entry, MCJ_CID_MAP_ENTRY, "java/util/Map$Entry", "java.util.Map$Entry", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Iterator, MCJ_CID_ITERATOR, "java/util/Iterator", "java.util.Iterator", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfIterator[] = { &MCJ_CLS_java_util_Iterator };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_ListIterator, MCJ_CID_LIST_ITERATOR, "java/util/ListIterator", "java.util.ListIterator", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfIterator, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Comparator, MCJ_CID_COMPARATOR, "java/util/Comparator", "java.util.Comparator", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_RandomAccess, MCJ_CID_RANDOM_ACCESS, "java/util/RandomAccess", "java.util.RandomAccess", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+
+static const McjClassInfo* const kIfArrayList[] = { &MCJ_CLS_java_util_List, &MCJ_CLS_java_util_RandomAccess, &MCJ_CLS_java_lang_Cloneable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kIfLinkedList[] = { &MCJ_CLS_java_util_List, &MCJ_CLS_java_util_Deque, &MCJ_CLS_java_lang_Cloneable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kIfArrayDeque[] = { &MCJ_CLS_java_util_Deque, &MCJ_CLS_java_lang_Cloneable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kIfHashMap[] = { &MCJ_CLS_java_util_Map, &MCJ_CLS_java_lang_Cloneable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kIfTreeMap[] = { &MCJ_CLS_java_util_NavigableMap, &MCJ_CLS_java_lang_Cloneable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kIfHashSet[] = { &MCJ_CLS_java_util_Set, &MCJ_CLS_java_lang_Cloneable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kIfTreeSet[] = { &MCJ_CLS_java_util_NavigableSet, &MCJ_CLS_java_lang_Cloneable, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kIfMapEntry[] = { &MCJ_CLS_java_util_Map_Entry, &MCJ_CLS_java_io_Serializable };
+
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_ArrayList, MCJ_CID_ARRAYLIST, "java/util/ArrayList", "java.util.ArrayList", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfArrayList, 4, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjListBase), nullptr, mcj_new_ArrayList);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_LinkedList, MCJ_CID_LINKEDLIST, "java/util/LinkedList", "java.util.LinkedList", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfLinkedList, 4, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjListBase), nullptr, mcj_new_LinkedList);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_ArrayDeque, MCJ_CID_ARRAYDEQUE, "java/util/ArrayDeque", "java.util.ArrayDeque", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfArrayDeque, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjListBase), nullptr, mcj_new_ArrayDeque);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Vector, MCJ_CID_VECTOR, "java/util/Vector", "java.util.Vector", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfArrayList, 4, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjListBase), nullptr, mcj_new_Vector);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Stack, MCJ_CID_STACK, "java/util/Stack", "java.util.Stack", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_util_Vector, kIfArrayList, 4, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjListBase), nullptr, mcj_new_Stack);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_PriorityQueue, MCJ_CID_PRIORITYQUEUE, "java/util/PriorityQueue", "java.util.PriorityQueue", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfQueue, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_PriorityQueue);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_HashMap, MCJ_CID_HASHMAP, "java/util/HashMap", "java.util.HashMap", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfHashMap, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_HashMap);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_LinkedHashMap, MCJ_CID_LINKEDHASHMAP, "java/util/LinkedHashMap", "java.util.LinkedHashMap", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_util_HashMap, kIfHashMap, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_LinkedHashMap);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_TreeMap, MCJ_CID_TREEMAP, "java/util/TreeMap", "java.util.TreeMap", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfTreeMap, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_TreeMap);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Hashtable, MCJ_CID_HASHTABLE, "java/util/Hashtable", "java.util.Hashtable", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfHashMap, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_Hashtable);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Properties, MCJ_CID_PROPERTIES, "java/util/Properties", "java.util.Properties", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_util_Hashtable, kIfHashMap, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_Properties);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_IdentityHashMap, MCJ_CID_IDENTITYHASHMAP, "java/util/IdentityHashMap", "java.util.IdentityHashMap", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfHashMap, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_IdentityHashMap);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_WeakHashMap, MCJ_CID_WEAKHASHMAP, "java/util/WeakHashMap", "java.util.WeakHashMap", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfHashMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_WeakHashMap);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_HashSet, MCJ_CID_HASHSET, "java/util/HashSet", "java.util.HashSet", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfHashSet, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjSetBase), nullptr, mcj_new_HashSet);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_LinkedHashSet, MCJ_CID_LINKEDHASHSET, "java/util/LinkedHashSet", "java.util.LinkedHashSet", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_util_HashSet, kIfHashSet, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjSetBase), nullptr, mcj_new_LinkedHashSet);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_TreeSet, MCJ_CID_TREESET, "java/util/TreeSet", "java.util.TreeSet", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kIfTreeSet, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjSetBase), nullptr, mcj_new_TreeSet);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_AbstractMap_SimpleEntry, MCJ_CID_MAP_SIMPLE_ENTRY, "java/util/AbstractMap$SimpleEntry", "java.util.AbstractMap$SimpleEntry", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfMapEntry, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_SimpleEntry);
+
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Collections, MCJ_CID_COLLECTIONS, "java/util/Collections", "java.util.Collections", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Arrays, MCJ_CID_ARRAYS, "java/util/Arrays", "java.util.Arrays", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Objects, MCJ_CID_OBJECTS, "java/util/Objects", "java.util.Objects", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Optional, MCJ_CID_OPTIONAL, "java/util/Optional", "java.util.Optional", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_OptionalInt, MCJ_CID_OPTIONAL_INT, "java/util/OptionalInt", "java.util.OptionalInt", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_OptionalLong, MCJ_CID_OPTIONAL_LONG, "java/util/OptionalLong", "java.util.OptionalLong", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_OptionalDouble, MCJ_CID_OPTIONAL_DOUBLE, "java/util/OptionalDouble", "java.util.OptionalDouble", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Random, MCJ_CID_RANDOM, "java/util/Random", "java.util.Random", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjRandom), nullptr, mcj_new_Random);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_BitSet, MCJ_CID_BITSET, "java/util/BitSet", "java.util.BitSet", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_BitSet);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_StringTokenizer, MCJ_CID_STRING_TOKENIZER, "java/util/StringTokenizer", "java.util.StringTokenizer", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_StringTokenizer);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_StringJoiner, MCJ_CID_STRING_JOINER, "java/util/StringJoiner", "java.util.StringJoiner", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_StringJoiner);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_UUID, MCJ_CID_UUID, "java/util/UUID", "java.util.UUID", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_UUID);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Base64, MCJ_CID_BASE64, "java/util/Base64", "java.util.Base64", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Base64_Encoder, MCJ_CID_BASE64_ENCODER, "java/util/Base64$Encoder", "java.util.Base64$Encoder", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Base64_Decoder, MCJ_CID_BASE64_DECODER, "java/util/Base64$Decoder", "java.util.Base64$Decoder", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_regex_Pattern, MCJ_CID_PATTERN, "java/util/regex/Pattern", "java.util.regex.Pattern", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_regex_Matcher, MCJ_CID_MATCHER, "java/util/regex/Matcher", "java.util.regex.Matcher", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Scanner, MCJ_CID_SCANNER, "java/util/Scanner", "java.util.Scanner", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kIfIterator, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Scanner);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Date, MCJ_CID_DATE, "java/util/Date", "java.util.Date", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Date);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Locale, MCJ_CID_LOCALE, "java/util/Locale", "java.util.Locale", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Locale);
+
+// java.util.function
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_function_Function, MCJ_CID_FUNCTION, "java/util/function/Function", "java.util.function.Function", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_function_BiFunction, MCJ_CID_BIFUNCTION, "java/util/function/BiFunction", "java.util.function.BiFunction", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_function_Predicate, MCJ_CID_PREDICATE, "java/util/function/Predicate", "java.util.function.Predicate", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_function_Consumer, MCJ_CID_CONSUMER, "java/util/function/Consumer", "java.util.function.Consumer", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_function_BiConsumer, MCJ_CID_BICONSUMER, "java/util/function/BiConsumer", "java.util.function.BiConsumer", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_function_Supplier, MCJ_CID_SUPPLIER, "java/util/function/Supplier", "java.util.function.Supplier", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfFunc[] = { &MCJ_CLS_java_util_function_Function };
+static const McjClassInfo* const kIfBiFunc[] = { &MCJ_CLS_java_util_function_BiFunction };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_function_UnaryOperator, MCJ_CID_UNARY_OPERATOR, "java/util/function/UnaryOperator", "java.util.function.UnaryOperator", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfFunc, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_function_BinaryOperator, MCJ_CID_BINARY_OPERATOR, "java/util/function/BinaryOperator", "java.util.function.BinaryOperator", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfBiFunc, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+
+// I/O & NIO
+static const McjClassInfo* const kIfCloseable[] = { &MCJ_CLS_java_io_Closeable };
+static const McjClassInfo* const kIfOS[] = { &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_io_Flushable };
+static const McjClassInfo* const kIfWriter[] = { &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_io_Flushable, &MCJ_CLS_java_lang_Appendable };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_InputStream, MCJ_CID_INPUTSTREAM, "java/io/InputStream", "java.io.InputStream", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCloseable, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjInputStream), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_OutputStream, MCJ_CID_OUTPUTSTREAM, "java/io/OutputStream", "java.io.OutputStream", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfOS, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjOutputStream), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_ByteArrayInputStream, MCJ_CID_BYTEARRAY_INPUTSTREAM, "java/io/ByteArrayInputStream", "java.io.ByteArrayInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_InputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjInputStream), nullptr, mcj_new_ByteArrayInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_ByteArrayOutputStream, MCJ_CID_BYTEARRAY_OUTPUTSTREAM, "java/io/ByteArrayOutputStream", "java.io.ByteArrayOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_OutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjOutputStream), nullptr, mcj_new_ByteArrayOutputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_FileInputStream, MCJ_CID_FILE_INPUTSTREAM, "java/io/FileInputStream", "java.io.FileInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_InputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjInputStream), nullptr, mcj_new_FileInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_FileOutputStream, MCJ_CID_FILE_OUTPUTSTREAM, "java/io/FileOutputStream", "java.io.FileOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_OutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjOutputStream), nullptr, mcj_new_FileOutputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_FilterInputStream, MCJ_CID_FILTER_INPUTSTREAM, "java/io/FilterInputStream", "java.io.FilterInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_InputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream), nullptr, mcj_new_FilterInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_FilterOutputStream, MCJ_CID_FILTER_OUTPUTSTREAM, "java/io/FilterOutputStream", "java.io.FilterOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_OutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterOutputStream), nullptr, mcj_new_FilterOutputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_BufferedInputStream, MCJ_CID_BUFFERED_INPUTSTREAM, "java/io/BufferedInputStream", "java.io.BufferedInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterInputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream), nullptr, mcj_new_BufferedInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_BufferedOutputStream, MCJ_CID_BUFFERED_OUTPUTSTREAM, "java/io/BufferedOutputStream", "java.io.BufferedOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterOutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterOutputStream), nullptr, mcj_new_BufferedOutputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_DataInputStream, MCJ_CID_DATA_INPUTSTREAM, "java/io/DataInputStream", "java.io.DataInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterInputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream), nullptr, mcj_new_DataInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_DataOutputStream, MCJ_CID_DATA_OUTPUTSTREAM, "java/io/DataOutputStream", "java.io.DataOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterOutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterOutputStream), nullptr, mcj_new_DataOutputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_PrintStream, MCJ_CID_PRINTSTREAM, "java/io/PrintStream", "java.io.PrintStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterOutputStream, kIfWriter, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjPrintStream), nullptr, mcj_new_PrintStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Reader, MCJ_CID_READER, "java/io/Reader", "java.io.Reader", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCloseable, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Writer, MCJ_CID_WRITER, "java/io/Writer", "java.io.Writer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfWriter, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjWriter), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_InputStreamReader, MCJ_CID_INPUTSTREAM_READER, "java/io/InputStreamReader", "java.io.InputStreamReader", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Reader, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, mcj_new_InputStreamReader);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_OutputStreamWriter, MCJ_CID_OUTPUTSTREAM_WRITER, "java/io/OutputStreamWriter", "java.io.OutputStreamWriter", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Writer, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjWriter), nullptr, mcj_new_OutputStreamWriter);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_BufferedReader, MCJ_CID_BUFFERED_READER, "java/io/BufferedReader", "java.io.BufferedReader", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Reader, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, mcj_new_BufferedReader);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_BufferedWriter, MCJ_CID_BUFFERED_WRITER, "java/io/BufferedWriter", "java.io.BufferedWriter", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Writer, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjWriter), nullptr, mcj_new_BufferedWriter);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_StringReader, MCJ_CID_STRING_READER, "java/io/StringReader", "java.io.StringReader", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Reader, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, mcj_new_StringReader);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_StringWriter, MCJ_CID_STRING_WRITER, "java/io/StringWriter", "java.io.StringWriter", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Writer, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjWriter), nullptr, mcj_new_StringWriter);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_FileReader, MCJ_CID_FILE_READER, "java/io/FileReader", "java.io.FileReader", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_InputStreamReader, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, mcj_new_FileReader);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_FileWriter, MCJ_CID_FILE_WRITER, "java/io/FileWriter", "java.io.FileWriter", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_OutputStreamWriter, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjWriter), nullptr, mcj_new_FileWriter);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_PrintWriter, MCJ_CID_PRINTWRITER, "java/io/PrintWriter", "java.io.PrintWriter", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Writer, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjWriter), nullptr, mcj_new_PrintWriter);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_File, MCJ_CID_FILE, "java/io/File", "java.io.File", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_File);
+
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_charset_Charset, MCJ_CID_CHARSET, "java/nio/charset/Charset", "java.nio.charset.Charset", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_charset_StandardCharsets, MCJ_CID_STANDARD_CHARSETS, "java/nio/charset/StandardCharsets", "java.nio.charset.StandardCharsets", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_ByteOrder, MCJ_CID_BYTE_ORDER, "java/nio/ByteOrder", "java.nio.ByteOrder", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_Buffer, MCJ_CID_BUFFER, "java/nio/Buffer", "java.nio.Buffer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_ByteBuffer, MCJ_CID_BYTE_BUFFER, "java/nio/ByteBuffer", "java.nio.ByteBuffer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_nio_Buffer, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_CharBuffer, MCJ_CID_CHAR_BUFFER, "java/nio/CharBuffer", "java.nio.CharBuffer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_nio_Buffer, kStrIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_IntBuffer, MCJ_CID_INT_BUFFER, "java/nio/IntBuffer", "java.nio.IntBuffer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_nio_Buffer, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_Path, MCJ_CID_PATH, "java/nio/file/Path", "java.nio.file.Path", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_Paths, MCJ_CID_PATHS, "java/nio/file/Paths", "java.nio.file.Paths", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_Files, MCJ_CID_FILES, "java/nio/file/Files", "java.nio.file.Files", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+
+// Concurrency
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicInteger, MCJ_CID_ATOMIC_INTEGER, "java/util/concurrent/atomic/AtomicInteger", "java.util.concurrent.atomic.AtomicInteger", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Number, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjNumber), nullptr, mcj_new_AtomicInteger);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicLong, MCJ_CID_ATOMIC_LONG, "java/util/concurrent/atomic/AtomicLong", "java.util.concurrent.atomic.AtomicLong", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Number, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjNumber), nullptr, mcj_new_AtomicLong);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicBoolean, MCJ_CID_ATOMIC_BOOLEAN, "java/util/concurrent/atomic/AtomicBoolean", "java.util.concurrent.atomic.AtomicBoolean", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_AtomicBoolean);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicReference, MCJ_CID_ATOMIC_REFERENCE, "java/util/concurrent/atomic/AtomicReference", "java.util.concurrent.atomic.AtomicReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_AtomicReference);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_locks_ReentrantLock, MCJ_CID_REENTRANT_LOCK, "java/util/concurrent/locks/ReentrantLock", "java.util.concurrent.locks.ReentrantLock", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_ReentrantLock);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_CountDownLatch, MCJ_CID_COUNT_DOWN_LATCH, "java/util/concurrent/CountDownLatch", "java.util.concurrent.CountDownLatch", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_CountDownLatch);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Semaphore, MCJ_CID_SEMAPHORE, "java/util/concurrent/Semaphore", "java.util.concurrent.Semaphore", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Semaphore);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ConcurrentHashMap, MCJ_CID_CONCURRENT_HASHMAP, "java/util/concurrent/ConcurrentHashMap", "java.util.concurrent.ConcurrentHashMap", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_ConcurrentHashMap);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ConcurrentLinkedQueue, MCJ_CID_CONCURRENT_LINKED_QUEUE, "java/util/concurrent/ConcurrentLinkedQueue", "java.util.concurrent.ConcurrentLinkedQueue", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfQueue, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjListBase), nullptr, mcj_new_ConcurrentLinkedQueue);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_CopyOnWriteArrayList, MCJ_CID_COPY_ON_WRITE_ARRAYLIST, "java/util/concurrent/CopyOnWriteArrayList", "java.util.concurrent.CopyOnWriteArrayList", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfArrayList, 4, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjListBase), nullptr, mcj_new_CopyOnWriteArrayList);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_LinkedBlockingQueue, MCJ_CID_LINKED_BLOCKING_QUEUE, "java/util/concurrent/LinkedBlockingQueue", "java.util.concurrent.LinkedBlockingQueue", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfQueue, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_LinkedBlockingQueue);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_TimeUnit, MCJ_CID_TIME_UNIT, "java/util/concurrent/TimeUnit", "java.util.concurrent.TimeUnit", MCJ_ACC_PUBLIC | MCJ_ACC_ENUM, &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Callable, MCJ_CID_CALLABLE, "java/util/concurrent/Callable", "java.util.concurrent.Callable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Future, MCJ_CID_FUTURE, "java/util/concurrent/Future", "java.util.concurrent.Future", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ExecutorService, MCJ_CID_EXECUTOR_SERVICE, "java/util/concurrent/ExecutorService", "java.util.concurrent.ExecutorService", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Executors, MCJ_CID_EXECUTORS, "java/util/concurrent/Executors", "java.util.concurrent.Executors", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+
+// Math & Zip
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_math_BigInteger, MCJ_CID_BIG_INTEGER, "java/math/BigInteger", "java.math.BigInteger", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Number, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjNumber), nullptr, mcj_new_BigInteger);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_math_BigDecimal, MCJ_CID_BIG_DECIMAL, "java/math/BigDecimal", "java.math.BigDecimal", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Number, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjNumber), nullptr, mcj_new_BigDecimal);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_math_RoundingMode, MCJ_CID_ROUNDING_MODE, "java/math/RoundingMode", "java.math.RoundingMode", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM, &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_math_MathContext, MCJ_CID_MATH_CONTEXT, "java/math/MathContext", "java.math.MathContext", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_MathContext);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_CRC32, MCJ_CID_CRC32, "java/util/zip/CRC32", "java.util.zip.CRC32", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_CRC32);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_Adler32, MCJ_CID_ADLER32, "java/util/zip/Adler32", "java.util.zip.Adler32", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Adler32);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_Deflater, MCJ_CID_DEFLATER, "java/util/zip/Deflater", "java.util.zip.Deflater", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Deflater);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_Inflater, MCJ_CID_INFLATER, "java/util/zip/Inflater", "java.util.zip.Inflater", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Inflater);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_GZIPOutputStream, MCJ_CID_GZIP_OUTPUTSTREAM, "java/util/zip/GZIPOutputStream", "java.util.zip.GZIPOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterOutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterOutputStream), nullptr, mcj_new_GZIPOutputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_GZIPInputStream, MCJ_CID_GZIP_INPUTSTREAM, "java/util/zip/GZIPInputStream", "java.util.zip.GZIPInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterInputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream), nullptr, mcj_new_GZIPInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_ZipEntry, MCJ_CID_ZIP_ENTRY, "java/util/zip/ZipEntry", "java.util.zip.ZipEntry", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_ZipEntry);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_ZipInputStream, MCJ_CID_ZIP_INPUTSTREAM, "java/util/zip/ZipInputStream", "java.util.zip.ZipInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterInputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream), nullptr, mcj_new_ZipInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_ZipOutputStream, MCJ_CID_ZIP_OUTPUTSTREAM, "java/util/zip/ZipOutputStream", "java.util.zip.ZipOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterOutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterOutputStream), nullptr, mcj_new_ZipOutputStream);
+
+// Reflect & Invoke
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Field, MCJ_CID_REFLECT_FIELD, "java/lang/reflect/Field", "java.lang.reflect.Field", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Method, MCJ_CID_REFLECT_METHOD, "java/lang/reflect/Method", "java.lang.reflect.Method", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Constructor, MCJ_CID_REFLECT_CONSTRUCTOR, "java/lang/reflect/Constructor", "java.lang.reflect.Constructor", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Array, MCJ_CID_REFLECT_ARRAY, "java/lang/reflect/Array", "java.lang.reflect.Array", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Modifier, MCJ_CID_REFLECT_MODIFIER, "java/lang/reflect/Modifier", "java.lang.reflect.Modifier", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_invoke_MethodType, MCJ_CID_METHOD_TYPE, "java/lang/invoke/MethodType", "java.lang.invoke.MethodType", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_invoke_MethodHandle, MCJ_CID_METHOD_HANDLE, "java/lang/invoke/MethodHandle", "java.lang.invoke.MethodHandle", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_invoke_MethodHandles, MCJ_CID_METHOD_HANDLES, "java/lang/invoke/MethodHandles", "java.lang.invoke.MethodHandles", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_invoke_MethodHandles_Lookup, MCJ_CID_METHOD_HANDLES_LOOKUP, "java/lang/invoke/MethodHandles$Lookup", "java.lang.invoke.MethodHandles$Lookup", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+
+#undef MCJ_DEFINE_CLASS_INFO
+
+// ===========================================================================
+// 7. Class Registry, Array Type Interning & JVMS Type Assignability
+// ===========================================================================
+namespace {
+
+struct ClassRegistry {
+    std::mutex mu;
+    std::unordered_map<std::string, const McjClassInfo*> by_internal;
+    std::unordered_map<std::string, const McjClassInfo*> by_dot;
+    std::unordered_map<const McjClassInfo*, const McjClassInfo*> array_of;
+    std::atomic<int32_t> dynamic_cid{900000};
+    bool initialized = false;
+
+    void init_builtins_locked() {
+        if (initialized) return;
+        initialized = true;
+        auto reg = [&](const McjClassInfo* ci) {
+            if (!ci) return;
+            if (ci->name) by_internal[ci->name] = ci;
+            if (ci->dot_name) by_dot[ci->dot_name] = ci;
+        };
+        reg(&MCJ_CLS_PRIM_Z); reg(&MCJ_CLS_PRIM_B); reg(&MCJ_CLS_PRIM_C); reg(&MCJ_CLS_PRIM_S);
+        reg(&MCJ_CLS_PRIM_I); reg(&MCJ_CLS_PRIM_J); reg(&MCJ_CLS_PRIM_F); reg(&MCJ_CLS_PRIM_D);
+        reg(&MCJ_CLS_PRIM_V);
+        reg(&MCJ_CLS_ARR_Z); reg(&MCJ_CLS_ARR_B); reg(&MCJ_CLS_ARR_C); reg(&MCJ_CLS_ARR_S);
+        reg(&MCJ_CLS_ARR_I); reg(&MCJ_CLS_ARR_J); reg(&MCJ_CLS_ARR_F); reg(&MCJ_CLS_ARR_D);
+        reg(&MCJ_CLS_ARR_OBJECT); reg(&MCJ_CLS_ARR_STRING);
+
+        array_of[&MCJ_CLS_PRIM_Z] = &MCJ_CLS_ARR_Z;
+        array_of[&MCJ_CLS_PRIM_B] = &MCJ_CLS_ARR_B;
+        array_of[&MCJ_CLS_PRIM_C] = &MCJ_CLS_ARR_C;
+        array_of[&MCJ_CLS_PRIM_S] = &MCJ_CLS_ARR_S;
+        array_of[&MCJ_CLS_PRIM_I] = &MCJ_CLS_ARR_I;
+        array_of[&MCJ_CLS_PRIM_J] = &MCJ_CLS_ARR_J;
+        array_of[&MCJ_CLS_PRIM_F] = &MCJ_CLS_ARR_F;
+        array_of[&MCJ_CLS_PRIM_D] = &MCJ_CLS_ARR_D;
+        array_of[&MCJ_CLS_java_lang_Object] = &MCJ_CLS_ARR_OBJECT;
+        array_of[&MCJ_CLS_java_lang_String] = &MCJ_CLS_ARR_STRING;
+
+        const McjClassInfo* builtins[] = {
+            &MCJ_CLS_java_lang_Object, &MCJ_CLS_java_lang_Class, &MCJ_CLS_java_lang_String,
+            &MCJ_CLS_java_lang_StringBuilder, &MCJ_CLS_java_lang_StringBuffer, &MCJ_CLS_java_lang_Enum,
+            &MCJ_CLS_java_lang_CharSequence, &MCJ_CLS_java_lang_Comparable, &MCJ_CLS_java_lang_Cloneable,
+            &MCJ_CLS_java_io_Serializable, &MCJ_CLS_java_lang_Iterable, &MCJ_CLS_java_lang_Runnable,
+            &MCJ_CLS_java_lang_AutoCloseable, &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_lang_Appendable,
+            &MCJ_CLS_java_io_Flushable, &MCJ_CLS_java_lang_Number, &MCJ_CLS_java_lang_Boolean,
+            &MCJ_CLS_java_lang_Byte, &MCJ_CLS_java_lang_Character, &MCJ_CLS_java_lang_Short,
+            &MCJ_CLS_java_lang_Integer, &MCJ_CLS_java_lang_Long, &MCJ_CLS_java_lang_Float,
+            &MCJ_CLS_java_lang_Double, &MCJ_CLS_java_lang_Void, &MCJ_CLS_java_lang_StackTraceElement,
+            &MCJ_CLS_java_lang_System, &MCJ_CLS_java_lang_Runtime, &MCJ_CLS_java_lang_Math,
+            &MCJ_CLS_java_lang_StrictMath, &MCJ_CLS_java_lang_Thread, &MCJ_CLS_java_lang_ThreadLocal,
+            &MCJ_CLS_java_lang_ClassLoader, &MCJ_CLS_java_lang_Record, &MCJ_CLS_java_lang_runtime_ObjectMethods,
+            &MCJ_CLS_java_lang_Throwable, &MCJ_CLS_java_lang_Error, &MCJ_CLS_java_lang_AssertionError,
+            &MCJ_CLS_java_lang_VirtualMachineError, &MCJ_CLS_java_lang_StackOverflowError,
+            &MCJ_CLS_java_lang_OutOfMemoryError, &MCJ_CLS_java_lang_LinkageError,
+            &MCJ_CLS_java_lang_NoClassDefFoundError, &MCJ_CLS_java_lang_IncompatibleClassChangeError,
+            &MCJ_CLS_java_lang_NoSuchMethodError, &MCJ_CLS_java_lang_NoSuchFieldError,
+            &MCJ_CLS_java_lang_AbstractMethodError, &MCJ_CLS_java_lang_ExceptionInInitializerError,
+            &MCJ_CLS_java_lang_UnsatisfiedLinkError, &MCJ_CLS_java_lang_VerifyError,
+            &MCJ_CLS_java_lang_BootstrapMethodError, &MCJ_CLS_java_lang_ClassFormatError,
+            &MCJ_CLS_java_lang_IllegalAccessError, &MCJ_CLS_java_lang_InstantiationError,
+            &MCJ_CLS_java_lang_Exception, &MCJ_CLS_java_lang_RuntimeException,
+            &MCJ_CLS_java_lang_NullPointerException, &MCJ_CLS_java_lang_ArithmeticException,
+            &MCJ_CLS_java_lang_ClassCastException, &MCJ_CLS_java_lang_IndexOutOfBoundsException,
+            &MCJ_CLS_java_lang_ArrayIndexOutOfBoundsException, &MCJ_CLS_java_lang_StringIndexOutOfBoundsException,
+            &MCJ_CLS_java_lang_ArrayStoreException, &MCJ_CLS_java_lang_NegativeArraySizeException,
+            &MCJ_CLS_java_lang_IllegalArgumentException, &MCJ_CLS_java_lang_NumberFormatException,
+            &MCJ_CLS_java_lang_IllegalStateException, &MCJ_CLS_java_lang_UnsupportedOperationException,
+            &MCJ_CLS_java_util_ConcurrentModificationException, &MCJ_CLS_java_util_NoSuchElementException,
+            &MCJ_CLS_java_lang_SecurityException, &MCJ_CLS_java_lang_IllegalMonitorStateException,
+            &MCJ_CLS_java_util_regex_PatternSyntaxException, &MCJ_CLS_java_nio_BufferOverflowException,
+            &MCJ_CLS_java_nio_BufferUnderflowException, &MCJ_CLS_java_nio_ReadOnlyBufferException,
+            &MCJ_CLS_java_util_concurrent_CompletionException,
+            &MCJ_CLS_java_nio_charset_IllegalCharsetNameException,
+            &MCJ_CLS_java_nio_charset_UnsupportedCharsetException,
+            &MCJ_CLS_java_lang_InterruptedException, &MCJ_CLS_java_lang_CloneNotSupportedException,
+            &MCJ_CLS_java_io_IOException, &MCJ_CLS_java_io_FileNotFoundException,
+            &MCJ_CLS_java_io_EOFException, &MCJ_CLS_java_io_UnsupportedEncodingException,
+            &MCJ_CLS_java_util_zip_ZipException, &MCJ_CLS_java_util_zip_DataFormatException,
+            &MCJ_CLS_java_lang_ReflectiveOperationException, &MCJ_CLS_java_lang_ClassNotFoundException,
+            &MCJ_CLS_java_lang_NoSuchMethodException, &MCJ_CLS_java_lang_NoSuchFieldException,
+            &MCJ_CLS_java_lang_IllegalAccessException, &MCJ_CLS_java_lang_InstantiationException,
+            &MCJ_CLS_java_lang_reflect_InvocationTargetException,
+            &MCJ_CLS_java_util_concurrent_ExecutionException, &MCJ_CLS_java_util_concurrent_TimeoutException,
+            &MCJ_CLS_java_nio_file_NoSuchFileException,
+            &MCJ_CLS_java_util_Collection, &MCJ_CLS_java_util_List, &MCJ_CLS_java_util_Set,
+            &MCJ_CLS_java_util_SortedSet, &MCJ_CLS_java_util_NavigableSet, &MCJ_CLS_java_util_Queue,
+            &MCJ_CLS_java_util_Deque, &MCJ_CLS_java_util_Map, &MCJ_CLS_java_util_SortedMap,
+            &MCJ_CLS_java_util_NavigableMap, &MCJ_CLS_java_util_Map_Entry, &MCJ_CLS_java_util_Iterator,
+            &MCJ_CLS_java_util_ListIterator, &MCJ_CLS_java_util_Comparator, &MCJ_CLS_java_util_RandomAccess,
+            &MCJ_CLS_java_util_ArrayList, &MCJ_CLS_java_util_LinkedList, &MCJ_CLS_java_util_ArrayDeque,
+            &MCJ_CLS_java_util_Vector, &MCJ_CLS_java_util_Stack, &MCJ_CLS_java_util_PriorityQueue,
+            &MCJ_CLS_java_util_HashMap, &MCJ_CLS_java_util_LinkedHashMap, &MCJ_CLS_java_util_TreeMap,
+            &MCJ_CLS_java_util_Hashtable, &MCJ_CLS_java_util_Properties, &MCJ_CLS_java_util_IdentityHashMap,
+            &MCJ_CLS_java_util_WeakHashMap, &MCJ_CLS_java_util_HashSet, &MCJ_CLS_java_util_LinkedHashSet,
+            &MCJ_CLS_java_util_TreeSet, &MCJ_CLS_java_util_AbstractMap_SimpleEntry,
+            &MCJ_CLS_java_util_Collections, &MCJ_CLS_java_util_Arrays, &MCJ_CLS_java_util_Objects,
+            &MCJ_CLS_java_util_Optional, &MCJ_CLS_java_util_OptionalInt, &MCJ_CLS_java_util_OptionalLong,
+            &MCJ_CLS_java_util_OptionalDouble, &MCJ_CLS_java_util_Random, &MCJ_CLS_java_util_BitSet,
+            &MCJ_CLS_java_util_StringTokenizer, &MCJ_CLS_java_util_StringJoiner, &MCJ_CLS_java_util_UUID,
+            &MCJ_CLS_java_util_Base64, &MCJ_CLS_java_util_Base64_Encoder, &MCJ_CLS_java_util_Base64_Decoder,
+            &MCJ_CLS_java_util_regex_Pattern, &MCJ_CLS_java_util_regex_Matcher, &MCJ_CLS_java_util_Scanner,
+            &MCJ_CLS_java_util_Date, &MCJ_CLS_java_util_Locale,
+            &MCJ_CLS_java_util_function_Function, &MCJ_CLS_java_util_function_BiFunction,
+            &MCJ_CLS_java_util_function_Predicate, &MCJ_CLS_java_util_function_Consumer,
+            &MCJ_CLS_java_util_function_BiConsumer, &MCJ_CLS_java_util_function_Supplier,
+            &MCJ_CLS_java_util_function_UnaryOperator, &MCJ_CLS_java_util_function_BinaryOperator,
+            &MCJ_CLS_java_io_InputStream, &MCJ_CLS_java_io_OutputStream, &MCJ_CLS_java_io_ByteArrayInputStream,
+            &MCJ_CLS_java_io_ByteArrayOutputStream, &MCJ_CLS_java_io_FileInputStream,
+            &MCJ_CLS_java_io_FileOutputStream, &MCJ_CLS_java_io_FilterInputStream,
+            &MCJ_CLS_java_io_FilterOutputStream, &MCJ_CLS_java_io_BufferedInputStream,
+            &MCJ_CLS_java_io_BufferedOutputStream, &MCJ_CLS_java_io_DataInputStream,
+            &MCJ_CLS_java_io_DataOutputStream, &MCJ_CLS_java_io_PrintStream, &MCJ_CLS_java_io_Reader,
+            &MCJ_CLS_java_io_Writer, &MCJ_CLS_java_io_InputStreamReader, &MCJ_CLS_java_io_OutputStreamWriter,
+            &MCJ_CLS_java_io_BufferedReader, &MCJ_CLS_java_io_BufferedWriter, &MCJ_CLS_java_io_StringReader,
+            &MCJ_CLS_java_io_StringWriter, &MCJ_CLS_java_io_FileReader, &MCJ_CLS_java_io_FileWriter,
+            &MCJ_CLS_java_io_PrintWriter, &MCJ_CLS_java_io_File,
+            &MCJ_CLS_java_nio_charset_Charset, &MCJ_CLS_java_nio_charset_StandardCharsets,
+            &MCJ_CLS_java_nio_ByteOrder, &MCJ_CLS_java_nio_Buffer, &MCJ_CLS_java_nio_ByteBuffer,
+            &MCJ_CLS_java_nio_CharBuffer, &MCJ_CLS_java_nio_IntBuffer, &MCJ_CLS_java_nio_file_Path,
+            &MCJ_CLS_java_nio_file_Paths, &MCJ_CLS_java_nio_file_Files,
+            &MCJ_CLS_java_util_concurrent_atomic_AtomicInteger, &MCJ_CLS_java_util_concurrent_atomic_AtomicLong,
+            &MCJ_CLS_java_util_concurrent_atomic_AtomicBoolean, &MCJ_CLS_java_util_concurrent_atomic_AtomicReference,
+            &MCJ_CLS_java_util_concurrent_locks_ReentrantLock, &MCJ_CLS_java_util_concurrent_CountDownLatch,
+            &MCJ_CLS_java_util_concurrent_Semaphore, &MCJ_CLS_java_util_concurrent_ConcurrentHashMap,
+            &MCJ_CLS_java_util_concurrent_ConcurrentLinkedQueue, &MCJ_CLS_java_util_concurrent_CopyOnWriteArrayList,
+            &MCJ_CLS_java_util_concurrent_LinkedBlockingQueue, &MCJ_CLS_java_util_concurrent_TimeUnit,
+            &MCJ_CLS_java_util_concurrent_Callable, &MCJ_CLS_java_util_concurrent_Future,
+            &MCJ_CLS_java_util_concurrent_ExecutorService, &MCJ_CLS_java_util_concurrent_Executors,
+            &MCJ_CLS_java_math_BigInteger, &MCJ_CLS_java_math_BigDecimal, &MCJ_CLS_java_math_RoundingMode,
+            &MCJ_CLS_java_math_MathContext, &MCJ_CLS_java_util_zip_CRC32, &MCJ_CLS_java_util_zip_Adler32,
+            &MCJ_CLS_java_util_zip_Deflater, &MCJ_CLS_java_util_zip_Inflater,
+            &MCJ_CLS_java_util_zip_GZIPOutputStream, &MCJ_CLS_java_util_zip_GZIPInputStream,
+            &MCJ_CLS_java_util_zip_ZipEntry, &MCJ_CLS_java_util_zip_ZipInputStream,
+            &MCJ_CLS_java_util_zip_ZipOutputStream,
+            &MCJ_CLS_java_lang_reflect_Field, &MCJ_CLS_java_lang_reflect_Method,
+            &MCJ_CLS_java_lang_reflect_Constructor, &MCJ_CLS_java_lang_reflect_Array,
+            &MCJ_CLS_java_lang_reflect_Modifier, &MCJ_CLS_java_lang_invoke_MethodType,
+            &MCJ_CLS_java_lang_invoke_MethodHandle, &MCJ_CLS_java_lang_invoke_MethodHandles,
+            &MCJ_CLS_java_lang_invoke_MethodHandles_Lookup,
+        };
+        for (const McjClassInfo* ci : builtins) reg(ci);
+    }
+};
+
+ClassRegistry& class_registry() {
+    static ClassRegistry r;
+    return r;
+}
+
+static const char* dup_cstr(const std::string& s) {
+    char* p = new char[s.size() + 1];
+    std::memcpy(p, s.data(), s.size() + 1);
+    return p;
+}
+
+static std::string internal_to_dot(std::string_view in) {
+    std::string out(in);
+    for (char& c : out) if (c == '/') c = '.';
+    return out;
+}
+
+static std::string dot_to_internal(std::string_view in) {
+    std::string out(in);
+    for (char& c : out) if (c == '.') c = '/';
+    return out;
+}
+
+} // namespace
+
+void mcj_register_class(const McjClassInfo* ci) {
+    if (!ci) return;
+    auto& reg = class_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.init_builtins_locked();
+    if (ci->name) reg.by_internal[ci->name] = ci;
+    if (ci->dot_name) reg.by_dot[ci->dot_name] = ci;
+}
+
+const McjClassInfo* mcj_array_class(const McjClassInfo* comp) {
+    if (!comp) comp = &MCJ_CLS_java_lang_Object;
+    auto& reg = class_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.init_builtins_locked();
+    auto it = reg.array_of.find(comp);
+    if (it != reg.array_of.end()) return it->second;
+
+    std::string iname = "[";
+    std::string dname = "[";
+    if (comp->array_dims > 0) {
+        iname += comp->name;
+        dname += comp->dot_name;
+    } else if (comp->prim_kind != MCJ_PRIM_REF) {
+        iname += comp->name;
+        dname += comp->name;
+    } else {
+        iname += "L";
+        iname += comp->name;
+        iname += ";";
+        dname += "L";
+        dname += comp->dot_name;
+        dname += ";";
+    }
+
+    auto* ci = new McjClassInfo{
+        reg.dynamic_cid.fetch_add(1, std::memory_order_relaxed),
+        dup_cstr(iname),
+        dup_cstr(dname),
+        MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE,
+        &MCJ_CLS_java_lang_Object,
+        kArrayIfaces,
+        2,
+        comp,
+        comp->array_dims > 0 ? comp->element_type : comp,
+        static_cast<uint8_t>(comp->array_dims + 1),
+        MCJ_PRIM_REF,
+        sizeof(McjObjArray),
+        nullptr,
+        nullptr,
+        nullptr,
+        0,
+        nullptr,
+        0,
+        nullptr,
+    };
+    reg.array_of[comp] = ci;
+    reg.by_internal[iname] = ci;
+    reg.by_dot[dname] = ci;
+    return ci;
+}
+
+const McjClassInfo* mcj_find_class_info_exact(const char* name) {
+    if (!name || !*name) return nullptr;
+    std::string s(name);
+    if (s[0] == '[') {
+        std::string sub = s.substr(1);
+        const McjClassInfo* comp = nullptr;
+        if (sub.size() == 1) {
+            comp = mcj_find_class_info_exact(sub.c_str());
+        } else if (sub[0] == '[') {
+            comp = mcj_find_class_info_exact(sub.c_str());
+        } else if (sub.size() >= 3 && sub.front() == 'L' && sub.back() == ';') {
+            std::string inner = sub.substr(1, sub.size() - 2);
+            comp = mcj_find_class_info_exact(inner.c_str());
+        }
+        return comp ? mcj_array_class(comp) : nullptr;
+    }
+    auto& reg = class_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.init_builtins_locked();
+    auto it = reg.by_internal.find(s);
+    if (it != reg.by_internal.end()) return it->second;
+    auto it2 = reg.by_dot.find(s);
+    if (it2 != reg.by_dot.end()) return it2->second;
+    std::string in = dot_to_internal(s);
+    auto it3 = reg.by_internal.find(in);
+    if (it3 != reg.by_internal.end()) return it3->second;
+    return nullptr;
+}
+
+const McjClassInfo* mcj_find_class_info(const char* internal_name) {
+    if (!internal_name || !*internal_name) return &MCJ_CLS_java_lang_Object;
+    if (const McjClassInfo* found = mcj_find_class_info_exact(internal_name)) return found;
+
+    std::string s(internal_name);
+    if (s[0] == '[') {
+        std::string sub = s.substr(1);
+        const McjClassInfo* comp = nullptr;
+        if (sub.size() >= 3 && sub.front() == 'L' && sub.back() == ';') {
+            comp = mcj_find_class_info(sub.substr(1, sub.size() - 2).c_str());
+        } else {
+            comp = mcj_find_class_info(sub.c_str());
+        }
+        return mcj_array_class(comp);
+    }
+
+    // Create stub McjClassInfo for unknown external class so casts/metadata still work
+    auto& reg = class_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.init_builtins_locked();
+    std::string in = dot_to_internal(s);
+    auto it = reg.by_internal.find(in);
+    if (it != reg.by_internal.end()) return it->second;
+    std::string dn = internal_to_dot(in);
+    auto* ci = new McjClassInfo{
+        reg.dynamic_cid.fetch_add(1, std::memory_order_relaxed),
+        dup_cstr(in),
+        dup_cstr(dn),
+        MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_lang_Object,
+        nullptr,
+        0,
+        nullptr,
+        nullptr,
+        0,
+        MCJ_PRIM_REF,
+        sizeof(McjObj),
+        nullptr,
+        nullptr,
+        nullptr,
+        0,
+        nullptr,
+        0,
+        nullptr,
+    };
+    reg.by_internal[in] = ci;
+    reg.by_dot[dn] = ci;
+    return ci;
+}
+
+bool mcj_is_assignable_from(const McjClassInfo* target, const McjClassInfo* src) {
+    if (!target || !src) return false;
+    if (target == src || target->cls_id == src->cls_id) return true;
+    // Primitives are only assignable to themselves (handled above)
+    if (target->prim_kind != MCJ_PRIM_REF || src->prim_kind != MCJ_PRIM_REF) return false;
+    // Everything non-primitive is assignable to java.lang.Object
+    if (target->cls_id == MCJ_CID_OBJECT) return true;
+    // Arrays (JVMS §6.5 instanceof / checkcast)
+    if (src->array_dims > 0) {
+        if (target->cls_id == MCJ_CID_CLONEABLE || target->cls_id == MCJ_CID_SERIALIZABLE) {
+            return true;
+        }
+        if (target->array_dims > 0) {
+            const McjClassInfo* sc = src->component_type;
+            const McjClassInfo* tc = target->component_type;
+            if (!sc || !tc) return false;
+            if (sc->prim_kind != MCJ_PRIM_REF || tc->prim_kind != MCJ_PRIM_REF) {
+                return sc == tc || sc->cls_id == tc->cls_id;
+            }
+            return mcj_is_assignable_from(tc, sc);
+        }
+        return false;
+    }
+    if (target->array_dims > 0) return false;
+
+    // Walk class hierarchy + interfaces
+    const McjClassInfo* cur = src;
+    while (cur) {
+        if (cur == target || cur->cls_id == target->cls_id) return true;
+        for (uint32_t i = 0; i < cur->interface_count; ++i) {
+            if (mcj_is_assignable_from(target, cur->interfaces[i])) return true;
+        }
+        cur = cur->super_class;
+    }
+    return false;
+}
+
+int32_t mcj_instanceof(McjObj* obj, const McjClassInfo* target) {
+    if (!obj || !target) return 0;
+    return mcj_is_assignable_from(target, obj->klass) ? 1 : 0;
+}
+
+McjObj* mcj_checkcast(McjObj* obj, const McjClassInfo* target) {
+    if (!obj) return nullptr;
+    if (!target || mcj_is_assignable_from(target, obj->klass)) return obj;
+    mcj_throw_class_cast(obj->klass, target);
+}
+
+McjClass* mcj_get_class_obj(const McjClassInfo* ci) {
+    if (!ci) ci = &MCJ_CLS_java_lang_Object;
+    if (ci->java_class_obj) return ci->java_class_obj;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!ci->java_class_obj) {
+        auto* c = new McjClass(ci);
+        mcj_gc_pin_object(c);
+        ci->java_class_obj = c;
+    }
+    return ci->java_class_obj;
+}
+
+// ===========================================================================
+// 8. Throwable, StackTraceElement & Exception Throwing Helpers
+// ===========================================================================
+McjThrowable::McjThrowable(const McjClassInfo* k, McjString* msg, McjObj* c)
+    : McjObj(k), detail_message(msg), cause(c), cause_initialized(c != nullptr) {
+    capture_stack_trace();
+}
+
+void McjThrowable::capture_stack_trace() {
+    stack_trace.clear();
+    int depth = 0;
+    for (McjStackFrame* f = tl_stack_top; f && depth < 128; f = f->prev, ++depth) {
+        if (!f->meta) continue;
+        McjStackTraceEntry e;
+        e.class_name = f->meta->class_dot_name ? f->meta->class_dot_name : "";
+        e.method_name = f->meta->method_name ? f->meta->method_name : "";
+        e.file_name = f->meta->source_file ? f->meta->source_file : "";
+        e.line_number = f->pc_ptr ? resolve_line_for_pc(f->meta, *f->pc_ptr) : -1;
+        stack_trace.push_back(std::move(e));
+    }
+}
+
+McjString* McjThrowable::j_toString() {
+    std::string s = (klass && klass->dot_name) ? klass->dot_name : "java.lang.Throwable";
+    if (detail_message) {
+        s += ": ";
+        s += detail_message->to_utf8();
+    }
+    return mcj_str_from_utf8(s);
+}
+
+void McjThrowable::mcj_trace(McjGcVisitor& v) {
+    v.visit(detail_message);
+    v.visit(cause);
+    for (McjObj* sup : suppressed) v.visit(sup);
+}
+
+struct McjStackTraceElementObj : McjObj {
+    McjString* cls_name = nullptr;
+    McjString* method_name = nullptr;
+    McjString* file_name = nullptr;
+    int32_t line_number = -1;
+
+    McjStackTraceElementObj() : McjObj(&MCJ_CLS_java_lang_StackTraceElement) {}
+
+    McjString* j_toString() override {
+        std::string s;
+        if (cls_name) s += cls_name->to_utf8();
+        s += ".";
+        if (method_name) s += method_name->to_utf8();
+        s += "(";
+        if (line_number == -2) {
+            s += "Native Method";
+        } else if (file_name && file_name->length() > 0) {
+            s += file_name->to_utf8();
+            if (line_number >= 0) {
+                s += ":";
+                s += std::to_string(line_number);
+            }
+        } else {
+            s += "Unknown Source";
+        }
+        s += ")";
+        return mcj_str_from_utf8(s);
+    }
+
+    bool j_equals(McjObj* other) override {
+        if (!other || other->klass->cls_id != MCJ_CID_STACK_TRACE_ELEMENT) return false;
+        auto* o = static_cast<McjStackTraceElementObj*>(other);
+        auto eq_str = [](McjString* a, McjString* b) {
+            if (a == b) return true;
+            if (!a || !b) return false;
+            return a->data == b->data;
+        };
+        return line_number == o->line_number && eq_str(cls_name, o->cls_name) &&
+               eq_str(method_name, o->method_name) && eq_str(file_name, o->file_name);
+    }
+
+    int32_t j_hashCode() override {
+        uint32_t h = 31u * (cls_name ? uint32_t(cls_name->j_hashCode()) : 0u) +
+                     (method_name ? uint32_t(method_name->j_hashCode()) : 0u);
+        h = 31u * h + (file_name ? uint32_t(file_name->j_hashCode()) : 0u);
+        h = 31u * h + uint32_t(line_number);
+        return static_cast<int32_t>(h);
+    }
+
+    void mcj_trace(McjGcVisitor& v) override {
+        v.visit(cls_name);
+        v.visit(method_name);
+        v.visit(file_name);
+    }
+};
+
+static McjThrowable* make_ex(const McjClassInfo* cls, const char* msg) {
+    return mcj_alloc<McjThrowable>(cls, msg ? mcj_str_from_utf8(msg) : nullptr, nullptr);
+}
+
+[[noreturn]] void mcj_throw(McjObj* ex) {
+    if (!ex) mcj_throw_npe("Cannot throw exception because exception is null");
+    throw ex;
+}
+
+[[noreturn]] void mcj_throw_npe(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_NullPointerException, detail));
+}
+[[noreturn]] void mcj_throw_arith(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_ArithmeticException, detail));
+}
+[[noreturn]] void mcj_throw_aioobe(int32_t idx, int32_t len) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Index %d out of bounds for length %d", idx, len);
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_ArrayIndexOutOfBoundsException, buf));
+}
+[[noreturn]] void mcj_throw_sioobe(int32_t idx, int32_t len) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Index %d out of bounds for length %d", idx, len);
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_StringIndexOutOfBoundsException, buf));
+}
+[[noreturn]] void mcj_throw_ioobe(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_IndexOutOfBoundsException, detail));
+}
+[[noreturn]] void mcj_throw_neg_array_size(int32_t size) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%d", size);
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_NegativeArraySizeException, buf));
+}
+[[noreturn]] void mcj_throw_array_store(const McjClassInfo* val_cls, const McjClassInfo* comp_cls) {
+    std::string msg;
+    if (val_cls && val_cls->dot_name) {
+        msg = val_cls->dot_name;
+        if (comp_cls && comp_cls->dot_name) {
+            msg += " cannot be stored in an array of type ";
+            msg += comp_cls->dot_name;
+        }
+    }
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_ArrayStoreException, msg.empty() ? nullptr : msg.c_str()));
+}
+[[noreturn]] void mcj_throw_class_cast(const McjClassInfo* from, const McjClassInfo* to) {
+    std::string msg = "class ";
+    msg += (from && from->dot_name) ? from->dot_name : "<unknown>";
+    msg += " cannot be cast to class ";
+    msg += (to && to->dot_name) ? to->dot_name : "<unknown>";
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_ClassCastException, msg.c_str()));
+}
+[[noreturn]] void mcj_throw_abstract_method(const char* name) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_AbstractMethodError, name));
+}
+[[noreturn]] void mcj_throw_no_such_method(const char* name) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_NoSuchMethodError, name));
+}
+[[noreturn]] void mcj_throw_no_class_def(const char* name) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_NoClassDefFoundError, name));
+}
+[[noreturn]] void mcj_throw_icce(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_IncompatibleClassChangeError, detail));
+}
+[[noreturn]] void mcj_throw_illegal_monitor_state(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_IllegalMonitorStateException, detail));
+}
+[[noreturn]] void mcj_throw_iae(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_IllegalArgumentException, detail));
+}
+[[noreturn]] void mcj_throw_ise(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_IllegalStateException, detail));
+}
+[[noreturn]] void mcj_throw_nfe(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_NumberFormatException, detail));
+}
+[[noreturn]] void mcj_throw_uoe(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_UnsupportedOperationException, detail));
+}
+[[noreturn]] void mcj_throw_nsee(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_util_NoSuchElementException, detail));
+}
+[[noreturn]] void mcj_throw_cme(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_util_ConcurrentModificationException, detail));
+}
+[[noreturn]] void mcj_throw_ioe(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_io_IOException, detail));
+}
+[[noreturn]] void mcj_throw_fnfe(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_io_FileNotFoundException, detail));
+}
+[[noreturn]] void mcj_throw_eofe(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_io_EOFException, detail));
+}
+[[noreturn]] void mcj_throw_clone_not_supported(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_CloneNotSupportedException, detail));
+}
+[[noreturn]] void mcj_throw_interrupted(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_InterruptedException, detail));
+}
+[[noreturn]] void mcj_throw_cnfe(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_ClassNotFoundException, detail));
+}
+[[noreturn]] void mcj_throw_unsatisfied_link(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_UnsatisfiedLinkError, detail));
+}
+[[noreturn]] void mcj_throw_security(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_SecurityException, detail));
+}
+[[noreturn]] void mcj_throw_buffer_overflow() {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_nio_BufferOverflowException, nullptr));
+}
+[[noreturn]] void mcj_throw_buffer_underflow() {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_nio_BufferUnderflowException, nullptr));
+}
+[[noreturn]] void mcj_throw_pattern_syntax(const char* msg) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_util_regex_PatternSyntaxException, msg));
+}
+[[noreturn]] void mcj_throw_zip(const char* msg) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_util_zip_ZipException, msg));
+}
+[[noreturn]] void mcj_throw_data_format(const char* msg) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_util_zip_DataFormatException, msg));
+}
+[[noreturn]] void mcj_throw_stack_overflow() {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_StackOverflowError, nullptr));
+}
+[[noreturn]] void mcj_throw_illegal_charset_name(const char* msg) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_nio_charset_IllegalCharsetNameException, msg));
+}
+[[noreturn]] void mcj_throw_unsupported_charset(const char* msg) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_nio_charset_UnsupportedCharsetException, msg));
+}
+
+// ===========================================================================
+// 9. Factories for Object, Exceptions & StackTraceElement
+// ===========================================================================
+McjObj* mcj_new_Object() { return mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object); }
+McjObj* mcj_new_StackTraceElement() { return mcj_alloc<McjStackTraceElementObj>(); }
+
+#define MCJ_EX_FACTORY(name, ci) McjObj* mcj_new_##name() { return mcj_alloc<McjThrowable>(&ci); }
+MCJ_EX_FACTORY(Throwable, MCJ_CLS_java_lang_Throwable)
+MCJ_EX_FACTORY(Error, MCJ_CLS_java_lang_Error)
+MCJ_EX_FACTORY(AssertionError, MCJ_CLS_java_lang_AssertionError)
+MCJ_EX_FACTORY(VirtualMachineError, MCJ_CLS_java_lang_VirtualMachineError)
+MCJ_EX_FACTORY(StackOverflowError, MCJ_CLS_java_lang_StackOverflowError)
+MCJ_EX_FACTORY(OutOfMemoryError, MCJ_CLS_java_lang_OutOfMemoryError)
+MCJ_EX_FACTORY(LinkageError, MCJ_CLS_java_lang_LinkageError)
+MCJ_EX_FACTORY(NoClassDefFoundError, MCJ_CLS_java_lang_NoClassDefFoundError)
+MCJ_EX_FACTORY(IncompatibleClassChangeError, MCJ_CLS_java_lang_IncompatibleClassChangeError)
+MCJ_EX_FACTORY(NoSuchMethodError, MCJ_CLS_java_lang_NoSuchMethodError)
+MCJ_EX_FACTORY(NoSuchFieldError, MCJ_CLS_java_lang_NoSuchFieldError)
+MCJ_EX_FACTORY(AbstractMethodError, MCJ_CLS_java_lang_AbstractMethodError)
+MCJ_EX_FACTORY(ExceptionInInitializerError, MCJ_CLS_java_lang_ExceptionInInitializerError)
+MCJ_EX_FACTORY(UnsatisfiedLinkError, MCJ_CLS_java_lang_UnsatisfiedLinkError)
+MCJ_EX_FACTORY(VerifyError, MCJ_CLS_java_lang_VerifyError)
+MCJ_EX_FACTORY(BootstrapMethodError, MCJ_CLS_java_lang_BootstrapMethodError)
+MCJ_EX_FACTORY(ClassFormatError, MCJ_CLS_java_lang_ClassFormatError)
+MCJ_EX_FACTORY(IllegalAccessError, MCJ_CLS_java_lang_IllegalAccessError)
+MCJ_EX_FACTORY(InstantiationError, MCJ_CLS_java_lang_InstantiationError)
+MCJ_EX_FACTORY(Exception, MCJ_CLS_java_lang_Exception)
+MCJ_EX_FACTORY(RuntimeException, MCJ_CLS_java_lang_RuntimeException)
+MCJ_EX_FACTORY(NullPointerException, MCJ_CLS_java_lang_NullPointerException)
+MCJ_EX_FACTORY(ArithmeticException, MCJ_CLS_java_lang_ArithmeticException)
+MCJ_EX_FACTORY(ClassCastException, MCJ_CLS_java_lang_ClassCastException)
+MCJ_EX_FACTORY(IndexOutOfBoundsException, MCJ_CLS_java_lang_IndexOutOfBoundsException)
+MCJ_EX_FACTORY(ArrayIndexOutOfBoundsException, MCJ_CLS_java_lang_ArrayIndexOutOfBoundsException)
+MCJ_EX_FACTORY(StringIndexOutOfBoundsException, MCJ_CLS_java_lang_StringIndexOutOfBoundsException)
+MCJ_EX_FACTORY(ArrayStoreException, MCJ_CLS_java_lang_ArrayStoreException)
+MCJ_EX_FACTORY(NegativeArraySizeException, MCJ_CLS_java_lang_NegativeArraySizeException)
+MCJ_EX_FACTORY(IllegalArgumentException, MCJ_CLS_java_lang_IllegalArgumentException)
+MCJ_EX_FACTORY(NumberFormatException, MCJ_CLS_java_lang_NumberFormatException)
+MCJ_EX_FACTORY(IllegalStateException, MCJ_CLS_java_lang_IllegalStateException)
+MCJ_EX_FACTORY(UnsupportedOperationException, MCJ_CLS_java_lang_UnsupportedOperationException)
+MCJ_EX_FACTORY(ConcurrentModificationException, MCJ_CLS_java_util_ConcurrentModificationException)
+MCJ_EX_FACTORY(NoSuchElementException, MCJ_CLS_java_util_NoSuchElementException)
+MCJ_EX_FACTORY(SecurityException, MCJ_CLS_java_lang_SecurityException)
+MCJ_EX_FACTORY(IllegalMonitorStateException, MCJ_CLS_java_lang_IllegalMonitorStateException)
+MCJ_EX_FACTORY(PatternSyntaxException, MCJ_CLS_java_util_regex_PatternSyntaxException)
+MCJ_EX_FACTORY(BufferOverflowException, MCJ_CLS_java_nio_BufferOverflowException)
+MCJ_EX_FACTORY(BufferUnderflowException, MCJ_CLS_java_nio_BufferUnderflowException)
+MCJ_EX_FACTORY(ReadOnlyBufferException, MCJ_CLS_java_nio_ReadOnlyBufferException)
+MCJ_EX_FACTORY(CompletionException, MCJ_CLS_java_util_concurrent_CompletionException)
+MCJ_EX_FACTORY(IllegalCharsetNameException, MCJ_CLS_java_nio_charset_IllegalCharsetNameException)
+MCJ_EX_FACTORY(UnsupportedCharsetException, MCJ_CLS_java_nio_charset_UnsupportedCharsetException)
+MCJ_EX_FACTORY(InterruptedException, MCJ_CLS_java_lang_InterruptedException)
+MCJ_EX_FACTORY(CloneNotSupportedException, MCJ_CLS_java_lang_CloneNotSupportedException)
+MCJ_EX_FACTORY(IOException, MCJ_CLS_java_io_IOException)
+MCJ_EX_FACTORY(FileNotFoundException, MCJ_CLS_java_io_FileNotFoundException)
+MCJ_EX_FACTORY(EOFException, MCJ_CLS_java_io_EOFException)
+MCJ_EX_FACTORY(UnsupportedEncodingException, MCJ_CLS_java_io_UnsupportedEncodingException)
+MCJ_EX_FACTORY(ZipException, MCJ_CLS_java_util_zip_ZipException)
+MCJ_EX_FACTORY(DataFormatException, MCJ_CLS_java_util_zip_DataFormatException)
+MCJ_EX_FACTORY(ReflectiveOperationException, MCJ_CLS_java_lang_ReflectiveOperationException)
+MCJ_EX_FACTORY(ClassNotFoundException, MCJ_CLS_java_lang_ClassNotFoundException)
+MCJ_EX_FACTORY(NoSuchMethodException, MCJ_CLS_java_lang_NoSuchMethodException)
+MCJ_EX_FACTORY(NoSuchFieldException, MCJ_CLS_java_lang_NoSuchFieldException)
+MCJ_EX_FACTORY(IllegalAccessException, MCJ_CLS_java_lang_IllegalAccessException)
+MCJ_EX_FACTORY(InstantiationException, MCJ_CLS_java_lang_InstantiationException)
+MCJ_EX_FACTORY(InvocationTargetException, MCJ_CLS_java_lang_reflect_InvocationTargetException)
+MCJ_EX_FACTORY(ExecutionException, MCJ_CLS_java_util_concurrent_ExecutionException)
+MCJ_EX_FACTORY(TimeoutException, MCJ_CLS_java_util_concurrent_TimeoutException)
+MCJ_EX_FACTORY(NoSuchFileException, MCJ_CLS_java_nio_file_NoSuchFileException)
+#undef MCJ_EX_FACTORY
+
+// ===========================================================================
+// 10. java.lang.Object, Throwable, Enum, StackTraceElement Methods
+// ===========================================================================
+void rt_Object_init(McjObj* /*self*/) {}
+void rt_Record_init(McjObj* /*self*/) {}
+McjObj* rt_Object_getClass(McjObj* self) { return mcj_get_class_obj(mcj_check_null(self)->klass); }
+int32_t rt_Object_hashCode(McjObj* self) { return mcj_check_null(self)->j_hashCode(); }
+int32_t rt_Object_equals(McjObj* self, McjObj* other) { return mcj_check_null(self)->j_equals(other) ? 1 : 0; }
+McjObj* rt_Object_toString(McjObj* self) { return mcj_check_null(self)->j_toString(); }
+McjObj* rt_Object_clone(McjObj* self) { return mcj_check_null(self)->j_clone(); }
+void rt_Object_wait(McjObj* self) { mcj_object_wait(self, 0, 0); }
+void rt_Object_wait_J(McjObj* self, int64_t ms) { mcj_object_wait(self, ms, 0); }
+void rt_Object_wait_JI(McjObj* self, int64_t ms, int32_t ns) { mcj_object_wait(self, ms, ns); }
+void rt_Object_notify(McjObj* self) { mcj_object_notify(self); }
+void rt_Object_notifyAll(McjObj* self) { mcj_object_notify_all(self); }
+void rt_Object_finalize(McjObj* /*self*/) {}
+void rt_Runnable_run(McjObj* self) { mcj_check_null(self)->j_run(); }
+int32_t rt_Comparable_compareTo(McjObj* self, McjObj* other) { return mcj_check_null(self)->j_compareTo(other); }
+void rt_AutoCloseable_close(McjObj* self) { mcj_check_null(self)->j_close(); }
+void rt_Flushable_flush(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* os = dynamic_cast<McjOutputStream*>(self)) os->os_flush();
+    else if (auto* w = dynamic_cast<McjWriter*>(self)) w->wr_flush();
+}
+
+void rt_Throwable_init(McjObj* self) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->capture_stack_trace();
+}
+void rt_Throwable_init_S(McjObj* self, McjObj* msg) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->detail_message = msg ? static_cast<McjString*>(msg) : nullptr;
+    t->capture_stack_trace();
+}
+void rt_Throwable_init_ST(McjObj* self, McjObj* msg, McjObj* cause) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->detail_message = msg ? static_cast<McjString*>(msg) : nullptr;
+    t->cause = cause;
+    t->cause_initialized = true;
+    t->capture_stack_trace();
+}
+void rt_Throwable_init_T(McjObj* self, McjObj* cause) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->cause = cause;
+    t->cause_initialized = true;
+    t->detail_message = cause ? cause->j_toString() : nullptr;
+    t->capture_stack_trace();
+}
+void rt_Throwable_init_STZZ(McjObj* self, McjObj* msg, McjObj* cause, int32_t /*enable_supp*/, int32_t writable_st) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->detail_message = msg ? static_cast<McjString*>(msg) : nullptr;
+    t->cause = cause;
+    t->cause_initialized = true;
+    if (writable_st) t->capture_stack_trace();
+    else t->stack_trace.clear();
+}
+void rt_AssertionError_init_Obj(McjObj* self, McjObj* detail) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->detail_message = mcj_val_str_r(detail);
+    if (detail && mcj_instanceof(detail, &MCJ_CLS_java_lang_Throwable)) {
+        t->cause = detail;
+        t->cause_initialized = true;
+    }
+    t->capture_stack_trace();
+}
+void rt_AssertionError_init_Z(McjObj* self, int32_t v) { rt_Throwable_init_S(self, mcj_val_str_z(v)); }
+void rt_AssertionError_init_C(McjObj* self, int32_t v) { rt_Throwable_init_S(self, mcj_val_str_c(v)); }
+void rt_AssertionError_init_I(McjObj* self, int32_t v) { rt_Throwable_init_S(self, mcj_val_str_i(v)); }
+void rt_AssertionError_init_J(McjObj* self, int64_t v) { rt_Throwable_init_S(self, mcj_val_str_j(v)); }
+void rt_AssertionError_init_F(McjObj* self, float v) { rt_Throwable_init_S(self, mcj_val_str_f(v)); }
+void rt_AssertionError_init_D(McjObj* self, double v) { rt_Throwable_init_S(self, mcj_val_str_d(v)); }
+void rt_InvocationTargetException_init_T(McjObj* self, McjObj* target) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->cause = target;
+    t->cause_initialized = true;
+    t->detail_message = nullptr;
+    t->capture_stack_trace();
+}
+void rt_InvocationTargetException_init_TS(McjObj* self, McjObj* target, McjObj* msg) {
+    rt_Throwable_init_ST(self, msg, target);
+}
+McjObj* rt_Throwable_getMessage(McjObj* self) {
+    return static_cast<McjThrowable*>(mcj_check_null(self))->detail_message;
+}
+McjObj* rt_Throwable_getLocalizedMessage(McjObj* self) { return rt_Throwable_getMessage(self); }
+McjObj* rt_Throwable_getCause(McjObj* self) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    return (t->cause == t) ? nullptr : t->cause;
+}
+McjObj* rt_Throwable_initCause(McjObj* self, McjObj* cause) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    if (t->cause_initialized) mcj_throw_ise("Can't overwrite cause");
+    if (cause == t) mcj_throw_iae("Self-causation not permitted");
+    t->cause = cause;
+    t->cause_initialized = true;
+    return t;
+}
+void rt_Throwable_addSuppressed(McjObj* self, McjObj* ex) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    if (ex == t) mcj_throw_iae("Self-suppression not permitted");
+    if (!ex) mcj_throw_npe("Cannot suppress a null exception.");
+    t->suppressed.push_back(ex);
+}
+McjObj* rt_Throwable_getSuppressed(McjObj* self) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_Throwable, static_cast<int32_t>(t->suppressed.size()));
+    for (size_t i = 0; i < t->suppressed.size(); ++i) arr->elems[i] = t->suppressed[i];
+    return arr;
+}
+McjObj* rt_Throwable_fillInStackTrace(McjObj* self) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->capture_stack_trace();
+    return t;
+}
+McjObj* rt_Throwable_getStackTrace(McjObj* self) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_StackTraceElement, static_cast<int32_t>(t->stack_trace.size()));
+    for (size_t i = 0; i < t->stack_trace.size(); ++i) {
+        auto* e = mcj_alloc<McjStackTraceElementObj>();
+        e->cls_name = mcj_str_from_utf8(t->stack_trace[i].class_name);
+        e->method_name = mcj_str_from_utf8(t->stack_trace[i].method_name);
+        e->file_name = t->stack_trace[i].file_name.empty() ? nullptr : mcj_str_from_utf8(t->stack_trace[i].file_name);
+        e->line_number = t->stack_trace[i].line_number;
+        arr->elems[i] = e;
+    }
+    return arr;
+}
+void rt_Throwable_setStackTrace(McjObj* self, McjObj* elems) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    mcj_check_null(elems);
+    auto* arr = static_cast<McjObjArray*>(elems);
+    std::vector<McjStackTraceEntry> copy;
+    copy.reserve(arr->elems.size());
+    for (McjObj* item : arr->elems) {
+        if (!item) mcj_throw_npe("stackTrace element is null");
+        auto* e = static_cast<McjStackTraceElementObj*>(item);
+        copy.push_back({
+            e->cls_name ? e->cls_name->to_utf8() : "",
+            e->method_name ? e->method_name->to_utf8() : "",
+            e->file_name ? e->file_name->to_utf8() : "",
+            e->line_number
+        });
+    }
+    t->stack_trace = std::move(copy);
+}
+
+static std::string format_stack_trace(McjObj* ex, std::unordered_set<McjObj*>& seen, const std::string& prefix) {
+    if (!ex) return prefix + "null\n";
+    if (!seen.insert(ex).second) return prefix + "[CIRCULAR REFERENCE: " + mcj_obj_to_utf8(ex) + "]\n";
+    std::ostringstream oss;
+    oss << prefix << mcj_obj_to_utf8(ex) << "\n";
+    if (mcj_instanceof(ex, &MCJ_CLS_java_lang_Throwable)) {
+        auto* t = static_cast<McjThrowable*>(ex);
+        for (const auto& f : t->stack_trace) {
+            oss << "\tat " << f.class_name << "." << f.method_name << "(";
+            if (f.line_number == -2) oss << "Native Method";
+            else if (!f.file_name.empty()) {
+                oss << f.file_name;
+                if (f.line_number >= 0) oss << ":" << f.line_number;
+            } else {
+                oss << "Unknown Source";
+            }
+            oss << ")\n";
+        }
+        for (McjObj* sup : t->suppressed) {
+            oss << format_stack_trace(sup, seen, "\tSuppressed: ");
+        }
+        if (t->cause && t->cause != t) {
+            oss << format_stack_trace(t->cause, seen, "Caused by: ");
+        }
+    }
+    return oss.str();
+}
+
+void rt_Throwable_printStackTrace(McjObj* self) {
+    rt_Throwable_printStackTrace_PS(self, mcj_sys_err());
+}
+void rt_Throwable_printStackTrace_PS(McjObj* self, McjObj* ps) {
+    mcj_check_null(self);
+    mcj_check_null(ps);
+    std::unordered_set<McjObj*> seen;
+    std::string s = format_stack_trace(self, seen, "");
+    rt_PrintStream_print_S(ps, mcj_str_from_utf8(s));
+}
+void rt_Throwable_printStackTrace_PW(McjObj* self, McjObj* pw) {
+    mcj_check_null(self);
+    mcj_check_null(pw);
+    std::unordered_set<McjObj*> seen;
+    std::string s = format_stack_trace(self, seen, "");
+    rt_PrintWriter_print_S(pw, mcj_str_from_utf8(s));
+}
+McjObj* rt_Throwable_toString(McjObj* self) { return mcj_check_null(self)->j_toString(); }
+
+void rt_StackTraceElement_init(McjObj* self, McjObj* cls, McjObj* method, McjObj* file, int32_t line) {
+    auto* e = static_cast<McjStackTraceElementObj*>(mcj_check_null(self));
+    e->cls_name = static_cast<McjString*>(mcj_check_null(cls));
+    e->method_name = static_cast<McjString*>(mcj_check_null(method));
+    e->file_name = file ? static_cast<McjString*>(file) : nullptr;
+    e->line_number = line;
+}
+McjObj* rt_StackTraceElement_getClassName(McjObj* self) { return static_cast<McjStackTraceElementObj*>(mcj_check_null(self))->cls_name; }
+McjObj* rt_StackTraceElement_getMethodName(McjObj* self) { return static_cast<McjStackTraceElementObj*>(mcj_check_null(self))->method_name; }
+McjObj* rt_StackTraceElement_getFileName(McjObj* self) { return static_cast<McjStackTraceElementObj*>(mcj_check_null(self))->file_name; }
+int32_t rt_StackTraceElement_getLineNumber(McjObj* self) { return static_cast<McjStackTraceElementObj*>(mcj_check_null(self))->line_number; }
+int32_t rt_StackTraceElement_isNativeMethod(McjObj* self) { return static_cast<McjStackTraceElementObj*>(mcj_check_null(self))->line_number == -2 ? 1 : 0; }
+McjObj* rt_StackTraceElement_toString(McjObj* self) { return mcj_check_null(self)->j_toString(); }
+
+// Enum
+McjString* McjEnumBase::j_toString() {
+    return enum_name ? enum_name : mcj_str_from_utf8("Enum");
+}
+int32_t McjEnumBase::j_hashCode() {
+    return McjObj::j_hashCode();
+}
+int32_t McjEnumBase::j_compareTo(McjObj* other) {
+    mcj_check_null(other);
+    if (other->klass != klass) {
+        mcj_throw_class_cast(other->klass, klass);
+    }
+    auto* o = static_cast<McjEnumBase*>(other);
+    return (enum_ordinal < o->enum_ordinal) ? -1 : ((enum_ordinal > o->enum_ordinal) ? 1 : 0);
+}
+void McjEnumBase::mcj_trace(McjGcVisitor& v) { v.visit(enum_name); }
+
+void rt_Enum_init(McjObj* self, McjObj* name, int32_t ordinal) {
+    auto* e = static_cast<McjEnumBase*>(mcj_check_null(self));
+    e->enum_name = name ? static_cast<McjString*>(name) : nullptr;
+    e->enum_ordinal = ordinal;
+}
+McjObj* rt_Enum_name(McjObj* self) { return static_cast<McjEnumBase*>(mcj_check_null(self))->enum_name; }
+int32_t rt_Enum_ordinal(McjObj* self) { return static_cast<McjEnumBase*>(mcj_check_null(self))->enum_ordinal; }
+McjObj* rt_Enum_toString(McjObj* self) { return mcj_check_null(self)->j_toString(); }
+int32_t rt_Enum_compareTo(McjObj* self, McjObj* other) { return mcj_check_null(self)->j_compareTo(other); }
+McjObj* rt_Enum_getDeclaringClass(McjObj* self) {
+    const McjClassInfo* ci = mcj_check_null(self)->klass;
+    if (ci->super_class && ci->super_class->cls_id != MCJ_CID_ENUM && (ci->super_class->flags & MCJ_ACC_ENUM)) {
+        ci = ci->super_class;
+    }
+    return mcj_get_class_obj(ci);
+}
+McjObj* rt_Enum_valueOf(McjObj* cls, McjObj* name) {
+    mcj_check_null(cls);
+    mcj_check_null(name);
+    auto* c = static_cast<McjClass*>(cls);
+    auto* target_name = static_cast<McjString*>(name);
+    // Look for static values() method in McjClassInfo metadata
+    if (c->target && c->target->methods) {
+        for (uint32_t i = 0; i < c->target->method_count; ++i) {
+            const auto& m = c->target->methods[i];
+            if (m.name && std::strcmp(m.name, "values") == 0 && (m.flags & MCJ_ACC_STATIC) && m.invoke) {
+                McjSlot res = m.invoke(nullptr, nullptr, 0);
+                if (res.r) {
+                    auto* arr = static_cast<McjObjArray*>(res.r);
+                    for (McjObj* item : arr->elems) {
+                        if (!item) continue;
+                        auto* e = static_cast<McjEnumBase*>(item);
+                        if (e->enum_name && e->enum_name->data == target_name->data) return e;
+                    }
+                }
+            }
+        }
+    }
+    std::string msg = "No enum constant ";
+    if (c->target && c->target->dot_name) { msg += c->target->dot_name; msg += "."; }
+    msg += target_name->to_utf8();
+    mcj_throw_iae(msg.c_str());
+}
+
+// ===========================================================================
+// 11. System, Runtime, Resources & Lifecycle
+// ===========================================================================
+McjObj* mcj_sys_in() {
+    McjObj* p = mcj_rt_internal::g_sys_in_ptr.load(std::memory_order_acquire);
+    if (!p) {
+        p = mcj_rt_internal::create_default_sys_in();
+        mcj_gc_pin_object(p);
+        McjObj* expected = nullptr;
+        if (!mcj_rt_internal::g_sys_in_ptr.compare_exchange_strong(expected, p)) return expected;
+    }
+    return p;
+}
+McjObj* mcj_sys_out() {
+    McjObj* p = mcj_rt_internal::g_sys_out_ptr.load(std::memory_order_acquire);
+    if (!p) {
+        p = mcj_rt_internal::create_default_sys_out();
+        mcj_gc_pin_object(p);
+        McjObj* expected = nullptr;
+        if (!mcj_rt_internal::g_sys_out_ptr.compare_exchange_strong(expected, p)) return expected;
+    }
+    return p;
+}
+McjObj* mcj_sys_err() {
+    McjObj* p = mcj_rt_internal::g_sys_err_ptr.load(std::memory_order_acquire);
+    if (!p) {
+        p = mcj_rt_internal::create_default_sys_err();
+        mcj_gc_pin_object(p);
+        McjObj* expected = nullptr;
+        if (!mcj_rt_internal::g_sys_err_ptr.compare_exchange_strong(expected, p)) return expected;
+    }
+    return p;
+}
+
+int64_t rt_System_currentTimeMillis() {
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+int64_t rt_System_nanoTime() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+}
+int32_t rt_System_identityHashCode(McjObj* x) {
+    return x ? static_cast<int32_t>(compute_identity_hash(x)) : 0;
+}
+
+static void init_default_sys_props_locked() {
+    auto& props = mcj_rt_internal::sys_props();
+    if (!props.empty()) return;
+    props["file.separator"] = "/";
+    props["path.separator"] = ":";
+    props["line.separator"] = "\n";
+    props["file.encoding"] = "UTF-8";
+    props["sun.jnu.encoding"] = "UTF-8";
+    props["os.name"] = "Linux";
+#if defined(__aarch64__)
+    props["os.arch"] = "aarch64";
+#else
+    props["os.arch"] = "amd64";
+#endif
+    props["os.version"] = "6.0";
+    props["java.version"] = "21";
+    props["java.specification.version"] = "21";
+    props["java.vm.name"] = "mcj-aot";
+    props["java.vendor"] = "mcj";
+    props["java.io.tmpdir"] = "/tmp";
+    if (const char* h = std::getenv("HOME")) props["user.home"] = h;
+    else props["user.home"] = "/tmp";
+    if (const char* u = std::getenv("USER")) props["user.name"] = u;
+    else props["user.name"] = "user";
+#if defined(__linux__)
+    char cwd[4096];
+    if (getcwd(cwd, sizeof(cwd))) props["user.dir"] = cwd;
+#endif
+}
+
+McjObj* rt_System_getProperty(McjObj* key) {
+    mcj_check_null(key);
+    std::string k = static_cast<McjString*>(key)->to_utf8();
+    if (k.empty()) mcj_throw_iae("key can't be empty");
+    std::lock_guard<std::mutex> lk(mcj_rt_internal::sys_props_mu());
+    init_default_sys_props_locked();
+    auto& props = mcj_rt_internal::sys_props();
+    auto it = props.find(k);
+    return it != props.end() ? mcj_str_from_utf8(it->second) : nullptr;
+}
+McjObj* rt_System_getProperty_def(McjObj* key, McjObj* def) {
+    McjObj* v = rt_System_getProperty(key);
+    return v ? v : def;
+}
+McjObj* rt_System_setProperty(McjObj* key, McjObj* val) {
+    mcj_check_null(key);
+    mcj_check_null(val);
+    std::string k = static_cast<McjString*>(key)->to_utf8();
+    if (k.empty()) mcj_throw_iae("key can't be empty");
+    std::string v = static_cast<McjString*>(val)->to_utf8();
+    std::lock_guard<std::mutex> lk(mcj_rt_internal::sys_props_mu());
+    init_default_sys_props_locked();
+    auto& props = mcj_rt_internal::sys_props();
+    McjObj* old = nullptr;
+    auto it = props.find(k);
+    if (it != props.end()) old = mcj_str_from_utf8(it->second);
+    props[k] = std::move(v);
+    return old;
+}
+McjObj* rt_System_clearProperty(McjObj* key) {
+    mcj_check_null(key);
+    std::string k = static_cast<McjString*>(key)->to_utf8();
+    if (k.empty()) mcj_throw_iae("key can't be empty");
+    std::lock_guard<std::mutex> lk(mcj_rt_internal::sys_props_mu());
+    init_default_sys_props_locked();
+    auto& props = mcj_rt_internal::sys_props();
+    auto it = props.find(k);
+    if (it == props.end()) return nullptr;
+    McjObj* old = mcj_str_from_utf8(it->second);
+    props.erase(it);
+    return old;
+}
+McjObj* rt_System_getProperties() {
+    std::lock_guard<std::mutex> lk(mcj_rt_internal::sys_props_mu());
+    init_default_sys_props_locked();
+    return mcj_rt_internal::create_properties_from_map(mcj_rt_internal::sys_props());
+}
+McjObj* rt_System_getenv() {
+    std::unordered_map<std::string, std::string> env_map;
+    if (environ) {
+        for (char** ep = environ; *ep; ++ep) {
+            std::string_view entry(*ep);
+            size_t eq = entry.find('=');
+            if (eq != std::string_view::npos) {
+                env_map[std::string(entry.substr(0, eq))] = std::string(entry.substr(eq + 1));
+            }
+        }
+    }
+    return mcj_rt_internal::create_string_map_from_env(env_map);
+}
+McjObj* rt_System_getenv_key(McjObj* key) {
+    mcj_check_null(key);
+    std::string k = static_cast<McjString*>(key)->to_utf8();
+    const char* v = std::getenv(k.c_str());
+    return v ? mcj_str_from_utf8(v) : nullptr;
+}
+McjObj* rt_System_lineSeparator() {
+    static McjString* sep = nullptr;
+    if (!sep) { sep = mcj_str_from_utf8("\n"); mcj_gc_pin_object(sep); }
+    return sep;
+}
+void rt_System_gc() { mcj_gc_collect(); }
+void rt_System_exit(int32_t status) {
+    mcj_rt_shutdown();
+    std::exit(status);
+}
+void rt_System_setOut(McjObj* ps) { mcj_rt_internal::g_sys_out_ptr.store(ps, std::memory_order_release); }
+void rt_System_setErr(McjObj* ps) { mcj_rt_internal::g_sys_err_ptr.store(ps, std::memory_order_release); }
+void rt_System_setIn(McjObj* is) { mcj_rt_internal::g_sys_in_ptr.store(is, std::memory_order_release); }
+void rt_System_loadLibrary(McjObj* name) {
+    std::string msg = "Native library loading not supported in AOT: ";
+    if (name) msg += mcj_obj_to_utf8(name);
+    mcj_throw_unsatisfied_link(msg.c_str());
+}
+
+McjObj* rt_Runtime_getRuntime() {
+    static McjObj inst(&MCJ_CLS_java_lang_Runtime);
+    return &inst;
+}
+int32_t rt_Runtime_availableProcessors(McjObj* self) {
+    mcj_check_null(self);
+    unsigned n = std::thread::hardware_concurrency();
+    return n > 0 ? static_cast<int32_t>(n) : 1;
+}
+int64_t rt_Runtime_freeMemory(McjObj* self) {
+    mcj_check_null(self);
+    return 256LL * 1024LL * 1024LL;
+}
+int64_t rt_Runtime_totalMemory(McjObj* self) {
+    mcj_check_null(self);
+    return 512LL * 1024LL * 1024LL;
+}
+int64_t rt_Runtime_maxMemory(McjObj* self) {
+    mcj_check_null(self);
+    return 2048LL * 1024LL * 1024LL;
+}
+void rt_Runtime_gc(McjObj* self) { mcj_check_null(self); mcj_gc_collect(); }
+void rt_Runtime_exit(McjObj* self, int32_t status) { mcj_check_null(self); rt_System_exit(status); }
+void rt_Runtime_addShutdownHook(McjObj* self, McjObj* hook) {
+    mcj_check_null(self);
+    mcj_check_null(hook);
+    std::lock_guard<std::mutex> lk(mcj_rt_internal::shutdown_hooks_mu());
+    mcj_rt_internal::shutdown_hooks().push_back(hook);
+}
+
+void mcj_register_resources(const McjResourceEntry* entries, size_t count) {
+    if (!entries || count == 0) return;
+    auto& st = mcj_rt_internal::resource_store();
+    std::lock_guard<std::mutex> lk(st.mu);
+    for (size_t i = 0; i < count; ++i) {
+        if (!entries[i].path) continue;
+        std::string p(entries[i].path);
+        while (!p.empty() && p[0] == '/') p.erase(p.begin());
+        st.entries[std::move(p)] = {entries[i].data, entries[i].size};
+    }
+}
+
+void mcj_rt_init(int /*argc*/, char** /*argv*/) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        gc_init_stack_bounds();
+        auto& reg = class_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.init_builtins_locked();
+        std::lock_guard<std::mutex> plk(mcj_rt_internal::sys_props_mu());
+        init_default_sys_props_locked();
+        (void)mcj_sys_out();
+        (void)mcj_sys_err();
+    });
+}
+
+void mcj_rt_shutdown() {
+    static std::atomic<bool> shutting_down{false};
+    if (shutting_down.exchange(true)) return;
+    std::vector<McjObj*> hooks;
+    {
+        std::lock_guard<std::mutex> lk(mcj_rt_internal::shutdown_hooks_mu());
+        hooks = mcj_rt_internal::shutdown_hooks();
+    }
+    for (McjObj* h : hooks) {
+        try {
+            if (h) h->j_run();
+        } catch (...) {
+        }
+    }
+    if (McjObj* out = mcj_rt_internal::g_sys_out_ptr.load()) {
+        try { rt_OutputStream_flush(out); } catch (...) {}
+    }
+    if (McjObj* err = mcj_rt_internal::g_sys_err_ptr.load()) {
+        try { rt_OutputStream_flush(err); } catch (...) {}
+    }
+    std::fflush(stdout);
+    std::fflush(stderr);
+}
+
+McjObjArray* mcj_make_main_args(int argc, char** argv) {
+    int32_t n = (argc > 1) ? (argc - 1) : 0;
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_String, n);
+    for (int32_t i = 0; i < n; ++i) {
+        arr->elems[static_cast<size_t>(i)] = mcj_str_from_utf8(argv[i + 1] ? argv[i + 1] : "");
+    }
+    return arr;
+}
+
+void mcj_print_uncaught_exception(McjObj* ex) {
+    std::string header = "Exception in thread \"main\" ";
+    std::unordered_set<McjObj*> seen;
+    std::string trace = format_stack_trace(ex, seen, header);
+    std::fwrite(trace.data(), 1, trace.size(), stderr);
+    std::fflush(stderr);
+}
