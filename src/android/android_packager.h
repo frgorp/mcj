@@ -26,7 +26,9 @@ struct UnpackedAar {
 
 struct ResourceBuildResult {
     bool ok = false;
-    bool changed = false;
+    bool changed = false;       // true if either resources.ap_ or R.jar changed
+    bool ap_changed = false;    // true if resources.ap_ was re-linked
+    bool r_jar_changed = false; // true if R.jar symbols/IDs changed (requires K2/lib-dex refresh)
     std::string merged_manifest_path;
     std::string resources_ap_path;     // aapt2 link output (.ap_)
     std::string r_jar_path;            // compiled R.jar (app + AAR R classes)

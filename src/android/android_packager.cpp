@@ -1283,6 +1283,7 @@ ResourceBuildResult build_android_resources(
     fs::path r_jar_path = res_work / "R.jar";
     fs::path pg_path = res_work / "aapt-proguard.pro";
     fs::path link_sig_path = res_work / "link.sig";
+    fs::path r_jar_sig_path = res_work / "r-jar.sig";
 
     res.resources_ap_path = ap_path.string();
     res.r_jar_path = r_jar_path.string();
@@ -1299,7 +1300,7 @@ ResourceBuildResult build_android_resources(
 
     // 5. Run aapt2 link
     if (!quiet) {
-        std::cout << "==> Linking Android resources & generating R.jar (aapt2)..." << std::endl;
+        std::cout << "==> Linking Android resources (aapt2)..." << std::endl;
     }
     fs::path r_java_dir = res_work / "r-java";
     fs::remove_all(r_java_dir, ec);
@@ -1360,12 +1361,58 @@ ResourceBuildResult build_android_resources(
         return res;
     }
 
-    // 5b. FR-13: When non_transitive_r_class is enabled, emit scoped R.java per AAR package
+    // 5b. Check whether R.txt / R.jar inputs actually changed. Value-only resource edits (e.g.
+    //     strings.xml text tweaks) produce an identical R.txt with identical IDs, so skipping
+    //     R.java compilation and leaving R.jar's mtime untouched avoids re-running Kotlin K2
+    //     and lib-dex!
+    std::string master_txt;
+    read_file_string((res_work / "R.txt").string(), master_txt);
+
+    std::ostringstream rsig_ss;
+    rsig_ss << "v1|" << (cfg.non_transitive_r_class ? "nt" : "tr") << "|" << cfg.namespace_pkg << "|";
+    for (const auto& p : extra_pkgs) rsig_ss << p << ";";
+    rsig_ss << "|" << hex64(fnv1a_64(master_txt)) << "|";
+    if (cfg.non_transitive_r_class) {
+        for (const auto& aar : aars) {
+            const std::string& pkg = aar.manifest_package;
+            if (pkg.empty() || pkg == cfg.namespace_pkg || extra_pkgs.count(pkg)) continue;
+            fs::path rt = fs::path(aar.dir) / "R.txt";
+            if (!aar.dir.empty() && fs::is_regular_file(rt, ec)) {
+                rsig_ss << pkg << ":" << file_stat_sig(rt.string()) << ";";
+            }
+        }
+    }
+    std::string r_sig_hash = hex64(fnv1a_64(rsig_ss.str()));
+    std::string want_r_jar_sig = "jar:" + r_sig_hash;
+    std::string want_r_empty_sig = "empty:" + r_sig_hash;
+    std::string prev_r_sig;
+    bool r_jar_unchanged = false;
+    if (read_file_string(r_jar_sig_path.string(), prev_r_sig)) {
+        if (prev_r_sig == want_r_jar_sig && fs::is_regular_file(r_jar_path, ec)) {
+            r_jar_unchanged = true;
+        } else if (prev_r_sig == want_r_empty_sig && !fs::is_regular_file(r_jar_path, ec)) {
+            res.r_jar_path.clear();
+            r_jar_unchanged = true;
+        }
+    }
+
+    if (r_jar_unchanged) {
+        if (!quiet) {
+            std::cout << "    R.txt unchanged; keeping existing R.jar" << std::endl;
+        }
+        write_file_bytes(link_sig_path.string(), reinterpret_cast<const uint8_t*>(link_sig.data()), link_sig.size());
+        res.ok = true;
+        res.ap_changed = true;
+        res.r_jar_changed = false;
+        res.changed = true;
+        return res;
+    }
+
+    // 5c. FR-13: When non_transitive_r_class is enabled, emit scoped R.java per AAR package
     //     containing only symbols declared in that AAR's R.txt with resolved IDs from the master R.txt.
     if (cfg.non_transitive_r_class) {
-        std::string master_txt;
         RTxtTable master_r;
-        if (read_file_string((res_work / "R.txt").string(), master_txt)) {
+        if (!master_txt.empty()) {
             parse_r_txt(master_txt, master_r);
         }
         std::map<std::string, RTxtTable> scoped_by_pkg;
@@ -1453,6 +1500,7 @@ ResourceBuildResult build_android_resources(
     }
 
     fs::remove(r_jar_path, ec);
+    std::string final_r_sig = want_r_empty_sig;
     if (!r_java_files.empty()) {
         std::string jar_log;
         std::string jar_cmd = "cd \"" + r_cls_dir.string() + "\" && zip -q -D -0 -r \"" + r_jar_path.string() + "\" .";
@@ -1460,12 +1508,16 @@ ResourceBuildResult build_android_resources(
             res.err = "Failed to create R.jar:\n" + jar_log;
             return res;
         }
+        final_r_sig = want_r_jar_sig;
     } else {
         res.r_jar_path.clear();
     }
 
+    write_file_bytes(r_jar_sig_path.string(), reinterpret_cast<const uint8_t*>(final_r_sig.data()), final_r_sig.size());
     write_file_bytes(link_sig_path.string(), reinterpret_cast<const uint8_t*>(link_sig.data()), link_sig.size());
     res.ok = true;
+    res.ap_changed = true;
+    res.r_jar_changed = true;
     res.changed = true;
     return res;
 }

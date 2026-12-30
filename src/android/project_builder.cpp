@@ -460,6 +460,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
     fs::path java_classes_dir = out_base / "java-classes";
     fs::path gen_dir = out_base / "generated";
     if (opts.clean_global_cache) {
+        // Purges all global mcj caches under get_cache_dir(), including lib-dex/ and cp-snaps/.
         std::string cache_dir = get_cache_dir();
         if (!cache_dir.empty() && cache_dir != "/" && fs::exists(cache_dir, ec)) {
             if (!opts.quiet) {
@@ -544,7 +545,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
             return 1;
         }
         r_jar = res_out.r_jar_path;
-        if (res_out.changed) cp_unchanged = false;
+        if (res_out.r_jar_changed) cp_unchanged = false;
 
         cp_jars.push_back(android_jar);
         if (!r_jar.empty()) cp_jars.push_back(r_jar);
@@ -700,7 +701,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
 
     // 5. Compile .kt files incrementally via one-shot Kotlin K2 + Compose + Serialization runner
     double ms_kt = 0.0;
-    bool need_kt = !kt_files.empty() && (!mod_kt.empty() || !rem_kt.empty() || !mod_java.empty() || prev_hashes.empty() || res_out.changed);
+    bool need_kt = !kt_files.empty() && (!mod_kt.empty() || !rem_kt.empty() || !mod_java.empty() || prev_hashes.empty() || res_out.r_jar_changed);
     if (need_kt) {
         if (!opts.quiet) {
             if (prev_hashes.empty() || opts.clean) {
