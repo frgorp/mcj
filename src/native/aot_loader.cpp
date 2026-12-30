@@ -1344,6 +1344,9 @@ struct LoaderState {
         method_worklist.reserve(nodes.size() * 8);
         std::vector<ResolvedMethod> res_tmp;
         res_tmp.reserve(8);
+        bool any_class_for_name = false;
+        std::vector<uint8_t> forname_seeded(nodes.size(), 0);
+        std::vector<uint32_t> pending_forname_cids;
 
         auto pack_key = [](uint32_t a, uint32_t b) -> uint64_t {
             return (uint64_t(a) << 32) | uint64_t(b);
@@ -1463,6 +1466,16 @@ struct LoaderState {
                     if (a.visibility == 1) {
                         for_each_anno_class(a, mark_class);
                         if (is_reflective_runtime_anno(a)) has_reflective_member_anno = true;
+                    }
+                }
+                if ((f.access_flags & (ACC_STATIC | ACC_FINAL)) == (ACC_STATIC | ACC_FINAL) &&
+                    f.const_value.kind == ConstValue::STRING &&
+                    f.const_value.s.find('.') != std::string::npos) {
+                    uint32_t fcid = find_node(dot_to_slash(f.const_value.s));
+                    if (fcid != kInvalidId && nodes[fcid].pc && !forname_seeded[fcid]) {
+                        forname_seeded[fcid] = 1;
+                        if (any_class_for_name) mark_all_methods_of_id(fcid);
+                        else pending_forname_cids.push_back(fcid);
                     }
                 }
             }
@@ -1690,9 +1703,30 @@ struct LoaderState {
             }
         }
 
+        auto record_forname_cp_string = [&](const ParsedClass& c, uint16_t idx) {
+            if (idx == 0 || idx >= c.cp.size() || c.cp[idx].tag != CP_STRING) return;
+            uint16_t u_idx = c.cp[idx].idx1;
+            if (u_idx == 0 || u_idx >= c.cp.size() || c.cp[u_idx].tag != CP_UTF8) return;
+            const std::string& raw = c.cp[u_idx].utf8;
+            if (raw.find('.') == std::string::npos) return;
+            uint32_t cid = find_node(dot_to_slash(raw));
+            if (cid == kInvalidId || !nodes[cid].pc || forname_seeded[cid]) return;
+            forname_seeded[cid] = 1;
+            if (any_class_for_name) mark_all_methods_of_id(cid);
+            else pending_forname_cids.push_back(cid);
+        };
+
+        auto trigger_class_for_name = [&]() {
+            if (any_class_for_name) return;
+            any_class_for_name = true;
+            while (!pending_forname_cids.empty()) {
+                std::vector<uint32_t> batch;
+                batch.swap(pending_forname_cids);
+                for (uint32_t cid : batch) mark_all_methods_of_id(cid);
+            }
+        };
+
         // Fixed-point worklist
-        std::vector<uint16_t> method_str_idxs;
-        method_str_idxs.reserve(16);
         for (size_t wi = 0; wi < method_worklist.size(); ++wi) {
             auto [owner_id, sid] = method_worklist[wi];
             const ParsedClass* pc = nodes[owner_id].pc;
@@ -1711,8 +1745,6 @@ struct LoaderState {
             for (const auto& eh : pm->code.exceptions) mark_class(eh.catch_type);
 
             const auto& bc = pm->code.bytecode;
-            bool calls_class_for_name = false;
-            method_str_idxs.clear();
 
             for (size_t pc_off = 0; pc_off < bc.size(); ) {
                 uint8_t op = bc[pc_off];
@@ -1723,7 +1755,7 @@ struct LoaderState {
                     case 0x12: { // ldc
                         uint16_t idx = bc[pc_off + 1];
                         if (idx > 0 && idx < pc->cp.size() && pc->cp[idx].tag == CP_STRING) {
-                            method_str_idxs.push_back(idx);
+                            record_forname_cp_string(*pc, idx);
                         } else {
                             trace_cp_loadable(*pc, idx);
                         }
@@ -1733,7 +1765,7 @@ struct LoaderState {
                     case 0x14: { // ldc2_w
                         uint16_t idx = bc_u2(bc, pc_off + 1);
                         if (idx > 0 && idx < pc->cp.size() && pc->cp[idx].tag == CP_STRING) {
-                            method_str_idxs.push_back(idx);
+                            record_forname_cp_string(*pc, idx);
                         } else {
                             trace_cp_loadable(*pc, idx);
                         }
@@ -1777,7 +1809,7 @@ struct LoaderState {
                             for_each_desc_class(ref.desc, mark_class);
                             if ((ref.owner == "java/lang/Class" && ref.name == "forName") ||
                                 (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass")) {
-                                calls_class_for_name = true;
+                                trigger_class_for_name();
                             }
                             ResolveKind rkind = (op == 0xB8) ? ResolveKind::STATIC : ResolveKind::SPECIAL;
                             mark_resolved(rid, find_sig(ref.name, ref.desc), rkind, kInvalidId);
@@ -1790,7 +1822,7 @@ struct LoaderState {
                         if (ref.valid()) {
                             for_each_desc_class(ref.desc, mark_class);
                             if (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass") {
-                                calls_class_for_name = true;
+                                trigger_class_for_name();
                             }
                             mark_virtual_dispatch_id(find_node(ref.owner), find_sig(ref.name, ref.desc));
                         }
@@ -1805,14 +1837,6 @@ struct LoaderState {
                         break;
                 }
                 pc_off += len;
-            }
-
-            if (calls_class_for_name) {
-                for (uint16_t sidx : method_str_idxs) {
-                    std::string cand = dot_to_slash(pc->cp_string(sidx));
-                    uint32_t cid = find_node(cand);
-                    if (cid != kInvalidId && nodes[cid].pc) mark_all_methods_of_id(cid);
-                }
             }
         }
 
