@@ -17,6 +17,7 @@ struct AndroidBuildOptions {
     bool check_only = false;
     bool quiet = false;
     bool offline = false;
+    bool force_k2 = false;                // bypass native C++ kt_frontend and compile all .kt with K2
     bool bump_version = false;
     int version_code = 0;                 // >0 overrides versionCode
     std::string version_name;             // non-empty overrides versionName

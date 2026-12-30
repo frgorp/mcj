@@ -85,6 +85,7 @@ bool package_standalone_apk(
     const ResourceBuildResult& res_out,
     const std::filesystem::path& classes_dir,
     const std::filesystem::path& java_classes_dir,
+    const std::filesystem::path& native_kt_classes_dir,
     const std::filesystem::path& app_dex_path,
     const std::unordered_map<std::string, std::string>& dotenv,
     const std::filesystem::path& out_base,

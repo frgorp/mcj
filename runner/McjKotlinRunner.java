@@ -70,9 +70,29 @@ public final class McjKotlinRunner {
     }
 
     private static File getOrCreateClasspathSnapshot(CompilationService service, File cpEntry, File snapDir) throws Exception {
-        String key = cpEntry.getAbsolutePath() + "|" + cpEntry.length() + "|" + cpEntry.lastModified();
         MessageDigest md = MessageDigest.getInstance("SHA-1");
-        byte[] digest = md.digest(key.getBytes(StandardCharsets.UTF_8));
+        if (cpEntry.isDirectory()) {
+            // Directory mtime/length do not change when nested .class files are rewritten;
+            // hash sorted relative paths and file contents so ABI edits never hit stale snapshots.
+            md.update(("DIR|" + cpEntry.getAbsolutePath() + "|").getBytes(StandardCharsets.UTF_8));
+            Path root = cpEntry.toPath();
+            List<Path> classFiles = new ArrayList<>();
+            try (var stream = Files.walk(root)) {
+                stream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".class"))
+                      .forEach(classFiles::add);
+            }
+            Collections.sort(classFiles);
+            for (Path p : classFiles) {
+                md.update(root.relativize(p).toString().getBytes(StandardCharsets.UTF_8));
+                md.update((byte) 0);
+                md.update(Files.readAllBytes(p));
+                md.update((byte) 0);
+            }
+        } else {
+            String key = cpEntry.getAbsolutePath() + "|" + cpEntry.length() + "|" + cpEntry.lastModified();
+            md.update(key.getBytes(StandardCharsets.UTF_8));
+        }
+        byte[] digest = md.digest();
         StringBuilder hex = new StringBuilder();
         for (int i = 0; i < 8; i++) hex.append(String.format("%02x", digest[i]));
         File snapFile = new File(snapDir, hex + ".snap");

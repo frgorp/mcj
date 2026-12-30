@@ -814,7 +814,7 @@ void unpack_artifacts_for_android(
     out_all_jars.clear();
 
     std::vector<UnpackedAar> per_art_aar(artifacts.size());
-    std::vector<bool> is_aar(artifacts.size(), false);
+    std::vector<uint8_t> is_aar(artifacts.size(), 0);
     std::vector<std::vector<std::string>> per_art_jars(artifacts.size());
 
     parallel_for(artifacts.size(), [&](size_t i) {
@@ -827,7 +827,7 @@ void unpack_artifacts_for_android(
             return;
         }
 
-        is_aar[i] = true;
+        is_aar[i] = 1;
         std::string key = hex64(fnv1a_64(art.file_path));
         std::string unpack_dir = get_cache_dir() + "/aar-unpacked/" + art.artifact + "-" + art.version + "-" + key;
         fs::path marker = fs::path(unpack_dir) / ".done_v2";
@@ -1290,7 +1290,8 @@ ResourceBuildResult build_android_resources(
 
     std::string prev_sig;
     if (read_file_string(link_sig_path.string(), prev_sig) && prev_sig == link_sig &&
-        fs::is_regular_file(ap_path, ec) && fs::is_regular_file(r_jar_path, ec)) {
+        fs::is_regular_file(ap_path, ec)) {
+        if (!fs::is_regular_file(r_jar_path, ec)) res.r_jar_path.clear();
         res.ok = true;
         res.changed = false;
         return res;
@@ -1452,11 +1453,15 @@ ResourceBuildResult build_android_resources(
     }
 
     fs::remove(r_jar_path, ec);
-    std::string jar_log;
-    std::string jar_cmd = "cd \"" + r_cls_dir.string() + "\" && zip -q -D -0 -r \"" + r_jar_path.string() + "\" .";
-    if (run_cmd_capture(jar_cmd, jar_log) != 0) {
-        res.err = "Failed to create R.jar:\n" + jar_log;
-        return res;
+    if (!r_java_files.empty()) {
+        std::string jar_log;
+        std::string jar_cmd = "cd \"" + r_cls_dir.string() + "\" && zip -q -D -0 -r \"" + r_jar_path.string() + "\" .";
+        if (run_cmd_capture(jar_cmd, jar_log) != 0) {
+            res.err = "Failed to create R.jar:\n" + jar_log;
+            return res;
+        }
+    } else {
+        res.r_jar_path.clear();
     }
 
     write_file_bytes(link_sig_path.string(), reinterpret_cast<const uint8_t*>(link_sig.data()), link_sig.size());
@@ -1496,6 +1501,7 @@ bool package_standalone_apk(
     const ResourceBuildResult& res_out,
     const fs::path& classes_dir,
     const fs::path& java_classes_dir,
+    const fs::path& native_kt_classes_dir,
     const fs::path& app_dex_path,
     const std::unordered_map<std::string, std::string>& dotenv,
     const fs::path& out_base,
@@ -1546,6 +1552,9 @@ bool package_standalone_apk(
         }
         if (fs::is_directory(java_classes_dir, ec)) {
             fs::copy(java_classes_dir, merged_cls, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        }
+        if (!native_kt_classes_dir.empty() && fs::is_directory(native_kt_classes_dir, ec)) {
+            fs::copy(native_kt_classes_dir, merged_cls, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
         }
         fs::remove(app_jar, ec);
         std::string jlog;
@@ -1730,9 +1739,14 @@ bool package_standalone_apk(
 
         std::string prev_sig;
         bool lib_dex_valid = false;
-        if (read_file_string(lib_dex_sig_path.string(), prev_sig) &&
-            fs::is_regular_file(lib_dex_dir / "classes.dex", ec) &&
-            (prev_sig == want_mcj_sig || prev_sig == want_d8_sig)) {
+        bool no_lib_inputs = dep_jars.empty() &&
+                             (res_out.r_jar_path.empty() || !fs::is_regular_file(res_out.r_jar_path, ec));
+        if (no_lib_inputs) {
+            if (fs::exists(lib_dex_dir, ec)) fs::remove_all(lib_dex_dir, ec);
+            lib_dex_valid = true;
+        } else if (read_file_string(lib_dex_sig_path.string(), prev_sig) &&
+                   fs::is_regular_file(lib_dex_dir / "classes.dex", ec) &&
+                   (prev_sig == want_mcj_sig || prev_sig == want_d8_sig)) {
             want_sig = prev_sig;
             lib_dex_valid = true;
         }
@@ -1835,7 +1849,11 @@ bool package_standalone_apk(
 
                 std::vector<std::vector<uint8_t>> shards;
                 std::string dex_err;
-                if (compile_classes_to_multi_dex(class_bufs, shards, 65000, &dex_err) && !shards.empty()) {
+                if (class_bufs.empty()) {
+                    if (fs::exists(lib_dex_dir, ec)) fs::remove_all(lib_dex_dir, ec);
+                    want_sig = want_mcj_sig;
+                    lib_dex_valid = true;
+                } else if (compile_classes_to_multi_dex(class_bufs, shards, 65000, &dex_err) && !shards.empty()) {
                     fs::create_directories(global_root, ec);
                     fs::path tmp_dir = global_root / (global_mcj_sig + ".tmp." + std::to_string(::getpid()));
                     fs::remove_all(tmp_dir, ec);
