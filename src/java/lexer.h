@@ -9,6 +9,7 @@ namespace mcj {
 
 enum class TokKind : uint16_t {
     Eof = 0,
+    Invalid,
     Ident,
     IntLit,
     LongLit,

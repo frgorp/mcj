@@ -61,15 +61,52 @@ private:
     }
     bool expect(TokKind k, const char* msg = nullptr) {
         if (match(k)) return true;
-        diag_.error(file_, peek().line, peek().col,
-                    msg ? std::string(msg) : ("unexpected token '" + std::string(peek().text) + "'"));
+        if (error_count_ < 32) {
+            ++error_count_;
+            std::string got = peek().kind == TokKind::Eof ? "<eof>" : std::string(peek().text);
+            diag_.error(file_, peek().line, peek().col,
+                        msg ? std::string(msg) : ("expected " + std::string(tok_name(k)) + ", got '" + got + "'"));
+        }
         return false;
+    }
+
+    int error_count_ = 0;
+    int in_switch_expr_ = 0;
+
+    static const char* tok_name(TokKind k) {
+        switch (k) {
+            case TokKind::LParen: return "'('";
+            case TokKind::RParen: return "')'";
+            case TokKind::LBrace: return "'{'";
+            case TokKind::RBrace: return "'}'";
+            case TokKind::LBracket: return "'['";
+            case TokKind::RBracket: return "']'";
+            case TokKind::Semi: return "';'";
+            case TokKind::Comma: return "','";
+            case TokKind::Dot: return "'.'";
+            case TokKind::Colon: return "':'";
+            case TokKind::Arrow: return "'->'";
+            case TokKind::At: return "'@'";
+            case TokKind::KwWhile: return "'while'";
+            case TokKind::KwClass: return "'class'";
+            case TokKind::KwImport: return "'import'";
+            case TokKind::Ident: return "identifier";
+            default: return "token";
+        }
+    }
+
+    void error_at(const Token& t, std::string msg) {
+        if (error_count_ < 32) {
+            ++error_count_;
+            diag_.error(file_, t.line, t.col, std::move(msg));
+        }
     }
 
     std::string parse_ident() {
         if (check(TokKind::Ident)) return std::string(advance().text);
         // Allow contextual keywords as identifiers (var, record, sealed, permits, yield, etc. are already Ident)
-        diag_.error(file_, peek().line, peek().col, "expected identifier, got '" + std::string(peek().text) + "'");
+        std::string got = peek().kind == TokKind::Eof ? "<eof>" : std::string(peek().text);
+        error_at(peek(), "expected identifier, got '" + got + "'");
         return "_err_";
     }
 
@@ -100,15 +137,58 @@ private:
         return imp;
     }
 
+    AnnoValue parse_annotation_value() {
+        AnnoValue av;
+        if (check(TokKind::At)) {
+            av.kind = AnnoValue::AnnotationVal;
+            av.nested = std::make_shared<Annotation>(parse_annotation());
+            return av;
+        }
+        if (match(TokKind::LBrace)) {
+            av.kind = AnnoValue::ArrayVal;
+            while (!at_end() && !check(TokKind::RBrace)) {
+                size_t before = pos_;
+                av.array.push_back(parse_annotation_value());
+                if (!match(TokKind::Comma)) break;
+                if (pos_ == before) advance();
+            }
+            expect(TokKind::RBrace);
+            return av;
+        }
+        av.kind = AnnoValue::ExprVal;
+        av.expr = std::shared_ptr<Expr>(parse_ternary().release());
+        return av;
+    }
+
     Annotation parse_annotation() {
         Annotation a;
         expect(TokKind::At);
         a.name = parse_qualified_name();
         if (match(TokKind::LParen)) {
-            int depth = 1;
-            while (!at_end() && depth > 0) {
-                if (check(TokKind::LParen)) ++depth;
-                else if (check(TokKind::RParen)) --depth;
+            if (!check(TokKind::RParen)) {
+                if (check(TokKind::Ident) && check(TokKind::Assign, 1)) {
+                    do {
+                        size_t before = pos_;
+                        std::string k = parse_ident();
+                        expect(TokKind::Assign);
+                        AnnoValue v = parse_annotation_value();
+                        a.elements.push_back({std::move(k), std::move(v)});
+                        if (pos_ == before) { advance(); break; }
+                    } while (match(TokKind::Comma) && !check(TokKind::RParen));
+                } else {
+                    AnnoValue v = parse_annotation_value();
+                    a.elements.push_back({"value", std::move(v)});
+                }
+            }
+            if (!check(TokKind::RParen)) {
+                // Recovery: skip to matching ')'
+                int depth = 1;
+                while (!at_end() && depth > 0) {
+                    if (check(TokKind::LParen)) ++depth;
+                    else if (check(TokKind::RParen)) --depth;
+                    advance();
+                }
+            } else {
                 advance();
             }
         }
@@ -118,8 +198,19 @@ private:
     struct Mods {
         uint16_t flags = 0;
         bool is_default = false;
+        bool is_sealed = false;
+        bool is_non_sealed = false;
         std::vector<Annotation> annos;
     };
+
+    bool looks_like_type_or_mod_after_sealed(size_t off) const {
+        TokKind k = peek(off).kind;
+        return k == TokKind::KwClass || k == TokKind::KwInterface ||
+               k == TokKind::KwAbstract || k == TokKind::KwFinal ||
+               k == TokKind::KwPublic || k == TokKind::KwProtected ||
+               k == TokKind::KwPrivate || k == TokKind::KwStatic ||
+               k == TokKind::KwStrictfp || k == TokKind::At;
+    }
 
     Mods parse_modifiers(std::vector<Annotation> existing = {}) {
         Mods m;
@@ -140,17 +231,13 @@ private:
             else if (match(TokKind::KwVolatile)) m.flags |= ACC_VOLATILE;
             else if (match(TokKind::KwStrictfp)) m.flags |= ACC_STRICT;
             else if (match(TokKind::KwDefault)) m.is_default = true;
-            else if (check(TokKind::Ident) && (peek().text == "sealed" || peek().text == "non")) {
-                // Java 17 sealed / non-sealed
-                if (peek().text == "sealed") {
-                    if (check(TokKind::KwClass, 1) || check(TokKind::KwInterface, 1)) {
-                        advance(); continue;
-                    }
-                } else if (peek().text == "non" && check(TokKind::Minus, 1) &&
-                           check(TokKind::Ident, 2) && peek(2).text == "sealed") {
-                    advance(); advance(); advance(); continue;
-                }
-                break;
+            else if (check(TokKind::Ident) && peek().text == "sealed" && looks_like_type_or_mod_after_sealed(1)) {
+                m.is_sealed = true;
+                advance();
+            } else if (check(TokKind::Ident) && peek().text == "non" && check(TokKind::Minus, 1) &&
+                       check(TokKind::Ident, 2) && peek(2).text == "sealed") {
+                m.is_non_sealed = true;
+                advance(); advance(); advance();
             } else break;
         }
         return m;
@@ -168,21 +255,23 @@ private:
         return false;
     }
 
-    std::vector<std::string> parse_type_params() {
-        std::vector<std::string> params;
-        if (!match(TokKind::Lt)) return params;
+    void parse_type_params(std::vector<std::string>& params, std::vector<TypeRef>& bounds) {
+        if (!match(TokKind::Lt)) return;
         while (!at_end()) {
+            size_t before = pos_;
             while (check(TokKind::At)) parse_annotation();
             params.push_back(parse_ident());
+            TypeRef first_bound;
             if (match(TokKind::KwExtends)) {
-                parse_type();
+                first_bound = parse_type();
                 while (match(TokKind::Amp)) parse_type();
             }
+            bounds.push_back(std::move(first_bound));
             if (match(TokKind::Comma)) continue;
-            match_gt_in_generics();
+            if (match_gt_in_generics()) break;
+            if (pos_ == before) { advance(); break; }
             break;
         }
-        return params;
     }
 
     bool is_primitive_tok(TokKind k) const {
@@ -206,9 +295,18 @@ private:
             tr.name = std::string(advance().text);
         } else if (match(TokKind::Question)) {
             tr.name = "java.lang.Object";
-            if (match(TokKind::KwExtends) || (check(TokKind::KwSuper) && match(TokKind::KwSuper))) {
+            tr.wildcard = 1;
+            if (match(TokKind::KwExtends)) {
                 TypeRef bound = parse_type();
-                tr.name = bound.name;
+                tr.name = std::move(bound.name);
+                tr.type_args = std::move(bound.type_args);
+                tr.array_dims = bound.array_dims;
+                tr.wildcard = 2;
+            } else if (match(TokKind::KwSuper)) {
+                // Erasure of `? super T` is java.lang.Object
+                parse_type();
+                tr.name = "java.lang.Object";
+                tr.wildcard = 3;
             }
             return tr;
         } else {
@@ -240,9 +338,11 @@ private:
         if (!match(TokKind::Lt)) return;
         if (match_gt_in_generics()) return; // diamond <>
         while (!at_end()) {
+            size_t before = pos_;
             out.push_back(parse_type());
             if (match(TokKind::Comma)) continue;
-            match_gt_in_generics();
+            if (match_gt_in_generics()) break;
+            if (pos_ == before) advance();
             break;
         }
     }
@@ -256,6 +356,7 @@ private:
         auto cls = std::make_unique<ClassDecl>();
         cls->line = peek().line;
         cls->access_flags = m.flags;
+        cls->is_sealed = m.is_sealed;
         cls->annotations = m.annos;
         if (in_interface) cls->access_flags |= ACC_PUBLIC | ACC_STATIC;
 
@@ -281,15 +382,26 @@ private:
         }
 
         cls->name = parse_ident();
-        if (check(TokKind::Lt)) cls->type_params = parse_type_params();
+        if (check(TokKind::Lt)) parse_type_params(cls->type_params, cls->type_param_bounds);
 
         if (cls->kind == ClassDecl::Record && match(TokKind::LParen)) {
             if (!check(TokKind::RParen)) {
                 do {
                     ParamDecl p;
-                    while (check(TokKind::At)) p.annotations.push_back(parse_annotation());
+                    while (true) {
+                        if (check(TokKind::At)) p.annotations.push_back(parse_annotation());
+                        else if (match(TokKind::KwFinal)) p.is_final = true;
+                        else break;
+                    }
                     p.type = parse_type();
+                    if (match(TokKind::Ellipsis)) {
+                        p.type.is_varargs = true;
+                        p.type.array_dims++;
+                    }
                     p.name = parse_ident();
+                    while (check(TokKind::LBracket) && check(TokKind::RBracket, 1)) {
+                        advance(); advance(); p.type.array_dims++;
+                    }
                     cls->record_components.push_back(std::move(p));
                 } while (match(TokKind::Comma));
             }
@@ -307,8 +419,9 @@ private:
             do { cls->implements_types.push_back(parse_type()); } while (match(TokKind::Comma));
         }
         if (check(TokKind::Ident) && peek().text == "permits") {
+            cls->is_sealed = true;
             advance();
-            do { parse_type(); } while (match(TokKind::Comma));
+            do { cls->permitted_types.push_back(parse_type()); } while (match(TokKind::Comma));
         }
 
         expect(TokKind::LBrace, "expected '{' for class body");
@@ -347,6 +460,7 @@ private:
 
         while (!at_end() && !check(TokKind::RBrace)) {
             if (match(TokKind::Semi)) continue;
+            size_t member_start_pos = pos_;
 
             // Static or instance initializer block
             if (check(TokKind::LBrace)) {
@@ -381,17 +495,36 @@ private:
 
             // Optional generic method/constructor type parameters
             std::vector<std::string> m_tparams;
-            if (check(TokKind::Lt)) m_tparams = parse_type_params();
+            std::vector<TypeRef> m_tbounds;
+            if (check(TokKind::Lt)) parse_type_params(m_tparams, m_tbounds);
+
+            // Compact record constructor? `RecordName { ... }`
+            if (cls.kind == ClassDecl::Record && check(TokKind::Ident) &&
+                peek().text == cls.name && check(TokKind::LBrace, 1)) {
+                MethodDecl md;
+                md.line = peek().line; md.col = peek().col;
+                md.access_flags = m.flags ? m.flags : ACC_PUBLIC;
+                md.is_constructor = true;
+                md.is_compact_constructor = true;
+                md.name = "<init>";
+                md.return_type.name = "void";
+                md.annotations = std::move(m.annos);
+                advance(); // name
+                md.body = parse_block();
+                cls.methods.push_back(std::move(md));
+                continue;
+            }
 
             // Constructor? `ClassName(`
             if (check(TokKind::Ident) && peek().text == cls.name && check(TokKind::LParen, 1)) {
                 MethodDecl md;
-                md.line = peek().line;
+                md.line = peek().line; md.col = peek().col;
                 md.access_flags = m.flags;
                 md.is_constructor = true;
                 md.name = "<init>";
                 md.return_type.name = "void";
                 md.type_params = std::move(m_tparams);
+                md.type_param_bounds = std::move(m_tbounds);
                 md.annotations = std::move(m.annos);
                 advance(); // name
                 parse_param_list(md.params, md.access_flags);
@@ -405,15 +538,19 @@ private:
 
             // Field or Method
             int member_line = peek().line;
+            int member_col = peek().col;
             TypeRef t = parse_type(true);
             std::string name = parse_ident();
 
             if (check(TokKind::LParen)) {
                 MethodDecl md;
-                md.line = member_line;
+                md.line = member_line; md.col = member_col;
                 md.access_flags = m.flags;
+                md.is_default_method = m.is_default;
                 if (is_iface) {
-                    md.access_flags |= ACC_PUBLIC;
+                    if (!(md.access_flags & ACC_PRIVATE)) {
+                        md.access_flags |= ACC_PUBLIC;
+                    }
                     if (!m.is_default && !(md.access_flags & ACC_STATIC) && !(md.access_flags & ACC_PRIVATE)) {
                         md.access_flags |= ACC_ABSTRACT;
                     }
@@ -421,6 +558,7 @@ private:
                 md.return_type = std::move(t);
                 md.name = std::move(name);
                 md.type_params = std::move(m_tparams);
+                md.type_param_bounds = std::move(m_tbounds);
                 md.annotations = std::move(m.annos);
                 parse_param_list(md.params, md.access_flags);
                 // C-style trailing array dims on return type: `int foo()[]`
@@ -432,8 +570,8 @@ private:
                     do { md.throws_types.push_back(parse_type()); } while (match(TokKind::Comma));
                 }
                 if (cls.kind == ClassDecl::Annotation && match(TokKind::KwDefault)) {
-                    // Annotation default value — skip
-                    parse_expr();
+                    md.has_anno_default = true;
+                    md.anno_default = parse_annotation_value();
                     expect(TokKind::Semi);
                 } else if (check(TokKind::LBrace)) {
                     md.body = parse_block();
@@ -468,6 +606,7 @@ private:
                 expect(TokKind::Semi);
                 cls.fields.push_back(std::move(fd));
             }
+            if (pos_ == member_start_pos) advance();
         }
     }
 
@@ -524,11 +663,13 @@ private:
     StmtPtr parse_block() {
         auto s = std::make_unique<Stmt>();
         s->kind = Stmt::Block;
-        s->line = peek().line;
+        s->line = peek().line; s->col = peek().col;
         expect(TokKind::LBrace);
         while (!at_end() && !check(TokKind::RBrace)) {
+            size_t before = pos_;
             auto st = parse_stmt();
             if (st) s->stmts.push_back(std::move(st));
+            if (pos_ == before) advance();
         }
         expect(TokKind::RBrace);
         return s;
@@ -598,7 +739,7 @@ private:
     StmtPtr parse_var_decl_stmt(bool expect_semi) {
         auto s = std::make_unique<Stmt>();
         s->kind = Stmt::VarDecl;
-        s->line = peek().line;
+        s->line = peek().line; s->col = peek().col;
         while (true) {
             if (check(TokKind::At)) parse_annotation();
             else if (match(TokKind::KwFinal)) s->var_final = true;
@@ -623,9 +764,17 @@ private:
 
     StmtPtr parse_stmt() {
         int ln = peek().line;
+        int col = peek().col;
+        if (check(TokKind::Invalid)) {
+            error_at(peek(), "unexpected character '" + std::string(peek().text) + "'");
+            advance();
+            auto s = std::make_unique<Stmt>();
+            s->kind = Stmt::Empty; s->line = ln; s->col = col;
+            return s;
+        }
         if (match(TokKind::Semi)) {
             auto s = std::make_unique<Stmt>();
-            s->kind = Stmt::Empty; s->line = ln;
+            s->kind = Stmt::Empty; s->line = ln; s->col = col;
             return s;
         }
         if (check(TokKind::LBrace)) return parse_block();
@@ -633,19 +782,46 @@ private:
         // Labeled statement `label: stmt`
         if (check(TokKind::Ident) && check(TokKind::Colon, 1)) {
             auto s = std::make_unique<Stmt>();
-            s->kind = Stmt::Labeled; s->line = ln;
+            s->kind = Stmt::Labeled; s->line = ln; s->col = col;
             s->label = parse_ident();
             advance(); // ':'
             s->then_stmt = parse_stmt();
             return s;
         }
 
-        // Local class / interface / enum
+        // Java 14+ `yield expr;` (contextual keyword)
+        if (check(TokKind::Ident) && peek().text == "yield" && !check(TokKind::Semi, 1)) {
+            TokKind nk = peek(1).kind;
+            bool is_yield = (nk != TokKind::Assign && nk != TokKind::Dot && nk != TokKind::Colon &&
+                             nk != TokKind::PlusPlus && nk != TokKind::MinusMinus && nk != TokKind::LBracket &&
+                             nk != TokKind::PlusAssign && nk != TokKind::MinusAssign &&
+                             nk != TokKind::StarAssign && nk != TokKind::SlashAssign &&
+                             nk != TokKind::PercentAssign && nk != TokKind::AmpAssign &&
+                             nk != TokKind::PipeAssign && nk != TokKind::CaretAssign &&
+                             nk != TokKind::LShiftAssign && nk != TokKind::RShiftAssign &&
+                             nk != TokKind::URShiftAssign && nk != TokKind::Arrow);
+            if (is_yield && (in_switch_expr_ > 0 || nk != TokKind::LParen)) {
+                // Only treat `yield ident` outside a switch expr as yield if followed by `;`? No, outside switch expr it's a diagnostic in sema or `yield` variable decl;
+                // require `in_switch_expr_ > 0` unless not a valid var decl, wait: `yield x;` inside a method without switch expr IS a syntax/sema error if `yield` is used as a statement.
+                // Check: if `in_switch_expr_ > 0`, always `Stmt::Yield`!
+                if (in_switch_expr_ > 0) {
+                    advance(); // yield
+                    auto s = std::make_unique<Stmt>();
+                    s->kind = Stmt::Yield; s->line = ln; s->col = col;
+                    s->expr = parse_expr();
+                    expect(TokKind::Semi);
+                    return s;
+                }
+            }
+        }
+
+        // Local class / interface / enum / record
         if (check(TokKind::KwClass) || check(TokKind::KwInterface) || check(TokKind::KwEnum) ||
             (check(TokKind::KwAbstract) && check(TokKind::KwClass, 1)) ||
-            (check(TokKind::KwFinal) && check(TokKind::KwClass, 1))) {
+            (check(TokKind::KwFinal) && check(TokKind::KwClass, 1)) ||
+            (check(TokKind::Ident) && peek().text == "record" && check(TokKind::Ident, 1) && check(TokKind::LParen, 2))) {
             auto s = std::make_unique<Stmt>();
-            s->kind = Stmt::LocalClass; s->line = ln;
+            s->kind = Stmt::LocalClass; s->line = ln; s->col = col;
             s->local_class = parse_type_decl(false);
             return s;
         }
@@ -709,7 +885,7 @@ private:
 
         if (match(TokKind::KwBreak)) {
             auto s = std::make_unique<Stmt>();
-            s->kind = Stmt::Break; s->line = ln;
+            s->kind = Stmt::Break; s->line = ln; s->col = col;
             if (check(TokKind::Ident)) s->label = parse_ident();
             expect(TokKind::Semi);
             return s;
@@ -717,7 +893,7 @@ private:
 
         if (match(TokKind::KwContinue)) {
             auto s = std::make_unique<Stmt>();
-            s->kind = Stmt::Continue; s->line = ln;
+            s->kind = Stmt::Continue; s->line = ln; s->col = col;
             if (check(TokKind::Ident)) s->label = parse_ident();
             expect(TokKind::Semi);
             return s;
@@ -818,20 +994,25 @@ private:
         return s;
     }
 
-    StmtPtr parse_switch_stmt(int ln) {
-        auto s = std::make_unique<Stmt>();
-        s->kind = Stmt::Switch; s->line = ln;
-        expect(TokKind::LParen);
-        s->expr = parse_expr();
-        expect(TokKind::RParen);
+    void parse_switch_groups(std::vector<SwitchGroup>& groups, bool is_expr) {
+        if (is_expr) ++in_switch_expr_;
         expect(TokKind::LBrace);
         while (!at_end() && !check(TokKind::RBrace)) {
+            size_t before = pos_;
             SwitchGroup g;
             bool arrow_case = false;
+            bool saw_label = false;
             while (check(TokKind::KwCase) || check(TokKind::KwDefault)) {
+                saw_label = true;
                 if (match(TokKind::KwCase)) {
                     do {
-                        g.case_labels.push_back(parse_expr());
+                        if (match(TokKind::KwNull)) {
+                            g.has_null = true;
+                        } else if (match(TokKind::KwDefault)) {
+                            g.is_default = true;
+                        } else {
+                            g.case_labels.push_back(parse_ternary());
+                        }
                     } while (match(TokKind::Comma));
                     if (match(TokKind::Arrow)) { arrow_case = true; break; }
                     expect(TokKind::Colon);
@@ -841,19 +1022,53 @@ private:
                     expect(TokKind::Colon);
                 }
             }
+            if (!saw_label) {
+                error_at(peek(), "expected 'case' or 'default' in switch, got '" + std::string(peek().text) + "'");
+                advance();
+                continue;
+            }
+            g.is_arrow = arrow_case;
             if (arrow_case) {
-                g.stmts.push_back(parse_stmt());
-                auto brk = std::make_unique<Stmt>();
-                brk->kind = Stmt::Break; brk->line = peek().line;
-                g.stmts.push_back(std::move(brk));
+                if (is_expr) {
+                    if (check(TokKind::LBrace)) {
+                        g.stmts.push_back(parse_block());
+                    } else if (check(TokKind::KwThrow)) {
+                        g.stmts.push_back(parse_stmt());
+                    } else {
+                        auto ys = std::make_unique<Stmt>();
+                        ys->kind = Stmt::Yield;
+                        ys->line = peek().line; ys->col = peek().col;
+                        ys->expr = parse_expr();
+                        expect(TokKind::Semi);
+                        g.stmts.push_back(std::move(ys));
+                    }
+                } else {
+                    g.stmts.push_back(parse_stmt());
+                    auto brk = std::make_unique<Stmt>();
+                    brk->kind = Stmt::Break; brk->line = peek().line;
+                    g.stmts.push_back(std::move(brk));
+                }
             } else {
                 while (!at_end() && !check(TokKind::RBrace) && !check(TokKind::KwCase) && !check(TokKind::KwDefault)) {
+                    size_t sb = pos_;
                     g.stmts.push_back(parse_stmt());
+                    if (pos_ == sb) advance();
                 }
             }
-            s->switch_groups.push_back(std::move(g));
+            groups.push_back(std::move(g));
+            if (pos_ == before) advance();
         }
         expect(TokKind::RBrace);
+        if (is_expr) --in_switch_expr_;
+    }
+
+    StmtPtr parse_switch_stmt(int ln) {
+        auto s = std::make_unique<Stmt>();
+        s->kind = Stmt::Switch; s->line = ln;
+        expect(TokKind::LParen);
+        s->expr = parse_expr();
+        expect(TokKind::RParen);
+        parse_switch_groups(s->switch_groups, false);
         return s;
     }
 
@@ -1066,6 +1281,7 @@ private:
                 auto e = std::make_unique<Expr>();
                 e->kind = Expr::InstanceOf; e->line = lhs->line;
                 e->lhs = std::move(lhs);
+                match(TokKind::KwFinal); // Java 16+ `x instanceof final Foo f`
                 e->type_ref = parse_type();
                 if (check(TokKind::Ident)) e->pattern_var = parse_ident();
                 lhs = std::move(e);
@@ -1165,16 +1381,28 @@ private:
             if (!skip_gen()) { restore(); return false; }
         }
         while (check(TokKind::LBracket) && check(TokKind::RBracket, 1)) { advance(); advance(); }
+        // Optional intersection cast bounds `(A & B & C)`
+        while (match(TokKind::Amp)) {
+            if (!check(TokKind::Ident)) { restore(); return false; }
+            advance();
+            if (!skip_gen()) { restore(); return false; }
+            while (check(TokKind::Dot) && check(TokKind::Ident, 1)) {
+                advance(); advance();
+                if (!skip_gen()) { restore(); return false; }
+            }
+            while (check(TokKind::LBracket) && check(TokKind::RBracket, 1)) { advance(); advance(); }
+        }
         if (!match(TokKind::RParen)) { restore(); return false; }
 
-        // After `(Type)`, next token must be able to start a unary/primary expression (NOT binary op like `+`, `-`, `*`, `;`, `)`)
+        // After `(Type)`, next token must be able to start a unary/primary/lambda expression (NOT binary op like `+`, `-`, `*`, `;`, `)`)
         TokKind next = peek().kind;
         bool ok = (next == TokKind::Ident || next == TokKind::LParen || next == TokKind::KwNew ||
                    next == TokKind::KwThis || next == TokKind::KwSuper || next == TokKind::KwNull ||
                    next == TokKind::KwTrue || next == TokKind::KwFalse || next == TokKind::Bang ||
                    next == TokKind::Tilde || next == TokKind::IntLit || next == TokKind::LongLit ||
                    next == TokKind::FloatLit || next == TokKind::DoubleLit || next == TokKind::CharLit ||
-                   next == TokKind::StringLit || next == TokKind::PlusPlus || next == TokKind::MinusMinus);
+                   next == TokKind::StringLit || next == TokKind::PlusPlus || next == TokKind::MinusMinus ||
+                   next == TokKind::KwSwitch);
         restore();
         return ok;
     }
@@ -1202,7 +1430,7 @@ private:
             e->type_ref = parse_type();
             while (match(TokKind::Amp)) parse_type(); // intersection cast
             expect(TokKind::RParen);
-            e->lhs = parse_unary();
+            e->lhs = is_lambda_start() ? parse_lambda() : parse_unary();
             return e;
         }
         return parse_postfix();
@@ -1255,6 +1483,34 @@ private:
                         e = std::move(fa);
                     }
                 }
+            } else if (check(TokKind::LBracket) && check(TokKind::RBracket, 1) &&
+                       (e->kind == Expr::Ident || e->kind == Expr::FieldAccess)) {
+                // Check `pkg.Foo[].class` or `pkg.Foo[]::new`
+                size_t save = pos_;
+                int dims = 0;
+                while (check(TokKind::LBracket) && check(TokKind::RBracket, 1)) {
+                    advance(); advance(); ++dims;
+                }
+                if (check(TokKind::Dot) && check(TokKind::KwClass, 1)) {
+                    advance(); advance();
+                    auto cl = std::make_unique<Expr>();
+                    cl->kind = Expr::ClassLit; cl->line = e->line;
+                    cl->type_ref.name = expr_to_name(*e);
+                    cl->type_ref.array_dims = dims;
+                    e = std::move(cl);
+                    continue;
+                }
+                if (match(TokKind::ColonColon)) {
+                    auto mr = std::make_unique<Expr>();
+                    mr->kind = Expr::MethodRef; mr->line = e->line;
+                    mr->type_ref.name = expr_to_name(*e);
+                    mr->type_ref.array_dims = dims;
+                    if (match(TokKind::KwNew)) mr->name = "new"; else mr->name = parse_ident();
+                    e = std::move(mr);
+                    continue;
+                }
+                pos_ = save;
+                break;
             } else if (match(TokKind::LBracket)) {
                 auto aa = std::make_unique<Expr>();
                 aa->kind = Expr::ArrayAccess; aa->line = peek().line;
@@ -1268,6 +1524,46 @@ private:
                 u->op = std::string(advance().text) + "post";
                 u->lhs = std::move(e);
                 e = std::move(u);
+            } else if (check(TokKind::Lt) && (e->kind == Expr::Ident || e->kind == Expr::FieldAccess)) {
+                // Check `Foo<Bar>::new` or `Foo<Bar>::method` or `pkg.Foo<Bar>[]::new`
+                size_t save = pos_;
+                int save_gt = pending_gt_;
+                int d = 1; advance();
+                bool ok = true;
+                while (!at_end() && d > 0) {
+                    TokKind k = peek().kind;
+                    if (k == TokKind::Lt) { ++d; advance(); }
+                    else if (k == TokKind::Gt) { --d; advance(); }
+                    else if (k == TokKind::RShift) { d -= 2; advance(); }
+                    else if (k == TokKind::URShift) { d -= 3; advance(); }
+                    else if (k == TokKind::Ident || k == TokKind::Dot || k == TokKind::Comma ||
+                             k == TokKind::Question || k == TokKind::KwExtends || k == TokKind::KwSuper ||
+                             k == TokKind::LBracket || k == TokKind::RBracket || k == TokKind::Amp ||
+                             k == TokKind::At || is_primitive_tok(k)) advance();
+                    else { ok = false; break; }
+                }
+                if (ok && d == 0) {
+                    int dims = 0;
+                    while (check(TokKind::LBracket) && check(TokKind::RBracket, 1)) {
+                        advance(); advance(); ++dims;
+                    }
+                    if (match(TokKind::ColonColon)) {
+                        auto mr = std::make_unique<Expr>();
+                        mr->kind = Expr::MethodRef; mr->line = e->line;
+                        if (dims > 0) {
+                            mr->type_ref.name = expr_to_name(*e);
+                            mr->type_ref.array_dims = dims;
+                        } else {
+                            mr->lhs = std::move(e);
+                        }
+                        if (check(TokKind::Lt)) { std::vector<TypeRef> dm; parse_type_args(dm); }
+                        if (match(TokKind::KwNew)) mr->name = "new"; else mr->name = parse_ident();
+                        e = std::move(mr);
+                        continue;
+                    }
+                }
+                pos_ = save; pending_gt_ = save_gt;
+                break;
             } else if (match(TokKind::ColonColon)) {
                 auto mr = std::make_unique<Expr>();
                 mr->kind = Expr::MethodRef; mr->line = peek().line;
@@ -1441,17 +1737,33 @@ private:
         if (match(TokKind::KwNew)) {
             return parse_new_expr(ln);
         }
+        if (match(TokKind::KwSwitch)) {
+            auto sw = std::make_unique<Expr>();
+            sw->kind = Expr::SwitchExpr; sw->line = ln; sw->col = t.col;
+            expect(TokKind::LParen);
+            sw->lhs = parse_expr();
+            expect(TokKind::RParen);
+            parse_switch_groups(sw->switch_groups, true);
+            return sw;
+        }
         if (match(TokKind::LParen)) {
             ExprPtr inner = parse_expr();
             expect(TokKind::RParen);
             return inner;
         }
-        // Primitive class literal `int.class`, `void.class`, `byte[].class`
+        // Primitive class literal `int.class`, `void.class`, `byte[].class`, or `int[]::new` / `int[]::clone`
         if (is_primitive_tok(t.kind)) {
             TypeRef tr;
             tr.name = std::string(advance().text);
             while (check(TokKind::LBracket) && check(TokKind::RBracket, 1)) {
                 advance(); advance(); tr.array_dims++;
+            }
+            if (tr.array_dims > 0 && match(TokKind::ColonColon)) {
+                auto mr = std::make_unique<Expr>();
+                mr->kind = Expr::MethodRef; mr->line = ln;
+                mr->type_ref = std::move(tr);
+                if (match(TokKind::KwNew)) mr->name = "new"; else mr->name = parse_ident();
+                return mr;
             }
             expect(TokKind::Dot);
             expect(TokKind::KwClass);
@@ -1501,7 +1813,7 @@ private:
             return e;
         }
 
-        diag_.error(file_, ln, t.col, "unexpected token in expression: '" + std::string(t.text) + "'");
+        error_at(t, "unexpected token in expression: '" + (t.kind == TokKind::Eof ? std::string("<eof>") : std::string(t.text)) + "'");
         advance();
         auto err = std::make_unique<Expr>();
         err->kind = Expr::NullLit; err->line = ln;
