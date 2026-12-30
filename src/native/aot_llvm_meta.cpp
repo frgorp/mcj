@@ -795,6 +795,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
         if (auto f = lam_hook_fn("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I"); !f.empty()) lslots[HK_COMPARE] = "@" + f;
         if (auto f = lam_hook_fn("compareTo", "(Ljava/lang/Object;)I"); !f.empty()) lslots[HK_COMPARE_TO] = "@" + f;
         if (auto f = lam_hook_fn("close", "()V"); !f.empty()) lslots[HK_CLOSE] = "@" + f;
+        if (auto f = lam_hook_fn("iterator", "()Ljava/util/Iterator;"); !f.empty()) lslots[HK_ITERATOR] = "@" + f;
         if (auto f = lam_hook_fn("apply", "(Ljava/lang/Object;)Ljava/lang/Object;"); !f.empty()) lslots[HK_APPLY] = "@" + f;
         if (auto f = lam_hook_fn("apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"); !f.empty()) lslots[HK_BI_APPLY] = "@" + f;
         if (auto f = lam_hook_fn("test", "(Ljava/lang/Object;)Z"); !f.empty()) lslots[HK_TEST] = "@" + f;
