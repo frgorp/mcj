@@ -60,15 +60,24 @@ All real-world target projects owned by `frgorp` that use Java and/or Kotlin for
 - Android SDK (`$ANDROID_HOME`) with `platforms/android-*/android.jar` and `build-tools/*/dexdump`
 - For `mcj build <android-project>`: the project should have been built once with Gradle so `dependencies.pb`, `R.jar`, and `~/.gradle/caches` are populated (next roadmap item removes that prerequisite via direct Maven/Gradle resolution + `aapt2`).
 
-### Build
+### Build & Drop-In JDK Packaging
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j"$(nproc)"
+make build           # CMake Release build -> build/mcj
+make test            # Run all 6 validation tests (including memories & mcj-jdk drop-in)
+make jdk             # Package drop-in JDK overlay -> dist/mcj-jdk/
+make tarball         # Package distributable dist/mcj-jdk-linux-<arch>.tar.gz
+make install         # Install to ~/.local/share/mcj-jdk & ~/.local/bin/mcj
 ```
 
-### Run Validation Tests
+Activate drop-in `JAVA_HOME`:
 ```bash
-./tests/run_tests.sh
+source dist/mcj-jdk/env.sh
+# Env knobs for bin/javac shim:
+#   MCJ_STRICT=1   fail instead of falling back to javac.real
+#   MCJ_VERBOSE=1  log mcj timing & fallback decisions
+#   MCJ_BYPASS=1   bypass mcj and call javac.real directly
+# Gradle init script:
+#   ./gradlew -I "$JAVA_HOME/gradle/mcj-init.gradle" <tasks>
 ```
 
 ### Fast Iteration on `memories` / `classicmaclauncher`

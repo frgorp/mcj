@@ -68,4 +68,20 @@ else
   echo "SKIP: sibling memories repo not present"
 fi
 
+echo "=== Test 6: Drop-in mcj-jdk JAVA_HOME packaging & strict javac shim ==="
+bash "$ROOT_DIR/scripts/package-jdk.sh" --skip-build --out "$TMP_DIR/mcj-jdk" >/dev/null
+(
+  # shellcheck disable=SC1091
+  source "$TMP_DIR/mcj-jdk/env.sh"
+  mkdir -p "$TMP_DIR/t6"
+  MCJ_STRICT=1 javac -d "$TMP_DIR/t6" "$ROOT_DIR/tests/fixtures/CoreTest.java"
+  OUT6="$(java -Xverify:all -cp "$TMP_DIR/t6" test.CoreTest)"
+  [[ "$OUT6" == "CORE_OK:15:55:42:11" ]] || { echo "FAIL: mcj-jdk javac shim output: $OUT6"; exit 1; }
+  mcj-d8 --output "$TMP_DIR/t6-dex" "$TMP_DIR/t6"
+  if [[ -n "$DEXDUMP" ]]; then
+    "$DEXDUMP" -f "$TMP_DIR/t6-dex/classes.dex" >/dev/null
+  fi
+)
+echo "mcj-jdk drop-in verified!"
+
 echo "=== ALL VALIDATION TESTS PASSED ==="

@@ -5,10 +5,30 @@ An ultra-fast native C++20 Android-targeted Java & Kotlin compiler that emits bo
 ## Quick Start
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j"$(nproc)"
-./tests/run_tests.sh
+make build
+make test
 ```
+
+## Drop-In JDK Replacement (`mcj-jdk`)
+
+Package `mcj` as a standard JDK overlay (`JAVA_HOME` drop-in) wrapping your installed JDK (`java`, `jlink`, `jar`, `keytool`, `jmods`, `release`) while replacing `bin/javac` with native `mcj`:
+
+```bash
+make jdk                                  # builds dist/mcj-jdk/
+source dist/mcj-jdk/env.sh                # sets JAVA_HOME & PATH
+
+# Or install to ~/.local/share/mcj-jdk + ~/.local/bin/mcj:
+make install
+source ~/.local/share/mcj-jdk/env.sh
+```
+
+Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
+- `MCJ_STRICT=1` — disable automatic fallback to `javac.real` for unsupported JDK flags (e.g. annotation processors, `module-info.java`)
+- `MCJ_VERBOSE=1` — print `mcj` timing stats and any fallback reason
+- `MCJ_BYPASS=1` — temporarily pass straight through to `javac.real`
+- **Gradle integration:** `./gradlew -I "$JAVA_HOME/gradle/mcj-init.gradle" <tasks>` forks Gradle `JavaCompile` tasks to `mcj-jdk/bin/javac`
+- **Fast `d8` drop-in:** `mcj-d8 --output out/ classes/`
+- **Distributable tarball:** `make tarball` -> `dist/mcj-jdk-linux-x86_64.tar.gz`
 
 ## Usage
 
