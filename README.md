@@ -6,6 +6,11 @@ An ultra-fast native C++20 Android-targeted Java & Kotlin compiler that emits JV
 >
 > `mcj` intentionally grabs official third-party Java JARs and native C/C++ libraries (cached locally under `~/.cache/mcj/`, never committed as blobs) and compiles them **directly into self-contained native binaries**. **Code duplication across binaries is explicitly preferred over shared-library indirection or deduplication** whenever it improves execution speed, startup latency, or zero-dependency simplicity. For Android builds, `mcj`'s north star is dogfooding `mcj aot` to compile the Android SDK's own Java tools (`apksigner.jar`, `d8.jar` `D8`/`R8`) into cached native executables. Where Android ART and modern OpenJDK (17–25) diverge, `mcj aot` follows **OpenJDK semantics**.
 
+> **Scope & Design Assumptions for `mcj aot` (Short-Lived Tools & Strictly Sealed World)**
+>
+> - **Short-lived CLI / build-tool applications:** `mcj aot` is designed for **short-lived command-line and build-tool processes** (such as Android SDK tools like `apksigner`, `d8`, and `r8`), not long-running server daemons. To maximize startup speed, peak throughput, and runtime simplicity, it intentionally makes runtime concessions — most notably its memory management (**simple stop-the-world conservative mark-sweep `--gc=stw`** or a **no-GC bump-pointer TLAB block allocator `--gc=none`** that reclaims memory at process exit, rather than a concurrent/generational GC) and **no runtime JIT or speculative deoptimization tiering**.
+> - **Strictly sealed (closed) world:** The complete set of classes is **sealed at AOT compile time**. Applications that define, synthesize, or load new bytecode/types at runtime — including `ClassLoader.defineClass`, `SecureClassLoader.defineClass`, `MethodHandles.Lookup.defineClass` / `defineHiddenClass`, `Unsafe.defineClass` / `defineAnonymousClass`, `java.lang.reflect.Proxy.newProxyInstance` / `getProxyClass`, or dynamically loading unseen class files — **will not work** and are **refused at compile time** with a diagnostic whenever RTA-reachable.
+
 ## Quick Start
 
 ### Prerequisites
@@ -44,9 +49,10 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 # Build a standalone Gradle-free Android project (mcj.toml -> Maven/AARs -> aapt2 -> R.jar -> BuildConfig -> DEX -> signed APK)
 ./build/mcj build /path/to/memories --no-dex                                  # fast incremental edit-check
 ./build/mcj build /path/to/memories                                           # fast incremental + classes.dex
-./build/mcj build /path/to/memories --apk /path/to/memories.apk               # standalone fresh debug APK (46.5 MB)
+./build/mcj build /path/to/memories --apk /path/to/memories.apk               # standalone fresh debug APK (41.4 MB, native multi-DEX)
 ./build/mcj build /path/to/memories --release --apk /path/to/memories-rel.apk # R8-minified release APK (27.5 MB)
 ./build/mcj build /path/to/memories --bump-version --apk ./memories.apk       # monotonic versionCode stamp
+./build/mcj build /path/to/memories --clean --clean-global-cache --apk ./memories.apk
 
 # Run JUnit 4, Robolectric 4.x, Jetpack Compose UI & Roborazzi tests (zero Gradle!)
 ./build/mcj test /path/to/memories                                            # full suite (245/245 in 17.6s!)
