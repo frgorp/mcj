@@ -603,9 +603,17 @@ int32_t AotContext::user_cid(const std::string& internal_name) const {
 bool AotContext::is_method_compiled(const ParsedClass& c, const ParsedMethod& m) const {
     if (!m.has_code) return false;
     if (program_.reachable_methods.empty()) return true;
-    if (m.name == "<clinit>" || m.name == "toString" || m.name == "equals" || m.name == "hashCode") return true;
+    if (m.name == "<clinit>" && m.descriptor == "()V" && (m.access_flags & ACC_STATIC)) return true;
     std::string key = c.name + "#" + m.name + "#" + m.descriptor;
     return program_.reachable_methods.count(key) != 0;
+}
+
+bool AotContext::is_sig_compiled(const ParsedClass* c, const std::string& name, const std::string& desc) const {
+    if (!c) return false;
+    for (const auto& m : c->methods) {
+        if (m.name == name && m.descriptor == desc) return is_method_compiled(*c, m);
+    }
+    return false;
 }
 
 const BuiltinClassSpec* AotContext::find_builtin_class(const std::string& internal_name) const {
@@ -1296,10 +1304,11 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
         for (const auto& hk : kObjHooks) {
             if (hk.requires_charseq && !is_charseq) continue;
             const ParsedClass* impl = resolve_virtual_impl(c->name, c->name, hk.jname, hk.jdesc);
-            if (!impl) continue;
+            if (!impl || !is_sig_compiled(impl, hk.jname, hk.jdesc)) continue;
             const ParsedClass* sup_impl = find_class(c->super_name)
                 ? resolve_virtual_impl(c->super_name, c->super_name, hk.jname, hk.jdesc)
                 : nullptr;
+            if (sup_impl && !is_sig_compiled(sup_impl, hk.jname, hk.jdesc)) sup_impl = nullptr;
             if (impl != sup_impl) {
                 out << "    " << hk.cpp_decl << ";\n";
             }
@@ -1364,10 +1373,11 @@ void AotContext::emit_class_clinit_and_hooks(std::ostream& out, const ParsedClas
     for (const auto& hk : kObjHooks) {
         if (hk.requires_charseq && !is_charseq) continue;
         const ParsedClass* impl = resolve_virtual_impl(c.name, c.name, hk.jname, hk.jdesc);
-        if (!impl) continue;
+        if (!impl || !is_sig_compiled(impl, hk.jname, hk.jdesc)) continue;
         const ParsedClass* sup_impl = find_class(c.super_name)
             ? resolve_virtual_impl(c.super_name, c.super_name, hk.jname, hk.jdesc)
             : nullptr;
+        if (sup_impl && !is_sig_compiled(sup_impl, hk.jname, hk.jdesc)) sup_impl = nullptr;
         if (impl == sup_impl) continue;
 
         std::string sig = hk.cpp_decl;
@@ -1601,9 +1611,9 @@ void AotContext::emit_meta_unit(std::ostream& out,
             } else if (f.const_value.kind == ConstValue::LONG) {
                 out << aot_long_lit(f.const_value.i);
             } else if (f.const_value.kind == ConstValue::FLOAT) {
-                out << aot_float_bits_expr(static_cast<float>(f.const_value.d));
+                out << aot_float_raw_expr(static_cast<uint32_t>(f.const_value.raw_bits));
             } else if (f.const_value.kind == ConstValue::DOUBLE) {
-                out << aot_double_bits_expr(f.const_value.d);
+                out << aot_double_raw_expr(f.const_value.raw_bits);
             } else {
                 out << "{}";
             }

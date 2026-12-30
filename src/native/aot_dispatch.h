@@ -137,6 +137,7 @@ public:
 
     // Method reachability filter (honors program.reachable_methods when non-empty).
     bool is_method_compiled(const ParsedClass& c, const ParsedMethod& m) const;
+    bool is_sig_compiled(const ParsedClass* c, const std::string& name, const std::string& desc) const;
 
     // Builtin runtime registry (auto-loaded from mcj_rt_builtins.def if present).
     const BuiltinClassSpec* find_builtin_class(const std::string& internal_name) const;
