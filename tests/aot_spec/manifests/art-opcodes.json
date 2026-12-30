@@ -1,0 +1,43 @@
+{
+  "suite": "art-opcodes",
+  "tier": 1,
+  "source": "art",
+  "description": "Android ART bytecode opcode, integer/long/float/double arithmetic, switch, bitwise, shift, conversion, bounds, and optimizing-compiler conformance run-tests.",
+  "tests": [
+    {
+      "id": "art-opcodes/003-omnibus-opcodes-pure",
+      "art_test": "003-omnibus-opcodes",
+      "extra_sources": ["real_jars/drivers/OmnibusPureMain.java"],
+      "main_class": "OmnibusPureMain",
+      "tags": ["opcodes", "omnibus", "math", "switch", "monitor", "arrays", "exceptions"],
+      "note": "Runs all 13 pure-JVMS/ART sub-suites of 003-omnibus-opcodes (omits Dalvik-wording Classes.checkCast and javac_post UnresTest1/2)."
+    },
+    {"id": "art-opcodes/012-math", "art_test": "012-math", "tags": ["math", "int", "long"]},
+    {"id": "art-opcodes/013-math2", "art_test": "013-math2", "tags": ["math", "int", "overflow"]},
+    {"id": "art-opcodes/014-math3", "art_test": "014-math3", "tags": ["math", "int", "div-zero"]},
+    {"id": "art-opcodes/015-checker-switch", "art_test": "015-checker-switch", "tags": ["switch", "tableswitch", "lookupswitch"]},
+    {"id": "art-opcodes/017-float", "art_test": "017-float", "tags": ["float", "double", "ieee754"]},
+    {"id": "art-opcodes/027-arithmetic", "art_test": "027-arithmetic", "tags": ["math", "shifts", "int", "long"]},
+    {"id": "art-opcodes/057-math-intrinsics", "art_test": "057-math-intrinsics", "tags": ["math", "intrinsics"]},
+    {"id": "art-opcodes/090-loop-formation", "art_test": "090-loop-formation", "tags": ["control-flow", "loops"]},
+    {"id": "art-opcodes/095-switch-MAX_INT", "art_test": "095-switch-MAX_INT", "tags": ["switch", "edge-case"]},
+    {"id": "art-opcodes/107-int-math2", "art_test": "107-int-math2", "tags": ["math", "int"]},
+    {"id": "art-opcodes/112-double-math", "art_test": "112-double-math", "tags": ["double", "math"]},
+    {"id": "art-opcodes/123-inline-execute2", "art_test": "123-inline-execute2", "tags": ["math", "string", "intrinsics"]},
+    {"id": "art-opcodes/140-dce-regression", "art_test": "140-dce-regression", "tags": ["control-flow"]},
+    {"id": "art-opcodes/302-float-conversion", "art_test": "302-float-conversion", "tags": ["float", "double", "conversions"]},
+    {"id": "art-opcodes/401-optimizing-compiler", "art_test": "401-optimizing-compiler", "tags": ["opcodes", "math", "control-flow"]},
+    {"id": "art-opcodes/402-optimizing-control-flow", "art_test": "402-optimizing-control-flow", "tags": ["control-flow"]},
+    {"id": "art-opcodes/403-optimizing-long", "art_test": "403-optimizing-long", "tags": ["long", "math"]},
+    {"id": "art-opcodes/410-floats", "art_test": "410-floats", "tags": ["float", "double"]},
+    {"id": "art-opcodes/411-optimizing-arith", "art_test": "411-optimizing-arith", "tags": ["math", "int", "long"]},
+    {"id": "art-opcodes/419-long-parameter", "art_test": "419-long-parameter", "tags": ["long", "calling-convention"]},
+    {"id": "art-opcodes/422-type-conversion", "art_test": "422-type-conversion", "tags": ["conversions", "primitives"]},
+    {"id": "art-opcodes/427-bitwise", "art_test": "427-bitwise", "tags": ["bitwise", "int", "long"]},
+    {"id": "art-opcodes/436-rem-float", "art_test": "436-rem-float", "tags": ["float", "double", "rem"]},
+    {"id": "art-opcodes/436-shift-constant", "art_test": "436-shift-constant", "tags": ["shifts", "int", "long"]},
+    {"id": "art-opcodes/439-swap-double", "art_test": "439-swap-double", "tags": ["double", "stack"]},
+    {"id": "art-opcodes/449-checker-bce-rem", "art_test": "449-checker-bce-rem", "tags": ["arrays", "bounds", "rem"]},
+    {"id": "art-opcodes/2275-integral-unsigned-arithmetic", "art_test": "2275-integral-unsigned-arithmetic", "tags": ["math", "unsigned", "int", "long"]}
+  ]
+}
