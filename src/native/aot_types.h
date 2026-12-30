@@ -50,12 +50,15 @@ struct AotOptions {
     std::string output_path;         // output binary or .so path
     std::string main_class;          // optional explicit main class (internal or dot name); overrides MANIFEST.MF
     std::string target = "host";     // "host" (native Linux x86_64) or "android-arm64" (Android NDK aarch64)
+    std::string gc_mode = "stw";     // "stw" (-DMCJ_GC_MODE=1) or "none" (-DMCJ_GC_MODE=0)
     bool shared_lib = false;         // emit .so instead of executable
     bool emit_cpp_only = false;      // write single merged generated .cpp directly to output_path
     bool keep_cpp = false;           // keep intermediate generated C++ files alongside binary
     int opt_level = 3;               // -O0..-O3
     int jobs = 0;                    // parallel C++ compile jobs (0 = auto nproc)
-    int max_classes_per_tu = 24;     // classes per generated C++ translation unit
+    int max_classes_per_tu = 24;     // max classes per generated C++ translation unit
+    int max_loc_per_tu = 3000;       // target generated LOC budget per TU (0 = class-count only)
+    bool no_obj_cache = false;       // disable per-TU .o and PCH disk caches (--no-obj-cache)
     bool all_classes = false;        // disable reachability tree-shaking
     bool embed_resources = true;     // embed non-.class JAR resources
     std::vector<std::string> keep_patterns; // extra class/package roots to preserve (--keep)
