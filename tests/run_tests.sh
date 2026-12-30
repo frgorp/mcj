@@ -86,10 +86,23 @@ bash "$ROOT_DIR/scripts/package-jdk.sh" --skip-build --out "$TMP_DIR/mcj-jdk" >/
 )
 echo "mcj-jdk drop-in verified!"
 
-echo "=== Test 7: Native C++ Kotlin (.kt) -> .class (JVM -Xverify:all) + direct .dex ==="
+echo "=== Test 7: Kotlin K2 (.kt) -> .class (JVM -Xverify:all) + direct .dex ==="
 mkdir -p "$TMP_DIR/t7"
 "$MCJ" --no-android --stats -d "$TMP_DIR/t7" --dex "$TMP_DIR/t7/classes.dex" "$ROOT_DIR/tests/fixtures/KotlinCoreTest.kt"
-OUT7="$(java -Xverify:all -cp "$TMP_DIR/t7" ktest.KotlinCoreTestKt)"
+KT_STDLIB=""
+for d in "${MCJ_CACHE_DIR:-$HOME/.cache/mcj}/maven" "$HOME/.gradle/caches" "$HOME/.m2/repository"; do
+  [[ -d "$d" ]] || continue
+  KT_STDLIB="$(find "$d" -name 'kotlin-stdlib-2.0.21.jar' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$KT_STDLIB" ]] && break
+done
+if [[ -z "$KT_STDLIB" ]]; then
+  for d in "${MCJ_CACHE_DIR:-$HOME/.cache/mcj}/maven" "$HOME/.gradle/caches" "$HOME/.m2/repository"; do
+    [[ -d "$d" ]] || continue
+    KT_STDLIB="$(find "$d" -name 'kotlin-stdlib-2.*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' 2>/dev/null | sort -V | tail -n 1 || true)"
+    [[ -n "$KT_STDLIB" ]] && break
+  done
+fi
+OUT7="$(java -Xverify:all -cp "$TMP_DIR/t7${KT_STDLIB:+:$KT_STDLIB}" ktest.KotlinCoreTestKt)"
 echo "JVM output: $OUT7"
 [[ "$OUT7" == "KT_OK:42:15:55:ok:two:3:Point(x=10, y=32)" ]] || { echo "FAIL: unexpected Kotlin output: $OUT7"; exit 1; }
 if [[ -n "$DEXDUMP" ]]; then

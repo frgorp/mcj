@@ -2,7 +2,6 @@
 #include "android/android_packager.h"
 #include "android/maven_resolver.h"
 #include "android/mcj_toml.h"
-#include "classpath/class_reader.h"
 #include "classpath/classpath.h"
 #include "classpath/zip_reader.h"
 #include "common/util.h"
@@ -10,7 +9,6 @@
 #include "java/codegen.h"
 #include "java/parser.h"
 #include "java/sema.h"
-#include "kotlin/kt_frontend.h"
 #include "kotlin/kotlin_runner.h"
 
 #include <algorithm>
@@ -212,64 +210,40 @@ uint64_t hash_file_fast(const std::string& path) {
     return fnv1a_64(b.data(), b.size());
 }
 
-bool env_flag_enabled(const char* name) {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return false;
-    std::string s(v);
-    return s == "1" || s == "true" || s == "yes" || s == "on";
-}
-
 struct NativeCompileResult {
     bool ok = false;
-    size_t class_count = 0;
     Diagnostics diag;
 };
 
 NativeCompileResult compile_native_sources(
-    const std::vector<std::string>& files,
-    const std::vector<std::string>* preloaded_sources,
-    bool is_kotlin,
+    const std::vector<std::string>& java_files,
     const std::vector<std::string>& cp_entries,
     const std::vector<fs::path>& out_dirs) {
     NativeCompileResult res;
-    if (files.empty()) {
+    if (java_files.empty()) {
         res.ok = true;
         return res;
     }
-
     Classpath cp;
     for (const auto& e : cp_entries) {
         if (!e.empty()) cp.add_entry(e);
     }
     cp.add_jdk_stdlib();
 
-    std::vector<std::unique_ptr<CompilationUnit>> units(files.size());
-    std::vector<Diagnostics> pdiags(files.size());
-    parallel_for(files.size(), [&](size_t i) {
-        std::string buf;
-        const std::string* sp = nullptr;
-        if (preloaded_sources) {
-            sp = &(*preloaded_sources)[i];
-        } else {
-            if (!read_file_string(files[i], buf)) {
-                pdiags[i].error(files[i], 0, 0, "failed to read source file");
-                return;
-            }
-            sp = &buf;
+    std::vector<std::unique_ptr<CompilationUnit>> units(java_files.size());
+    std::vector<Diagnostics> pdiags(java_files.size());
+    parallel_for(java_files.size(), [&](size_t i) {
+        std::string src;
+        if (!read_file_string(java_files[i], src)) {
+            pdiags[i].error(java_files[i], 0, 0, "failed to read source file");
+            return;
         }
-        units[i] = is_kotlin ? parse_kotlin_to_ast(files[i], *sp, pdiags[i])
-                             : parse_java(files[i], *sp, pdiags[i]);
+        units[i] = parse_java(java_files[i], src, pdiags[i]);
     });
     for (auto& d : pdiags) {
         for (auto& it : d.items) res.diag.items.push_back(std::move(it));
     }
     if (res.diag.has_errors()) return res;
-    for (size_t i = 0; i < units.size(); ++i) {
-        if (!units[i]) {
-            res.diag.error(files[i], 0, 0, "failed to parse source file");
-            return res;
-        }
-    }
 
     std::vector<std::unique_ptr<ClassDecl>> extra;
     std::vector<std::pair<std::string, ClassDecl*>> all_cls;
@@ -293,159 +267,8 @@ NativeCompileResult compile_native_sources(
             }
         }
     }
-    res.class_count = emitted.size();
     res.ok = true;
     return res;
-}
-
-std::string first_diag_error(const Diagnostics& diag) {
-    for (const auto& d : diag.items) {
-        if (!d.is_warning) {
-            std::string loc = d.file.empty() ? "" : (fs::path(d.file).filename().string() + ":" + std::to_string(d.line) + ": ");
-            std::string msg = loc + d.message;
-            if (msg.size() > 140) msg = msg.substr(0, 137) + "...";
-            return msg;
-        }
-    }
-    return "native compile error";
-}
-
-// Compute a deterministic ABI hash over all .class files under `dir` using ClassSummary
-// (class/super/interfaces/inner classes/fields+ConstantValue/method names+descriptors+flags),
-// deliberately excluding method `Code` bytes so body-only edits skip Kotlin K2!
-uint64_t compute_classes_dir_abi_hash(const fs::path& dir) {
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return 0;
-    std::vector<fs::path> files;
-    for (const auto& e : fs::recursive_directory_iterator(dir, ec)) {
-        if (e.is_regular_file() && ends_with(e.path().string(), ".class")) {
-            files.push_back(e.path());
-        }
-    }
-    if (files.empty()) return 0;
-    std::sort(files.begin(), files.end());
-
-    uint64_t h = 14695981039346656037ULL;
-    auto mix_str = [&](std::string_view sv) {
-        h = fnv1a_64(sv, h);
-        uint8_t sep = 0xff;
-        h = fnv1a_64(&sep, 1, h);
-    };
-    auto mix_u64 = [&](uint64_t v) {
-        h = fnv1a_64(&v, sizeof(v), h);
-    };
-
-    for (const auto& f : files) {
-        std::vector<uint8_t> bytes;
-        if (!read_file_bytes(f.string(), bytes)) continue;
-        ClassSummary cs;
-        if (!parse_class_summary(bytes.data(), bytes.size(), cs)) {
-            mix_str("RAW");
-            mix_str(fs::relative(f, dir, ec).string());
-            h = fnv1a_64(bytes.data(), bytes.size(), h);
-            continue;
-        }
-        mix_str("C");
-        mix_str(cs.name);
-        mix_u64(cs.access_flags);
-        mix_str(cs.super_name);
-
-        auto ifaces = cs.interfaces;
-        std::sort(ifaces.begin(), ifaces.end());
-        for (const auto& itf : ifaces) mix_str(itf);
-
-        auto inners = cs.inner_classes;
-        std::sort(inners.begin(), inners.end());
-        for (const auto& in : inners) mix_str(in);
-
-        std::vector<const FieldSummary*> flds;
-        flds.reserve(cs.fields.size());
-        for (const auto& fld : cs.fields) flds.push_back(&fld);
-        std::sort(flds.begin(), flds.end(), [](const FieldSummary* a, const FieldSummary* b) {
-            if (a->name != b->name) return a->name < b->name;
-            return a->descriptor < b->descriptor;
-        });
-        for (const auto* fld : flds) {
-            mix_str("F");
-            mix_str(fld->name);
-            mix_str(fld->descriptor);
-            mix_u64(fld->access_flags);
-            mix_u64(static_cast<uint64_t>(fld->const_value.kind));
-            switch (fld->const_value.kind) {
-                case ConstValue::NONE: break;
-                case ConstValue::INT:
-                case ConstValue::LONG: mix_u64(static_cast<uint64_t>(fld->const_value.i)); break;
-                case ConstValue::FLOAT:
-                case ConstValue::DOUBLE: mix_u64(fld->const_value.raw_bits); break;
-                case ConstValue::STRING: mix_str(fld->const_value.s); break;
-            }
-        }
-
-        std::vector<const MethodSummary*> mths;
-        mths.reserve(cs.methods.size());
-        for (const auto& m : cs.methods) mths.push_back(&m);
-        std::sort(mths.begin(), mths.end(), [](const MethodSummary* a, const MethodSummary* b) {
-            if (a->name != b->name) return a->name < b->name;
-            return a->descriptor < b->descriptor;
-        });
-        for (const auto* m : mths) {
-            mix_str("M");
-            mix_str(m->name);
-            mix_str(m->descriptor);
-            mix_u64(m->access_flags);
-        }
-    }
-    return h;
-}
-
-struct PersistedKtPartition {
-    bool valid = false;
-    bool force_k2 = false;
-    bool had_demotion = false;
-    std::unordered_set<std::string> native_set;
-    std::unordered_set<std::string> k2_set;
-};
-
-PersistedKtPartition load_kt_partition(const std::string& path) {
-    PersistedKtPartition p;
-    std::ifstream in(path);
-    if (!in) return p;
-    std::string line;
-    bool saw_hdr = false;
-    while (std::getline(in, line)) {
-        if (starts_with(line, "#HDR=")) {
-            saw_hdr = true;
-            p.force_k2 = (line.find("force_k2=1") != std::string::npos);
-            p.had_demotion = (line.find("demoted=1") != std::string::npos);
-            continue;
-        }
-        auto tab = line.find('\t');
-        if (tab == std::string::npos) continue;
-        std::string mode = line.substr(0, tab);
-        std::string fp = line.substr(tab + 1);
-        if (mode == "native") p.native_set.insert(std::move(fp));
-        else if (mode == "k2") p.k2_set.insert(std::move(fp));
-    }
-    p.valid = saw_hdr;
-    return p;
-}
-
-void save_kt_partition(
-    const std::string& path,
-    bool force_k2,
-    bool had_demotion,
-    const std::vector<std::string>& native_files,
-    const std::vector<std::string>& k2_files) {
-    fs::path p(path);
-    if (p.has_parent_path()) {
-        std::error_code ec;
-        fs::create_directories(p.parent_path(), ec);
-    }
-    std::ofstream out(path);
-    out << "#HDR=v1;force_k2=" << (force_k2 ? "1" : "0")
-        << ";demoted=" << (had_demotion ? "1" : "0") << "\n";
-    for (const auto& f : native_files) out << "native\t" << f << "\n";
-    for (const auto& f : k2_files) out << "k2\t" << f << "\n";
 }
 
 bool is_pure_app_dex(const std::vector<uint8_t>& dex, const std::string& ns_prefix) {
@@ -635,10 +458,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
     fs::path out_base = opts.out_dir.empty() ? (proj / "app/build/mcj" / opts.variant) : fs::path(opts.out_dir);
     fs::path classes_dir = out_base / "classes";
     fs::path java_classes_dir = out_base / "java-classes";
-    fs::path native_kt_classes_dir = out_base / "native-kt-classes";
     fs::path gen_dir = out_base / "generated";
-    bool no_java_fallback = env_flag_enabled("MCJ_NO_JAVA_FALLBACK");
-    bool force_k2 = opts.force_k2 || env_flag_enabled("MCJ_FORCE_K2");
     if (opts.clean_global_cache) {
         std::string cache_dir = get_cache_dir();
         if (!cache_dir.empty() && cache_dir != "/" && fs::exists(cache_dir, ec)) {
@@ -651,6 +471,22 @@ int build_android_project(const AndroidBuildOptions& opts) {
     if (opts.clean && fs::exists(out_base, ec)) {
         fs::remove_all(out_base, ec);
     }
+    // Remove leftover artifacts from the retired hybrid native-Kotlin path so stale .class files
+    // cannot linger and any previously native-compiled .kt files are rebuilt cleanly via K2.
+    bool had_legacy_native_kt = false;
+    if (!opts.check_only) {
+        fs::path legacy_native_kt = out_base / "native-kt-classes";
+        had_legacy_native_kt = fs::exists(legacy_native_kt, ec);
+        if (had_legacy_native_kt) {
+            fs::remove_all(legacy_native_kt, ec);
+            fs::remove_all(classes_dir, ec);
+            fs::remove(out_base / "hashes.tsv", ec);
+        }
+        fs::remove(out_base / "kt-partition.tsv", ec);
+        fs::remove(out_base / "native-kt-abi.txt", ec);
+        fs::remove(out_base / "k2-ok.sig", ec);
+    }
+
     fs::create_directories(classes_dir, ec);
     fs::create_directories(java_classes_dir, ec);
     fs::create_directories(gen_dir, ec);
@@ -802,95 +638,30 @@ int build_android_project(const AndroidBuildOptions& opts) {
     std::sort(java_files.begin(), java_files.end());
     std::sort(kt_files.begin(), kt_files.end());
 
-    // Hash all source files in parallel (and retain .kt source text for partitioning/native compile)
-    std::vector<uint64_t> java_hashes(java_files.size(), 0);
-    std::vector<std::string> kt_sources(kt_files.size());
-    std::vector<uint64_t> kt_hashes(kt_files.size(), 0);
-    const size_t total_src = java_files.size() + kt_files.size();
-    parallel_for(total_src, [&](size_t i) {
-        if (i < java_files.size()) {
-            java_hashes[i] = hash_file_fast(java_files[i]);
-        } else {
-            size_t ki = i - java_files.size();
-            if (read_file_string(kt_files[ki], kt_sources[ki])) {
-                kt_hashes[ki] = fnv1a_64(kt_sources[ki]);
-            }
-        }
-    });
+    // Hash all source files in parallel
+    std::vector<std::string> all_src = java_files;
+    all_src.insert(all_src.end(), kt_files.begin(), kt_files.end());
+    std::vector<uint64_t> hashes(all_src.size(), 0);
+    parallel_for(all_src.size(), [&](size_t i) { hashes[i] = hash_file_fast(all_src[i]); });
 
     std::string manifest_path = (out_base / "hashes.tsv").string();
-    auto prev_hashes = opts.clean ? std::unordered_map<std::string, uint64_t>{} : load_hash_manifest(manifest_path);
+    auto prev_hashes = (opts.clean || had_legacy_native_kt)
+                           ? std::unordered_map<std::string, uint64_t>{}
+                           : load_hash_manifest(manifest_path);
     std::unordered_map<std::string, uint64_t> cur_hashes;
     std::vector<std::string> mod_java, mod_kt, rem_kt;
-    std::unordered_set<std::string> mod_kt_set;
 
-    for (size_t i = 0; i < java_files.size(); ++i) {
-        cur_hashes[java_files[i]] = java_hashes[i];
-        auto it = prev_hashes.find(java_files[i]);
-        if (it == prev_hashes.end() || it->second != java_hashes[i]) {
-            mod_java.push_back(java_files[i]);
-        }
-    }
-    for (size_t i = 0; i < kt_files.size(); ++i) {
-        cur_hashes[kt_files[i]] = kt_hashes[i];
-        auto it = prev_hashes.find(kt_files[i]);
-        if (it == prev_hashes.end() || it->second != kt_hashes[i]) {
-            mod_kt.push_back(kt_files[i]);
-            mod_kt_set.insert(kt_files[i]);
+    for (size_t i = 0; i < all_src.size(); ++i) {
+        cur_hashes[all_src[i]] = hashes[i];
+        auto it = prev_hashes.find(all_src[i]);
+        if (it == prev_hashes.end() || it->second != hashes[i]) {
+            if (ends_with(all_src[i], ".java")) mod_java.push_back(all_src[i]);
+            else mod_kt.push_back(all_src[i]);
         }
     }
     for (const auto& kv : prev_hashes) {
         if (cur_hashes.find(kv.first) == cur_hashes.end() && ends_with(kv.first, ".kt")) {
             rem_kt.push_back(kv.first);
-        }
-    }
-
-    // Partition .kt files into native C++ (kt_frontend) vs Kotlin K2 subsets
-    std::string part_path = (out_base / "kt-partition.tsv").string();
-    std::string abi_path = (out_base / "native-kt-abi.txt").string();
-    PersistedKtPartition prev_part = opts.clean ? PersistedKtPartition{} : load_kt_partition(part_path);
-    if (!prev_part.valid && !prev_hashes.empty() && !opts.clean) {
-        // Legacy upgrade compatibility: prior build compiled all .kt files with K2.
-        for (const auto& kv : prev_hashes) {
-            if (ends_with(kv.first, ".kt")) prev_part.k2_set.insert(kv.first);
-        }
-    }
-    std::string prev_native_abi = "0000000000000000";
-    if (!opts.clean) {
-        std::string raw_abi;
-        if (read_file_string(abi_path, raw_abi)) {
-            std::string t = trim(raw_abi);
-            if (!t.empty()) prev_native_abi = t;
-        }
-    }
-
-    std::vector<size_t> native_indices;
-    std::vector<size_t> k2_indices;
-    if (!kt_files.empty()) {
-        bool can_reuse_part = !opts.check_only && mod_kt.empty() && rem_kt.empty() &&
-                              !prev_hashes.empty() && !opts.clean && prev_part.valid &&
-                              prev_part.force_k2 == force_k2 && (!prev_part.had_demotion || !no_java_fallback) &&
-                              (prev_part.native_set.size() + prev_part.k2_set.size() == kt_files.size());
-        if (force_k2) {
-            k2_indices.resize(kt_files.size());
-            for (size_t i = 0; i < kt_files.size(); ++i) k2_indices[i] = i;
-        } else if (can_reuse_part) {
-            bool all_matched = true;
-            for (size_t i = 0; i < kt_files.size(); ++i) {
-                if (prev_part.native_set.count(kt_files[i])) native_indices.push_back(i);
-                else if (prev_part.k2_set.count(kt_files[i])) k2_indices.push_back(i);
-                else { all_matched = false; break; }
-            }
-            if (!all_matched) {
-                native_indices.clear();
-                k2_indices.clear();
-                can_reuse_part = false;
-            }
-        }
-        if (!force_k2 && !can_reuse_part) {
-            KtPartition part = partition_kotlin_files(kt_files, kt_sources);
-            native_indices = std::move(part.native_indices);
-            k2_indices = std::move(part.k2_indices);
         }
     }
     double ms_scan = t_scan.elapsed_ms();
@@ -900,9 +671,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
                   << "Variant:      " << opts.variant << " (versionCode=" << ver.version_code
                   << ", versionName=" << ver.version_name << ")\n"
                   << "compileSdk:   " << cfg.compile_sdk << " (" << android_jar << ")\n"
-                  << "Kotlin:       " << cfg.kotlin_version << " (" << native_indices.size() << " native, "
-                  << k2_indices.size() << " K2" << (force_k2 ? "; forced" : "")
-                  << "; compose=" << (cfg.has_compose ? "yes" : "no")
+                  << "Kotlin:       " << cfg.kotlin_version << " (compose=" << (cfg.has_compose ? "yes" : "no")
                   << ", serialization=" << (cfg.has_serialization ? "yes" : "no") << ")\n"
                   << "Classpath:    " << cp_jars.size() << " JARs (" << aars.size() << " AARs)\n"
                   << "Sources:      " << kt_files.size() << " .kt, " << java_files.size() << " .java\n"
@@ -920,8 +689,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
         Timer t_java;
         std::vector<std::string> java_cp = {android_jar};
         if (!r_jar.empty()) java_cp.push_back(r_jar);
-        NativeCompileResult jres = compile_native_sources(
-            java_files, nullptr, /*is_kotlin=*/false, java_cp, {java_classes_dir, classes_dir});
+        NativeCompileResult jres = compile_native_sources(java_files, java_cp, {java_classes_dir, classes_dir});
         if (!jres.ok) {
             jres.diag.print_all();
             return 1;
@@ -930,256 +698,57 @@ int build_android_project(const AndroidBuildOptions& opts) {
         any_compiled = true;
     }
 
-    // 5a. Compile simple .kt files NATIVELY in C++ via kt_frontend into native-kt-classes/
-    double ms_native_kt = 0.0;
+    // 5. Compile .kt files incrementally via one-shot Kotlin K2 + Compose + Serialization runner
     double ms_kt = 0.0;
-    std::vector<std::string> native_files;
-    std::vector<std::string> native_srcs;
-    std::unordered_set<std::string> native_set;
-    native_files.reserve(native_indices.size());
-    native_srcs.reserve(native_indices.size());
-    for (size_t idx : native_indices) {
-        native_files.push_back(kt_files[idx]);
-        native_srcs.push_back(kt_sources[idx]);
-        native_set.insert(kt_files[idx]);
-    }
-    std::vector<std::string> k2_files;
-    std::unordered_set<std::string> k2_set;
-    k2_files.reserve(k2_indices.size());
-    for (size_t idx : k2_indices) {
-        k2_files.push_back(kt_files[idx]);
-        k2_set.insert(kt_files[idx]);
-    }
-
-    size_t demoted_count = 0;
-    std::string demote_reason;
-    bool need_native_kt = false;
-    bool native_kt_abi_changed = false;
-    std::string cur_native_abi = "0000000000000000";
-
-    if (native_files.empty()) {
-        if (fs::exists(native_kt_classes_dir, ec)) fs::remove_all(native_kt_classes_dir, ec);
-        native_kt_abi_changed = (prev_native_abi != cur_native_abi) || !prev_part.native_set.empty();
-        if (!prev_part.native_set.empty()) any_compiled = true;
-    } else {
-        bool native_membership_changed = (native_set != prev_part.native_set);
-        bool any_native_dirty = false;
-        for (const auto& f : native_files) {
-            if (mod_kt_set.count(f)) { any_native_dirty = true; break; }
-        }
-        bool native_dir_missing = !fs::is_directory(native_kt_classes_dir, ec);
-        need_native_kt = native_membership_changed || any_native_dirty || !mod_java.empty() ||
-                         res_out.changed || prev_hashes.empty() || opts.clean || native_dir_missing;
-        if (need_native_kt) {
-            if (!opts.quiet) {
-                std::cout << "==> Compiling " << native_files.size() << " Kotlin file(s) natively..." << std::endl;
-            }
-            fs::remove_all(native_kt_classes_dir, ec);
-            fs::create_directories(native_kt_classes_dir, ec);
-            std::vector<std::string> native_cp = cp_jars;
-            native_cp.push_back(java_classes_dir.string());
-            Timer t_nkt;
-            NativeCompileResult nres = compile_native_sources(
-                native_files, &native_srcs, /*is_kotlin=*/true, native_cp, {native_kt_classes_dir});
-            ms_native_kt = t_nkt.elapsed_ms();
-            if (!nres.ok) {
-                if (no_java_fallback) {
-                    nres.diag.print_all();
-                    std::cerr << "mcj build: native Kotlin compilation failed and --no-java-fallback is set\n";
-                    return 1;
-                }
-                demoted_count = native_files.size();
-                demote_reason = first_diag_error(nres.diag);
-                fs::remove_all(native_kt_classes_dir, ec);
-                for (const auto& f : native_files) {
-                    k2_files.push_back(f);
-                    k2_set.insert(f);
-                }
-                std::sort(k2_files.begin(), k2_files.end());
-                native_files.clear();
-                native_set.clear();
-                cur_native_abi = "0000000000000000";
-                native_kt_abi_changed = (prev_native_abi != cur_native_abi) || !prev_part.native_set.empty();
-                if (!opts.quiet) {
-                    std::cout << "    [mcj] native Kotlin compile failed (" << demote_reason
-                              << "); demoting " << demoted_count << " file(s) to K2" << std::endl;
-                }
+    bool need_kt = !kt_files.empty() && (!mod_kt.empty() || !rem_kt.empty() || !mod_java.empty() || prev_hashes.empty() || res_out.changed);
+    if (need_kt) {
+        if (!opts.quiet) {
+            if (prev_hashes.empty() || opts.clean) {
+                std::cout << "==> Compiling Kotlin (" << kt_files.size() << " files, full build)..." << std::endl;
             } else {
-                any_compiled = true;
-                cur_native_abi = hex64(compute_classes_dir_abi_hash(native_kt_classes_dir));
-                native_kt_abi_changed = (cur_native_abi != prev_native_abi) || prev_part.native_set.empty();
+                std::cout << "==> Compiling Kotlin (" << mod_kt.size() << " dirty / " << kt_files.size() << " total, incremental)..." << std::endl;
             }
-        } else {
-            cur_native_abi = prev_native_abi;
         }
-    }
-
-    // 5b. Compile remaining .kt files incrementally via one-shot Kotlin K2 + Compose + Serialization runner
-    bool k2_membership_changed = (k2_set != prev_part.k2_set);
-    bool native_membership_changed_final = (native_set != prev_part.native_set);
-    bool ran_k2 = false;
-    bool skipped_k2_abi_unchanged = false;
-    std::string k2_ver_display = cfg.kotlin_version;
-    fs::path k2_ok_path = out_base / "k2-ok.sig";
-    bool prev_k2_dirty = !prev_part.k2_set.empty() && prev_part.valid && !fs::is_regular_file(k2_ok_path, ec);
-
-    if (k2_files.empty()) {
-        if (!prev_part.k2_set.empty() || fs::exists(k2_ok_path, ec)) {
-            // All remaining Kotlin files moved to native or were removed: drop stale K2 outputs.
-            fs::remove_all(classes_dir, ec);
-            fs::create_directories(classes_dir, ec);
-            fs::remove_all(out_base / "ic-work", ec);
-            fs::remove(k2_ok_path, ec);
-            any_compiled = true;
-        }
-    } else {
-        std::vector<std::string> mod_k2;
-        std::vector<std::string> rem_k2;
-        for (const auto& f : k2_files) {
-            if (mod_kt_set.count(f) || !prev_part.k2_set.count(f)) mod_k2.push_back(f);
-        }
-        size_t dirty_k2_kt_count = mod_k2.size();
-        mod_k2.insert(mod_k2.end(), mod_java.begin(), mod_java.end());
-        for (const auto& f : prev_part.k2_set) {
-            if (!k2_set.count(f)) rem_k2.push_back(f);
+        Timer t_kt;
+        KotlinToolchain tc = locate_kotlin_toolchain(cfg.kotlin_version);
+        if (!tc.valid()) {
+            std::cerr << "mcj build: Kotlin " << cfg.kotlin_version << " compiler jars not found in cache or Maven Central\n";
+            return 1;
         }
 
-        bool need_k2 = !mod_k2.empty() || !rem_k2.empty() || !mod_java.empty() || res_out.changed ||
-                       prev_hashes.empty() || opts.clean || native_kt_abi_changed || k2_membership_changed ||
-                       prev_k2_dirty;
-        if (need_k2) {
-            if (!opts.quiet) {
-                if (prev_part.k2_set.empty() || opts.clean) {
-                    std::cout << "==> Compiling Kotlin (" << k2_files.size() << " files, full build)..." << std::endl;
-                } else {
-                    std::cout << "==> Compiling Kotlin (" << dirty_k2_kt_count << " dirty / "
-                              << k2_files.size() << " total, incremental)..." << std::endl;
-                }
-            }
-            Timer t_kt;
-            KotlinToolchain tc = locate_kotlin_toolchain(cfg.kotlin_version);
-            if (!tc.valid()) {
-                std::cerr << "mcj build: Kotlin " << cfg.kotlin_version << " compiler jars not found in cache or Maven Central\n";
-                return 1;
-            }
-            k2_ver_display = tc.version;
+        KotlinCompileRequest req;
+        req.project_id = proj.string() + ":" + opts.variant;
+        req.project_root = proj.string();
+        req.build_dir = out_base.string();
+        req.output_dir = classes_dir.string();
+        req.kotlin_version = tc.version;
+        req.jvm_target = cfg.jvm_target;
+        req.module_name = proj.filename().string() + "_" + opts.variant;
+        req.classpath = cp_jars;
+        req.classpath.push_back(java_classes_dir.string());
 
-            auto make_k2_req = [&](bool include_native_cp, bool clean_ic) {
-                KotlinCompileRequest req;
-                req.project_id = proj.string() + ":" + opts.variant;
-                req.project_root = proj.string();
-                req.build_dir = out_base.string();
-                req.output_dir = classes_dir.string();
-                req.kotlin_version = tc.version;
-                req.jvm_target = cfg.jvm_target;
-                req.module_name = proj.filename().string() + "_" + opts.variant;
-                req.classpath = cp_jars;
-                req.classpath.push_back(java_classes_dir.string());
-                if (include_native_cp && !native_files.empty() && fs::is_directory(native_kt_classes_dir, ec)) {
-                    req.classpath.push_back(native_kt_classes_dir.string());
-                }
-                if (cfg.has_compose && !tc.compose_plugin.empty()) req.plugin_jars.push_back(tc.compose_plugin);
-                if (cfg.has_serialization && !tc.serialization_plugin.empty()) req.plugin_jars.push_back(tc.serialization_plugin);
-                req.all_sources = java_files;
-                req.all_sources.insert(req.all_sources.end(), k2_files.begin(), k2_files.end());
-                if (!clean_ic) {
-                    req.modified_sources = mod_k2;
-                    req.removed_sources = rem_k2;
-                }
-                req.incremental = true;
-                req.classpath_unchanged = !clean_ic && !prev_k2_dirty && cp_unchanged &&
-                                          !native_kt_abi_changed && !native_membership_changed_final;
-                req.clean_cache = clean_ic;
-                return req;
-            };
+        if (cfg.has_compose && !tc.compose_plugin.empty()) req.plugin_jars.push_back(tc.compose_plugin);
+        if (cfg.has_serialization && !tc.serialization_plugin.empty()) req.plugin_jars.push_back(tc.serialization_plugin);
 
-            fs::remove(k2_ok_path, ec);
-            KotlinCompileRequest req = make_k2_req(!native_files.empty(), opts.clean);
-            KotlinCompileResponse resp = compile_kotlin_k2(tc, req);
-            if (!resp.ok && !native_files.empty() && !no_java_fallback) {
-                // Safety net: demote all native Kotlin files to K2 and retry once.
-                // Back up previous K2 outputs/IC cache so a genuine compile error leaves the
-                // last-known-good state consistent with hashes.tsv and kt-partition.tsv.
-                demoted_count = native_files.size();
-                demote_reason = "K2 retry after mixed compile error";
-                if (!opts.quiet) {
-                    std::cout << "    [mcj] K2 failed with " << demoted_count
-                              << " native Kotlin file(s); demoting all to K2 and retrying..." << std::endl;
-                }
-                fs::path ic_work = out_base / "ic-work";
-                fs::path cls_bak = out_base / "classes-retry-bak";
-                fs::path ic_bak = out_base / "ic-work-retry-bak";
-                fs::remove_all(cls_bak, ec);
-                fs::remove_all(ic_bak, ec);
-                bool had_cls = fs::exists(classes_dir, ec);
-                bool had_ic = fs::exists(ic_work, ec);
-                if (had_cls) fs::rename(classes_dir, cls_bak, ec);
-                if (had_ic) fs::rename(ic_work, ic_bak, ec);
-                fs::remove_all(native_kt_classes_dir, ec);
-                fs::create_directories(classes_dir, ec);
+        req.all_sources = all_src;
+        req.modified_sources = mod_kt;
+        req.modified_sources.insert(req.modified_sources.end(), mod_java.begin(), mod_java.end());
+        req.removed_sources = rem_kt;
+        req.incremental = true;
+        req.classpath_unchanged = cp_unchanged && !had_legacy_native_kt;
+        req.clean_cache = opts.clean || had_legacy_native_kt;
 
-                auto saved_native_files = native_files;
-                auto saved_k2_files = k2_files;
-                for (const auto& f : native_files) {
-                    k2_files.push_back(f);
-                    k2_set.insert(f);
-                }
-                std::sort(k2_files.begin(), k2_files.end());
-                native_files.clear();
-                native_set.clear();
-                cur_native_abi = "0000000000000000";
-                native_kt_abi_changed = true;
-
-                KotlinCompileRequest retry_req = make_k2_req(/*include_native_cp=*/false, /*clean_ic=*/true);
-                resp = compile_kotlin_k2(tc, retry_req);
-                if (resp.ok) {
-                    fs::remove_all(cls_bak, ec);
-                    fs::remove_all(ic_bak, ec);
-                } else {
-                    fs::remove_all(classes_dir, ec);
-                    fs::remove_all(ic_work, ec);
-                    if (had_cls) fs::rename(cls_bak, classes_dir, ec);
-                    if (had_ic) fs::rename(ic_bak, ic_work, ec);
-                    native_files = std::move(saved_native_files);
-                    k2_files = std::move(saved_k2_files);
-                }
-            }
-            ms_kt = t_kt.elapsed_ms();
-            if (!resp.ok) {
-                // Drop uncommitted native-kt-classes if rebuilt this run so reverting an edit
-                // cannot reuse stale broken .class files against unchanged hashes.tsv.
-                if (need_native_kt) fs::remove_all(native_kt_classes_dir, ec);
-                if (!resp.output.empty()) std::cerr << resp.output;
-                std::cerr << "mcj build: Kotlin compilation failed (exit=" << resp.exit_code << ")\n";
-                return 1;
-            }
-            if (!resp.output.empty()) std::cerr << resp.output;
-            write_file_bytes(k2_ok_path.string(), reinterpret_cast<const uint8_t*>("ok\n"), 3);
-            any_compiled = true;
-            ran_k2 = true;
-        } else if (need_native_kt && !native_files.empty()) {
-            skipped_k2_abi_unchanged = true;
+        KotlinCompileResponse resp = compile_kotlin_k2(tc, req);
+        ms_kt = t_kt.elapsed_ms();
+        if (!resp.output.empty()) std::cerr << resp.output;
+        if (!resp.ok) {
+            std::cerr << "mcj build: Kotlin compilation failed (exit=" << resp.exit_code << ")\n";
+            return 1;
         }
-    }
-
-    if (!opts.quiet && !kt_files.empty() && (need_native_kt || ran_k2 || demoted_count > 0)) {
-        std::cout << "    Kotlin: " << k2_ver_display << " (" << native_files.size() << " native, "
-                  << k2_files.size() << " K2";
-        if (force_k2) std::cout << "; forced";
-        if (demoted_count > 0) std::cout << "; " << demoted_count << " demoted: " << demote_reason;
-        if (skipped_k2_abi_unchanged) std::cout << "; K2 skipped, native ABI unchanged";
-        std::cout << ")" << std::endl;
+        any_compiled = true;
     }
 
     save_hash_manifest(manifest_path, cur_hashes);
-    save_kt_partition(part_path, force_k2, demoted_count > 0, native_files, k2_files);
-    if (!k2_files.empty() && !prev_k2_dirty && !fs::is_regular_file(k2_ok_path, ec)) {
-        write_file_bytes(k2_ok_path.string(), reinterpret_cast<const uint8_t*>("ok\n"), 3);
-    }
-    {
-        std::string abi_line = cur_native_abi + "\n";
-        write_file_bytes(abi_path, reinterpret_cast<const uint8_t*>(abi_line.data()), abi_line.size());
-    }
 
     // 6. Emit Android classes.dex natively in C++!
     double ms_dex = 0.0;
@@ -1204,9 +773,8 @@ int build_android_project(const AndroidBuildOptions& opts) {
                 }
             }
         };
-        collect_classes(native_kt_classes_dir);
-        collect_classes(java_classes_dir);
         collect_classes(classes_dir);
+        collect_classes(java_classes_dir);
         class_count = cls_files.size();
         if (!opts.quiet) {
             std::cout << "==> Emitting classes.dex (" << class_count << " classes)..." << std::endl;
@@ -1231,8 +799,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
             std::string pkg_err;
             if (!package_standalone_apk(proj, cfg, opts.variant, sdk_dir, android_jar,
                                         aars, dep_jars, res_out, classes_dir, java_classes_dir,
-                                        native_kt_classes_dir, dex_path, dotenv, out_base,
-                                        opts.apk_out, pkg_err, opts.quiet)) {
+                                        dex_path, dotenv, out_base, opts.apk_out, pkg_err, opts.quiet)) {
                 std::cerr << "mcj build --apk: " << pkg_err << "\n";
                 return 1;
             }
@@ -1265,9 +832,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
         std::cout << " in " << total_t.elapsed_ms() << " ms "
                   << "(cp=" << ms_cp_resolve << "ms [" << cp_jars.size() << " jars]";
         if (standalone_toml) std::cout << ", res=" << ms_res << "ms";
-        std::cout << ", scan=" << ms_scan << "ms, java=" << ms_java << "ms";
-        if (ms_native_kt > 0.0) std::cout << ", kt_native=" << ms_native_kt << "ms";
-        std::cout << ", kt=" << ms_kt << "ms";
+        std::cout << ", scan=" << ms_scan << "ms, java=" << ms_java << "ms, kt=" << ms_kt << "ms";
         if (need_app_dex) std::cout << ", dex=" << ms_dex << "ms";
         if (!opts.apk_out.empty()) std::cout << ", apk=" << ms_apk << "ms";
         std::cout << ")\n";

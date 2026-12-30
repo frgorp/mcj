@@ -126,12 +126,12 @@ int run_android_tests(const AndroidTestOptions& opts) {
     fs::path main_out = proj / "app/build/mcj/debug";
     fs::path main_classes = main_out / "classes";
     fs::path main_java_classes = main_out / "java-classes";
-    fs::path main_native_kt_classes = main_out / "native-kt-classes";
     fs::path test_out = proj / "app/build/mcj/test";
     fs::path test_classes = test_out / "classes";
     fs::path test_java_classes = test_out / "java-classes";
     fs::path test_res_dir = test_out / "test-resources";
     if (opts.clean) fs::remove_all(test_out, ec);
+    fs::remove(test_out / "main-native-kt-abi.txt", ec);
     fs::create_directories(test_classes, ec);
     fs::create_directories(test_java_classes, ec);
     fs::create_directories(test_res_dir, ec);
@@ -192,7 +192,6 @@ int run_android_tests(const AndroidTestOptions& opts) {
     std::vector<std::string> test_cp;
     test_cp.push_back(main_classes.string());
     test_cp.push_back(main_java_classes.string());
-    if (fs::is_directory(main_native_kt_classes, ec)) test_cp.push_back(main_native_kt_classes.string());
     if (fs::is_regular_file(r_jar, ec)) test_cp.push_back(r_jar.string());
     for (const auto& j : test_dep_jars) test_cp.push_back(j);
     test_cp.push_back(android_jar);
@@ -253,12 +252,7 @@ int run_android_tests(const AndroidTestOptions& opts) {
 
     // 6. Compile test .kt via one-shot K2 + Compose + Serialization
     Timer t_kt;
-    std::string cur_native_abi, prev_native_abi;
-    read_file_string((main_out / "native-kt-abi.txt").string(), cur_native_abi);
-    read_file_string((test_out / "main-native-kt-abi.txt").string(), prev_native_abi);
-    bool main_native_abi_changed = (cur_native_abi != prev_native_abi);
-    bool need_test_kt = !test_kt.empty() &&
-                        (!mod_kt.empty() || !mod_java.empty() || prev_hashes.empty() || main_native_abi_changed);
+    bool need_test_kt = !test_kt.empty() && (!mod_kt.empty() || !mod_java.empty() || prev_hashes.empty());
     if (need_test_kt) {
         if (!opts.quiet) {
             std::cout << "==> Compiling Kotlin tests (" << (prev_hashes.empty() ? test_kt.size() : mod_kt.size())
@@ -280,16 +274,13 @@ int run_android_tests(const AndroidTestOptions& opts) {
         req.classpath = test_cp;
         req.classpath.push_back(test_java_classes.string());
         req.friend_paths = {main_classes.string(), main_java_classes.string()};
-        if (fs::is_directory(main_native_kt_classes, ec)) {
-            req.friend_paths.push_back(main_native_kt_classes.string());
-        }
         if (cfg.has_compose && !tc.compose_plugin.empty()) req.plugin_jars.push_back(tc.compose_plugin);
         if (cfg.has_serialization && !tc.serialization_plugin.empty()) req.plugin_jars.push_back(tc.serialization_plugin);
         req.all_sources = all_test_src;
         req.modified_sources = mod_kt;
         req.modified_sources.insert(req.modified_sources.end(), mod_java.begin(), mod_java.end());
         req.incremental = true;
-        req.classpath_unchanged = !prev_hashes.empty() && !main_native_abi_changed;
+        req.classpath_unchanged = !prev_hashes.empty();
         req.clean_cache = opts.clean;
 
         auto resp = compile_kotlin_k2(tc, req);
@@ -297,10 +288,6 @@ int run_android_tests(const AndroidTestOptions& opts) {
         if (!resp.ok) {
             std::cerr << "mcj test: test Kotlin compilation failed (exit=" << resp.exit_code << ")\n";
             return 1;
-        }
-        if (!cur_native_abi.empty()) {
-            write_file_bytes((test_out / "main-native-kt-abi.txt").string(),
-                             reinterpret_cast<const uint8_t*>(cur_native_abi.data()), cur_native_abi.size());
         }
     }
     double ms_kt = t_kt.elapsed_ms();
@@ -401,7 +388,6 @@ int run_android_tests(const AndroidTestOptions& opts) {
     std::ostringstream rcp;
     rcp << runner_cp << ":" << test_classes.string() << ":" << test_java_classes.string()
         << ":" << test_res_dir.string() << ":" << main_classes.string() << ":" << main_java_classes.string();
-    if (fs::is_directory(main_native_kt_classes, ec)) rcp << ":" << main_native_kt_classes.string();
     if (fs::is_regular_file(r_jar, ec)) rcp << ":" << r_jar.string();
     for (const auto& j : test_dep_jars) rcp << ":" << j;
     // Include kotlin-stdlib / kotlin-reflect from toolchain if not already in deps

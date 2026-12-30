@@ -1501,7 +1501,6 @@ bool package_standalone_apk(
     const ResourceBuildResult& res_out,
     const fs::path& classes_dir,
     const fs::path& java_classes_dir,
-    const fs::path& native_kt_classes_dir,
     const fs::path& app_dex_path,
     const std::unordered_map<std::string, std::string>& dotenv,
     const fs::path& out_base,
@@ -1552,9 +1551,6 @@ bool package_standalone_apk(
         }
         if (fs::is_directory(java_classes_dir, ec)) {
             fs::copy(java_classes_dir, merged_cls, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-        }
-        if (!native_kt_classes_dir.empty() && fs::is_directory(native_kt_classes_dir, ec)) {
-            fs::copy(native_kt_classes_dir, merged_cls, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
         }
         fs::remove(app_jar, ec);
         std::string jlog;
