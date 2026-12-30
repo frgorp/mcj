@@ -867,6 +867,22 @@ void test_milestone3_fixes() {
     rt_Iterator_remove(dit);
     CHECK(static_cast<McjString*>(dit->j_next())->to_utf8() == "b");
     CHECK(rt_Collection_size(ts) == 2);
+
+    // 12. Nested-class introspection, reflect.Type, ConcurrentMap, Method.equals
+    static const McjClassInfo ci_outer{19010, "Outer", "Outer", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    static const McjClassInfo ci_mem{19011, "Outer$Member", "Outer$Member", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    static const McjClassInfo ci_anon{19012, "Outer$1", "Outer$1", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    static const McjClassInfo ci_loc{19013, "Outer$1Local", "Outer$1Local", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    mcj_register_class(&ci_outer);
+    CHECK(rt_Class_isMemberClass(mcj_get_class_obj(&ci_mem)) == 1);
+    CHECK(rt_Class_isAnonymousClass(mcj_get_class_obj(&ci_anon)) == 1);
+    CHECK(rt_Class_isLocalClass(mcj_get_class_obj(&ci_loc)) == 1);
+    CHECK(rt_Class_getEnclosingClass(mcj_get_class_obj(&ci_mem)) == mcj_get_class_obj(&ci_outer));
+    CHECK(rt_Class_getDeclaringClass(mcj_get_class_obj(&ci_anon)) == nullptr);
+    CHECK(mcj_instanceof(mcj_get_class_obj(&ci_outer), &MCJ_CLS_java_lang_reflect_Type));
+    CHECK(mcj_instanceof(mcj_new_ConcurrentHashMap(), &MCJ_CLS_java_util_concurrent_ConcurrentMap));
+    McjObj* rm2 = rt_Class_getDeclaredMethod(cls_base, S("run"), mcj_new_obj_array(&MCJ_CLS_java_lang_Class, 0));
+    CHECK(rm->j_equals(rm2) && rm->j_hashCode() == rm2->j_hashCode());
 }
 
 } // namespace

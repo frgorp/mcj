@@ -757,7 +757,8 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_OBJECT, MCJ_CID_ARR_OBJECT, "[Ljava/lang/Objec
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_ARR_STRING, MCJ_CID_ARR_STRING, "[Ljava/lang/String;", "[Ljava.lang.String;", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_CLS_ARRAY | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, &MCJ_CLS_java_lang_String, &MCJ_CLS_java_lang_String, 1, MCJ_PRIM_REF, sizeof(McjObjArray), nullptr, nullptr);
 
 // Core java.lang classes
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Class, MCJ_CID_CLASS, "java/lang/Class", "java.lang.Class", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjClass), nullptr, nullptr);
+static const McjClassInfo* const kIfClass[] = { &MCJ_CLS_java_io_Serializable, &MCJ_CLS_java_lang_reflect_Type };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Class, MCJ_CID_CLASS, "java/lang/Class", "java.lang.Class", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kIfClass, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjClass), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_String, MCJ_CID_STRING, "java/lang/String", "java.lang.String", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kStrIfaces, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjString), nullptr, mcj_new_String);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_StringBuilder, MCJ_CID_STRINGBUILDER, "java/lang/StringBuilder", "java.lang.StringBuilder", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSbIfaces, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjStringBuilder), nullptr, mcj_new_StringBuilder);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_StringBuffer, MCJ_CID_STRINGBUFFER, "java/lang/StringBuffer", "java.lang.StringBuffer", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSbIfaces, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjStringBuffer), nullptr, mcj_new_StringBuffer);
@@ -989,7 +990,8 @@ static const McjClassInfo* const kIfReentrantLock[] = { &MCJ_CLS_java_util_concu
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_locks_ReentrantLock, MCJ_CID_REENTRANT_LOCK, "java/util/concurrent/locks/ReentrantLock", "java.util.concurrent.locks.ReentrantLock", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfReentrantLock, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_ReentrantLock);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_CountDownLatch, MCJ_CID_COUNT_DOWN_LATCH, "java/util/concurrent/CountDownLatch", "java.util.concurrent.CountDownLatch", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_CountDownLatch);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Semaphore, MCJ_CID_SEMAPHORE, "java/util/concurrent/Semaphore", "java.util.concurrent.Semaphore", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Semaphore);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ConcurrentHashMap, MCJ_CID_CONCURRENT_HASHMAP, "java/util/concurrent/ConcurrentHashMap", "java.util.concurrent.ConcurrentHashMap", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_ConcurrentHashMap);
+static const McjClassInfo* const kIfCHM[] = { &MCJ_CLS_java_util_concurrent_ConcurrentMap, &MCJ_CLS_java_util_Map };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ConcurrentHashMap, MCJ_CID_CONCURRENT_HASHMAP, "java/util/concurrent/ConcurrentHashMap", "java.util.concurrent.ConcurrentHashMap", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfCHM, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_ConcurrentHashMap);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ConcurrentLinkedQueue, MCJ_CID_CONCURRENT_LINKED_QUEUE, "java/util/concurrent/ConcurrentLinkedQueue", "java.util.concurrent.ConcurrentLinkedQueue", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfQueue, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjListBase), nullptr, mcj_new_ConcurrentLinkedQueue);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_CopyOnWriteArrayList, MCJ_CID_COPY_ON_WRITE_ARRAYLIST, "java/util/concurrent/CopyOnWriteArrayList", "java.util.concurrent.CopyOnWriteArrayList", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfArrayList, 4, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjListBase), nullptr, mcj_new_CopyOnWriteArrayList);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_LinkedBlockingQueue, MCJ_CID_LINKED_BLOCKING_QUEUE, "java/util/concurrent/LinkedBlockingQueue", "java.util.concurrent.LinkedBlockingQueue", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfQueue, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_LinkedBlockingQueue);
@@ -1081,6 +1083,8 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_AbstractSet, MCJ_CID_ABSTRACT_SET, "java
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_AbstractQueue, MCJ_CID_ABSTRACT_QUEUE, "java/util/AbstractQueue", "java.util.AbstractQueue", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfQueue, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_AbstractMap, MCJ_CID_ABSTRACT_MAP, "java/util/AbstractMap", "java.util.AbstractMap", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_annotation_Annotation, MCJ_CID_ANNOTATION, "java/lang/annotation/Annotation", "java.lang.annotation.Annotation", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Type, MCJ_CID_REFLECT_TYPE, "java/lang/reflect/Type", "java.lang.reflect.Type", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ConcurrentMap, MCJ_CID_CONCURRENT_MAP, "java/util/concurrent/ConcurrentMap", "java.util.concurrent.ConcurrentMap", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 
 #undef MCJ_DEFINE_CLASS_INFO
 
@@ -1249,7 +1253,8 @@ struct ClassRegistry {
             &MCJ_CLS_java_util_Enumeration, &MCJ_CLS_java_net_URLDecoder, &MCJ_CLS_java_util_EnumMap,
             &MCJ_CLS_java_util_AbstractCollection, &MCJ_CLS_java_util_AbstractList,
             &MCJ_CLS_java_util_AbstractSet, &MCJ_CLS_java_util_AbstractQueue, &MCJ_CLS_java_util_AbstractMap,
-            &MCJ_CLS_java_lang_annotation_Annotation,
+            &MCJ_CLS_java_lang_annotation_Annotation, &MCJ_CLS_java_lang_reflect_Type,
+            &MCJ_CLS_java_util_concurrent_ConcurrentMap,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }

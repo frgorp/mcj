@@ -438,6 +438,19 @@ inline void list_bump_mod(McjListBase* l, int32_t size_delta) {
         cur->sub_expected_mod = r->mod_count;
     }
 }
+inline bool find_abstract_list_ops(McjObj* o, McjTrampolineFn& sz_fn, McjTrampolineFn& get_fn) {
+    sz_fn = nullptr; get_fn = nullptr;
+    if (!o || !o->klass || o->klass->cls_id < MCJ_CID_USER_BASE) return false;
+    if (!mcj_instanceof(o, &MCJ_CLS_java_util_AbstractList)) return false;
+    for (const McjClassInfo* c = o->klass; c && c->cls_id >= MCJ_CID_USER_BASE; c = c->super_class) {
+        for (uint32_t i = 0; i < c->method_count; ++i) {
+            const auto& m = c->methods[i];
+            if (!sz_fn && m.invoke && std::strcmp(m.name, "size") == 0 && std::strcmp(m.desc, "()I") == 0) sz_fn = m.invoke;
+            if (!get_fn && m.invoke && std::strcmp(m.name, "get") == 0 && std::strcmp(m.desc, "(I)Ljava/lang/Object;") == 0) get_fn = m.invoke;
+        }
+    }
+    return sz_fn != nullptr && get_fn != nullptr;
+}
 } // namespace
 
 // ===========================================================================
@@ -457,37 +470,27 @@ bool McjListBase::j_equals(McjObj* other) {
     if (this == other) return true;
     ColDepthGuard dg;
     if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_List)) return false;
-    int32_t n = list_len(this);
+    int32_t n = rt_Collection_size(this);
     if (rt_Collection_size(other) != n) return false;
-    McjListBase* r = list_root(this);
-    int32_t off = list_off(this);
-    McjObj* it = other->j_iterator();
-    for (int32_t i = 0; i < n; ++i) {
-        if (!it->j_hasNext() || !java_eq(r->items[static_cast<size_t>(off + i)], it->j_next())) return false;
+    McjObj* it1 = j_iterator();
+    McjObj* it2 = other->j_iterator();
+    while (it1->j_hasNext() && it2->j_hasNext()) {
+        if (!java_eq(it1->j_next(), it2->j_next())) return false;
     }
-    return true;
+    return !it1->j_hasNext() && !it2->j_hasNext();
 }
 int32_t McjListBase::j_hashCode() {
     ColDepthGuard dg;
-    if (klass && klass->cls_id >= MCJ_CID_USER_BASE) {
-        McjTrampolineFn sz_fn = nullptr, get_fn = nullptr;
-        for (const McjClassInfo* c = klass; c && c->cls_id >= MCJ_CID_USER_BASE; c = c->super_class) {
-            for (uint32_t i = 0; i < c->method_count; ++i) {
-                const auto& m = c->methods[i];
-                if (!sz_fn && m.invoke && std::strcmp(m.name, "size") == 0 && std::strcmp(m.desc, "()I") == 0) sz_fn = m.invoke;
-                if (!get_fn && m.invoke && std::strcmp(m.name, "get") == 0 && std::strcmp(m.desc, "(I)Ljava/lang/Object;") == 0) get_fn = m.invoke;
-            }
+    McjTrampolineFn sz_fn = nullptr, get_fn = nullptr;
+    if (find_abstract_list_ops(this, sz_fn, get_fn)) {
+        int32_t n = sz_fn(this, nullptr, 0).i;
+        uint32_t h = 1;
+        for (int32_t i = 0; i < n; ++i) {
+            McjSlot arg{}; arg.i = i;
+            McjObj* e = get_fn(this, &arg, 1).r;
+            h = 31u * h + (e ? static_cast<uint32_t>(e->j_hashCode()) : 0u);
         }
-        if (sz_fn && get_fn) {
-            int32_t n = sz_fn(this, nullptr, 0).i;
-            uint32_t h = 1;
-            for (int32_t i = 0; i < n; ++i) {
-                McjSlot arg{}; arg.i = i;
-                McjObj* e = get_fn(this, &arg, 1).r;
-                h = 31u * h + (e ? static_cast<uint32_t>(e->j_hashCode()) : 0u);
-            }
-            return static_cast<int32_t>(h);
-        }
+        return static_cast<int32_t>(h);
     }
     int32_t n = list_len(this);
     McjListBase* r = list_root(this);
@@ -501,6 +504,17 @@ int32_t McjListBase::j_hashCode() {
 }
 McjObj* McjListBase::j_iterator() {
     if (this == mcj_collections_empty_list()) return make_empty_iterator();
+    McjTrampolineFn sz_fn = nullptr, get_fn = nullptr;
+    if (find_abstract_list_ops(this, sz_fn, get_fn)) {
+        int32_t n = sz_fn(this, nullptr, 0).i;
+        std::vector<McjObj*> snap;
+        snap.reserve(n > 0 ? static_cast<size_t>(n) : 0);
+        for (int32_t i = 0; i < n; ++i) {
+            McjSlot arg{}; arg.i = i;
+            snap.push_back(get_fn(this, &arg, 1).r);
+        }
+        return mcj_alloc<McjVecIterator>(std::move(snap));
+    }
     int32_t n = list_len(this);
     McjListBase* r = list_root(this);
     int32_t off = list_off(this);
@@ -930,6 +944,8 @@ int32_t rt_Collection_size(McjObj* self) {
     mcj_check_null(self);
     if (auto* lq = dynamic_cast<McjLifoQueueObj*>(self)) return rt_Collection_size(lq->deque);
     if (auto* mv = dynamic_cast<McjMapValuesObj*>(self)) return static_cast<int32_t>(mv->backing->impl->entries.size());
+    McjTrampolineFn sz_fn = nullptr, get_fn = nullptr;
+    if (find_abstract_list_ops(self, sz_fn, get_fn)) return sz_fn(self, nullptr, 0).i;
     if (is_list_like(self)) return list_len(static_cast<McjListBase*>(self));
     if (is_set_like(self)) return static_cast<int32_t>(static_cast<McjSetBase*>(self)->backing->impl->entries.size());
     if (is_pq(self)) return static_cast<int32_t>(static_cast<McjPriorityQueueObj*>(self)->heap.size());

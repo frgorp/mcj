@@ -123,6 +123,14 @@ struct McjReflectFieldObj : McjObj {
         if (!owner || !info) return mcj_str_from_utf8("Field");
         return mcj_str_from_utf8(std::string(owner->dot_name) + "." + info->name);
     }
+    bool j_equals(McjObj* o) override {
+        auto* r = dynamic_cast<McjReflectFieldObj*>(o);
+        return r && owner == r->owner && info == r->info;
+    }
+    int32_t j_hashCode() override {
+        uintptr_t h = reinterpret_cast<uintptr_t>(owner) ^ (reinterpret_cast<uintptr_t>(info) * 31u);
+        return static_cast<int32_t>(h ^ (h >> 32));
+    }
 };
 
 struct McjReflectMethodObj : McjObj {
@@ -134,6 +142,14 @@ struct McjReflectMethodObj : McjObj {
     McjString* j_toString() override {
         if (!owner || !info) return mcj_str_from_utf8("Method");
         return mcj_str_from_utf8(std::string(owner->dot_name) + "." + info->name + info->desc);
+    }
+    bool j_equals(McjObj* o) override {
+        auto* r = dynamic_cast<McjReflectMethodObj*>(o);
+        return r && owner == r->owner && info == r->info;
+    }
+    int32_t j_hashCode() override {
+        uintptr_t h = reinterpret_cast<uintptr_t>(owner) ^ (reinterpret_cast<uintptr_t>(info) * 31u);
+        return static_cast<int32_t>(h ^ (h >> 32));
     }
 };
 
@@ -346,6 +362,41 @@ int32_t rt_Class_isEnum(McjObj* self) {
 }
 int32_t rt_Class_isAnnotation(McjObj* self) { return (as_ci(self)->flags & MCJ_ACC_ANNOTATION) ? 1 : 0; }
 int32_t rt_Class_isSynthetic(McjObj* self) { return (as_ci(self)->flags & MCJ_ACC_SYNTHETIC) ? 1 : 0; }
+static int classify_nested_class(const McjClassInfo* ci, std::string* outer_out = nullptr) {
+    // 0=top-level, 1=anonymous, 2=local, 3=member
+    if (!ci || !ci->name || ci->array_dims > 0 || ci->prim_kind != MCJ_PRIM_REF) return 0;
+    std::string_view sv(ci->name);
+    size_t pos = sv.rfind('$');
+    if (pos == std::string_view::npos || pos == 0 || pos + 1 >= sv.size()) return 0;
+    if (outer_out) *outer_out = std::string(sv.substr(0, pos));
+    std::string_view suf = sv.substr(pos + 1);
+    if (suf[0] >= '0' && suf[0] <= '9') {
+        for (char c : suf) {
+            if (c < '0' || c > '9') return 2; // local (e.g. Foo$1Local)
+        }
+        return 1; // anonymous (e.g. Foo$1)
+    }
+    return 3; // member (e.g. Foo$Bar)
+}
+int32_t rt_Class_isAnonymousClass(McjObj* self) { return classify_nested_class(as_ci(self)) == 1 ? 1 : 0; }
+int32_t rt_Class_isLocalClass(McjObj* self) { return classify_nested_class(as_ci(self)) == 2 ? 1 : 0; }
+int32_t rt_Class_isMemberClass(McjObj* self) { return classify_nested_class(as_ci(self)) == 3 ? 1 : 0; }
+McjObj* rt_Class_getEnclosingClass(McjObj* self) {
+    std::string outer;
+    if (classify_nested_class(as_ci(self), &outer) == 0) return nullptr;
+    const McjClassInfo* oci = mcj_find_class_info_exact(outer.c_str());
+    return oci ? mcj_get_class_obj(oci) : nullptr;
+}
+McjObj* rt_Class_getDeclaringClass(McjObj* self) {
+    std::string outer;
+    if (classify_nested_class(as_ci(self), &outer) != 3) return nullptr;
+    const McjClassInfo* oci = mcj_find_class_info_exact(outer.c_str());
+    return oci ? mcj_get_class_obj(oci) : nullptr;
+}
+McjObj* rt_Method_getExceptionTypes(McjObj* self) {
+    mcj_check_null(self);
+    return mcj_new_obj_array(&MCJ_CLS_java_lang_Class, 0);
+}
 int32_t rt_Class_isInstance(McjObj* self, McjObj* obj) { return mcj_instanceof(obj, as_ci(self)); }
 int32_t rt_Class_isAssignableFrom(McjObj* self, McjObj* cls) {
     return mcj_is_assignable_from(as_ci(self), as_ci(cls)) ? 1 : 0;
@@ -999,6 +1050,14 @@ struct McjReflectCtorObj : McjObj {
     bool accessible = false;
     McjReflectCtorObj(const McjClassInfo* o, const McjMethodInfo* m)
         : McjObj(&MCJ_CLS_java_lang_reflect_Constructor), owner(o), info(m) {}
+    bool j_equals(McjObj* o) override {
+        auto* r = dynamic_cast<McjReflectCtorObj*>(o);
+        return r && owner == r->owner && info == r->info;
+    }
+    int32_t j_hashCode() override {
+        uintptr_t h = reinterpret_cast<uintptr_t>(owner) ^ (reinterpret_cast<uintptr_t>(info) * 31u);
+        return static_cast<int32_t>(h ^ (h >> 32));
+    }
 };
 
 std::string ci_to_desc(const McjClassInfo* ci) {
