@@ -1313,6 +1313,13 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
                 out << "    " << hk.cpp_decl << ";\n";
             }
         }
+        // Bridge McjNumber pure virtuals for user subclasses of java/lang/Number
+        if (base == "McjNumber") {
+            out << "    int32_t num_int_value() const override;\n"
+                << "    int64_t num_long_value() const override;\n"
+                << "    float num_float_value() const override;\n"
+                << "    double num_double_value() const override;\n";
+        }
         // GC reference field tracer
         bool has_ref_fields = false;
         for (const auto& f : c->fields) {
@@ -1404,6 +1411,33 @@ void AotContext::emit_class_clinit_and_hooks(std::ostream& out, const ParsedClas
             out << "    return " << call << ";\n";
         }
         out << "}\n";
+    }
+
+    if (cpp_base_struct_for(c) == "McjNumber") {
+        struct NumHook { const char* cpp_ret; const char* cpp_name; const char* jname; const char* jdesc; };
+        constexpr NumHook kNumHooks[] = {
+            {"int32_t", "num_int_value", "intValue", "()I"},
+            {"int64_t", "num_long_value", "longValue", "()J"},
+            {"float", "num_float_value", "floatValue", "()F"},
+            {"double", "num_double_value", "doubleValue", "()D"},
+        };
+        for (const auto& nh : kNumHooks) {
+            out << nh.cpp_ret << " " << aot_struct_name(c.name) << "::" << nh.cpp_name << "() const {\n";
+            std::string scope;
+            if (needs_vdisp(c.name, nh.jname, nh.jdesc, scope)) {
+                out << "    return " << aot_vdisp_name(scope, nh.jname, nh.jdesc)
+                    << "(const_cast<" << aot_struct_name(c.name) << "*>(this));\n";
+            } else {
+                const ParsedClass* impl = resolve_virtual_impl(c.name, c.name, nh.jname, nh.jdesc);
+                if (impl && is_sig_compiled(impl, nh.jname, nh.jdesc)) {
+                    out << "    return " << aot_fn_name(impl->name, nh.jname, nh.jdesc)
+                        << "(const_cast<" << aot_struct_name(c.name) << "*>(this));\n";
+                } else {
+                    out << "    mcj_throw_abstract_method(" << aot_octal_str_lit(std::string("Number.") + nh.jname) << ");\n";
+                }
+            }
+            out << "}\n";
+        }
     }
 
     // <clinit> body + thread-safe JVMS 5.5 executor
