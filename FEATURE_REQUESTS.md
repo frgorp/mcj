@@ -1,12 +1,13 @@
 # Feature Requests for `mcj` (Standalone Gradle-Free Android Builds)
 
-> **Status: ALL IMPLEMENTED & VERIFIED (v0.4)** — FR-1 through FR-6 are implemented and verified end-to-end against `../memories` with zero Gradle artifacts:
+> **Status: ALL IMPLEMENTED & VERIFIED (v0.4)** — FR-1 through FR-7 are implemented and verified end-to-end against `../memories` with zero Gradle artifacts:
 > - **FR-1 (Maven / Gradle Module Resolver):** Resolves `mcj.toml` BOMs, `.module` JSON, `.pom` XML, `available-at` Android variants, highest-version conflict resolution, reachability pruning, offline lockfile (`<1 ms`), and automatic Kotlin K2 toolchain downloads (`src/android/maven_resolver.{h,cpp}`).
 > - **FR-2 (Standalone `aapt2` / Manifest Merger / Fresh APK):** Incremental `aapt2 compile`/`link`, AAR `AndroidManifest.xml` merging (`tools:node="remove"`, `${applicationId}`, relative component expansion, shared-component `<meta-data>` merging), native `mcj` `R.java` -> `R.jar`, cached library multi-DEX, fresh APK assembly (`1.29 s` hot rebuild, `apksigner verify` v2+v3 OK) (`src/android/android_packager.{h,cpp}`).
 > - **FR-3 (`.env` -> `BuildConfig.java` & Version Stamping):** Resolves `[build_config]` from shell env -> `.env` without echoing secrets, supports `--bump-version` / `--version-code` / `--version-name` / `VERSION_CODE` / `VERSION_NAME` (`src/android/mcj_toml.{h,cpp}`).
 > - **FR-4 (`--release` R8 Shrinking & Custom Keystore Signing):** Runs R8 (`com.android.tools.r8.R8` from SDK `d8.jar`) with `proguard_files` + AAR `proguard.txt` + `aapt2 --proguard` and custom release keystore env/`.env` with clean fallback to `debug.keystore` (`src/android/android_packager.cpp`).
 > - **FR-5 (`mcj test` with Robolectric & Roborazzi):** Compiles `app/src/test` with `-Xfriend-paths`, generates Robolectric `test_config.properties` + local `android-all-instrumented` resolver, and runs JUnit 4 / Compose UI / Roborazzi via `McjJUnitRunner` (**245/245 tests in `memories` passed in 17.6 s**!) (`src/android/test_runner.{h,cpp}`, `runner/McjJUnitRunner.java`).
 > - **FR-6 (`mcj lint`):** Fast native Android static checks on `mcj.toml`, `AndroidManifest.xml`, `res/`, and Kotlin/Java sources (`43 ms` on `memories`, 0 errors/warnings) + optional `--sdk-lint` (`src/android/lint_runner.{h,cpp}`).
+> - **FR-7 (Live Build Progress Output):** Real-time flushed phase status lines during Maven resolution/downloads, `aapt2`, Java/Kotlin compilation, DEX emission, R8 shrinking, and APK packaging/signing — silent on `UP-TO-DATE` no-ops and supports `-q` / `--quiet`.
 
 ---
 

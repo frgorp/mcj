@@ -61,7 +61,8 @@ ResourceBuildResult build_android_resources(
     const std::string& sdk_dir,
     const std::string& android_jar,
     const std::vector<UnpackedAar>& aars,
-    const std::filesystem::path& out_base);
+    const std::filesystem::path& out_base,
+    bool quiet = false);
 
 // Build a standalone fresh signed APK (debug or release with R8 shrinking) from scratch —
 // zero Gradle base APK required!
@@ -80,6 +81,7 @@ bool package_standalone_apk(
     const std::unordered_map<std::string, std::string>& dotenv,
     const std::filesystem::path& out_base,
     const std::string& apk_out,
-    std::string& err_out);
+    std::string& err_out,
+    bool quiet = false);
 
 } // namespace mcj

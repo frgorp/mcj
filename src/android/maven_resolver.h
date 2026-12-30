@@ -23,6 +23,7 @@ struct MavenResolveOptions {
     std::string lock_key;                 // hash key invalidating lock_file when mcj.toml changes
     bool offline = false;
     bool verbose = false;
+    bool progress = false; // print live flushed progress on cache miss / downloads
 };
 
 // Return writable local Maven cache dir (~/.cache/mcj/maven or $MCJ_CACHE_DIR/maven).

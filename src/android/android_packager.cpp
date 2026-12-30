@@ -635,7 +635,8 @@ ResourceBuildResult build_android_resources(
     const std::string& sdk_dir,
     const std::string& android_jar,
     const std::vector<UnpackedAar>& aars,
-    const fs::path& out_base) {
+    const fs::path& out_base,
+    bool quiet) {
     ResourceBuildResult res;
     std::error_code ec;
 
@@ -659,6 +660,16 @@ ResourceBuildResult build_android_resources(
     // 2. Compile AAR resources once globally in parallel (~/.cache/mcj/aar-flat/)
     fs::path aar_flat_dir = fs::path(get_cache_dir()) / "aar-flat";
     fs::create_directories(aar_flat_dir, ec);
+
+    size_t uncached_aar_res = 0;
+    for (const auto& aar : aars) {
+        if (aar.res_dir.empty()) continue;
+        std::string key = aar.artifact + "-" + aar.version + "-" + hex64(fnv1a_64(aar.res_dir));
+        if (!fs::is_regular_file(aar_flat_dir / (key + ".zip"), ec)) ++uncached_aar_res;
+    }
+    if (!quiet && uncached_aar_res > 0) {
+        std::cout << "==> Compiling " << uncached_aar_res << " AAR resource bundle(s) via aapt2..." << std::endl;
+    }
 
     std::vector<std::string> aar_flat_zips(aars.size());
     std::vector<std::string> aar_compile_errs(aars.size());
@@ -735,6 +746,9 @@ ResourceBuildResult build_android_resources(
     }
 
     // 5. Run aapt2 link
+    if (!quiet) {
+        std::cout << "==> Linking Android resources & generating R.jar (aapt2)..." << std::endl;
+    }
     fs::path r_java_dir = res_work / "r-java";
     fs::remove_all(r_java_dir, ec);
     fs::create_directories(r_java_dir, ec);
@@ -868,7 +882,8 @@ bool package_standalone_apk(
     const std::unordered_map<std::string, std::string>& dotenv,
     const fs::path& out_base,
     const std::string& apk_out,
-    std::string& err_out) {
+    std::string& err_out,
+    bool quiet) {
     std::error_code ec;
     std::string bt_dir = find_build_tools_dir(sdk_dir);
     if (bt_dir.empty()) {
@@ -890,6 +905,9 @@ bool package_standalone_apk(
 
     // 1. Produce DEX files (Release R8 shrinking OR Debug cached library pre-dex + native mcj app dex)
     if (is_release && cfg.minify && fs::is_regular_file(d8_jar, ec)) {
+        if (!quiet) {
+            std::cout << "==> Running R8 release shrinking (" << dep_jars.size() << " dependency JARs + app)..." << std::endl;
+        }
         // Pack app compiled .class files into app-classes.jar for R8
         fs::path app_jar = out_base / "app-classes.jar";
         fs::path merged_cls = out_base / "app-classes-merged";
@@ -972,6 +990,9 @@ bool package_standalone_apk(
         bool lib_dex_valid = read_file_string(lib_dex_sig_path.string(), prev_sig) &&
                              prev_sig == want_sig && fs::is_regular_file(lib_dex_dir / "classes.dex", ec);
         if (!lib_dex_valid) {
+            if (!quiet) {
+                std::cout << "==> Pre-dexing " << dep_jars.size() << " dependency JAR(s) (cached for future builds)..." << std::endl;
+            }
             fs::remove_all(lib_dex_dir, ec);
             fs::create_directories(lib_dex_dir, ec);
             fs::path d8_args = out_base / "d8-libs.args";
@@ -1107,6 +1128,9 @@ bool package_standalone_apk(
     }
 
     // 3. Inject DEX files (uncompressed -0) -> zipalign -p 4 -> apksigner
+    if (!quiet) {
+        std::cout << "==> Packaging, zipaligning & signing " << fs::path(apk_out).filename().string() << "..." << std::endl;
+    }
     fs::path unsigned_apk = out_base / "unsigned.apk";
     fs::path aligned_apk = out_base / "aligned.apk";
     fs::copy_file(base_payload, unsigned_apk, fs::copy_options::overwrite_existing, ec);

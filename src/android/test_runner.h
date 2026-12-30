@@ -11,6 +11,7 @@ struct AndroidTestOptions {
     std::vector<std::string> jvm_props;  // -Dkey=value forwarded to test JVM
     bool compile_only = false;
     bool clean = false;
+    bool quiet = false;
     bool offline = false;
     bool stats = false;
 };

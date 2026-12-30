@@ -116,6 +116,7 @@ int run_android_tests(const AndroidTestOptions& opts) {
     main_opts.variant = "debug";
     main_opts.emit_dex = false;
     main_opts.clean = opts.clean;
+    main_opts.quiet = opts.quiet;
     main_opts.offline = opts.offline;
     if (build_android_project(main_opts) != 0) {
         std::cerr << "mcj test: main compilation failed\n";
@@ -144,6 +145,7 @@ int run_android_tests(const AndroidTestOptions& opts) {
     mopts.artifacts.insert(mopts.artifacts.end(), cfg.test_dependencies.begin(), cfg.test_dependencies.end());
     mopts.prefer_android = true;
     mopts.offline = opts.offline;
+    mopts.progress = !opts.quiet;
     mopts.lock_file = (test_out / "test-deps.lock").string();
     mopts.lock_key = hex64(fnv1a_64("test|" + cfg.raw_toml_content));
 
@@ -251,6 +253,10 @@ int run_android_tests(const AndroidTestOptions& opts) {
     Timer t_kt;
     bool need_test_kt = !test_kt.empty() && (!mod_kt.empty() || !mod_java.empty() || prev_hashes.empty());
     if (need_test_kt) {
+        if (!opts.quiet) {
+            std::cout << "==> Compiling Kotlin tests (" << (prev_hashes.empty() ? test_kt.size() : mod_kt.size())
+                      << " / " << test_kt.size() << " files)..." << std::endl;
+        }
         KotlinToolchain tc = locate_kotlin_toolchain(cfg.kotlin_version);
         if (!tc.valid()) {
             std::cerr << "mcj test: Kotlin " << cfg.kotlin_version << " toolchain not available\n";

@@ -14,6 +14,7 @@ struct AndroidBuildOptions {
     bool clean = false;
     bool stats = false;
     bool check_only = false;
+    bool quiet = false;
     bool offline = false;
     bool bump_version = false;
     int version_code = 0;          // >0 overrides versionCode

@@ -419,6 +419,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
         }
         mopts.prefer_android = true;
         mopts.offline = opts.offline;
+        mopts.progress = !opts.quiet && !opts.check_only;
         mopts.lock_file = (out_base / "deps.lock").string();
         mopts.lock_key = hex64(fnv1a_64(opts.variant + "|" + cfg.raw_toml_content));
 
@@ -434,7 +435,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
 
         // FR-2: Standalone aapt2 compile/link + manifest merge + R.jar!
         Timer t_res;
-        res_out = build_android_resources(proj, cfg, ver, opts.variant, sdk_dir, android_jar, aars, out_base);
+        res_out = build_android_resources(proj, cfg, ver, opts.variant, sdk_dir, android_jar, aars, out_base, opts.quiet || opts.check_only);
         ms_res = t_res.elapsed_ms();
         if (!res_out.ok) {
             std::cerr << "mcj build: " << res_out.err << "\n";
@@ -578,6 +579,9 @@ int build_android_project(const AndroidBuildOptions& opts) {
     double ms_java = 0.0;
     bool any_compiled = false;
     if (!java_files.empty() && (!mod_java.empty() || prev_hashes.empty())) {
+        if (!opts.quiet) {
+            std::cout << "==> Compiling " << java_files.size() << " Java source file(s) natively..." << std::endl;
+        }
         Timer t_java;
         Diagnostics diag;
         Classpath cp;
@@ -610,6 +614,13 @@ int build_android_project(const AndroidBuildOptions& opts) {
     double ms_kt = 0.0;
     bool need_kt = !kt_files.empty() && (!mod_kt.empty() || !rem_kt.empty() || !mod_java.empty() || prev_hashes.empty() || res_out.changed);
     if (need_kt) {
+        if (!opts.quiet) {
+            if (prev_hashes.empty() || opts.clean) {
+                std::cout << "==> Compiling Kotlin (" << kt_files.size() << " files, full build)..." << std::endl;
+            } else {
+                std::cout << "==> Compiling Kotlin (" << mod_kt.size() << " dirty / " << kt_files.size() << " total, incremental)..." << std::endl;
+            }
+        }
         Timer t_kt;
         KotlinToolchain tc = locate_kotlin_toolchain(cfg.kotlin_version);
         if (!tc.valid()) {
@@ -673,6 +684,9 @@ int build_android_project(const AndroidBuildOptions& opts) {
         collect_classes(classes_dir);
         collect_classes(java_classes_dir);
         class_count = cls_files.size();
+        if (!opts.quiet) {
+            std::cout << "==> Emitting classes.dex (" << class_count << " classes)..." << std::endl;
+        }
         std::vector<std::vector<uint8_t>> bufs(cls_files.size());
         parallel_for(cls_files.size(), [&](size_t i) { read_file_bytes(cls_files[i], bufs[i]); });
         std::vector<uint8_t> dex_bytes;
@@ -692,11 +706,14 @@ int build_android_project(const AndroidBuildOptions& opts) {
             std::string pkg_err;
             if (!package_standalone_apk(proj, cfg, opts.variant, sdk_dir, android_jar,
                                         aars, dep_jars, res_out, classes_dir, java_classes_dir,
-                                        dex_path, dotenv, out_base, opts.apk_out, pkg_err)) {
+                                        dex_path, dotenv, out_base, opts.apk_out, pkg_err, opts.quiet)) {
                 std::cerr << "mcj build --apk: " << pkg_err << "\n";
                 return 1;
             }
         } else {
+            if (!opts.quiet) {
+                std::cout << "==> Packaging & signing " << fs::path(opts.apk_out).filename().string() << "..." << std::endl;
+            }
             if (!repack_legacy_gradle_apk(proj, out_base, dex_path, cfg.namespace_pkg, sdk_dir, opts.apk_out)) {
                 return 1;
             }

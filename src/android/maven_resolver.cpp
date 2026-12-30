@@ -2,6 +2,7 @@
 #include "common/util.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -855,6 +856,11 @@ bool resolve_maven_dependencies(
         repos = {"https://dl.google.com/dl/android/maven2", "https://repo1.maven.org/maven2"};
     }
 
+    if (opts.progress) {
+        std::cout << "==> Resolving Maven dependencies (" << opts.artifacts.size()
+                  << " direct, " << opts.boms.size() << " BOMs)..." << std::endl;
+    }
+
     // 2. Resolve BOM constraints recursively (both .module and .pom!)
     std::unordered_map<std::string, std::string> bom_versions;
     std::unordered_set<std::string> visited_boms;
@@ -1128,6 +1134,9 @@ bool resolve_maven_dependencies(
     });
 
     std::vector<ResolvedArtifact> resolved(targets.size());
+    std::atomic<size_t> done_cnt{0};
+    std::atomic<size_t> dl_cnt{0};
+    std::mutex prog_mu;
     parallel_for(targets.size(), [&](size_t i) {
         const auto& t = targets[i];
         std::string path;
@@ -1140,16 +1149,26 @@ bool resolve_maven_dependencies(
                 ext = ends_with(t.meta.explicit_filename, ".aar") ? "aar" : "jar";
             }
         }
+        bool had_local = !path.empty();
         if (path.empty() && !t.meta.explicit_url.empty()) {
-            // Check local cache or download from Maven repo using .module's `url` (e.g. material-ripple-android-1.7.5.aar)
-            path = fetch_maven_file(t.g, t.a, t.v, t.meta.explicit_url, repos, opts.offline);
+            // Check local cache first before counting as network download
+            path = fetch_maven_file(t.g, t.a, t.v, t.meta.explicit_url, repos, true);
             if (!path.empty()) {
+                had_local = true;
                 ext = ends_with(t.meta.explicit_url, ".aar") ? "aar" : "jar";
+            } else if (!opts.offline) {
+                path = fetch_maven_file(t.g, t.a, t.v, t.meta.explicit_url, repos, false);
+                if (!path.empty()) ext = ends_with(t.meta.explicit_url, ".aar") ? "aar" : "jar";
             }
         }
         if (path.empty()) {
             std::string fn = t.a + "-" + t.v + "." + ext;
-            path = fetch_maven_file(t.g, t.a, t.v, fn, repos, opts.offline);
+            path = fetch_maven_file(t.g, t.a, t.v, fn, repos, true);
+            if (!path.empty()) {
+                had_local = true;
+            } else if (!opts.offline) {
+                path = fetch_maven_file(t.g, t.a, t.v, fn, repos, false);
+            }
         }
         if (path.empty()) {
             // Try alternate extension (.aar <-> .jar)
@@ -1158,10 +1177,24 @@ bool resolve_maven_dependencies(
             path = fetch_maven_file(t.g, t.a, t.v, fn, repos, opts.offline);
             if (!path.empty()) ext = alt_ext;
         }
+        size_t finished = ++done_cnt;
         if (!path.empty()) {
             resolved[i] = {t.g, t.a, t.v, ext, path};
+            if (!had_local) {
+                size_t dn = ++dl_cnt;
+                if (opts.progress) {
+                    std::lock_guard<std::mutex> lk(prog_mu);
+                    std::cout << "    Downloading artifact " << finished << "/" << targets.size()
+                              << ": " << t.a << "-" << t.v << "." << ext << " (#" << dn << ")" << std::endl;
+                }
+            }
         }
     });
+    if (opts.progress) {
+        std::cout << "    Resolved " << targets.size() << " artifact(s)"
+                  << (dl_cnt.load() > 0 ? (" (" + std::to_string(dl_cnt.load()) + " downloaded)") : " (cached)")
+                  << std::endl;
+    }
 
     for (auto& r : resolved) {
         if (!r.file_path.empty()) out_artifacts.push_back(std::move(r));

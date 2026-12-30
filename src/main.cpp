@@ -312,6 +312,7 @@ int run_build_subcommand(int argc, char** argv) {
         else if (a == "--dex") opts.emit_dex = true;
         else if (a == "--clean") opts.clean = true;
         else if (a == "--check") opts.check_only = true;
+        else if (a == "-q" || a == "--quiet") opts.quiet = true;
         else if (a == "--offline") opts.offline = true;
         else if (a == "--bump-version") opts.bump_version = true;
         else if (a == "--version-code" && i + 1 < argc) opts.version_code = std::atoi(argv[++i]);
@@ -334,6 +335,7 @@ int run_test_subcommand(int argc, char** argv) {
         if (a == "--filter" && i + 1 < argc) opts.filter = argv[++i];
         else if (a == "--compile-only") opts.compile_only = true;
         else if (a == "--clean") opts.clean = true;
+        else if (a == "-q" || a == "--quiet") opts.quiet = true;
         else if (a == "--offline") opts.offline = true;
         else if (a == "--stats") opts.stats = true;
         else if (mcj::starts_with(a, "-D")) opts.jvm_props.push_back(a);
