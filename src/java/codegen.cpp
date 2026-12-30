@@ -1094,9 +1094,7 @@ public:
             }
             case Expr::Ternary: {
                 int l_else = new_label(), l_end = new_label();
-                emit_expr(e->lhs.get(), true);
-                emit_convert(e->lhs->type_desc, "Z");
-                emit_branch(OP_IFEQ, l_else);
+                emit_cond_jump(e->lhs.get(), l_else, false);
                 emit_expr(e->rhs.get(), need_result);
                 if (need_result) emit_convert(e->rhs->type_desc, e->type_desc);
                 emit_branch(OP_GOTO, l_end);
@@ -1191,47 +1189,122 @@ public:
         }
     }
 
-    void emit_comparison(const Expr* e) {
-        std::string lt = e->lhs->type_desc, rt = e->rhs->type_desc;
-        int l_true = new_label(), l_end = new_label();
-
-        bool ref_cmp = (e->op == "==" || e->op == "!=") &&
-                       (is_ref_desc(lt) || lt == "<null>") &&
-                       (is_ref_desc(rt) || rt == "<null>");
-        if (ref_cmp) {
-            emit_expr(e->lhs.get(), true);
-            emit_expr(e->rhs.get(), true);
-            emit_branch(e->op == "==" ? OP_IF_ACMPEQ : OP_IF_ACMPNE, l_true);
-        } else {
-            // Numeric / boolean comparison
-            if (is_ref_desc(lt)) lt = unbox_prim_desc(descriptor_to_internal(lt));
-            if (is_ref_desc(rt)) rt = unbox_prim_desc(descriptor_to_internal(rt));
-            std::string pt = (lt == "D" || rt == "D") ? "D" :
-                             (lt == "F" || rt == "F") ? "F" :
-                             (lt == "J" || rt == "J") ? "J" : "I";
-            emit_expr(e->lhs.get(), true); emit_convert(e->lhs->type_desc, pt);
-            emit_expr(e->rhs.get(), true); emit_convert(e->rhs->type_desc, pt);
-            if (pt == "I") {
-                uint8_t op = OP_IF_ICMPEQ;
-                if (e->op == "!=") op = OP_IF_ICMPNE;
-                else if (e->op == "<") op = OP_IF_ICMPLT;
-                else if (e->op == "<=") op = OP_IF_ICMPLE;
-                else if (e->op == ">") op = OP_IF_ICMPGT;
-                else if (e->op == ">=") op = OP_IF_ICMPGE;
-                emit_branch(op, l_true);
-            } else {
-                if (pt == "J") code_.u1(OP_LCMP);
-                else if (pt == "F") code_.u1((e->op == "<" || e->op == "<=") ? OP_FCMPG : OP_FCMPL);
-                else code_.u1((e->op == "<" || e->op == "<=") ? OP_DCMPG : OP_DCMPL);
-                uint8_t op = OP_IFEQ;
-                if (e->op == "!=") op = OP_IFNE;
-                else if (e->op == "<") op = OP_IFLT;
-                else if (e->op == "<=") op = OP_IFLE;
-                else if (e->op == ">") op = OP_IFGT;
-                else if (e->op == ">=") op = OP_IFGE;
-                emit_branch(op, l_true);
+    // Emit direct conditional jump without materializing a 0/1 boolean on stack!
+    void emit_cond_jump(const Expr* e, int target_lbl, bool jump_if_true) {
+        if (!e) return;
+        record_line(e->line);
+        if (e->kind == Expr::BoolLit) {
+            if (e->bool_val == jump_if_true) emit_branch(OP_GOTO, target_lbl);
+            return;
+        }
+        if (e->kind == Expr::Unary && e->op == "!") {
+            emit_cond_jump(e->lhs.get(), target_lbl, !jump_if_true);
+            return;
+        }
+        if (e->kind == Expr::Binary) {
+            if (e->op == "&&") {
+                if (jump_if_true) {
+                    int l_fail = new_label();
+                    emit_cond_jump(e->lhs.get(), l_fail, false);
+                    emit_cond_jump(e->rhs.get(), target_lbl, true);
+                    bind(l_fail);
+                } else {
+                    emit_cond_jump(e->lhs.get(), target_lbl, false);
+                    emit_cond_jump(e->rhs.get(), target_lbl, false);
+                }
+                return;
+            }
+            if (e->op == "||") {
+                if (jump_if_true) {
+                    emit_cond_jump(e->lhs.get(), target_lbl, true);
+                    emit_cond_jump(e->rhs.get(), target_lbl, true);
+                } else {
+                    int l_ok = new_label();
+                    emit_cond_jump(e->lhs.get(), l_ok, true);
+                    emit_cond_jump(e->rhs.get(), target_lbl, false);
+                    bind(l_ok);
+                }
+                return;
+            }
+            if (e->op == "==" || e->op == "!=" || e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=") {
+                std::string op = e->op;
+                if (!jump_if_true) {
+                    if (op == "==") op = "!=";
+                    else if (op == "!=") op = "==";
+                    else if (op == "<") op = ">=";
+                    else if (op == "<=") op = ">";
+                    else if (op == ">") op = "<=";
+                    else if (op == ">=") op = "<";
+                }
+                std::string lt = e->lhs->type_desc, rt = e->rhs->type_desc;
+                bool ref_cmp = (op == "==" || op == "!=") &&
+                               (is_ref_desc(lt) || lt == "<null>") &&
+                               (is_ref_desc(rt) || rt == "<null>");
+                if (ref_cmp) {
+                    if (e->rhs->kind == Expr::NullLit) {
+                        emit_expr(e->lhs.get(), true);
+                        emit_branch(op == "==" ? OP_IFNULL : OP_IFNONNULL, target_lbl);
+                    } else if (e->lhs->kind == Expr::NullLit) {
+                        emit_expr(e->rhs.get(), true);
+                        emit_branch(op == "==" ? OP_IFNULL : OP_IFNONNULL, target_lbl);
+                    } else {
+                        emit_expr(e->lhs.get(), true);
+                        emit_expr(e->rhs.get(), true);
+                        emit_branch(op == "==" ? OP_IF_ACMPEQ : OP_IF_ACMPNE, target_lbl);
+                    }
+                    return;
+                }
+                if (is_ref_desc(lt)) lt = unbox_prim_desc(descriptor_to_internal(lt));
+                if (is_ref_desc(rt)) rt = unbox_prim_desc(descriptor_to_internal(rt));
+                std::string pt = (lt == "D" || rt == "D") ? "D" :
+                                 (lt == "F" || rt == "F") ? "F" :
+                                 (lt == "J" || rt == "J") ? "J" : "I";
+                if (pt == "I" && e->rhs->kind == Expr::IntLit && e->rhs->int_val == 0) {
+                    emit_expr(e->lhs.get(), true); emit_convert(e->lhs->type_desc, "I");
+                    uint8_t bop = OP_IFEQ;
+                    if (op == "!=") bop = OP_IFNE;
+                    else if (op == "<") bop = OP_IFLT;
+                    else if (op == "<=") bop = OP_IFLE;
+                    else if (op == ">") bop = OP_IFGT;
+                    else if (op == ">=") bop = OP_IFGE;
+                    emit_branch(bop, target_lbl);
+                    return;
+                }
+                emit_expr(e->lhs.get(), true); emit_convert(e->lhs->type_desc, pt);
+                emit_expr(e->rhs.get(), true); emit_convert(e->rhs->type_desc, pt);
+                if (pt == "I") {
+                    uint8_t bop = OP_IF_ICMPEQ;
+                    if (op == "!=") bop = OP_IF_ICMPNE;
+                    else if (op == "<") bop = OP_IF_ICMPLT;
+                    else if (op == "<=") bop = OP_IF_ICMPLE;
+                    else if (op == ">") bop = OP_IF_ICMPGT;
+                    else if (op == ">=") bop = OP_IF_ICMPGE;
+                    emit_branch(bop, target_lbl);
+                } else {
+                    // For NaN semantics, invert NaN bias properly
+                    bool nan_true = !jump_if_true;
+                    if (pt == "J") code_.u1(OP_LCMP);
+                    else if (pt == "F") code_.u1((op == "<" || op == "<=") ? (nan_true ? OP_FCMPL : OP_FCMPG) : (nan_true ? OP_FCMPG : OP_FCMPL));
+                    else code_.u1((op == "<" || op == "<=") ? (nan_true ? OP_DCMPL : OP_DCMPG) : (nan_true ? OP_DCMPG : OP_DCMPL));
+                    uint8_t bop = OP_IFEQ;
+                    if (op == "!=") bop = OP_IFNE;
+                    else if (op == "<") bop = OP_IFLT;
+                    else if (op == "<=") bop = OP_IFLE;
+                    else if (op == ">") bop = OP_IFGT;
+                    else if (op == ">=") bop = OP_IFGE;
+                    emit_branch(bop, target_lbl);
+                }
+                return;
             }
         }
+        emit_expr(e, true);
+        emit_convert(e->type_desc, "Z");
+        emit_branch(jump_if_true ? OP_IFNE : OP_IFEQ, target_lbl);
+    }
+
+    void emit_comparison(const Expr* e) {
+        int l_true = new_label(), l_end = new_label();
+        emit_cond_jump(e, l_true, true);
         code_.u1(OP_ICONST_0);
         emit_branch(OP_GOTO, l_end);
         bind(l_true);
@@ -1269,9 +1342,7 @@ public:
                 return;
             case Stmt::If: {
                 int l_else = new_label(), l_end = new_label();
-                emit_expr(s->expr.get(), true);
-                emit_convert(s->expr->type_desc, "Z");
-                emit_branch(OP_IFEQ, s->else_stmt ? l_else : l_end);
+                emit_cond_jump(s->expr.get(), s->else_stmt ? l_else : l_end, false);
                 emit_stmt(s->then_stmt.get());
                 if (s->else_stmt) {
                     emit_branch(OP_GOTO, l_end);
@@ -1285,9 +1356,7 @@ public:
                 int l_cond = new_label(), l_end = new_label();
                 loops_.push_back({pending_label, l_end, l_cond, nullptr});
                 bind(l_cond);
-                emit_expr(s->expr.get(), true);
-                emit_convert(s->expr->type_desc, "Z");
-                emit_branch(OP_IFEQ, l_end);
+                emit_cond_jump(s->expr.get(), l_end, false);
                 emit_stmt(s->then_stmt.get());
                 emit_branch(OP_GOTO, l_cond);
                 bind(l_end);
@@ -1300,9 +1369,7 @@ public:
                 bind(l_body);
                 emit_stmt(s->then_stmt.get());
                 bind(l_cond);
-                emit_expr(s->expr.get(), true);
-                emit_convert(s->expr->type_desc, "Z");
-                emit_branch(OP_IFNE, l_body);
+                emit_cond_jump(s->expr.get(), l_body, true);
                 bind(l_end);
                 loops_.pop_back();
                 return;
@@ -1314,9 +1381,7 @@ public:
                 loops_.push_back({pending_label, l_end, l_upd, nullptr});
                 bind(l_cond);
                 if (s->expr) {
-                    emit_expr(s->expr.get(), true);
-                    emit_convert(s->expr->type_desc, "Z");
-                    emit_branch(OP_IFEQ, l_end);
+                    emit_cond_jump(s->expr.get(), l_end, false);
                 }
                 emit_stmt(s->then_stmt.get());
                 bind(l_upd);
@@ -1604,9 +1669,7 @@ public:
             }
             case Stmt::Assert: {
                 int l_ok = new_label();
-                emit_expr(s->expr.get(), true);
-                emit_convert(s->expr->type_desc, "Z");
-                emit_branch(OP_IFNE, l_ok);
+                emit_cond_jump(s->expr.get(), l_ok, true);
                 code_.u1(OP_NEW); code_.u2(cp_.class_ref("java/lang/AssertionError"));
                 code_.u1(OP_DUP);
                 if (s->expr2) {

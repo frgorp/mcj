@@ -82,7 +82,7 @@ struct DexMethodKey {
 
 // Symbolic patch in a DexCode instruction stream (resolved once final sorted DEX IDs are assigned!)
 struct DexIdPatch {
-    enum Kind { STRING, TYPE, FIELD, METHOD } kind;
+    enum Kind { STRING, TYPE, FIELD, METHOD } kind = STRING;
     size_t insn_unit_index = 0; // index into code.insns where 16-bit ID goes
     bool is_u32 = false;        // true for const-string/jumbo
     std::string s1;             // string / type_desc / class_desc
