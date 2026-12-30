@@ -865,6 +865,9 @@ void aot_emit_method_body(std::ostream& out,
                     out << "    S[" << (sp - 1) << "]." << aot_slot_field(dc)
                         << " = static_cast<" << aot_struct_name(fo) << "*>(mcj_check_null(S[" << (sp - 1) << "].r))->"
                         << aot_field_name(fo, n, dc) << ";\n";
+                } else if (const auto* bf = ctx.find_builtin_field(o, n, dc); bf && !bf->getter_fn.empty()) {
+                    out << "    S[" << (sp - 1) << "]." << aot_slot_field(dc)
+                        << " = " << bf->getter_fn << "(mcj_check_null(S[" << (sp - 1) << "].r));\n";
                 } else {
                     out << "    mcj_check_null(S[" << (sp - 1) << "].r); S[" << (sp - 1) << "]." << aot_slot_field(dc) << " = {};\n";
                 }
@@ -878,6 +881,9 @@ void aot_emit_method_body(std::ostream& out,
                 if (ctx.resolve_field(o, n, dc, false, fo)) {
                     out << "    static_cast<" << aot_struct_name(fo) << "*>(mcj_check_null(S[" << osp << "].r))->"
                         << aot_field_name(fo, n, dc) << " = S[" << vsp << "]." << aot_slot_field(dc) << ";\n";
+                } else if (const auto* bf = ctx.find_builtin_field(o, n, dc); bf && !bf->setter_fn.empty()) {
+                    out << "    " << bf->setter_fn << "(mcj_check_null(S[" << osp << "].r), S[" << vsp << "]."
+                        << aot_slot_field(dc) << ");\n";
                 } else {
                     out << "    mcj_check_null(S[" << osp << "].r);\n";
                 }

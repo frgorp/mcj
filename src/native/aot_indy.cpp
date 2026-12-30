@@ -356,16 +356,30 @@ void aot_emit_indy_lambda_decls(std::ostream& out, const AotContext& ctx) {
         out << "    explicit " << aot_lambda_struct_name(lam.id)
             << "(const McjClassInfo* ci = &" << aot_lambda_ci_name(lam.id) << ") : McjObj(ci) {}\n";
 
-        // Bridge standard McjObj virtual hooks so Thread / Collections.sort / try-with-resources work on lambdas!
-        if (lam.sam_name == "run" && lam.sam_desc == "()V") {
-            out << "    void j_run() override;\n";
-        } else if (lam.sam_name == "compare" && lam.sam_desc == "(Ljava/lang/Object;Ljava/lang/Object;)I") {
-            out << "    int32_t j_compare(McjObj* a0, McjObj* a1) override;\n";
-        } else if (lam.sam_name == "compareTo" && lam.sam_desc == "(Ljava/lang/Object;)I") {
-            out << "    int32_t j_compareTo(McjObj* a0) override;\n";
-        } else if (lam.sam_name == "close" && lam.sam_desc == "()V") {
-            out << "    void j_close() override;\n";
-        }
+        // Bridge standard McjObj virtual hooks so Thread / Collections / Function / Predicate / Consumer / Supplier work on lambdas!
+        auto lam_matches_hook = [&](const char* hn, const char* hd, std::string* fn_out) -> bool {
+            if (lam.sam_name == hn && lam.sam_desc == hd) {
+                if (fn_out) *fn_out = aot_lambda_sam_fn_name(lam.id, SIZE_MAX);
+                return true;
+            }
+            for (size_t bi = 0; bi < lam.bridges.size(); ++bi) {
+                if (lam.bridges[bi].name == hn && lam.bridges[bi].desc == hd) {
+                    if (fn_out) *fn_out = aot_lambda_sam_fn_name(lam.id, bi);
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (lam_matches_hook("run", "()V", nullptr)) out << "    void j_run() override;\n";
+        if (lam_matches_hook("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", nullptr)) out << "    int32_t j_compare(McjObj* a0, McjObj* a1) override;\n";
+        if (lam_matches_hook("compareTo", "(Ljava/lang/Object;)I", nullptr)) out << "    int32_t j_compareTo(McjObj* a0) override;\n";
+        if (lam_matches_hook("close", "()V", nullptr)) out << "    void j_close() override;\n";
+        if (lam_matches_hook("apply", "(Ljava/lang/Object;)Ljava/lang/Object;", nullptr)) out << "    McjObj* j_apply(McjObj* a0) override;\n";
+        if (lam_matches_hook("apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", nullptr)) out << "    McjObj* j_biApply(McjObj* a0, McjObj* a1) override;\n";
+        if (lam_matches_hook("test", "(Ljava/lang/Object;)Z", nullptr)) out << "    bool j_test(McjObj* a0) override;\n";
+        if (lam_matches_hook("accept", "(Ljava/lang/Object;)V", nullptr)) out << "    void j_accept(McjObj* a0) override;\n";
+        if (lam_matches_hook("accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", nullptr)) out << "    void j_biAccept(McjObj* a0, McjObj* a1) override;\n";
+        if (lam_matches_hook("get", "()Ljava/lang/Object;", nullptr)) out << "    McjObj* j_get() override;\n";
 
         bool has_ref_cap = false;
         for (const auto& d : lam.cap_descs) if (is_ref_desc(d)) { has_ref_cap = true; break; }
@@ -524,19 +538,24 @@ void aot_emit_indy_lambda_defs(std::ostream& out, const AotContext& ctx) {
         }
 
         // Virtual hook overrides
-        if (lam.sam_name == "run" && lam.sam_desc == "()V") {
-            out << "void " << aot_lambda_struct_name(lam.id) << "::j_run() { "
-                << aot_lambda_sam_fn_name(lam.id, SIZE_MAX) << "(this); }\n";
-        } else if (lam.sam_name == "compare" && lam.sam_desc == "(Ljava/lang/Object;Ljava/lang/Object;)I") {
-            out << "int32_t " << aot_lambda_struct_name(lam.id) << "::j_compare(McjObj* a0, McjObj* a1) { return "
-                << aot_lambda_sam_fn_name(lam.id, SIZE_MAX) << "(this, a0, a1); }\n";
-        } else if (lam.sam_name == "compareTo" && lam.sam_desc == "(Ljava/lang/Object;)I") {
-            out << "int32_t " << aot_lambda_struct_name(lam.id) << "::j_compareTo(McjObj* a0) { return "
-                << aot_lambda_sam_fn_name(lam.id, SIZE_MAX) << "(this, a0); }\n";
-        } else if (lam.sam_name == "close" && lam.sam_desc == "()V") {
-            out << "void " << aot_lambda_struct_name(lam.id) << "::j_close() { "
-                << aot_lambda_sam_fn_name(lam.id, SIZE_MAX) << "(this); }\n";
-        }
+        auto lam_hook_fn = [&](const char* hn, const char* hd) -> std::string {
+            if (lam.sam_name == hn && lam.sam_desc == hd) return aot_lambda_sam_fn_name(lam.id, SIZE_MAX);
+            for (size_t bi = 0; bi < lam.bridges.size(); ++bi) {
+                if (lam.bridges[bi].name == hn && lam.bridges[bi].desc == hd) return aot_lambda_sam_fn_name(lam.id, bi);
+            }
+            return "";
+        };
+        std::string ls = aot_lambda_struct_name(lam.id);
+        if (auto f = lam_hook_fn("run", "()V"); !f.empty()) out << "void " << ls << "::j_run() { " << f << "(this); }\n";
+        if (auto f = lam_hook_fn("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I"); !f.empty()) out << "int32_t " << ls << "::j_compare(McjObj* a0, McjObj* a1) { return " << f << "(this, a0, a1); }\n";
+        if (auto f = lam_hook_fn("compareTo", "(Ljava/lang/Object;)I"); !f.empty()) out << "int32_t " << ls << "::j_compareTo(McjObj* a0) { return " << f << "(this, a0); }\n";
+        if (auto f = lam_hook_fn("close", "()V"); !f.empty()) out << "void " << ls << "::j_close() { " << f << "(this); }\n";
+        if (auto f = lam_hook_fn("apply", "(Ljava/lang/Object;)Ljava/lang/Object;"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return " << f << "(this, a0); }\n";
+        if (auto f = lam_hook_fn("apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"); !f.empty()) out << "McjObj* " << ls << "::j_biApply(McjObj* a0, McjObj* a1) { return " << f << "(this, a0, a1); }\n";
+        if (auto f = lam_hook_fn("test", "(Ljava/lang/Object;)Z"); !f.empty()) out << "bool " << ls << "::j_test(McjObj* a0) { return " << f << "(this, a0) != 0; }\n";
+        if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;)V"); !f.empty()) out << "void " << ls << "::j_accept(McjObj* a0) { " << f << "(this, a0); }\n";
+        if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"); !f.empty()) out << "void " << ls << "::j_biAccept(McjObj* a0, McjObj* a1) { " << f << "(this, a0, a1); }\n";
+        if (auto f = lam_hook_fn("get", "()Ljava/lang/Object;"); !f.empty()) out << "McjObj* " << ls << "::j_get() { return " << f << "(this); }\n";
         out << "\n";
     }
 }

@@ -295,6 +295,12 @@ struct McjObj {
     virtual McjObj* j_next() { return nullptr; }
     virtual int32_t j_charSequenceLength() { return 0; }
     virtual uint16_t j_charSequenceCharAt(int32_t) { return 0; }
+    virtual McjObj* j_apply(McjObj*) { return nullptr; }
+    virtual McjObj* j_biApply(McjObj*, McjObj*) { return nullptr; }
+    virtual bool j_test(McjObj*) { return false; }
+    virtual void j_accept(McjObj*) {}
+    virtual void j_biAccept(McjObj*, McjObj*) {}
+    virtual McjObj* j_get() { return nullptr; }
     virtual void mcj_trace(McjGcVisitor&) {}
 };
 

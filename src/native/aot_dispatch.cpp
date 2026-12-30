@@ -251,17 +251,24 @@ void AotContext::init_builtins() {
     auto add_sfield = [&](const char* owner, const char* name, const char* desc, const char* expr) {
         builtin_sfields_.push_back({owner, name, desc, expr});
     };
+    auto add_bfield = [&](const char* owner, const char* name, const char* desc,
+                          const char* getter, const char* setter) {
+        builtin_fields_.push_back({owner, name, desc, getter ? getter : "", setter ? setter : ""});
+    };
+    (void)add_bfield;
 
 #if __has_include("native/runtime/mcj_rt_builtins.def")
     #define MCJ_BUILTIN_CLASS(iname, cstruct, cisym, sup, allocfn) add_cls(iname, cstruct, cisym, sup, allocfn);
     #define MCJ_BUILTIN_IFACE(iname, iface) add_iface(iname, iface);
     #define MCJ_BUILTIN_METHOD(owner, name, desc, cppfn, flags) add_method(owner, name, desc, cppfn, flags);
     #define MCJ_BUILTIN_SFIELD(owner, name, desc, expr) add_sfield(owner, name, desc, expr);
+    #define MCJ_BUILTIN_FIELD(owner, name, desc, getter, setter) add_bfield(owner, name, desc, getter, setter);
     #include "native/runtime/mcj_rt_builtins.def"
     #undef MCJ_BUILTIN_CLASS
     #undef MCJ_BUILTIN_IFACE
     #undef MCJ_BUILTIN_METHOD
     #undef MCJ_BUILTIN_SFIELD
+    #undef MCJ_BUILTIN_FIELD
 #else
     // Fallback builtins matching our locked mcj_rt.h ABI until src/native/runtime/ merges
     add_cls("java/lang/Object", "McjObj", "g_rt_cls_Object", "", "mcj_new_Object");
@@ -685,6 +692,25 @@ const BuiltinSFieldSpec* AotContext::find_builtin_sfield(const std::string& owne
         if (sf.owner == owner && sf.name == name && (desc.empty() || sf.desc == desc)) {
             return &sf;
         }
+    }
+    return nullptr;
+}
+
+const BuiltinFieldSpec* AotContext::find_builtin_field(const std::string& owner,
+                                                       const std::string& name,
+                                                       const std::string& desc) const {
+    if (builtin_fields_.empty()) return nullptr;
+    std::string cur = owner;
+    std::unordered_set<std::string> vis;
+    while (!cur.empty() && vis.insert(cur).second) {
+        for (const auto& bf : builtin_fields_) {
+            if (bf.owner == cur && bf.name == name && (desc.empty() || bf.desc == desc)) {
+                return &bf;
+            }
+        }
+        if (const ParsedClass* uc = find_class(cur)) cur = uc->super_name;
+        else if (const auto* bc = find_builtin_class(cur)) cur = bc->super_internal;
+        else break;
     }
     return nullptr;
 }
@@ -1245,7 +1271,71 @@ constexpr ObjHookSpec kObjHooks[] = {
     {"next", "()Ljava/lang/Object;", "McjObj* j_next() override", "obj", 0, false},
     {"length", "()I", "int32_t j_charSequenceLength() override", "int", 0, true},
     {"charAt", "(I)C", "uint16_t j_charSequenceCharAt(int32_t a0) override", "char", 1, true},
+    {"apply", "(Ljava/lang/Object;)Ljava/lang/Object;", "McjObj* j_apply(McjObj* a0) override", "obj", 1, false},
+    {"apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "McjObj* j_biApply(McjObj* a0, McjObj* a1) override", "obj", 2, false},
+    {"test", "(Ljava/lang/Object;)Z", "bool j_test(McjObj* a0) override", "bool", 1, false},
+    {"accept", "(Ljava/lang/Object;)V", "void j_accept(McjObj* a0) override", "void", 1, false},
+    {"accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", "void j_biAccept(McjObj* a0, McjObj* a1) override", "void", 2, false},
+    {"get", "()Ljava/lang/Object;", "McjObj* j_get() override", "obj", 0, false},
 };
+
+struct BaseHookSpec {
+    const char* rt_base_java;   // e.g. "java/io/InputStream"
+    const char* rt_base_struct; // required non-McjObj ancestor struct in mcj_rt.h
+    const char* jname;
+    const char* jdesc;
+    const char* cpp_ret;
+    const char* cpp_name;
+    const char* cpp_params;
+    const char* ret_kind;       // "int", "long", "bool", "void"
+    int nargs;
+};
+
+constexpr BaseHookSpec kBaseHooks[] = {
+    {"java/io/InputStream",  "McjInputStream",  "read",          "()I",     "int32_t", "is_read",           "",                                               "int",  0},
+    {"java/io/InputStream",  "McjInputStream",  "read",          "([BII)I", "int32_t", "is_read_buf",       "McjByteArray* a0, int32_t a1, int32_t a2",       "int",  3},
+    {"java/io/InputStream",  "McjInputStream",  "skip",          "(J)J",    "int64_t", "is_skip",           "int64_t a0",                                     "long", 1},
+    {"java/io/InputStream",  "McjInputStream",  "available",     "()I",     "int32_t", "is_available",      "",                                               "int",  0},
+    {"java/io/InputStream",  "McjInputStream",  "close",         "()V",     "void",    "is_close",          "",                                               "void", 0},
+    {"java/io/InputStream",  "McjInputStream",  "mark",          "(I)V",    "void",    "is_mark",           "int32_t a0",                                     "void", 1},
+    {"java/io/InputStream",  "McjInputStream",  "reset",         "()V",     "void",    "is_reset",          "",                                               "void", 0},
+    {"java/io/InputStream",  "McjInputStream",  "markSupported", "()Z",     "bool",    "is_mark_supported", "",                                               "bool", 0},
+    {"java/io/OutputStream", "McjOutputStream", "write",         "(I)V",    "void",    "os_write",          "int32_t a0",                                     "void", 1},
+    {"java/io/OutputStream", "McjOutputStream", "write",         "([BII)V", "void",    "os_write_buf",      "McjByteArray* a0, int32_t a1, int32_t a2",       "void", 3},
+    {"java/io/OutputStream", "McjOutputStream", "flush",         "()V",     "void",    "os_flush",          "",                                               "void", 0},
+    {"java/io/OutputStream", "McjOutputStream", "close",         "()V",     "void",    "os_close",          "",                                               "void", 0},
+    {"java/io/Reader",       "McjReader",       "read",          "()I",     "int32_t", "rdr_read",          "",                                               "int",  0},
+    {"java/io/Reader",       "McjReader",       "read",          "([CII)I", "int32_t", "rdr_read_buf",      "McjCharArray* a0, int32_t a1, int32_t a2",       "int",  3},
+    {"java/io/Reader",       "McjReader",       "ready",         "()Z",     "bool",    "rdr_ready",         "",                                               "bool", 0},
+    {"java/io/Reader",       "McjReader",       "close",         "()V",     "void",    "rdr_close",         "",                                               "void", 0},
+    {"java/io/Writer",       "McjWriter",       "write",         "(I)V",    "void",    "wr_write_char",     "int32_t a0",                                     "void", 1},
+    {"java/io/Writer",       "McjWriter",       "write",         "([CII)V", "void",    "wr_write_buf",      "McjCharArray* a0, int32_t a1, int32_t a2",       "void", 3},
+    {"java/io/Writer",       "McjWriter",       "write",         "(Ljava/lang/String;II)V", "void", "wr_write_str", "McjString* a0, int32_t a1, int32_t a2",  "void", 3},
+    {"java/io/Writer",       "McjWriter",       "flush",         "()V",     "void",    "wr_flush",          "",                                               "void", 0},
+    {"java/io/Writer",       "McjWriter",       "close",         "()V",     "void",    "wr_close",          "",                                               "void", 0},
+    {"java/util/Random",     "McjRandom",       "next",          "(I)I",    "int32_t", "rnd_next",          "int32_t a0",                                     "int",  1},
+};
+
+bool has_rt_base_struct(const AotContext& ctx, const ParsedClass& c, const char* java_base, const char* expected_cpp_base) {
+    if (!ctx.is_subclass_of(c.name, java_base)) return false;
+    // Walk up user superclasses to find the root builtin C++ struct
+    const ParsedClass* cur = &c;
+    std::unordered_set<std::string> vis;
+    while (cur && vis.insert(cur->name).second) {
+        if (const ParsedClass* sup = ctx.find_class(cur->super_name)) {
+            cur = sup;
+        } else {
+            break;
+        }
+    }
+    if (!cur) return false;
+    std::string b = ctx.cpp_base_struct_for(*cur);
+    if (b == expected_cpp_base) return true;
+    if (std::string_view(expected_cpp_base) == "McjInputStream" && b == "McjFilterInputStream") return true;
+    if (std::string_view(expected_cpp_base) == "McjOutputStream" &&
+        (b == "McjFilterOutputStream" || b == "McjPrintStream")) return true;
+    return false;
+}
 
 bool class_implements_iface(const AotContext& ctx, const ParsedClass& c, const std::string& target_iface) {
     std::string cur = c.name;
@@ -1311,6 +1401,19 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
             if (sup_impl && !is_sig_compiled(sup_impl, hk.jname, hk.jdesc)) sup_impl = nullptr;
             if (impl != sup_impl) {
                 out << "    " << hk.cpp_decl << ";\n";
+            }
+        }
+        // Bridge inheritable runtime base-class virtual hooks (InputStream, OutputStream, Reader, Writer, Random)
+        for (const auto& bh : kBaseHooks) {
+            if (!has_rt_base_struct(*this, *c, bh.rt_base_java, bh.rt_base_struct)) continue;
+            const ParsedClass* impl = resolve_virtual_impl(c->name, c->name, bh.jname, bh.jdesc);
+            if (!impl || !is_sig_compiled(impl, bh.jname, bh.jdesc)) continue;
+            const ParsedClass* sup_impl = find_class(c->super_name)
+                ? resolve_virtual_impl(c->super_name, c->super_name, bh.jname, bh.jdesc)
+                : nullptr;
+            if (sup_impl && !is_sig_compiled(sup_impl, bh.jname, bh.jdesc)) sup_impl = nullptr;
+            if (impl != sup_impl) {
+                out << "    " << bh.cpp_ret << " " << bh.cpp_name << "(" << bh.cpp_params << ") override;\n";
             }
         }
         // Bridge McjNumber pure virtuals for user subclasses of java/lang/Number
@@ -1410,6 +1513,26 @@ void AotContext::emit_class_clinit_and_hooks(std::ostream& out, const ParsedClas
         } else {
             out << "    return " << call << ";\n";
         }
+        out << "}\n";
+    }
+
+    for (const auto& bh : kBaseHooks) {
+        if (!has_rt_base_struct(*this, c, bh.rt_base_java, bh.rt_base_struct)) continue;
+        const ParsedClass* impl = resolve_virtual_impl(c.name, c.name, bh.jname, bh.jdesc);
+        if (!impl || !is_sig_compiled(impl, bh.jname, bh.jdesc)) continue;
+        const ParsedClass* sup_impl = find_class(c.super_name)
+            ? resolve_virtual_impl(c.super_name, c.super_name, bh.jname, bh.jdesc)
+            : nullptr;
+        if (sup_impl && !is_sig_compiled(sup_impl, bh.jname, bh.jdesc)) sup_impl = nullptr;
+        if (impl == sup_impl) continue;
+        std::string call = aot_fn_name(impl->name, bh.jname, bh.jdesc) + "(this";
+        for (int i = 0; i < bh.nargs; ++i) call += ", a" + std::to_string(i);
+        call += ")";
+        out << bh.cpp_ret << " " << aot_struct_name(c.name) << "::" << bh.cpp_name
+            << "(" << bh.cpp_params << ") {\n";
+        if (std::string_view(bh.ret_kind) == "bool") out << "    return " << call << " != 0;\n";
+        else if (std::string_view(bh.ret_kind) == "void") out << "    " << call << ";\n";
+        else out << "    return " << call << ";\n";
         out << "}\n";
     }
 

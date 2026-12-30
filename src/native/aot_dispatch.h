@@ -44,6 +44,14 @@ struct BuiltinSFieldSpec {
     std::string cpp_expr;
 };
 
+struct BuiltinFieldSpec {
+    std::string owner;
+    std::string name;
+    std::string desc;
+    std::string getter_fn;
+    std::string setter_fn;
+};
+
 struct MethodSigKey {
     std::string name;
     std::string desc;
@@ -149,6 +157,9 @@ public:
     const BuiltinSFieldSpec* find_builtin_sfield(const std::string& owner,
                                                  const std::string& name,
                                                  const std::string& desc) const;
+    const BuiltinFieldSpec* find_builtin_field(const std::string& owner,
+                                               const std::string& name,
+                                               const std::string& desc) const;
     std::vector<const BuiltinMethodSpec*> find_all_builtin_virtuals(const std::string& name,
                                                                     const std::string& desc) const;
     bool is_final_builtin_class(const std::string& internal_name) const;
@@ -235,6 +246,7 @@ private:
     std::vector<BuiltinMethodSpec> builtin_methods_;
     std::unordered_map<std::string, std::vector<size_t>> builtin_methods_by_sig_; // "name#desc" -> indices
     std::vector<BuiltinSFieldSpec> builtin_sfields_;
+    std::vector<BuiltinFieldSpec> builtin_fields_;
 
     std::vector<IndyLambdaClass> indy_lambdas_;
     std::unordered_map<std::string, int32_t> indy_site_map_;
