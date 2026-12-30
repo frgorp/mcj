@@ -41,7 +41,7 @@ struct AotLoadOptions {
     std::vector<std::string> keep_patterns;
     bool all_classes = false;
     bool tree_shake = true;
-    bool shake_methods = false;
+    bool shake_methods = true;
     bool embed_resources = true;
     int target_java_version = 25;
 };

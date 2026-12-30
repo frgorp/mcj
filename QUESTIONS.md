@@ -107,3 +107,11 @@ This document tracks architectural, specification, and product questions raised 
   2. **`String.getChars` destination overflow** (`020-string`): OpenJDK 17+ throws `StringIndexOutOfBoundsException`, whereas older ART throws `ArrayIndexOutOfBoundsException`.
   3. **`ByteBuffer.allocateDirect().hasArray()`** (`070-nio-buffer`): `false` on OpenJDK vs. `true` on Android ART.
 - **Pragmatic Default Proceeding Now:** Match modern OpenJDK (17–25) behavior by default on both targets so differential tests against host `java` match byte-for-byte; revisit adding an optional `--compat android` flag if Android-specific exception message parity is needed.
+
+---
+
+## 10. Android APK / `memories` Follow-Ups
+
+- **On-device smoke test:** No `adb` device/emulator is attached on this host (and no `.env` is present in `../memories`), so after rebuilding `mcj` please verify `make apk` launch and barcode scanner on-device.
+- **`memories` `make distribute` target:** In `memories` `54c64a1`, `make distribute` invokes `make apk` (debug, 100 MB, `versionCode=1` without `--release` or `--bump-version`), and `.gradle/` was removed from `.gitignore`. Confirm if you want `make distribute` switched to `--release --bump-version`.
+- **Minor `mcj dex` parity gaps (0 hits in `memories`):** `mcj dex` does not yet emit `dalvik.annotation.{InnerClass,EnclosingClass,EnclosingMethod,Signature,MemberClasses}`, explicit `monitor-enter`/`exit` for non-native `ACC_SYNCHRONIZED` methods, or `boolean[]` `aget-boolean`/`aput-boolean`. Confirm priority for non-`memories` apps.
