@@ -19,14 +19,3 @@ Exception in thread "main" java.lang.NoSuchMethodError: java/math/RoundingMode.v
 - Implement `java/math/RoundingMode.values()` / `valueOf(String)` and close any subsequent Phase B JDK runtime gaps encountered by `D8` and `R8` (e.g. `ForkJoinPool`, `ZipFile`, `FileChannel`, etc.) until both:
   1. `d8 --min-api 26 --output <dir> <classes/jars...>` runs end-to-end natively with `--no-java-fallback` and passes `dexdump -f`.
   2. `r8 --release --min-api 26 ...` shrinks and dexes `memories` end-to-end natively with `--no-java-fallback`.
-
----
-
-## FR-9 (P1): Multi-DEX Splitting & `invokedynamic` Desugaring in Native C++ `mcj dex`
-
-**Current gap:** `mcj dex` (`src/dex/class_to_dex.cpp`) translates `memories`'s own 1,703 app classes to `classes.dex` in ~450 ms natively in C++, but cannot yet pre-dex the 156 third-party Maven dependency JARs (`androidx.*`, Compose, Firebase, Guava, MLKit, CameraX) because those JARs exceed the 65,536-ref single-DEX limit and contain Java 8+ `invokedynamic` (`LambdaMetafactory`, `StringConcatFactory`) and interface default/static methods. As a result, `android_packager.cpp` still relies on `d8` (~51 s on clean builds) for library pre-dexing.
-
-**Requested behavior:**
-- Add automatic **multi-DEX splitting** (`classes.dex`, `classes2.dex`, ...) to `mcj dex` / `compile_classes_to_dex()` whenever method/field/type IDs approach 65,536.
-- Add Java 8+ **`invokedynamic` desugaring** (`LambdaMetafactory` → synthetic lambda classes, `StringConcatFactory` → `StringBuilder`) in `class_to_dex.cpp` for pre-compiled third-party `.class`/`.jar` files.
-- Use native C++ `mcj dex` in `android_packager.cpp` for debug library pre-dexing (eliminating the `d8` dependency for debug APKs completely).

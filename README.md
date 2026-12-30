@@ -123,14 +123,16 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 
 Verified on a live Android 16 (API 36 `x86_64`) emulator (`cmd package compile -m verify -f` + launch + UI screenshots):
 
-| Metric | Gradle Debug | `mcj` Debug | `mcj` Release (R8) |
+| Metric | Gradle Debug | `mcj` Debug (Native C++ Multi-DEX) | `mcj` Release (R8) |
 |---|---:|---:|---:|
-| **APK Size** (`zipalign -c -P 16 4` + `apksigner verify` OK) | 48.04 MB (15 DEX) | **46.52 MB** (6 DEX, **-1.52 MB**) | **27.48 MB** (1 DEX) |
+| **APK Size** (`zipalign -c -P 16 4` + `apksigner verify` OK) | 48.04 MB (15 DEX) | **41.44 MB** (9 DEX, **-6.60 MB**, zero `d8`) | **27.48 MB** (1 DEX) |
 | **ART `dex2oat` Verification** (`hard / soft / app-lock`) | 0 / 0 / 0 | **0 / 0 / 0** | **0 / 0 / 0** |
 | **Emulator Install Time** | 4,084 ms | **2,743–3,480 ms** | **2,801 ms** |
-| **Emulator Cold Start (median)** | 2,495 ms | **2,302–2,376 ms** | **1,586–1,607 ms** (31.1 MB PSS) |
+| **Emulator Cold Start** | 2,495 ms | **1,920 ms** | **1,586–1,607 ms** (31.1 MB PSS) |
+| Cold library pre-dexing (156 Maven JARs, 42,292 classes) | ~51 s (`d8`) | **5.62 s** (**9× faster**, native C++ `mcj dex`) | — |
+| Clean build (`--clean`) library DEX via global cache (`~/.cache/mcj/lib-dex/`) | ~51 s (`d8`) | **105 ms** (hardlink hit, `--clean-global-cache` purges) | — |
 | No-op check (`UP-TO-DATE`) | ~3–5 s | **24.5 ms** | — |
-| Hot APK repack + zipalign + **native `apksigner`** (`--no-java-fallback`) | ~15–30 s | **898 ms** | — |
+| Hot APK repack + zipalign + **native `apksigner`** (`--no-java-fallback`) | ~15–30 s | **898–914 ms** (zero JVM!) | — |
 | 1-file incremental edit -> signed APK (one-shot K2) | 2m 01s | **~6.8 s** | — |
 
 ## Known Compatibility Issues
