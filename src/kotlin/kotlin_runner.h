@@ -14,6 +14,7 @@ struct KotlinCompileRequest {
     std::string jvm_target = "17";
     std::string module_name = "app_debug";
     std::vector<std::string> classpath;
+    std::vector<std::string> friend_paths;     // -Xfriend-paths (for unit tests accessing internal declarations)
     std::vector<std::string> plugin_jars;
     std::vector<std::string> plugin_options;
     std::vector<std::string> all_sources;      // all .kt & .java sources

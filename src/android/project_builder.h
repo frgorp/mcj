@@ -9,15 +9,19 @@ struct AndroidBuildOptions {
     std::string project_dir;
     std::string variant = "debug"; // "debug" or "release"
     std::string out_dir;           // defaults to <project>/app/build/mcj/<variant>
-    std::string apk_out;           // if non-empty, repackage & sign sideloadable APK here
+    std::string apk_out;           // if non-empty, build & sign sideloadable APK here
     bool emit_dex = true;
     bool clean = false;
     bool stats = false;
     bool check_only = false;
+    bool offline = false;
+    bool bump_version = false;
+    int version_code = 0;          // >0 overrides versionCode
+    std::string version_name;      // non-empty overrides versionName
 };
 
 // Build an Android Java/Kotlin/Compose project (such as memories or classicmaclauncher)
-// directly without Gradle, emitting .class files and (optionally) classes.dex!
+// directly without Gradle, emitting .class files, R.jar, classes.dex, and signed APKs!
 int build_android_project(const AndroidBuildOptions& opts);
 
 } // namespace mcj

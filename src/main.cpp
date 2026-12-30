@@ -1,4 +1,6 @@
+#include "android/lint_runner.h"
 #include "android/project_builder.h"
+#include "android/test_runner.h"
 #include "classpath/classpath.h"
 #include "classpath/zip_reader.h"
 #include "common/util.h"
@@ -21,11 +23,13 @@ namespace {
 
 void print_usage() {
     std::cout <<
-        "mcj (my crappy javac) v0.3 — ultra-fast native Android Java/Kotlin -> .class, .dex & AOT native compiler\n"
+        "mcj (my crappy javac) v0.4 — standalone native Android Java/Kotlin -> .class, .dex, APK & AOT compiler\n"
         "\n"
         "Usage:\n"
         "  mcj [options] <source.java|source.kt ...>\n"
-        "  mcj build <android-project-dir> [--debug|--release] [--no-dex] [--apk <out.apk>] [--clean] [--check] [-o <dir>]\n"
+        "  mcj build <project-dir> [--debug|--release] [--no-dex] [--apk <out.apk>] [--bump-version] [--clean] [--check]\n"
+        "  mcj test <project-dir> [--filter <pattern>] [--compile-only] [--clean] [-Dkey=value ...]\n"
+        "  mcj lint <project-dir> [--strict] [--sdk-lint]\n"
         "  mcj dex <input.class|dir|jar ...> -o <classes.dex>\n"
         "  mcj aot <input.java|.kt|.class|.jar|dir ...> -o <out_bin> [--target host|android-arm64] [--shared] [--main <cls>]\n"
         "\n"
@@ -308,6 +312,10 @@ int run_build_subcommand(int argc, char** argv) {
         else if (a == "--dex") opts.emit_dex = true;
         else if (a == "--clean") opts.clean = true;
         else if (a == "--check") opts.check_only = true;
+        else if (a == "--offline") opts.offline = true;
+        else if (a == "--bump-version") opts.bump_version = true;
+        else if (a == "--version-code" && i + 1 < argc) opts.version_code = std::atoi(argv[++i]);
+        else if (a == "--version-name" && i + 1 < argc) opts.version_name = argv[++i];
         else if (a == "--stats") opts.stats = true;
         else if (a == "--apk" && i + 1 < argc) { opts.apk_out = argv[++i]; opts.emit_dex = true; }
         else if ((a == "-o" || a == "-d") && i + 1 < argc) opts.out_dir = argv[++i];
@@ -315,6 +323,38 @@ int run_build_subcommand(int argc, char** argv) {
         else if (!got_dir) { opts.project_dir = a; got_dir = true; }
     }
     return mcj::build_android_project(opts);
+}
+
+int run_test_subcommand(int argc, char** argv) {
+    mcj::AndroidTestOptions opts;
+    opts.project_dir = ".";
+    bool got_dir = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--filter" && i + 1 < argc) opts.filter = argv[++i];
+        else if (a == "--compile-only") opts.compile_only = true;
+        else if (a == "--clean") opts.clean = true;
+        else if (a == "--offline") opts.offline = true;
+        else if (a == "--stats") opts.stats = true;
+        else if (mcj::starts_with(a, "-D")) opts.jvm_props.push_back(a);
+        else if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        else if (!got_dir) { opts.project_dir = a; got_dir = true; }
+    }
+    return mcj::run_android_tests(opts);
+}
+
+int run_lint_subcommand(int argc, char** argv) {
+    mcj::AndroidLintOptions opts;
+    opts.project_dir = ".";
+    bool got_dir = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--strict") opts.strict = true;
+        else if (a == "--sdk-lint") opts.sdk_lint = true;
+        else if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        else if (!got_dir) { opts.project_dir = a; got_dir = true; }
+    }
+    return mcj::run_android_lint(opts);
 }
 
 } // namespace
@@ -329,6 +369,8 @@ int main(int argc, char** argv) {
     std::string sub = argv[1];
     if (sub == "dex") return run_dex_subcommand(argc, argv);
     if (sub == "build") return run_build_subcommand(argc, argv);
+    if (sub == "test") return run_test_subcommand(argc, argv);
+    if (sub == "lint") return run_lint_subcommand(argc, argv);
     if (sub == "aot") return run_aot_subcommand(argc, argv);
 
     // Expand @argfiles

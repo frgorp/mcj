@@ -33,10 +33,20 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 ## Usage
 
 ```bash
-# Build an Android Kotlin+Compose / Java project (e.g. memories, classicmaclauncher)
-./build/mcj build /path/to/memories --no-dex                     # fast incremental edit-check
-./build/mcj build /path/to/memories                              # fast incremental + classes.dex
-./build/mcj build /path/to/memories --apk /path/to/memories.apk  # fast incremental + signed APK
+# Build a standalone Gradle-free Android project (mcj.toml -> Maven/AARs -> aapt2 -> R.jar -> BuildConfig -> DEX -> signed APK)
+./build/mcj build /path/to/memories --no-dex                                  # fast incremental edit-check
+./build/mcj build /path/to/memories                                           # fast incremental + classes.dex
+./build/mcj build /path/to/memories --apk /path/to/memories.apk               # standalone fresh debug APK
+./build/mcj build /path/to/memories --release --apk /path/to/memories-rel.apk # R8-minified release APK
+./build/mcj build /path/to/memories --bump-version --apk ./memories.apk       # monotonic versionCode stamp
+
+# Run JUnit 4, Robolectric 4.x, Jetpack Compose UI & Roborazzi tests (zero Gradle!)
+./build/mcj test /path/to/memories                                            # full suite (245/245 in 17.6s!)
+./build/mcj test /path/to/memories --filter ModelContractTest                 # filtered test run (249 ms)
+./build/mcj test /path/to/memories --filter ReadmeScreenshotTest -Dmemories.recordScreenshots=true
+
+# Fast native static Android lint checks
+./build/mcj lint /path/to/memories
 
 # Compile Java or plain Kotlin -> .class AND direct Android classes.dex natively in C++
 ./build/mcj --stats -d out --dex out/classes.dex MyActivity.java

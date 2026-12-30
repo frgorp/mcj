@@ -1,4 +1,5 @@
 #include "kotlin/kotlin_runner.h"
+#include "android/maven_resolver.h"
 #include "common/util.h"
 
 #include <cstdio>
@@ -16,17 +17,12 @@ namespace mcj {
 
 namespace {
 
-std::string find_gradle_artifact_jar(const std::string& group, const std::string& artifact, const std::string& version) {
-    fs::path base = fs::path(get_home_dir()) / ".gradle/caches/modules-2/files-2.1" / group / artifact / version;
-    std::error_code ec;
-    if (!fs::is_directory(base, ec)) return "";
-    std::string target = artifact + "-" + version + ".jar";
-    for (const auto& hash_dir : fs::directory_iterator(base, ec)) {
-        if (!hash_dir.is_directory()) continue;
-        fs::path cand = hash_dir.path() / target;
-        if (fs::is_regular_file(cand, ec)) return cand.string();
-    }
-    return "";
+std::string find_kotlin_artifact_jar(const std::string& group, const std::string& artifact, const std::string& version, bool allow_download) {
+    static const std::vector<std::string> repos = {
+        "https://repo1.maven.org/maven2",
+        "https://dl.google.com/dl/android/maven2"
+    };
+    return fetch_maven_file(group, artifact, version, artifact + "-" + version + ".jar", repos, !allow_download);
 }
 
 std::string find_runner_jar() {
@@ -113,20 +109,20 @@ KotlinToolchain locate_kotlin_toolchain(const std::string& preferred_version) {
         if (preferred_version != v) try_vers.push_back(v);
     }
 
-    for (const auto& ver : try_vers) {
-        std::string comp = find_gradle_artifact_jar("org.jetbrains.kotlin", "kotlin-compiler-embeddable", ver);
-        std::string bta = find_gradle_artifact_jar("org.jetbrains.kotlin", "kotlin-build-tools-api", ver);
-        std::string bti = find_gradle_artifact_jar("org.jetbrains.kotlin", "kotlin-build-tools-impl", ver);
-        std::string stdlib = find_gradle_artifact_jar("org.jetbrains.kotlin", "kotlin-stdlib", ver);
+    auto try_load = [&](const std::string& ver, bool allow_download) -> bool {
+        std::string comp = find_kotlin_artifact_jar("org.jetbrains.kotlin", "kotlin-compiler-embeddable", ver, allow_download);
+        std::string bta = find_kotlin_artifact_jar("org.jetbrains.kotlin", "kotlin-build-tools-api", ver, allow_download);
+        std::string bti = find_kotlin_artifact_jar("org.jetbrains.kotlin", "kotlin-build-tools-impl", ver, allow_download);
+        std::string stdlib = find_kotlin_artifact_jar("org.jetbrains.kotlin", "kotlin-stdlib", ver, allow_download);
         if (!comp.empty() && !bta.empty() && !bti.empty() && !stdlib.empty()) {
             tc.version = ver;
             tc.compiler_embeddable = comp;
             tc.build_tools_api = bta;
             tc.build_tools_impl = bti;
             tc.stdlib = stdlib;
-            tc.reflect = find_gradle_artifact_jar("org.jetbrains.kotlin", "kotlin-reflect", ver);
-            tc.compose_plugin = find_gradle_artifact_jar("org.jetbrains.kotlin", "kotlin-compose-compiler-plugin-embeddable", ver);
-            tc.serialization_plugin = find_gradle_artifact_jar("org.jetbrains.kotlin", "kotlin-serialization-compiler-plugin-embeddable", ver);
+            tc.reflect = find_kotlin_artifact_jar("org.jetbrains.kotlin", "kotlin-reflect", ver, allow_download);
+            tc.compose_plugin = find_kotlin_artifact_jar("org.jetbrains.kotlin", "kotlin-compose-compiler-plugin-embeddable", ver, allow_download);
+            tc.serialization_plugin = find_kotlin_artifact_jar("org.jetbrains.kotlin", "kotlin-serialization-compiler-plugin-embeddable", ver, allow_download);
 
             const char* extras[][3] = {
                 {"org.jetbrains.kotlin", "kotlin-script-runtime", ver.c_str()},
@@ -144,11 +140,21 @@ KotlinToolchain locate_kotlin_toolchain(const std::string& preferred_version) {
                 {"org.jetbrains", "annotations", "13.0"},
             };
             for (const auto& ex : extras) {
-                std::string j = find_gradle_artifact_jar(ex[0], ex[1], ex[2]);
+                std::string j = find_kotlin_artifact_jar(ex[0], ex[1], ex[2], allow_download);
                 if (!j.empty()) tc.extra_jars.push_back(j);
             }
-            return tc;
+            return true;
         }
+        return false;
+    };
+
+    // First pass: local cache only (~/.cache/mcj/maven or ~/.gradle/caches)
+    for (const auto& ver : try_vers) {
+        if (try_load(ver, false)) return tc;
+    }
+    // Second pass: download preferred Kotlin version from Maven Central into ~/.cache/mcj/maven!
+    if (!try_vers.empty()) {
+        try_load(try_vers[0], true);
     }
     return tc;
 }
@@ -198,6 +204,7 @@ KotlinCompileResponse compile_kotlin_k2(const KotlinToolchain& tc, const KotlinC
         out << "cp_unchanged=" << (req.classpath_unchanged ? "1" : "0") << "\n";
         out << "clean_cache=" << (req.clean_cache ? "1" : "0") << "\n";
         for (const auto& c : req.classpath) out << "cp=" << c << "\n";
+        for (const auto& f : req.friend_paths) out << "friend=" << f << "\n";
         for (const auto& p : req.plugin_jars) out << "plugin=" << p << "\n";
         for (const auto& po : req.plugin_options) out << "plugin_opt=" << po << "\n";
         for (const auto& s : req.all_sources) out << "src=" << s << "\n";

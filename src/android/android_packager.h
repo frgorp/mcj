@@ -1,0 +1,85 @@
+#pragma once
+
+#include "android/maven_resolver.h"
+#include "android/mcj_toml.h"
+
+#include <filesystem>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace mcj {
+
+struct UnpackedAar {
+    std::string group;
+    std::string artifact;
+    std::string version;
+    std::string dir;
+    std::string manifest_path;
+    std::string manifest_package;
+    std::string res_dir;
+    std::string assets_dir;
+    std::string jni_dir;
+    std::string proguard_file;
+    std::vector<std::string> jars;
+};
+
+struct ResourceBuildResult {
+    bool ok = false;
+    bool changed = false;
+    std::string merged_manifest_path;
+    std::string resources_ap_path;     // aapt2 link output (.ap_)
+    std::string r_jar_path;            // compiled R.jar (app + AAR R classes)
+    std::string aapt_proguard_path;    // ProGuard keep rules emitted by aapt2 link
+    std::string err;
+};
+
+// Unpack all .aar artifacts in parallel (cached globally in <cache>/aar-unpacked/)
+// and collect all compile/runtime JARs (direct JARs + AAR classes.jar/libs/*.jar).
+void unpack_artifacts_for_android(
+    const std::vector<ResolvedArtifact>& artifacts,
+    std::vector<UnpackedAar>& out_aars,
+    std::vector<std::string>& out_all_jars);
+
+// Merge app AndroidManifest.xml with AAR manifests (honoring tools:node="remove",
+// ${applicationId}, relative AAR class name expansion, and version stamping).
+bool merge_android_manifests(
+    const std::filesystem::path& project_dir,
+    const McjProjectConfig& cfg,
+    const VersionStamp& ver,
+    const std::string& variant,
+    const std::vector<UnpackedAar>& aars,
+    const std::filesystem::path& out_manifest_path,
+    std::string& err_out);
+
+// Run incremental aapt2 compile + aapt2 link + native mcj R.java -> R.jar compilation.
+ResourceBuildResult build_android_resources(
+    const std::filesystem::path& project_dir,
+    const McjProjectConfig& cfg,
+    const VersionStamp& ver,
+    const std::string& variant,
+    const std::string& sdk_dir,
+    const std::string& android_jar,
+    const std::vector<UnpackedAar>& aars,
+    const std::filesystem::path& out_base);
+
+// Build a standalone fresh signed APK (debug or release with R8 shrinking) from scratch —
+// zero Gradle base APK required!
+bool package_standalone_apk(
+    const std::filesystem::path& project_dir,
+    const McjProjectConfig& cfg,
+    const std::string& variant,
+    const std::string& sdk_dir,
+    const std::string& android_jar,
+    const std::vector<UnpackedAar>& aars,
+    const std::vector<std::string>& dep_jars,
+    const ResourceBuildResult& res_out,
+    const std::filesystem::path& classes_dir,
+    const std::filesystem::path& java_classes_dir,
+    const std::filesystem::path& app_dex_path,
+    const std::unordered_map<std::string, std::string>& dotenv,
+    const std::filesystem::path& out_base,
+    const std::string& apk_out,
+    std::string& err_out);
+
+} // namespace mcj

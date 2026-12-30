@@ -27,7 +27,12 @@ add_executable(mcj
   src/dex/class_to_dex.cpp
   src/kotlin/kt_frontend.cpp
   src/kotlin/kotlin_runner.cpp
+  src/android/mcj_toml.cpp
+  src/android/maven_resolver.cpp
+  src/android/android_packager.cpp
   src/android/project_builder.cpp
+  src/android/test_runner.cpp
+  src/android/lint_runner.cpp
   src/native/aot_compiler.cpp
 )
 

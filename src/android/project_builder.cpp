@@ -1,4 +1,7 @@
 #include "android/project_builder.h"
+#include "android/android_packager.h"
+#include "android/maven_resolver.h"
+#include "android/mcj_toml.h"
 #include "classpath/classpath.h"
 #include "classpath/zip_reader.h"
 #include "common/util.h"
@@ -15,7 +18,6 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
-#include <regex>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,7 +34,7 @@ struct MavenCoord {
     std::string version;
 };
 
-// Minimal zero-dependency protobuf wire-format decoder for AGP's dependencies.pb (AppDependencies)
+// Minimal zero-dependency protobuf wire-format decoder for legacy AGP dependencies.pb
 bool read_varint(const uint8_t* data, size_t len, size_t& pos, uint64_t& out) {
     out = 0;
     int shift = 0;
@@ -122,16 +124,13 @@ std::vector<MavenCoord> parse_dependencies_pb(const std::string& pb_path) {
     return coords;
 }
 
-// Resolve a Maven coordinate from ~/.gradle/caches/modules-2/files-2.1 into JAR path(s).
-// For .aar files, extracts classes.jar and libs/*.jar once into $MCJ_CACHE_DIR/aar-jars/.
-void resolve_maven_to_jars(const MavenCoord& mc, std::vector<std::string>& out_jars) {
+void resolve_gradle_coord_to_jars(const MavenCoord& mc, std::vector<std::string>& out_jars) {
     fs::path base = fs::path(get_home_dir()) / ".gradle/caches/modules-2/files-2.1" /
                     mc.group / mc.artifact / mc.version;
     std::error_code ec;
     if (!fs::is_directory(base, ec)) return;
 
-    std::string jar_path;
-    std::string aar_path;
+    std::string jar_path, aar_path;
     for (const auto& hdir : fs::directory_iterator(base, ec)) {
         if (!hdir.is_directory()) continue;
         for (const auto& f : fs::directory_iterator(hdir.path(), ec)) {
@@ -179,67 +178,6 @@ void resolve_maven_to_jars(const MavenCoord& mc, std::vector<std::string>& out_j
     }
 }
 
-struct GradleMeta {
-    int compile_sdk = 35;
-    std::string kotlin_version = "2.0.21";
-    std::string jvm_target = "17";
-    bool has_compose = false;
-    bool has_serialization = false;
-    std::string namespace_pkg;
-};
-
-GradleMeta parse_gradle_meta(const fs::path& project_dir) {
-    GradleMeta m;
-
-    // 1. Prefer declarative mcj.toml (Gradle-free Android project config)
-    std::string mcj_toml;
-    if (read_file_string((project_dir / "mcj.toml").string(), mcj_toml)) {
-        std::smatch sm;
-        std::regex kt_re("kotlin_version\\s*=\\s*\"([^\"]+)\"");
-        if (std::regex_search(mcj_toml, sm, kt_re)) m.kotlin_version = sm[1];
-        std::regex sdk_re("compile_sdk\\s*=\\s*([0-9]+)");
-        if (std::regex_search(mcj_toml, sm, sdk_re)) m.compile_sdk = std::atoi(sm[1].str().c_str());
-        std::regex jvm_re("jvm_target\\s*=\\s*\"([^\"]+)\"");
-        if (std::regex_search(mcj_toml, sm, jvm_re)) m.jvm_target = sm[1];
-        std::regex ns_re("namespace\\s*=\\s*\"([^\"]+)\"");
-        if (std::regex_search(mcj_toml, sm, ns_re)) m.namespace_pkg = sm[1];
-        std::regex compose_re("compose\\s*=\\s*true");
-        if (std::regex_search(mcj_toml, sm, compose_re)) m.has_compose = true;
-        std::regex ser_re("serialization\\s*=\\s*true");
-        if (std::regex_search(mcj_toml, sm, ser_re)) m.has_serialization = true;
-        return m;
-    }
-
-    // 2. Fallback to build.gradle(.kts) for Gradle projects
-    std::string root_gradle;
-    if (read_file_string((project_dir / "build.gradle.kts").string(), root_gradle) ||
-        read_file_string((project_dir / "build.gradle").string(), root_gradle)) {
-        std::smatch sm;
-        std::regex kt_re("org\\.jetbrains\\.kotlin\\.android\"\\)\\s*version\\s*\"([0-9.]+)\"");
-        if (std::regex_search(root_gradle, sm, kt_re)) m.kotlin_version = sm[1];
-    }
-    std::string app_gradle;
-    if (read_file_string((project_dir / "app/build.gradle.kts").string(), app_gradle) ||
-        read_file_string((project_dir / "app/build.gradle").string(), app_gradle)) {
-        std::smatch sm;
-        std::regex sdk_re("compileSdk\\s*=?\\s*([0-9]+)");
-        if (std::regex_search(app_gradle, sm, sdk_re)) m.compile_sdk = std::atoi(sm[1].str().c_str());
-        std::regex jvm_re("jvmTarget\\s*=\\s*\"([0-9.]+)\"");
-        if (std::regex_search(app_gradle, sm, jvm_re)) m.jvm_target = sm[1];
-        std::regex ns_re("namespace\\s*=\\s*\"([^\"]+)\"");
-        if (std::regex_search(app_gradle, sm, ns_re)) m.namespace_pkg = sm[1];
-
-        if (app_gradle.find("plugin.compose") != std::string::npos ||
-            app_gradle.find("compose = true") != std::string::npos) {
-            m.has_compose = true;
-        }
-        if (app_gradle.find("plugin.serialization") != std::string::npos) {
-            m.has_serialization = true;
-        }
-    }
-    return m;
-}
-
 std::unordered_map<std::string, uint64_t> load_hash_manifest(const std::string& path) {
     std::unordered_map<std::string, uint64_t> map;
     std::ifstream in(path);
@@ -272,8 +210,6 @@ uint64_t hash_file_fast(const std::string& path) {
     return fnv1a_64(b.data(), b.size());
 }
 
-// Fast in-memory DEX inspector: returns true if ALL class_defs in `dex` belong to `ns_prefix`
-// (e.g. "Lcom/frgorp/memories/") and none are R / R$* resource classes.
 bool is_pure_app_dex(const std::vector<uint8_t>& dex, const std::string& ns_prefix) {
     if (dex.size() < 112 || ns_prefix.empty()) return false;
     if (std::memcmp(dex.data(), "dex\n", 4) != 0) return false;
@@ -297,14 +233,12 @@ bool is_pure_app_dex(const std::vector<uint8_t>& dex, const std::string& ns_pref
         if (sidx >= str_cnt) return false;
         uint32_t sdata = rd32(str_off + sidx * 4);
         if (sdata >= dex.size()) return false;
-        // Skip ULEB128 utf16_size
         size_t p = sdata;
         while (p < dex.size() && (dex[p] & 0x80)) ++p;
         ++p;
         if (p >= dex.size()) return false;
         const char* desc = reinterpret_cast<const char*>(dex.data() + p);
-        size_t max_len = dex.size() - p;
-        size_t slen = strnlen(desc, max_len);
+        size_t slen = strnlen(desc, dex.size() - p);
         std::string_view sv(desc, slen);
         if (!starts_with(sv, ns_prefix)) return false;
         if (sv == r_exact || starts_with(sv, r_inner)) return false;
@@ -312,7 +246,7 @@ bool is_pure_app_dex(const std::vector<uint8_t>& dex, const std::string& ns_pref
     return true;
 }
 
-std::string find_debug_keystore() {
+std::string find_debug_keystore_legacy() {
     std::string home = get_home_dir();
     const std::string candidates[] = {
         home + "/.android/debug.keystore",
@@ -325,11 +259,7 @@ std::string find_debug_keystore() {
     return "";
 }
 
-int run_shell(const std::string& cmd) {
-    return std::system(cmd.c_str());
-}
-
-bool repack_and_sign_apk(
+bool repack_legacy_gradle_apk(
     const fs::path& proj,
     const fs::path& out_base,
     const fs::path& dex_path,
@@ -338,50 +268,32 @@ bool repack_and_sign_apk(
     const std::string& apk_out) {
     std::error_code ec;
     fs::path base_apk = proj / "app/build/outputs/apk/debug/app-debug.apk";
-    if (!fs::is_regular_file(base_apk, ec)) {
-        base_apk = proj / "app/build/outputs/apk/release/app-release.apk";
-    }
+    if (!fs::is_regular_file(base_apk, ec)) base_apk = proj / "app/build/outputs/apk/release/app-release.apk";
     if (!fs::is_regular_file(base_apk, ec)) {
         std::cerr << "mcj build --apk: no base APK found at app/build/outputs/apk/{debug,release}/\n";
         return false;
     }
-
     std::string bt_dir = find_build_tools_dir(sdk_dir);
-    if (bt_dir.empty()) {
-        std::cerr << "mcj build --apk: Android build-tools not found under " << sdk_dir << "\n";
-        return false;
-    }
     std::string zipalign = bt_dir + "/zipalign";
     std::string apksigner = bt_dir + "/apksigner";
-    std::string keystore = find_debug_keystore();
-    if (keystore.empty()) {
-        std::cerr << "mcj build --apk: debug.keystore not found in ~/.android or ~/.cache/mulingo-toolchain\n";
-        return false;
-    }
+    std::string keystore = find_debug_keystore_legacy();
+    if (bt_dir.empty() || keystore.empty()) return false;
 
     fs::path base_nodex = out_base / "base-nodex.apk";
     fs::path dex_slot_file = out_base / "app-dex-slot.txt";
     std::string base_sig = hex64(fnv1a_64(base_apk.string() + ":" + std::to_string(fs::file_size(base_apk, ec))));
     std::string app_dex_name;
-
     {
         std::ifstream in(dex_slot_file);
-        std::string sig_line, name_line;
-        if (std::getline(in, sig_line) && std::getline(in, name_line) &&
-            sig_line == base_sig && fs::is_regular_file(base_nodex, ec)) {
-            app_dex_name = name_line;
+        std::string s1, s2;
+        if (std::getline(in, s1) && std::getline(in, s2) && s1 == base_sig && fs::is_regular_file(base_nodex, ec)) {
+            app_dex_name = s2;
         }
     }
-
-    // Build cached base-nodex.apk once (strip old app dexes + META-INF signatures, renumber kept library dexes contiguously!)
     if (app_dex_name.empty()) {
         ZipArchive apk_zip;
-        if (!apk_zip.open_file(base_apk.string())) {
-            std::cerr << "mcj build --apk: failed to open base APK: " << base_apk.string() << "\n";
-            return false;
-        }
+        if (!apk_zip.open_file(base_apk.string())) return false;
         std::string ns_prefix = namespace_pkg.empty() ? "" : ("L" + dot_to_slash(namespace_pkg) + "/");
-
         std::vector<std::pair<int, const ZipEntry*>> dex_entries;
         std::vector<std::string> to_delete;
         for (const auto& e : apk_zip.entries()) {
@@ -390,104 +302,65 @@ bool repack_and_sign_apk(
                  ends_with(e.name, ".DSA") || ends_with(e.name, ".EC") || ends_with(e.name, "/MANIFEST.MF"))) {
                 to_delete.push_back(e.name);
             } else if (starts_with(e.name, "classes") && ends_with(e.name, ".dex") && e.name.find('/') == std::string::npos) {
-                int num = 1;
-                if (e.name != "classes.dex") num = std::atoi(e.name.c_str() + 7);
+                int num = (e.name == "classes.dex") ? 1 : std::atoi(e.name.c_str() + 7);
                 dex_entries.push_back({num, &e});
             }
         }
         std::sort(dex_entries.begin(), dex_entries.end());
-
-        std::vector<const ZipEntry*> kept_dexes;
         std::vector<bool> is_app(dex_entries.size(), false);
         parallel_for(dex_entries.size(), [&](size_t i) {
             std::vector<uint8_t> raw;
-            if (apk_zip.extract_entry(*dex_entries[i].second, raw)) {
-                is_app[i] = is_pure_app_dex(raw, ns_prefix);
-            }
+            if (apk_zip.extract_entry(*dex_entries[i].second, raw)) is_app[i] = is_pure_app_dex(raw, ns_prefix);
         });
-
-        int first_removed_idx = -1;
+        std::vector<const ZipEntry*> kept;
         for (size_t i = 0; i < dex_entries.size(); ++i) {
-            if (is_app[i]) {
-                if (first_removed_idx < 0) first_removed_idx = int(i);
-                to_delete.push_back(dex_entries[i].second->name);
-            } else {
-                kept_dexes.push_back(dex_entries[i].second);
-            }
+            if (is_app[i]) to_delete.push_back(dex_entries[i].second->name);
+            else kept.push_back(dex_entries[i].second);
         }
-
         fs::copy_file(base_apk, base_nodex, fs::copy_options::overwrite_existing, ec);
-
-        // Renumber any kept dexes that sat after the first removed dex shard
         fs::path renum_dir = out_base / "renum-dex";
         fs::remove_all(renum_dir, ec);
         fs::create_directories(renum_dir, ec);
-
         std::vector<std::string> renum_add;
-        for (size_t k = 0; k < kept_dexes.size(); ++k) {
-            std::string want_name = (k == 0) ? "classes.dex" : ("classes" + std::to_string(k + 1) + ".dex");
-            if (kept_dexes[k]->name != want_name) {
-                to_delete.push_back(kept_dexes[k]->name);
+        for (size_t k = 0; k < kept.size(); ++k) {
+            std::string want = (k == 0) ? "classes.dex" : ("classes" + std::to_string(k + 1) + ".dex");
+            if (kept[k]->name != want) {
+                to_delete.push_back(kept[k]->name);
                 std::vector<uint8_t> raw;
-                apk_zip.extract_entry(*kept_dexes[k], raw);
-                write_file_bytes((renum_dir / want_name).string(), raw);
-                renum_add.push_back(want_name);
+                apk_zip.extract_entry(*kept[k], raw);
+                write_file_bytes((renum_dir / want).string(), raw);
+                renum_add.push_back(want);
             }
         }
-
         if (!to_delete.empty()) {
             std::string cmd = "zip -q -d \"" + base_nodex.string() + "\"";
             for (const auto& d : to_delete) cmd += " \"" + d + "\"";
-            run_shell(cmd);
+            std::system(cmd.c_str());
         }
         if (!renum_add.empty()) {
             std::string cmd = "cd \"" + renum_dir.string() + "\" && zip -q -0 \"" + base_nodex.string() + "\"";
             for (const auto& a : renum_add) cmd += " \"" + a + "\"";
-            if (run_shell(cmd) != 0) {
-                std::cerr << "mcj build --apk: failed to renumber library dexes\n";
-                return false;
-            }
+            if (std::system(cmd.c_str()) != 0) return false;
         }
         fs::remove_all(renum_dir, ec);
-
-        size_t next_slot = kept_dexes.size() + 1;
-        app_dex_name = (next_slot == 1) ? "classes.dex" : ("classes" + std::to_string(next_slot) + ".dex");
+        size_t slot = kept.size() + 1;
+        app_dex_name = (slot == 1) ? "classes.dex" : ("classes" + std::to_string(slot) + ".dex");
         std::ofstream out(dex_slot_file);
         out << base_sig << "\n" << app_dex_name << "\n";
     }
-
-    // Patch fresh app DEX into base-nodex.apk -> zipalign -> apksigner
     fs::path unsigned_apk = out_base / "unsigned.apk";
     fs::path aligned_apk = out_base / "aligned.apk";
     fs::path stage_dir = out_base / "dex-stage";
     fs::create_directories(stage_dir, ec);
-
     fs::copy_file(base_nodex, unsigned_apk, fs::copy_options::overwrite_existing, ec);
     fs::copy_file(dex_path, stage_dir / app_dex_name, fs::copy_options::overwrite_existing, ec);
-
-    std::string zip_cmd = "cd \"" + stage_dir.string() + "\" && zip -q -0 \"" + unsigned_apk.string() + "\" \"" + app_dex_name + "\"";
-    if (run_shell(zip_cmd) != 0) {
-        std::cerr << "mcj build --apk: failed to inject " << app_dex_name << "\n";
-        return false;
-    }
-
-    std::string align_cmd = "\"" + zipalign + "\" -f -p 4 \"" + unsigned_apk.string() + "\" \"" + aligned_apk.string() + "\"";
-    if (run_shell(align_cmd) != 0) {
-        std::cerr << "mcj build --apk: zipalign failed\n";
-        return false;
-    }
-
+    if (std::system(("cd \"" + stage_dir.string() + "\" && zip -q -0 \"" + unsigned_apk.string() + "\" \"" + app_dex_name + "\"").c_str()) != 0) return false;
+    if (std::system(("\"" + zipalign + "\" -f -p 4 \"" + unsigned_apk.string() + "\" \"" + aligned_apk.string() + "\"").c_str()) != 0) return false;
     fs::path final_apk = fs::absolute(apk_out);
     if (final_apk.has_parent_path()) fs::create_directories(final_apk.parent_path(), ec);
-
-    std::string sign_cmd = "\"" + apksigner + "\" sign --v4-signing-enabled false --ks \"" + keystore +
-                           "\" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey"
-                           " --out \"" + final_apk.string() + "\" \"" + aligned_apk.string() + "\"";
-    if (run_shell(sign_cmd) != 0) {
-        std::cerr << "mcj build --apk: apksigner failed\n";
-        return false;
-    }
-    return true;
+    return std::system(("\"" + apksigner + "\" sign --v4-signing-enabled false --ks \"" + keystore +
+                        "\" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey"
+                        " --out \"" + final_apk.string() + "\" \"" + aligned_apk.string() + "\"").c_str()) == 0;
 }
 
 } // namespace
@@ -501,100 +374,145 @@ int build_android_project(const AndroidBuildOptions& opts) {
         return 1;
     }
 
-    GradleMeta meta = parse_gradle_meta(proj);
+    McjProjectConfig cfg = load_project_config(proj);
+    auto dotenv = parse_dotenv_file(proj / ".env");
+    VersionStamp ver = resolve_version_stamp(proj, cfg, dotenv, opts.bump_version, opts.version_code, opts.version_name);
+
     std::string sdk_dir = detect_android_sdk();
-    std::string android_jar = find_android_jar(sdk_dir, meta.compile_sdk);
+    std::string android_jar = find_android_jar(sdk_dir, cfg.compile_sdk);
     if (android_jar.empty()) {
-        std::cerr << "mcj build: cannot locate android.jar (compileSdk=" << meta.compile_sdk << ")\n";
+        std::cerr << "mcj build: cannot locate android.jar (compileSdk=" << cfg.compile_sdk << ")\n";
         return 1;
     }
 
-    // 1. Resolve classpath from dependencies.pb (cached in <out_dir>/classpath.cache!)
-    Timer t_cp;
     fs::path out_base = opts.out_dir.empty() ? (proj / "app/build/mcj" / opts.variant) : fs::path(opts.out_dir);
     fs::path classes_dir = out_base / "classes";
     fs::path java_classes_dir = out_base / "java-classes";
+    fs::path gen_dir = out_base / "generated";
     if (opts.clean && fs::exists(out_base, ec)) {
         fs::remove_all(out_base, ec);
     }
     fs::create_directories(classes_dir, ec);
     fs::create_directories(java_classes_dir, ec);
+    fs::create_directories(gen_dir, ec);
 
-    // Find dependencies.pb
-    std::string dep_pb;
-    fs::path dep_base = proj / "app/build/intermediates/metadata_library_dependencies_report";
-    if (fs::is_directory(dep_base, ec)) {
-        for (const auto& entry : fs::recursive_directory_iterator(dep_base, ec)) {
-            if (entry.is_regular_file() && entry.path().filename() == "dependencies.pb") {
-                dep_pb = entry.path().string();
-                break;
-            }
-        }
-    }
+    // Determine whether we are in standalone mcj.toml mode or legacy Gradle-cache mode
+    bool standalone_toml = cfg.from_toml && !cfg.dependencies.empty();
 
-    // Find R.jar
-    std::string r_jar;
-    fs::path r_base = proj / "app/build/intermediates/compile_and_runtime_not_namespaced_r_class_jar";
-    if (fs::is_directory(r_base, ec)) {
-        // Prefer matching variant
-        for (const auto& entry : fs::recursive_directory_iterator(r_base, ec)) {
-            if (entry.is_regular_file() && entry.path().filename() == "R.jar") {
-                if (entry.path().string().find("/" + opts.variant + "/") != std::string::npos) {
-                    r_jar = entry.path().string();
-                    break;
-                }
-                if (r_jar.empty()) r_jar = entry.path().string();
-            }
-        }
-    }
-
-    // Load or compute resolved classpath jars
+    // 1. Resolve Dependencies (FR-1: Native Maven/Gradle Module Resolver OR legacy dependencies.pb)
+    Timer t_cp;
     std::vector<std::string> cp_jars;
-    std::string cp_cache_file = (out_base / "classpath.txt").string();
-    uint64_t dep_sig = dep_pb.empty() ? 0 : hash_file_fast(dep_pb);
-    uint64_t prev_dep_sig = 0;
+    std::vector<std::string> dep_jars;
+    std::vector<UnpackedAar> aars;
     bool cp_unchanged = false;
+    ResourceBuildResult res_out;
+    std::string r_jar;
+    double ms_res = 0.0;
 
-    {
-        std::ifstream in(cp_cache_file);
-        std::string first_line;
-        if (std::getline(in, first_line) && starts_with(first_line, "#SIG=")) {
-            prev_dep_sig = std::strtoull(first_line.c_str() + 5, nullptr, 16);
-            if (prev_dep_sig == dep_sig && dep_sig != 0) {
-                std::string line;
-                while (std::getline(in, line)) {
-                    if (!line.empty()) cp_jars.push_back(line);
-                }
-                cp_unchanged = !cp_jars.empty();
-            }
+    if (standalone_toml) {
+        MavenResolveOptions mopts;
+        mopts.repo_urls = cfg.repo_urls;
+        mopts.boms = cfg.boms;
+        mopts.artifacts = cfg.dependencies;
+        if (opts.variant != "release") {
+            mopts.artifacts.insert(mopts.artifacts.end(), cfg.debug_dependencies.begin(), cfg.debug_dependencies.end());
         }
-    }
+        mopts.prefer_android = true;
+        mopts.offline = opts.offline;
+        mopts.lock_file = (out_base / "deps.lock").string();
+        mopts.lock_key = hex64(fnv1a_64(opts.variant + "|" + cfg.raw_toml_content));
 
-    if (!cp_unchanged) {
-        cp_jars.clear();
+        bool had_lock = fs::is_regular_file(mopts.lock_file, ec);
+        std::vector<ResolvedArtifact> resolved;
+        std::string dep_err;
+        if (!resolve_maven_dependencies(mopts, resolved, dep_err)) {
+            std::cerr << "mcj build: " << dep_err << "\n";
+            return 1;
+        }
+        unpack_artifacts_for_android(resolved, aars, dep_jars);
+        cp_unchanged = had_lock && !opts.clean;
+
+        // FR-2: Standalone aapt2 compile/link + manifest merge + R.jar!
+        Timer t_res;
+        res_out = build_android_resources(proj, cfg, ver, opts.variant, sdk_dir, android_jar, aars, out_base);
+        ms_res = t_res.elapsed_ms();
+        if (!res_out.ok) {
+            std::cerr << "mcj build: " << res_out.err << "\n";
+            return 1;
+        }
+        r_jar = res_out.r_jar_path;
+        if (res_out.changed) cp_unchanged = false;
+
         cp_jars.push_back(android_jar);
         if (!r_jar.empty()) cp_jars.push_back(r_jar);
-        if (!dep_pb.empty()) {
-            auto coords = parse_dependencies_pb(dep_pb);
-            std::vector<std::vector<std::string>> per_coord(coords.size());
-            parallel_for(coords.size(), [&](size_t i) {
-                resolve_maven_to_jars(coords[i], per_coord[i]);
-            });
-            std::unordered_set<std::string> seen;
-            for (const auto& j : cp_jars) seen.insert(j);
-            for (auto& list : per_coord) {
-                for (auto& j : list) {
-                    if (seen.insert(j).second) cp_jars.push_back(std::move(j));
+        for (const auto& j : dep_jars) cp_jars.push_back(j);
+    } else {
+        // Legacy Gradle-cache fallback (for projects without mcj.toml [dependencies])
+        std::string dep_pb;
+        fs::path dep_base = proj / "app/build/intermediates/metadata_library_dependencies_report";
+        if (fs::is_directory(dep_base, ec)) {
+            for (const auto& entry : fs::recursive_directory_iterator(dep_base, ec)) {
+                if (entry.is_regular_file() && entry.path().filename() == "dependencies.pb") {
+                    dep_pb = entry.path().string();
+                    break;
                 }
             }
         }
-        std::ofstream out(cp_cache_file);
-        out << "#SIG=" << hex64(dep_sig) << "\n";
-        for (const auto& j : cp_jars) out << j << "\n";
+        fs::path r_base = proj / "app/build/intermediates/compile_and_runtime_not_namespaced_r_class_jar";
+        if (fs::is_directory(r_base, ec)) {
+            for (const auto& entry : fs::recursive_directory_iterator(r_base, ec)) {
+                if (entry.is_regular_file() && entry.path().filename() == "R.jar") {
+                    if (entry.path().string().find("/" + opts.variant + "/") != std::string::npos) {
+                        r_jar = entry.path().string();
+                        break;
+                    }
+                    if (r_jar.empty()) r_jar = entry.path().string();
+                }
+            }
+        }
+
+        std::string cp_cache_file = (out_base / "classpath.txt").string();
+        uint64_t dep_sig = dep_pb.empty() ? 0 : hash_file_fast(dep_pb);
+        {
+            std::ifstream in(cp_cache_file);
+            std::string first_line;
+            if (std::getline(in, first_line) && starts_with(first_line, "#SIG=")) {
+                uint64_t prev_sig = std::strtoull(first_line.c_str() + 5, nullptr, 16);
+                if (prev_sig == dep_sig && dep_sig != 0) {
+                    std::string line;
+                    while (std::getline(in, line)) if (!line.empty()) cp_jars.push_back(line);
+                    cp_unchanged = !cp_jars.empty();
+                }
+            }
+        }
+        if (!cp_unchanged) {
+            cp_jars.clear();
+            cp_jars.push_back(android_jar);
+            if (!r_jar.empty()) cp_jars.push_back(r_jar);
+            if (!dep_pb.empty()) {
+                auto coords = parse_dependencies_pb(dep_pb);
+                std::vector<std::vector<std::string>> per_coord(coords.size());
+                parallel_for(coords.size(), [&](size_t i) { resolve_gradle_coord_to_jars(coords[i], per_coord[i]); });
+                std::unordered_set<std::string> seen;
+                for (const auto& j : cp_jars) seen.insert(j);
+                for (auto& list : per_coord) {
+                    for (auto& j : list) if (seen.insert(j).second) cp_jars.push_back(std::move(j));
+                }
+            }
+            std::ofstream out(cp_cache_file);
+            out << "#SIG=" << hex64(dep_sig) << "\n";
+            for (const auto& j : cp_jars) out << j << "\n";
+        }
     }
     double ms_cp_resolve = t_cp.elapsed_ms();
 
-    // 2. Discover all .kt and .java sources (main + generated BuildConfig)
+    // 2. FR-3: Generate BuildConfig.java natively from mcj.toml [build_config] + .env!
+    std::string generated_bc_java;
+    if (cfg.from_toml && cfg.build_config) {
+        generated_bc_java = generate_build_config_java(cfg, opts.variant, ver, dotenv, gen_dir);
+    }
+
+    // 3. Discover all .kt and .java sources
     Timer t_scan;
     std::vector<std::string> java_files;
     std::vector<std::string> kt_files;
@@ -608,19 +526,20 @@ int build_android_project(const AndroidBuildOptions& opts) {
             else if (ends_with(p, ".kt")) kt_files.push_back(p);
         }
     };
-    scan_dir(proj / "app/src/main/java");
-    scan_dir(proj / "app/src/main/kotlin");
-    scan_dir(proj / "app/build/generated/source/buildConfig" / opts.variant);
+    for (const auto& sd : cfg.main_src_dirs) scan_dir(proj / sd);
+    if (!generated_bc_java.empty()) {
+        java_files.push_back(generated_bc_java);
+    } else {
+        scan_dir(proj / "app/build/generated/source/buildConfig" / opts.variant);
+    }
     std::sort(java_files.begin(), java_files.end());
     std::sort(kt_files.begin(), kt_files.end());
 
-    // Hash all source files in parallel to compute exact incremental delta!
+    // Hash all source files in parallel
     std::vector<std::string> all_src = java_files;
     all_src.insert(all_src.end(), kt_files.begin(), kt_files.end());
     std::vector<uint64_t> hashes(all_src.size(), 0);
-    parallel_for(all_src.size(), [&](size_t i) {
-        hashes[i] = hash_file_fast(all_src[i]);
-    });
+    parallel_for(all_src.size(), [&](size_t i) { hashes[i] = hash_file_fast(all_src[i]); });
 
     std::string manifest_path = (out_base / "hashes.tsv").string();
     auto prev_hashes = opts.clean ? std::unordered_map<std::string, uint64_t>{} : load_hash_manifest(manifest_path);
@@ -636,25 +555,26 @@ int build_android_project(const AndroidBuildOptions& opts) {
         }
     }
     for (const auto& kv : prev_hashes) {
-        if (cur_hashes.find(kv.first) == cur_hashes.end()) {
-            if (ends_with(kv.first, ".kt")) rem_kt.push_back(kv.first);
+        if (cur_hashes.find(kv.first) == cur_hashes.end() && ends_with(kv.first, ".kt")) {
+            rem_kt.push_back(kv.first);
         }
     }
     double ms_scan = t_scan.elapsed_ms();
 
     if (opts.check_only) {
-        std::cout << "Project:      " << proj.string() << "\n"
-                  << "Variant:      " << opts.variant << "\n"
-                  << "compileSdk:   " << meta.compile_sdk << " (" << android_jar << ")\n"
-                  << "Kotlin:       " << meta.kotlin_version << " (compose=" << (meta.has_compose ? "yes" : "no")
-                  << ", serialization=" << (meta.has_serialization ? "yes" : "no") << ")\n"
-                  << "Classpath:    " << cp_jars.size() << " JARs\n"
+        std::cout << "Project:      " << proj.string() << (standalone_toml ? " (mcj.toml standalone)" : " (gradle-compat)") << "\n"
+                  << "Variant:      " << opts.variant << " (versionCode=" << ver.version_code
+                  << ", versionName=" << ver.version_name << ")\n"
+                  << "compileSdk:   " << cfg.compile_sdk << " (" << android_jar << ")\n"
+                  << "Kotlin:       " << cfg.kotlin_version << " (compose=" << (cfg.has_compose ? "yes" : "no")
+                  << ", serialization=" << (cfg.has_serialization ? "yes" : "no") << ")\n"
+                  << "Classpath:    " << cp_jars.size() << " JARs (" << aars.size() << " AARs)\n"
                   << "Sources:      " << kt_files.size() << " .kt, " << java_files.size() << " .java\n"
                   << "Dirty files:  " << mod_kt.size() << " .kt, " << mod_java.size() << " .java\n";
         return 0;
     }
 
-    // 3. Compile .java files NATIVELY in C++ with mcj!
+    // 4. Compile .java files NATIVELY in C++ with mcj!
     double ms_java = 0.0;
     bool any_compiled = false;
     if (!java_files.empty() && (!mod_java.empty() || prev_hashes.empty())) {
@@ -668,9 +588,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
         std::vector<std::unique_ptr<CompilationUnit>> units(java_files.size());
         parallel_for(java_files.size(), [&](size_t i) {
             std::string src;
-            if (read_file_string(java_files[i], src)) {
-                units[i] = parse_java(java_files[i], src, diag);
-            }
+            if (read_file_string(java_files[i], src)) units[i] = parse_java(java_files[i], src, diag);
         });
         if (diag.has_errors()) { diag.print_all(); return 1; }
 
@@ -688,14 +606,14 @@ int build_android_project(const AndroidBuildOptions& opts) {
         any_compiled = true;
     }
 
-    // 4. Compile .kt files incrementally via one-shot Kotlin K2 + Compose + Serialization runner
+    // 5. Compile .kt files incrementally via one-shot Kotlin K2 + Compose + Serialization runner
     double ms_kt = 0.0;
-    bool need_kt = !kt_files.empty() && (!mod_kt.empty() || !rem_kt.empty() || !mod_java.empty() || prev_hashes.empty());
+    bool need_kt = !kt_files.empty() && (!mod_kt.empty() || !rem_kt.empty() || !mod_java.empty() || prev_hashes.empty() || res_out.changed);
     if (need_kt) {
         Timer t_kt;
-        KotlinToolchain tc = locate_kotlin_toolchain(meta.kotlin_version);
+        KotlinToolchain tc = locate_kotlin_toolchain(cfg.kotlin_version);
         if (!tc.valid()) {
-            std::cerr << "mcj build: Kotlin " << meta.kotlin_version << " compiler jars not found in ~/.gradle/caches\n";
+            std::cerr << "mcj build: Kotlin " << cfg.kotlin_version << " compiler jars not found in cache or Maven Central\n";
             return 1;
         }
 
@@ -705,19 +623,14 @@ int build_android_project(const AndroidBuildOptions& opts) {
         req.build_dir = out_base.string();
         req.output_dir = classes_dir.string();
         req.kotlin_version = tc.version;
-        req.jvm_target = meta.jvm_target;
+        req.jvm_target = cfg.jvm_target;
         req.module_name = proj.filename().string() + "_" + opts.variant;
         req.classpath = cp_jars;
         req.classpath.push_back(java_classes_dir.string());
 
-        if (meta.has_compose && !tc.compose_plugin.empty()) {
-            req.plugin_jars.push_back(tc.compose_plugin);
-        }
-        if (meta.has_serialization && !tc.serialization_plugin.empty()) {
-            req.plugin_jars.push_back(tc.serialization_plugin);
-        }
+        if (cfg.has_compose && !tc.compose_plugin.empty()) req.plugin_jars.push_back(tc.compose_plugin);
+        if (cfg.has_serialization && !tc.serialization_plugin.empty()) req.plugin_jars.push_back(tc.serialization_plugin);
 
-        // Pass all .kt + .java (Kotlin needs .java paths for Java/Kotlin interop resolution!)
         req.all_sources = all_src;
         req.modified_sources = mod_kt;
         req.modified_sources.insert(req.modified_sources.end(), mod_java.begin(), mod_java.end());
@@ -736,15 +649,15 @@ int build_android_project(const AndroidBuildOptions& opts) {
         any_compiled = true;
     }
 
-    // Save updated file hash manifest
     save_hash_manifest(manifest_path, cur_hashes);
 
-    // 5. Emit Android classes.dex natively in C++!
+    // 6. Emit Android classes.dex natively in C++!
     double ms_dex = 0.0;
     size_t class_count = 0;
     size_t dex_size = 0;
     fs::path dex_path = out_base / "classes.dex";
-    if (opts.emit_dex && (any_compiled || !fs::is_regular_file(dex_path, ec))) {
+    bool need_app_dex = opts.emit_dex && !(opts.variant == "release" && cfg.minify && !opts.apk_out.empty());
+    if (need_app_dex && (any_compiled || !fs::is_regular_file(dex_path, ec))) {
         Timer t_dex;
         std::vector<std::string> cls_files;
         std::unordered_set<std::string> rel_seen;
@@ -753,20 +666,15 @@ int build_android_project(const AndroidBuildOptions& opts) {
             for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
                 if (entry.is_regular_file() && ends_with(entry.path().string(), ".class")) {
                     std::string rel = fs::relative(entry.path(), root, ec).string();
-                    if (rel_seen.insert(rel).second) {
-                        cls_files.push_back(entry.path().string());
-                    }
+                    if (rel_seen.insert(rel).second) cls_files.push_back(entry.path().string());
                 }
             }
         };
-        // Collect Kotlin classes first, then merge Java classes (e.g. BuildConfig) even if IC cleaned classes_dir
         collect_classes(classes_dir);
         collect_classes(java_classes_dir);
         class_count = cls_files.size();
         std::vector<std::vector<uint8_t>> bufs(cls_files.size());
-        parallel_for(cls_files.size(), [&](size_t i) {
-            read_file_bytes(cls_files[i], bufs[i]);
-        });
+        parallel_for(cls_files.size(), [&](size_t i) { read_file_bytes(cls_files[i], bufs[i]); });
         std::vector<uint8_t> dex_bytes;
         if (!compile_classes_to_dex(bufs, dex_bytes) || !write_file_bytes(dex_path.string(), dex_bytes)) {
             std::cerr << "mcj build: failed to emit " << dex_path.string() << "\n";
@@ -776,37 +684,48 @@ int build_android_project(const AndroidBuildOptions& opts) {
         ms_dex = t_dex.elapsed_ms();
     }
 
-    // 6. Optional fast APK repack + zipalign + apksigner!
+    // 7. Standalone Fresh APK Packaging (FR-2 + FR-4) OR Legacy Gradle APK Repack!
     double ms_apk = 0.0;
     if (!opts.apk_out.empty()) {
         Timer t_apk;
-        if (!repack_and_sign_apk(proj, out_base, dex_path, meta.namespace_pkg, sdk_dir, opts.apk_out)) {
-            return 1;
+        if (standalone_toml) {
+            std::string pkg_err;
+            if (!package_standalone_apk(proj, cfg, opts.variant, sdk_dir, android_jar,
+                                        aars, dep_jars, res_out, classes_dir, java_classes_dir,
+                                        dex_path, dotenv, out_base, opts.apk_out, pkg_err)) {
+                std::cerr << "mcj build --apk: " << pkg_err << "\n";
+                return 1;
+            }
+        } else {
+            if (!repack_legacy_gradle_apk(proj, out_base, dex_path, cfg.namespace_pkg, sdk_dir, opts.apk_out)) {
+                return 1;
+            }
         }
         ms_apk = t_apk.elapsed_ms();
     }
 
-    if (opts.stats || true) {
-        std::cout << "[mcj build] " << proj.filename().string() << " (" << opts.variant << "): ";
-        if (!any_compiled && opts.apk_out.empty()) {
-            std::cout << "UP-TO-DATE in " << total_t.elapsed_ms() << " ms "
-                      << "(cp=" << ms_cp_resolve << "ms, scan=" << ms_scan << "ms)\n";
+    std::cout << "[mcj build] " << proj.filename().string() << " (" << opts.variant << "): ";
+    if (!any_compiled && !res_out.changed && opts.apk_out.empty()) {
+        std::cout << "UP-TO-DATE in " << total_t.elapsed_ms() << " ms "
+                  << "(cp=" << ms_cp_resolve << "ms, res=" << ms_res << "ms, scan=" << ms_scan << "ms)\n";
+    } else {
+        std::cout << kt_files.size() << " .kt + " << java_files.size() << " .java";
+        if (need_app_dex) {
+            if (class_count > 0) std::cout << " -> " << class_count << " classes, " << dex_size << " B dex";
+            else std::cout << " -> cached dex";
+        } else if (opts.variant == "release" && cfg.minify && !opts.apk_out.empty()) {
+            std::cout << " -> R8 minified";
         } else {
-            std::cout << kt_files.size() << " .kt + " << java_files.size() << " .java";
-            if (opts.emit_dex) {
-                if (class_count > 0) std::cout << " -> " << class_count << " classes, " << dex_size << " B dex";
-                else std::cout << " -> cached dex";
-            } else {
-                std::cout << " -> compiled (.class)";
-            }
-            if (!opts.apk_out.empty()) std::cout << " -> " << opts.apk_out;
-            std::cout << " in " << total_t.elapsed_ms() << " ms "
-                      << "(cp=" << ms_cp_resolve << "ms [" << cp_jars.size() << " jars], "
-                      << "scan=" << ms_scan << "ms, java=" << ms_java << "ms, kt=" << ms_kt << "ms";
-            if (opts.emit_dex) std::cout << ", dex=" << ms_dex << "ms";
-            if (!opts.apk_out.empty()) std::cout << ", apk=" << ms_apk << "ms";
-            std::cout << ")\n";
+            std::cout << " -> compiled (.class)";
         }
+        if (!opts.apk_out.empty()) std::cout << " -> " << opts.apk_out;
+        std::cout << " in " << total_t.elapsed_ms() << " ms "
+                  << "(cp=" << ms_cp_resolve << "ms [" << cp_jars.size() << " jars]";
+        if (standalone_toml) std::cout << ", res=" << ms_res << "ms";
+        std::cout << ", scan=" << ms_scan << "ms, java=" << ms_java << "ms, kt=" << ms_kt << "ms";
+        if (need_app_dex) std::cout << ", dex=" << ms_dex << "ms";
+        if (!opts.apk_out.empty()) std::cout << ", apk=" << ms_apk << "ms";
+        std::cout << ")\n";
     }
     return 0;
 }

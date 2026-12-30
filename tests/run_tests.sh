@@ -56,14 +56,16 @@ if [[ -n "$DEXDUMP" ]]; then
   echo "dexdump verified: $TMP_DIR/merged.dex"
 fi
 
-echo "=== Test 5: Android Kotlin+Compose project check (memories, if present) ==="
+echo "=== Test 5: Standalone Gradle-free Android build, lint & test (memories, if present) ==="
 if [[ -d "$ROOT_DIR/../memories/app/src/main" ]]; then
+  "$MCJ" lint "$ROOT_DIR/../memories"
   "$MCJ" build "$ROOT_DIR/../memories" --check
   "$MCJ" build "$ROOT_DIR/../memories"
   if [[ -n "$DEXDUMP" && -f "$ROOT_DIR/../memories/app/build/mcj/debug/classes.dex" ]]; then
     "$DEXDUMP" -f "$ROOT_DIR/../memories/app/build/mcj/debug/classes.dex" >/dev/null
     echo "dexdump verified: memories/app/build/mcj/debug/classes.dex"
   fi
+  "$MCJ" test "$ROOT_DIR/../memories" --filter ModelContractTest
 else
   echo "SKIP: sibling memories repo not present"
 fi

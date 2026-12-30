@@ -1,5 +1,15 @@
 # Feature Requests for `mcj` (Standalone Gradle-Free Android Builds)
 
+> **Status: ALL IMPLEMENTED & VERIFIED (v0.4)** — FR-1 through FR-6 are implemented and verified end-to-end against `../memories` with zero Gradle artifacts:
+> - **FR-1 (Maven / Gradle Module Resolver):** Resolves `mcj.toml` BOMs, `.module` JSON, `.pom` XML, `available-at` Android variants, highest-version conflict resolution, reachability pruning, offline lockfile (`<1 ms`), and automatic Kotlin K2 toolchain downloads (`src/android/maven_resolver.{h,cpp}`).
+> - **FR-2 (Standalone `aapt2` / Manifest Merger / Fresh APK):** Incremental `aapt2 compile`/`link`, AAR `AndroidManifest.xml` merging (`tools:node="remove"`, `${applicationId}`, relative component expansion, shared-component `<meta-data>` merging), native `mcj` `R.java` -> `R.jar`, cached library multi-DEX, fresh APK assembly (`1.29 s` hot rebuild, `apksigner verify` v2+v3 OK) (`src/android/android_packager.{h,cpp}`).
+> - **FR-3 (`.env` -> `BuildConfig.java` & Version Stamping):** Resolves `[build_config]` from shell env -> `.env` without echoing secrets, supports `--bump-version` / `--version-code` / `--version-name` / `VERSION_CODE` / `VERSION_NAME` (`src/android/mcj_toml.{h,cpp}`).
+> - **FR-4 (`--release` R8 Shrinking & Custom Keystore Signing):** Runs R8 (`com.android.tools.r8.R8` from SDK `d8.jar`) with `proguard_files` + AAR `proguard.txt` + `aapt2 --proguard` and custom release keystore env/`.env` with clean fallback to `debug.keystore` (`src/android/android_packager.cpp`).
+> - **FR-5 (`mcj test` with Robolectric & Roborazzi):** Compiles `app/src/test` with `-Xfriend-paths`, generates Robolectric `test_config.properties` + local `android-all-instrumented` resolver, and runs JUnit 4 / Compose UI / Roborazzi via `McjJUnitRunner` (**245/245 tests in `memories` passed in 17.6 s**!) (`src/android/test_runner.{h,cpp}`, `runner/McjJUnitRunner.java`).
+> - **FR-6 (`mcj lint`):** Fast native Android static checks on `mcj.toml`, `AndroidManifest.xml`, `res/`, and Kotlin/Java sources (`43 ms` on `memories`, 0 errors/warnings) + optional `--sdk-lint` (`src/android/lint_runner.{h,cpp}`).
+
+---
+
 `../memories` has removed Gradle (`gradlew`, `build.gradle.kts`, `settings.gradle.kts`, `app/build.gradle.kts`, `gradle/`) and replaced it with a declarative [`mcj.toml`](../memories/mcj.toml) + `Makefile`.
 
 Right now, `mcj build ../memories --apk memories.apk` reads `mcj.toml` for project metadata (`compile_sdk`, `kotlin_version`, `jvm_target`, `namespace`, `compose`, `serialization`), compiles `.java` + `.kt` (one-shot incremental K2), emits `classes.dex` natively in C++, and repacks/signs the APK — **provided** cached Gradle build artifacts (`dependencies.pb`, `R.jar`, `BuildConfig.java`, base APK, and `~/.gradle/caches`) already exist on disk.
@@ -75,3 +85,13 @@ To make `mcj` **100% standalone from a fresh `git clone`** with zero Gradle anyw
 
 **Requested behavior:**
 - Optional `mcj lint <project-dir>` invoking Android SDK's standalone `lint` CLI (or basic manifest/resource/API-level checks) against `mcj.toml` + `app/src/main`.
+
+---
+
+## FR-7 (P1): Live Phase-by-Phase Build Progress Output (`mcj build`)
+
+**Current gap:** `mcj build` runs all build phases silently and only prints the single `[mcj build] ...` summary line at the very end. During multi-second operations (Maven downloads, `aapt2`, Kotlin K2 incremental or clean compiles taking 4–35s, DEX emission, APK packaging/signing), the terminal sits completely blank with no indication of progress.
+
+**Requested behavior:**
+- Flush concise, real-time phase status lines to stdout/stderr as each phase begins and finishes (e.g. `==> [1/5] Resolving dependencies (154 JARs)...`, `==> [2/5] Compiling Kotlin (3 dirty files)...`, `==> [3/5] Emitting classes.dex (1,703 classes)...`, `==> [4/5] Packaging & signing memories.apk...`), while skipping/suppressing noisy output on instant `UP-TO-DATE` no-ops (or honoring a `--quiet` / `-q` flag for scripted usage).
+- For long downloads (FR-1 Maven/AAR fetches) or `aapt2` / Kotlin K2 steps, print progress counts (e.g. `Downloading artifact 12/48...`) so users know the build is actively making progress.

@@ -234,6 +234,7 @@ public:
 
     void bind(int lbl) {
         int cur = static_cast<int>(code_.size());
+        last_return_end_pc_ = size_t(-1);
         labels_[lbl].pos = cur;
         for (const auto& p : labels_[lbl].patches) {
             int32_t rel = cur - static_cast<int32_t>(p.branch_op_pos);
@@ -1706,7 +1707,7 @@ public:
     // Serialize Code attribute
     void finish_and_write_code_attr(ByteBuf& out, bool ensure_void_return) {
         if (ensure_void_return) {
-            if (code_.size() == 0 || code_.data.back() != OP_RETURN) {
+            if (code_.size() == 0 || last_return_end_pc_ != code_.size()) {
                 code_.u1(OP_RETURN);
             }
         }
@@ -1753,6 +1754,7 @@ private:
     std::vector<const Stmt*> active_finallies_;
     int next_local_ = 0;
     int max_locals_ = 0;
+    size_t last_return_end_pc_ = size_t(-1);
 };
 
 } // namespace
@@ -2073,7 +2075,8 @@ bool emit_class_file(
     final_buf.u2(49);  // major (Java 5 bytecode verifier - zero StackMapTable overhead!)
     final_buf.u2(pool.count());
     final_buf.bytes(pool.buffer().data.data(), pool.buffer().data.size());
-    final_buf.u2(cls.access_flags);
+    uint16_t class_flags = cls.access_flags & static_cast<uint16_t>(~(ACC_STATIC | ACC_PRIVATE | ACC_PROTECTED));
+    final_buf.u2(class_flags);
     final_buf.u2(this_idx);
     final_buf.u2(super_idx);
     final_buf.u2(uint16_t(iface_idxs.size()));

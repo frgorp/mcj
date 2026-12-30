@@ -98,6 +98,7 @@ public final class McjKotlinRunner {
             boolean cleanCache = "1".equals(first(req, "clean_cache", "0"));
 
             List<String> cpList = all(req, "cp");
+            List<String> friendPaths = all(req, "friend");
             List<String> pluginJars = all(req, "plugin");
             List<String> pluginOpts = all(req, "plugin_opt");
             List<String> sourcePaths = all(req, "src");
@@ -195,6 +196,9 @@ public final class McjKotlinRunner {
             if (!cpList.isEmpty()) {
                 kargs.add("-classpath");
                 kargs.add(String.join(File.pathSeparator, cpList));
+            }
+            if (!friendPaths.isEmpty()) {
+                kargs.add("-Xfriend-paths=" + String.join(",", friendPaths));
             }
             for (String pj : pluginJars) {
                 kargs.add("-Xplugin=" + pj);

@@ -123,6 +123,8 @@ cp "$ROOT_DIR/build/mcj" "$OUT_DIR/bin/mcj"
 chmod 755 "$OUT_DIR/bin/mcj"
 cp "$ROOT_DIR/runner/McjKotlinRunner.java" "$OUT_DIR/runner/McjKotlinRunner.java"
 [[ -f "$ROOT_DIR/runner/mcj-kotlin-runner.jar" ]] && cp "$ROOT_DIR/runner/mcj-kotlin-runner.jar" "$OUT_DIR/runner/mcj-kotlin-runner.jar"
+[[ -f "$ROOT_DIR/runner/McjJUnitRunner.java" ]] && cp "$ROOT_DIR/runner/McjJUnitRunner.java" "$OUT_DIR/runner/McjJUnitRunner.java"
+[[ -f "$ROOT_DIR/runner/mcj-junit-runner.jar" ]] && cp "$ROOT_DIR/runner/mcj-junit-runner.jar" "$OUT_DIR/runner/mcj-junit-runner.jar"
 
 # 4. Install drop-in `javac` wrapper backed by native `mcj`
 cat > "$OUT_DIR/bin/javac" <<'SHIM_EOF'

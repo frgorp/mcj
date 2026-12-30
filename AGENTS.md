@@ -10,9 +10,14 @@
 
 ---
 
-## Current Status (v0.2)
+## Current Status (v0.4 — 100% Standalone Gradle-Free Android Toolchain)
 
 Working right now:
+- **Declarative `mcj.toml`, `.env` -> `BuildConfig.java`, & Version Stamping (`src/android/mcj_toml.h/.cpp`)**: Parses `mcj.toml` (`[project]`, `[sources]`, `[release]`, `[packaging]`, `[build_config]`, `[repositories]`, `[dependencies]`, `[debug_dependencies]`, `[test_dependencies]`), resolves `.env` / shell env secrets into `BuildConfig.java` without echoing secrets, and supports monotonic `--bump-version` / `--version-code` / `--version-name` stamping.
+- **Native Maven / Gradle Module Metadata Resolver (`src/android/maven_resolver.h/.cpp`)**: Resolves BOMs, `.module` JSON (`available-at` Android variants, `dependencyConstraints`), and `.pom` XML recursively from Google Maven & Maven Central into `~/.cache/mcj/maven/` (with read-only `~/.gradle/caches/` reuse, highest-version conflict resolution, reachability pruning, `<1 ms` offline lockfiles, and automatic Kotlin K2 toolchain downloads).
+- **Standalone `aapt2`, Manifest Merger, Fresh APK Packager & Release R8 (`src/android/android_packager.h/.cpp`)**: Incremental `aapt2 compile` + `aapt2 link`, AAR `AndroidManifest.xml` merging (`tools:node="remove"`, `${applicationId}`, relative component expansion, shared-component `<meta-data>` merging for Firebase/AndroidX), native `mcj` `R.java` -> `R.jar`, cached library multi-DEX, fresh debug APK packaging (`1.29 s` hot rebuild), `--release` R8 shrinking (`com.android.tools.r8.R8`), and custom release keystore signing.
+- **Unit Test & Robolectric/Roborazzi Runner (`src/android/test_runner.h/.cpp`, `runner/McjJUnitRunner.java`)**: `mcj test <project-dir> [--filter <pat>] [-Dkey=value ...]` compiles `app/src/test` with `-Xfriend-paths`, stages Robolectric `test_config.properties` + local `android-all-instrumented`, and runs JUnit 4 / Compose UI / Roborazzi tests (**245/245 tests in `memories` passed in 17.6 s**).
+- **Static Android Lint (`src/android/lint_runner.h/.cpp`)**: `mcj lint <project-dir>` runs fast native manifest/SDK/resource/security/BuildConfig static checks (`43 ms` on `memories`) with optional `--sdk-lint` delegation.
 - **Parallel Classpath Indexer (`src/classpath/`)**: Reads `.jar`, `.aar` (`classes.jar` + `libs/*.jar`), `.jmod` (`java.base.jmod`), and `.class` dirs across all CPU cores, caching parsed class summaries into binary `.mcjidx` files (`$MCJ_CACHE_DIR` / `~/.cache/mcj` / `/tmp/mcj-cache`).
 - **Native Java Frontend & Type Checker (`src/java/`)**: Multi-threaded lexer, recursive-descent parser, semantic analyzer, generics erasure, overload & varargs resolution, constant folding, inner/nested/anonymous classes (with `this$0` & captured `val$...`), enums, records, and **lambda/method-reference desugaring into synthetic classes** (Android DEX-ready without `LambdaMetafactory`).
 - **JVM `.class` Bytecode Emitter (`src/java/codegen.cpp`)**: Constant pool deduplication, full JVM instruction emission, `LineNumberTable`, `SourceFile`, `ConstantValue`, exception tables, classfile v49.0 (passes `java -Xverify:all` and `d8`).
