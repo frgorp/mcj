@@ -1119,7 +1119,9 @@ struct LoaderState {
             }
 
             // Always preserve standard Object / runtime virtual hooks overridden on this class
+            // (kept in sync with kObjHooks, kBaseHooks, and kNumHooks in aot_dispatch.cpp).
             static const std::pair<const char*, const char*> kRuntimeHooks[] = {
+                // Object / Comparable / Comparator / Runnable / Closeable / Iterable / Iterator / CharSequence
                 {"toString", "()Ljava/lang/String;"},
                 {"equals", "(Ljava/lang/Object;)Z"},
                 {"hashCode", "()I"},
@@ -1134,6 +1136,35 @@ struct LoaderState {
                 {"length", "()I"},
                 {"charAt", "(I)C"},
                 {"finalize", "()V"},
+                // java.util.function.* hooks
+                {"apply", "(Ljava/lang/Object;)Ljava/lang/Object;"},
+                {"apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"},
+                {"test", "(Ljava/lang/Object;)Z"},
+                {"accept", "(Ljava/lang/Object;)V"},
+                {"accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"},
+                {"get", "()Ljava/lang/Object;"},
+                // java.lang.Number hooks
+                {"intValue", "()I"},
+                {"longValue", "()J"},
+                {"floatValue", "()F"},
+                {"doubleValue", "()D"},
+                // java.io.InputStream / OutputStream / Reader / Writer hooks
+                {"read", "()I"},
+                {"read", "([BII)I"},
+                {"read", "([CII)I"},
+                {"skip", "(J)J"},
+                {"available", "()I"},
+                {"mark", "(I)V"},
+                {"reset", "()V"},
+                {"markSupported", "()Z"},
+                {"ready", "()Z"},
+                {"write", "(I)V"},
+                {"write", "([BII)V"},
+                {"write", "([CII)V"},
+                {"write", "(Ljava/lang/String;II)V"},
+                {"flush", "()V"},
+                // java.util.Random hook
+                {"next", "(I)I"},
             };
             for (const auto& hk : kRuntimeHooks) {
                 for (const auto& [impl_cls, impl_m] :
