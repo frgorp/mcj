@@ -391,6 +391,15 @@ int build_android_project(const AndroidBuildOptions& opts) {
     fs::path classes_dir = out_base / "classes";
     fs::path java_classes_dir = out_base / "java-classes";
     fs::path gen_dir = out_base / "generated";
+    if (opts.clean_global_cache) {
+        std::string cache_dir = get_cache_dir();
+        if (!cache_dir.empty() && cache_dir != "/" && fs::exists(cache_dir, ec)) {
+            if (!opts.quiet) {
+                std::cout << "==> Purging global mcj cache (" << cache_dir << ")..." << std::endl;
+            }
+            fs::remove_all(cache_dir, ec);
+        }
+    }
     if (opts.clean && fs::exists(out_base, ec)) {
         fs::remove_all(out_base, ec);
     }

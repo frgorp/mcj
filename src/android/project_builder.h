@@ -12,6 +12,7 @@ struct AndroidBuildOptions {
     std::string apk_out;           // if non-empty, build & sign sideloadable APK here
     bool emit_dex = true;
     bool clean = false;
+    bool clean_global_cache = false; // purge get_cache_dir() before building
     bool stats = false;
     bool check_only = false;
     bool quiet = false;
