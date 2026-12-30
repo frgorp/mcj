@@ -1,6 +1,6 @@
 # Migrating an Android Project from Gradle to `mcj`
 
-This guide is for AI agents and developers migrating an Android Java/Kotlin/Jetpack Compose project off Gradle (`gradlew`, `build.gradle.kts`, `settings.gradle.kts`) onto a standalone **`mcj.toml` + `Makefile`** build powered by `mcj`.
+This guide is for AI agents and developers migrating an Android Java/Kotlin/Jetpack Compose project off Gradle (`gradlew`, `build.gradle.kts`, `settings.gradle.kts`) onto a standalone **`mcj.toml` + `Makefile`** build powered by `mcj`. For full CLI flags, environment variables, cache layout, and troubleshooting, see [`USAGE.md`](USAGE.md).
 
 Reference migration: [`frgorp/memories`](https://github.com/frgorp/memories) (46k LOC Kotlin + Jetpack Compose + `kotlinx.serialization` + Firebase + CameraX + MLKit + 245 Robolectric/Roborazzi tests — zero Gradle).
 
@@ -19,12 +19,12 @@ Reference migration: [`frgorp/memories`](https://github.com/frgorp/memories) (46
 | **`.env` → `BuildConfig.java`** | `[build_config]` in `mcj.toml` | Resolves `shell env → .env` with ordered fallback key lists; never echoes secrets; only rewrites on change |
 | **Monotonic `versionCode` / `versionName`** | `--bump-version`, `--version-code`, `--version-name`, `VERSION_CODE`/`VERSION_NAME` | Persists monotonic counter (`.memories-version-code` / `.mcj-version-code`) using `max(git rev-list --count HEAD, prev + 1)` |
 | **Standalone Resources & Manifest Merge** | Automatic (`aapt2`) | Incremental `aapt2 compile`/`link`, AAR `AndroidManifest.xml` merging (`tools:node="remove"`, `${applicationId}`, relative AAR component expansion, shared-component `<meta-data>` merging for Firebase/AndroidX), native `mcj` `R.java` → `R.jar` |
-| **Standalone Fresh Debug APK** | `mcj build . --apk app.apk` | Cached library multi-DEX + native C++ app `classes.dex` + AAR `assets/` + `jni/<abi>/*.so` + `META-INF/services/` + `zipalign` + `apksigner` (~1.3s hot rebuild; zero Gradle base APK needed) |
-| **Release R8 Shrinking & Custom Signing** | `mcj build . --release --apk app-rel.apk` | Runs Google R8 (`com.android.tools.r8.R8` from SDK `d8.jar`) with `proguard_files` + AAR `proguard.txt` + `aapt2 --proguard`; signs with `MCJ_RELEASE_STORE_*` / `MEMORIES_RELEASE_STORE_*` env/dotenv (falls back to `debug.keystore`) |
+| **Standalone Fresh Debug APK** | `mcj build . --apk app.apk` | **100% native C++ multi-DEX** (`mcj dex`, DEX v035/v037 + `invokedynamic` desugaring — **zero `d8`**, ~5.6 s cold for 156 JARs / 42k classes) + global `~/.cache/mcj/lib-dex/` cache (~105 ms hardlink hit across `--clean`, `--clean-global-cache` purges) + DEFLATE-compressed DEX (`MCJ_UNCOMPRESSED_DEX=1` for `-0`) + **auto-compiled native AOT `apksigner`** (~0.9 s hot repack, zero JVM with `--no-java-fallback`; `memories` debug APK `41.44 MB` vs `48.04 MB` Gradle) |
+| **Release R8 Shrinking & Custom Signing** | `mcj build . --release --apk app-rel.apk` | Runs Google R8 (`com.android.tools.r8.R8` from SDK `d8.jar`; auto-compiles native `apksigner`/`d8`/`r8` at `-O3` with `.fail` JVM fallback unless `--no-java-fallback`, native `D8` bit-exact and `R8` Phase B2 wrapping up) with `proguard_files` + AAR `proguard.txt` + `aapt2 --proguard`; signs with `MCJ_RELEASE_STORE_*` env/dotenv (falls back to `debug.keystore`) |
 | **Unit, Robolectric & Roborazzi Tests** | `mcj test . [--filter <pat>] [-Dkey=val]` | Compiles `app/src/test` with `-Xfriend-paths`, stages Robolectric `test_config.properties` + local `android-all-instrumented`, runs JUnit 4 / Coroutines / MockWebServer / Compose UI / Roborazzi (245/245 passing on `memories`) |
-| **Static Android Lint** | `mcj lint . [--strict] [--sdk-lint]` | Fast native checks (~45 ms) on `mcj.toml`, `AndroidManifest.xml`, `res/`, `BuildConfig.*`, hardcoded secrets, permissions; optional `--sdk-lint` delegation |
-| **Live Build Progress & Quiet Mode** | Default / `-q`, `--quiet` | Flushed `==> ...` phase lines (including Maven download counts); completely silent on `UP-TO-DATE` no-ops |
-| **Direct DEX & AOT Native Binaries** | `mcj dex`, `mcj aot` / `--native` | Multi-threaded `.class`/`.jar` → `.dex`; AOT native Linux `x86_64` & Android `arm64` ELF / `.so` |
+| **Static Android Lint** | `mcj lint . [--strict] [--sdk-lint]` | Fast native checks (~50 ms) on `mcj.toml`, `AndroidManifest.xml`, `res/`, `BuildConfig.*`, hardcoded secrets, permissions; optional `--sdk-lint` delegation |
+| **Live Build Progress & Quiet Mode** | Default / `-q`, `--quiet` | Flushed `==> ...` phase lines (including Maven download counts & global `lib-dex` cache hits); completely silent on `UP-TO-DATE` no-ops |
+| **Direct Multi-DEX & AOT Native Binaries** | `mcj dex`, `mcj aot` / `--native` | Native C++ multi-DEX splitting + `invokedynamic` desugaring (`mcj dex <in> -o <out.dex\|dir>`); pure Clang/LLVM IR AOT compiler (`mcj aot`, Linux `x86_64` & Android `arm64` ELF/`.so`, Pass 3 verifier, on-demand OpenSSL 3.5.10) |
 
 ### What Is Missing / Not Yet Supported
 
@@ -50,8 +50,8 @@ Do **not** delete Gradle if your project depends on any of the following without
    - R8 shrinks Java/Kotlin bytecode (`minify = true`), while unused XML/drawable resource stripping and per-ABI split APKs are not yet wired (APKs are universal across AAR ABIs).
 9. **Private / Authenticated Maven Repos & Local `libs/*.jar` Dependencies**:
    - `[repositories]` supports unauthenticated HTTPS Maven repos (Google Maven, Maven Central, JitPack, etc.). Local `files("libs/foo.jar")` declarations in `mcj.toml` are not yet supported.
-10. **Runtime Prerequisite — JRE 17+ & Android SDK**:
-    - No `javac`/JDK and no Gradle are required, **but** a JRE (`java` 17+) and `$ANDROID_HOME` (`platforms/android-<compile_sdk>`, `build-tools/*` with `aapt2`, `d8.jar`, `zipalign`, `apksigner`) are still required for Kotlin K2/Compose plugins, `d8`/`R8`, `apksigner`, and `mcj test`.
+10. **Runtime Prerequisite — JRE 17–21 & Android SDK (Auto-Detected):**
+    - No `javac`/JDK and no Gradle are required, and both `JAVA_HOME` (preferring JDK 17–21) and `ANDROID_HOME` (`platforms/android-<compile_sdk>`, `build-tools/*` with `aapt2`, `zipalign`, `apksigner.jar`, `d8.jar`) are **auto-detected automatically** even with unset env vars. Debug APKs no longer invoke `d8` (native C++ `mcj dex` + native AOT `apksigner` run with zero JVM), while a JRE 17–21 is still needed for Kotlin K2/Compose plugins, `mcj test`, and R8 JVM fallback.
 
 ---
 
@@ -150,8 +150,8 @@ mcj lint .
 # 2. Dependency resolution + resource linking + BuildConfig check
 mcj build . --check
 
-# 3. Clean standalone Debug APK + signature check
-mcj build . --clean --apk ./app-debug.apk
+# 3. Clean standalone Debug APK + signature check (reuses global ~/.cache/mcj/lib-dex/ on repeat --clean!)
+mcj build . --clean --no-java-fallback --apk ./app-debug.apk
 "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify --verbose ./app-debug.apk
 
 # 4. Clean standalone Release APK (R8 shrunk) + signature check
@@ -212,7 +212,12 @@ check: lint test dex
 
 clean:
 	@rm -rf "$(CURDIR)/app-debug.apk" "$(CURDIR)/app-release.apk" "$(CURDIR)/app/build/mcj"
+
+apk-clean: mcj
+	@"$(MCJ_BIN)" build "$(CURDIR)" --clean --apk "$(CURDIR)/app-debug.apk"
 ```
+
+> **Note on `clean` vs. `--clean-global-cache`:** `make apk-clean` (`mcj build --clean`) clears per-project `app/build/mcj/` while reusing global `~/.cache/mcj/lib-dex/` (hardlinking pre-dexed Maven library shards in ~105 ms instead of re-dexing!). Pass `--clean-global-cache` only when you explicitly want to wipe `~/.cache/mcj/`.
 
 ### Step 5: Remove Gradle & Clean Up
 

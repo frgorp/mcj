@@ -156,4 +156,4 @@ Verified on a live Android 16 (API 36 `x86_64`) emulator (`cmd package compile -
 - **Classfile version**: Defaults to **v49.0** (auto-bumping to v52/v55 with `StackMapTable` for interface `default`/`static`/`private` methods); reflective `Class.isRecord()` / `Class.isSealed()` on HotSpot require v60/v61.
 - **External `@Retention`**: Uses a curated lookup table for classpath annotations (same-file `@interface`s read `@Retention` directly).
 
-See [AGENTS.md](AGENTS.md) for architecture details, [QUESTIONS.md](QUESTIONS.md) for open design questions, and [MIGRATE_FROM_GRADLE.md](MIGRATE_FROM_GRADLE.md) for migrating existing Gradle Android projects to `mcj.toml`.
+See [USAGE.md](USAGE.md) for the complete CLI/agent usage reference, [AGENTS.md](AGENTS.md) for architecture details, [QUESTIONS.md](QUESTIONS.md) for open design questions, and [MIGRATE_FROM_GRADLE.md](MIGRATE_FROM_GRADLE.md) for migrating existing Gradle Android projects to `mcj.toml`.

@@ -1,0 +1,202 @@
+# Using `mcj` — Quick-Start & Reference for AI Agents
+
+This guide is written for **AI agents** working in repositories built with or targeting `mcj`. Every flag, default, environment variable, and cache path below matches the actual CLI (`mcj v0.4.0`).
+
+For migrating an existing Gradle Android project to `mcj.toml`, see [`MIGRATE_FROM_GRADLE.md`](MIGRATE_FROM_GRADLE.md). For architecture and benchmarks, see [`README.md`](README.md). For open design questions and resolved decisions, see [`QUESTIONS.md`](QUESTIONS.md).
+
+---
+
+## 1. Choose the Right Subcommand
+
+| Goal | Command | Speed / Notes |
+|---|---|---|
+| **Fast edit-check** on an Android `mcj.toml` project (compile only) | `mcj build <dir> --no-dex` | Incremental Kotlin K2 + native Java; skips DEX/APK |
+| **Build Android debug APK** (standalone, zero Gradle, zero `d8`) | `mcj build <dir> --apk ./app.apk` | Native C++ multi-DEX pre-dexing (cached globally) + native `apksigner` (~0.9 s hot repack) |
+| **Build shrunk release APK** (R8 + custom or debug signing) | `mcj build <dir> --release --apk ./app-rel.apk` | Auto-compiles/runs R8 (falls back to JVM unless `--no-java-fallback`) |
+| **Run Android unit / Robolectric / Compose UI tests** | `mcj test <dir> [--filter <pat>] [-Dkey=val]` | JUnit 4 + Robolectric; use `--filter` for sub-second iteration |
+| **Run static Android lint checks** | `mcj lint <dir> [--strict] [--sdk-lint]` | ~50 ms native manifest/res/BuildConfig/security checks |
+| **Verify `mcj.toml`, Maven deps, resources & `BuildConfig` only** | `mcj build <dir> --check` | Stops before compiling Kotlin/Java |
+| **Convert `.class` / `.jar` / dirs to Android `.dex` (multi-DEX)** | `mcj dex <inputs...> -o <out.dex\|out_dir>` | Native C++ multi-DEX v035/v037 + `invokedynamic` desugaring; auto-splits at 65,000 refs |
+| **Compile `.java` or plain `.kt` directly to `.class` (+ `.dex`)** | `mcj [-d out] [--dex out/classes.dex] <files...>` | ~20–45 ms zero-JVM native C++20 compiler (auto-hands off `@Composable`/`suspend` `.kt` to K2) |
+| **AOT-compile Java / Kotlin / `.class` / `.jar` to native ELF / `.so`** | `mcj aot <inputs...> -o <bin> [aot flags]` | Pure Clang/LLVM IR (`.ll`) + `libmcj_rt.a`; Linux `x86_64` & Android `arm64` |
+| **Drop-in `javac` replacement for existing scripts / Gradle** | `make jdk && source dist/mcj-jdk/env.sh` | Wraps installed JDK, routes `javac` to native `mcj` with safe fallback to `javac.real` |
+
+---
+
+## 2. Prerequisites & Auto-Detection
+
+`mcj` auto-detects toolchains with zero environment variables required on properly provisioned Linux machines:
+
+- **Building `mcj` itself:** C++20 compiler (`g++ >= 11` or `clang++ >= 14`), `cmake >= 3.16`, `zlib1g-dev`, `pthreads` (`make build` → `build/mcj`).
+- **JDK (for Kotlin K2, `mcj test`, and JVM fallbacks):** `detect_java_home()` scans `$JAVA_HOME`, `/usr/lib/jvm`, SDK caches, and `PATH`, preferring **JDK 17–21** for Kotlin 2.0.21 compatibility.
+  > **Pitfall — JDK 25+/27+ with Kotlin 2.0.21 or build-tools 34 `d8`:** Kotlin 2.0.21's compiler and Android build-tools 34 `d8` reject classfile major versions > 65 (JDK 21). If you explicitly override `JAVA_HOME` to JDK 25/27, `mcj build` (Kotlin K2) or `d8` on freshly compiled `.class` files can fail (`Unsupported class file major version 71`). Prefer leaving `JAVA_HOME` unset (letting `mcj` pick JDK 17–21) or passing `javac --release 17` when targeting `d8`.
+- **Android SDK:** `detect_android_sdk()` checks `$ANDROID_HOME`, `$ANDROID_SDK_ROOT`, project `local.properties`, `~/Android/Sdk`, and `~/.cache/*sdk*`. Needs `platforms/android-<compile_sdk>/android.jar` and `build-tools/*` (`aapt2`, `zipalign`, `apksigner.jar`, `d8.jar`).
+- **Clang/LLVM for `mcj aot`:** Auto-discovers `$MCJ_CLANG` → newest `/usr/lib/llvm-*/bin/clang` → `PATH` → **Android NDK's bundled Clang/lld** (works for host `x86_64` even when system `clang` is not installed!). For `--target android-arm64`, auto-detects the newest installed NDK under `<sdk>/ndk/` (e.g. NDK r27d LTS Clang 18, API 26).
+- **On-demand OpenSSL 3.5.10 (zero flags):** If an AOT-compiled program references JCA/crypto APIs (`MessageDigest`, `Signature`, `KeyFactory`, `KeyStore`, `X509Certificate`, `javax.crypto.*`, `org.conscrypt.*`), `mcj aot` reuses system `/usr/include/openssl/evp.h` + `-lcrypto` on Linux host when present, and otherwise automatically downloads official `openssl-3.5.10.tar.gz` (SHA-256 verified) and compiles static `libcrypto.a` into `~/.cache/mcj/third_party/openssl-3.5.10/<target>/` (including cross-compiling for `--target android-arm64`). Non-crypto builds incur zero downloads and zero OpenSSL overhead.
+
+---
+
+## 3. Copy-Paste Recipes for Agents
+
+### Android Project Edit-Compile-Test Loop (`mcj.toml`)
+```bash
+# Fast static checks + filtered unit test (ideal tight agent loop)
+mcj lint .
+mcj test . --filter MyFeatureTest
+
+# Incremental debug APK (native C++ multi-DEX + native apksigner; ~0.9s hot repack)
+mcj build . --apk ./app-debug.apk
+
+# Strict zero-JVM verification of native SDK tools
+mcj build . --no-java-fallback --apk ./app-debug.apk
+
+# Clean project build (still hits global ~/.cache/mcj/lib-dex/ in ~105 ms!)
+mcj build . --clean --apk ./app-debug.apk
+
+# Release APK with R8 shrinking + monotonic versionCode bump
+mcj build . --release --bump-version --apk ./app-release.apk
+```
+
+### AOT-Compiling a JAR or Java/Kotlin Program
+```bash
+# Default: Linux x86_64 ELF, -O3, --gc=stw, method-level RTA tree-shaking ON
+mcj aot app.jar -o ./app
+
+# Short-lived throughput-heavy CLI tool (no-GC TLAB allocator, parallel Clang, stats)
+mcj aot tool.jar --main com.example.CliMain --gc=none -j --stats -o ./tool
+
+# Fast iteration compile (-O1 or -O0) with reflection/service roots preserved
+mcj aot app.jar -O1 --keep 'com.example.plugins.*' --keep com.example.DynamicImpl -o ./app
+
+# Cross-compile to Android ARM64 PIE executable or shared library (.so)
+mcj aot MyApp.java --target android-arm64 -o ./myapp_arm64
+mcj aot MyApp.java --target android-arm64 --shared -o ./libmyapp.so
+
+# Inspect generated pure opaque-pointer LLVM IR
+mcj aot MyApp.java --emit-llvm -o ./myapp.ll          # single merged .ll, skips Clang
+mcj aot app.jar --keep-ir -o ./app                   # keeps app.mcj_ir/*.ll alongside binary
+```
+
+### Standalone Native Multi-DEX (`mcj dex`)
+```bash
+# Single DEX output (auto-switches to stem2.dex, stem3.dex if >65k refs)
+mcj dex classes_dir/ lib.jar -o out/classes.dex --stats
+
+# Explicit directory output (emits classes.dex, classes2.dex, ...)
+mcj dex dep1.jar dep2.jar -o out_dex_dir/ --stats
+```
+
+---
+
+## 4. Accurate CLI Flags & Defaults
+
+### `mcj build <project-dir>`
+- `--debug` (default) / `--release` — select variant (`release` runs R8 minification if `minify = true` in `mcj.toml`)
+- `--no-dex` / `--dex` (default: emit DEX) — skip or enable `classes.dex` emission
+- `--apk <out.apk>` — assemble, `zipalign`, and sign APK (implies `--dex`)
+- `--check` — resolve Maven deps, link resources (`R.jar`), and generate `BuildConfig.java`, then exit without compiling sources
+- `--clean` — wipe project-local `app/build/mcj/` (preserves global `~/.cache/mcj/`, including `lib-dex/`!)
+- `--clean-global-cache` — purge the entire global cache (`$MCJ_CACHE_DIR` / `~/.cache/mcj/`) before building
+- `--no-java-fallback` — fail if native AOT SDK tool (`apksigner`/`d8`/`r8`) cannot run instead of falling back to JVM (sets `MCJ_NO_JAVA_FALLBACK=1`)
+- `--bump-version`, `--version-code <N>`, `--version-name <S>` — version stamping
+- `--offline` — disallow network fetches in Maven resolver
+- `-q`, `--quiet` — suppress progress lines; `--stats` — print phase timings
+- `-o`, `-d <dir>` — override build output directory
+
+### `mcj test <project-dir>`
+- `--filter <pattern>` — filter JUnit test class/method substring
+- `--compile-only` — compile main + test sources without executing JUnit
+- `--clean`, `--offline`, `-q`/`--quiet`, `--stats`
+- `-Dkey=value` (repeatable) — forward JVM system properties to test runner (e.g. `-Dmemories.recordScreenshots=true`)
+
+### `mcj lint <project-dir>`
+- `--strict` — treat warnings as non-zero exit errors
+- `--sdk-lint` — additionally invoke Android SDK `lint` if installed
+
+### `mcj dex <input.class|dir|jar ...>`
+- `-o`, `--output <classes.dex|out_dir>` (default: `classes.dex`) — writes `classes.dex`, `classes2.dex`, ... when target is a directory (or trailing `/`, or non-`.dex` path with >1 shard), or `stem.dex`, `stem2.dex`, ... when target ends in `.dex` and splits into >1 shard. Automatically skips `module-info.class` and `META-INF/versions/*`.
+- `--stats` — print class count, shard count, byte size, and elapsed time
+
+### `mcj aot <input.java|.kt|.class|.jar|dir ...>`
+- `-o`, `--output <path>` — output path (default: `a.out`, `libmcj_app.so` with `--shared`, or `a.out.ll` with `--emit-llvm`)
+- `-O0` | `-O1` | `-O2` | `-O3` — LLVM optimization level (**default: `-O3`**; use `-O1` or `-O0` for faster one-off compiles of huge JARs)
+- `--gc <stw|none>` / `--gc=<stw|none>` — **default: `stw`** (stop-the-world conservative mark-sweep); `none` selects lock-free TLAB bump-pointer block allocator (reclaims at process exit)
+- `--target <host|android-arm64>` — **default: `host`** (native Linux `x86_64`); `android-arm64` cross-compiles via Android NDK
+- `--shared` — emit `.so` shared library exporting `mcj_aot_main` (implies `--all-classes`)
+- `--main <class>` — explicit entry point (`com.foo.Main` or `com/foo/Main`; overrides `MANIFEST.MF` `Main-Class`)
+- `--keep <class|glob>` (repeatable) — keep classes/packages matching exact name, `pkg.*`, or `pkg.**` during RTA tree-shaking
+- `--all-classes` — disable reachability tree-shaking completely
+- `--shake-methods` (**default: ON**) / `--no-shake-methods` — toggle method-level RTA pruning (disabling keeps all methods of reachable classes)
+- `--no-resources` — skip embedding non-`.class` JAR resources (default: embed)
+- `--release-version <N>` (alias `--java-version <N>`, **default: `25`**) — Multi-Release JAR target version
+- `-j[N]`, `--jobs[=N]` — parallel Clang compilation workers (`0` or bare `-j` = all CPU cores; default `0`)
+- `--max-classes-per-tu <N>` (**default: `24`**), `--max-loc-per-tu <N>` (**default: `3000`**; `0` = class-count only) — LLVM IR TU sharding knobs
+- `--no-obj-cache` — bypass incremental per-TU `.o` cache (`~/.cache/mcj/aot-obj-llvm/`)
+- `--emit-llvm`, `--emit-ir` — write single merged opaque-pointer `.ll` file without running Clang
+- `--keep-ir` — preserve intermediate `.ll` files in `<out>.mcj_ir/` (and `<out>.ll` for single-TU builds)
+- `-cp`, `-classpath`, `--class-path <cp>` — extra classpath JARs/dirs (also used when compiling `.java`/`.kt` inputs)
+- `--android`, `--no-android` (**default in `mcj aot`: `--no-android`**; **default in direct `mcj`: `--android`**), `--android-sdk <path>`, `--api <level>`
+- `--verbose`, `-v`, `--stats`, `@argfile`
+
+### Direct `mcj [options] <source.java|source.kt ...>`
+- `-d <dir>` (default `.`), `-cp`/`-classpath <cp>`, `--android-sdk <path>`, `--api <level>`, `--no-android`, `--k2` (force Kotlin K2), `--dex <out.dex>`, `--dex-only <out.dex>`, `--native <out>` (accepts all AOT flags above), `--stats`, `@argfile`, `-v`/`--version`.
+
+---
+
+## 5. Environment Variables
+
+| Variable | Effect |
+|---|---|
+| `MCJ_CACHE_DIR` | Override global cache root (default: `~/.cache/mcj`, fallback `/tmp/mcj-cache`). **Use a scratch dir in tests/CI** if testing `--clean-global-cache` or isolated caches. |
+| `MCJ_NATIVE_TOOLS` | `0`: force JVM for SDK tools (`apksigner`/`d8`/`r8`). `1`: ignore cached `.fail` markers and retry native AOT compile/run. Unset: auto-compile & run natively with automatic `.fail` fallback to JVM. |
+| `MCJ_NO_JAVA_FALLBACK` | `1`: fail instead of falling back to JVM when a native SDK tool fails (equivalent to `--no-java-fallback`). |
+| `MCJ_NATIVE_TOOLS_DIR` | Override directory for auto-compiled SDK tools & `.fail` sidecars (default: `<cache>/native-tools`). |
+| `MCJ_UNCOMPRESSED_DEX` | `1`: store DEX uncompressed (`zip -0`) in debug/release APKs instead of default DEFLATE (`zip -6`). |
+| `MCJ_RELEASE_STORE_FILE`, `MCJ_RELEASE_STORE_PASSWORD`, `MCJ_RELEASE_KEY_ALIAS`, `MCJ_RELEASE_KEY_PASSWORD` | Custom release APK keystore credentials (resolved from shell env or project `.env`; falls back to debug keystore if unset). |
+| `MCJ_GC_THRESHOLD_MB` | Runtime knob for `--gc=stw` AOT binaries: initial heap threshold (in MB) before triggering stop-the-world GC. |
+| `MCJ_ENABLE_ASSERTIONS` | Runtime knob for AOT binaries: set `1` to enable Java `assert` checks (`desiredAssertionStatus() == true`; default `0` matches JVM `-da`). |
+| `MCJ_CLANG` | Explicit path to `clang` or `clang++` for `mcj aot`. |
+| `MCJ_RUNTIME_DIR` | Explicit path to `src/native/runtime/` for `mcj aot` (auto-detected relative to the `mcj` binary). |
+| `MCJ_STRICT`, `MCJ_VERBOSE`, `MCJ_BYPASS`, `MCJ_AUTO_ANDROID` | `mcj-jdk/bin/javac` drop-in shim controls (`1` = fail instead of `javac.real` fallback / log timing / bypass to `javac.real` / auto-inject `android.jar`). |
+
+---
+
+## 6. Cache Layout (`~/.cache/mcj/` or `$MCJ_CACHE_DIR`)
+
+| Path | Contents | When to Clean |
+|---|---|---|
+| `maven/` | Downloaded Maven `.pom`, `.module`, `.jar`, `.aar` files | Rarely (corrupt download only) |
+| `aar-unpacked/`, `aar-jars/`, `aar-flat/` | Extracted AAR resources/JARs and `aapt2` `.flat` archives | Rarely (content-hashed) |
+| `lib-dex/` | Global content-addressed pre-dexed library multi-DEX shards (`mcj-dex-v4-<hash>/` or `d8-v3-<hash>/`), hardlinked into `app/build/mcj/<variant>/lib-dex/` | Survives `mcj build --clean`; purged only by `--clean-global-cache` or `rm -rf` |
+| `native-tools/` | Auto-compiled native `apksigner`/`d8`/`r8` ELFs and `<tool>-<hash>.fail` fallback markers | Delete `.fail` (or pass `MCJ_NATIVE_TOOLS=1`) after upgrading `mcj` to retry a previously failed tool |
+| `aot-rt/` | Cached `libmcj_rt_llvm_*.a` static runtimes & target layout probes (`layout_*.ll`) | Auto-invalidated by runtime header/source content hash |
+| `aot-obj-llvm/` | 128-bit content-addressed per-TU `.o` cache for `mcj aot` | Bypass with `--no-obj-cache`; safe to `rm -rf` anytime to reclaim disk |
+| `third_party/` | On-demand fetched & compiled static C/C++ libs (e.g. `openssl-3.5.10/<target>/lib/libcrypto.a`) | Safe to keep permanently; auto-rebuilt if deleted |
+| `idx-*.mcjidx` | Parallel classpath binary indexes | Auto-invalidated by JAR/dir mtime+size |
+| `k2-runner-*`, `cli-k2/`, `junit-runner/`, `debug.keystore` | Kotlin K2 incremental caches, JUnit runner JAR, auto-generated debug keystore | Safe to delete if K2 incremental state ever gets wedged |
+
+**Rule of thumb:** Use `mcj build <dir> --clean` for normal clean rebuilds (fast — keeps `lib-dex/`, `maven/`, `native-tools/`, and `aot-rt/` warm!). Reserve `--clean-global-cache` for debugging cache corruption or testing true cold-machine behavior (preferably with `MCJ_CACHE_DIR=/tmp/scratch`).
+
+---
+
+## 7. Agent Guardrails & Troubleshooting
+
+### Core `mcj aot` Design Boundaries
+1. **Short-lived CLI / build-tool target:** `mcj aot` optimizes for millisecond startup and high short-lived throughput — not long-running servers. Pick `--gc=none` for short-lived CLI batch tools (2–5× faster allocation, zero GC pauses, OS reclaims memory on exit) and keep default `--gc=stw` when heap churn exceeds available RAM.
+2. **Strictly sealed (closed) world:** All classes must be known at AOT compile time. If RTA-reachable bytecode invokes `ClassLoader.defineClass`, `SecureClassLoader.defineClass`, `URLClassLoader.defineClass`, `MethodHandles.Lookup.defineClass`/`defineHiddenClass`, `Unsafe.defineClass`/`defineAnonymousClass`, or `java.lang.reflect.Proxy.newProxyInstance`/`getProxyClass`, **`mcj aot` refuses to compile** with a clear `caller -> callee` error.
+3. **Compile-time JVMS §4.10 Pass 3 verification:** `mcj aot` always verifies bytecode at compile time (0 runtime overhead; `StackMapTable` on v51+, Kildall inference on v≤49). Malformed bytecode fails immediately with `VerifyError: <cls>.<method><desc> @ pc=<N>: <reason>`.
+4. **OpenJDK semantics:** On any observable ART vs. OpenJDK discrepancy, `mcj aot` follows modern OpenJDK (17–25).
+5. **Avoid concurrent builds in the same project directory:** Global caches (`lib-dex/`, `aot-obj-llvm/`, `aot-rt/`, `third_party/`) use atomic temp-file/dir renames, but `app/build/mcj/` inside a single project directory is NOT lock-guarded for simultaneous writers. Run one `mcj build` / `mcj test` per project directory at a time.
+
+### Symptom → Fix Table
+
+| Symptom | Likely Cause | Fix |
+|---|---|---|
+| `mcj aot: closed-world AOT compilation refused: ...` | Reachable code calls `defineClass` or `Proxy.newProxyInstance` | Remove/replace dynamic class generation or dynamic proxy, or ensure the call is dead so RTA prunes it |
+| `mcj aot: VerifyError: ... @ pc=...` | Malformed input `.class` or invalid `StackMapTable` | Recompile input bytecode with a valid compiler (`javac` / `kotlinc` / `mcj`) |
+| `ClassNotFoundException` or `NoSuchMethodError` in AOT binary for a class that IS in the JAR | Reflective lookup (`Class.forName` with non-literal name or `ServiceLoader`) pruned by RTA | Pass `--keep 'com.pkg.**'` (or `--no-shake-methods` / `--all-classes`) |
+| `NoSuchMethodError` for a `java.*` / `javax.*` JDK method in AOT binary | Unmodeled JDK stdlib API in `libmcj_rt.a` | Check `src/native/runtime/mcj_rt_builtins.def` or file an FR; for SDK tools, omit `--no-java-fallback` to allow JVM fallback |
+| `Unsupported class file major version 71` in `d8` or Kotlin K2 failure | `JAVA_HOME` points to JDK 25/27 instead of JDK 17–21 | Unset `JAVA_HOME` (let `mcj` auto-detect JDK 17–21) or compile `.class` inputs with `javac --release 17` |
+| Native SDK tool keeps falling back to JVM even after upgrading `mcj` | Cached `<tool>-<hash>.fail` sidecar in `<cache>/native-tools/` | Run once with `MCJ_NATIVE_TOOLS=1` (or delete the `.fail` file) |
+| `clang/clang++ not found` in `mcj aot` | Neither system Clang nor Android NDK is installed | Install `clang` or Android NDK (NDK's bundled Clang works for host too), or set `MCJ_CLANG=/path/to/clang` |
+| Missing transitive class in `mcj build` / `mcj test` after editing `mcj.toml` | Stale `deps.lock` or `test-deps.lock` | Run `mcj build <dir> --clean` (or delete `app/build/mcj/<variant>/deps.lock`) |
