@@ -170,15 +170,14 @@ HostClangToolchain detect_host_clang() {
             tc.gcc_dir_flag = " --gcc-install-dir=\"" + gcc_cands[0].second.string() + "\"";
         }
 
-        // 3. Target triple
-        std::string triple_out;
-        if (run_shell_cmd("\"" + tc.clang + "\" -dumpmachine", triple_out)) {
-            while (!triple_out.empty() && (triple_out.back() == '\n' || triple_out.back() == '\r' || triple_out.back() == ' ')) {
-                triple_out.pop_back();
-            }
-            tc.triple = triple_out;
-        }
-        if (tc.triple.empty()) tc.triple = "x86_64-pc-linux-gnu";
+        // 3. Target triple (compile-time host triple avoids a 25-30 ms `clang -dumpmachine` spawn on every run!)
+#if defined(__x86_64__) || defined(_M_X64)
+        tc.triple = "x86_64-pc-linux-gnu";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        tc.triple = "aarch64-unknown-linux-gnu";
+#else
+        tc.triple = "";
+#endif
 
         // 4. Fast linker (mold > lld > gold > default)
         fs::path clang_bin = fs::path(tc.clang).parent_path();
@@ -639,8 +638,31 @@ bool compile_program_to_native(
             } else if (has_annos) {
                 disp_ranges.push_back({true, 0, 0, 0, 0});
             }
-            for (size_t b = 0; b < total_vd; b += vd_per_tu) {
-                disp_ranges.push_back({false, 0, 0, b, std::min(b + vd_per_tu, total_vd)});
+            // Shard vdisp_* by estimated switch-case weight so huge dispatchers (e.g. d8.jar's
+            // toString/equals/hashCode/a() with 500-5500 cases) compile in parallel across cores!
+            const auto& vlist = ctx.vdisp_list();
+            const auto& sdefs = ctx.sig_defining_classes();
+            const auto& csubs = ctx.concrete_subtypes_of();
+            size_t vd_case_budget = eff_loc_budget > 0 ? std::max<size_t>(256, eff_loc_budget / 6) : SIZE_MAX;
+            size_t b = 0;
+            while (b < total_vd) {
+                size_t e = b;
+                size_t acc_weight = 0;
+                while (e < total_vd) {
+                    const auto& vk = vlist[e];
+                    size_t w = 8;
+                    if (auto it = sdefs.find({vk.name, vk.desc}); it != sdefs.end()) {
+                        for (const ParsedClass* dc : it->second) {
+                            if (auto cs = csubs.find(dc->name); cs != csubs.end()) w += cs->second.size();
+                        }
+                    }
+                    if (e > b && (acc_weight + w > vd_case_budget || (e - b) >= vd_per_tu)) break;
+                    acc_weight += w;
+                    ++e;
+                    if (w >= vd_case_budget) break; // giant single vdisp gets its own TU
+                }
+                disp_ranges.push_back({false, 0, 0, b, e});
+                b = e;
             }
             if (disp_ranges.empty()) {
                 disp_ranges.push_back({false, 0, 0, 0, 0});

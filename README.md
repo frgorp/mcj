@@ -1,12 +1,16 @@
 # mcj (my crappy javac)
 
-An ultra-fast native C++20 Android-targeted Java & Kotlin compiler that emits JVM `.class` files, Android `.dex` (`classes.dex`), and **ahead-of-time (AOT) native machine code** (Linux `x86_64` & Android `arm64` ELF / `.so`) — bypassing Gradle, `javac`, and `d8`.
+An ultra-fast native C++20 Android-targeted Java & Kotlin compiler that emits JVM `.class` files, Android `.dex` (`classes.dex`), and **ahead-of-time (AOT) native machine code via direct opaque-pointer Clang/LLVM IR (`.ll`)** (Linux `x86_64` & Android `arm64` ELF / `.so`) — bypassing Gradle, `javac`, and `d8`.
 
 > **Design Philosophy — Direct Third-Party Compilation & Speed Over Deduplication**
 >
 > `mcj` intentionally grabs official third-party Java JARs and native C/C++ libraries (cached locally under `~/.cache/mcj/`, never committed as blobs) and compiles them **directly into self-contained native binaries**. **Code duplication across binaries is explicitly preferred over shared-library indirection or deduplication** whenever it improves execution speed, startup latency, or zero-dependency simplicity. For Android builds, `mcj`'s north star is dogfooding `mcj aot` to compile the Android SDK's own Java tools (`apksigner.jar`, `d8.jar` `D8`/`R8`) into cached native executables. Where Android ART and modern OpenJDK (17–25) diverge, `mcj aot` follows **OpenJDK semantics**.
 
 ## Quick Start
+
+### Prerequisites
+- C++20 compiler (`g++ >= 11` or `clang++ >= 14`), `cmake >= 3.16`, `zlib1g-dev`, `pthreads`
+- **For `mcj aot`**: **Clang/LLVM >= 18** (`clang`/`clang++` on `PATH`, `/usr/lib/llvm-*/bin/clang`, or `MCJ_CLANG=/path/to/clang`) for Linux `host` binaries, and Android NDK (e.g. NDK r27d LTS Clang 18) for `--target android-arm64`
 
 ```bash
 make build
@@ -58,13 +62,14 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 # Standalone native multi-threaded .class/.jar -> .dex (fast d8 replacement)
 ./build/mcj dex out/ -o classes.dex
 
-# Ahead-of-time (AOT) compile Java, Kotlin, .class, or .jar -> native machine code (like ART dex2oat!)
-./build/mcj aot MyApp.java -o ./myapp                                          # standalone Linux x86_64 ELF (default --gc=stw)
+# Ahead-of-time (AOT) compile Java, Kotlin, .class, or .jar -> native machine code via pure Clang/LLVM IR
+./build/mcj aot MyApp.java -o ./myapp                                          # standalone Linux x86_64 ELF (default -O3, --gc=stw)
 ./build/mcj aot app.jar -j --gc=none -o ./myapp                                # max-speed parallel build + lock-free TLAB block allocator
+./build/mcj aot MyApp.java --emit-llvm -o ./myapp.ll                           # emit standalone opaque-pointer LLVM IR (.ll)
 ./build/mcj aot MyApp.kt -o ./myktapp                                          # standalone Kotlin -> native ELF
-./build/mcj aot MyApp.java --target android-arm64 -o ./myapp_arm64             # Android ARM64 PIE executable (NDK r27d)
+./build/mcj aot MyApp.java --target android-arm64 -o ./myapp_arm64             # Android ARM64 PIE executable (NDK r27d Clang)
 ./build/mcj aot MyApp.java --target android-arm64 --shared -o ./libmyapp.so    # Android ARM64 .so
-./build/mcj aot app.jar --max-loc-per-tu=3000 --no-obj-cache --stats -o ./app  # tune TU sharding / bypass .o cache
+./build/mcj aot app.jar --keep-ir --max-loc-per-tu=3000 --no-obj-cache --stats -o ./app
 ./build/mcj --no-android --native ./myapp MyApp.java                           # single-command native build
 ```
 
@@ -76,7 +81,7 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 |---|---:|---|
 | **`mcj aot` Spec Suite** (`tests/aot_spec/run_spec_tests.py`) | **260 / 276 (94.2%)** | `art-core` 56/57 (98.2%), `art-opcodes` 27/28 (96.4%), `openjdk-hotspot` 51/54 (94.4%), `openjdk-lang` 62/64 (96.9%), `openjdk-util` 49/58 (84.5%), **`real-jars` 15/15 (100.0%)** (`gson`, `okio-kotlin`, `asm`, `commons-codec`, `commons-lang3`, `re2j`, `snakeyaml`, `junit4`, Kotlin JAR, modern Java 17–25 `invokedynamic`/records/switches). **0 compile failures, 0 timeouts, 0 SIGSEGVs.** |
 | **`mcj-javac` Differential Suite** (`tests/javac/run_javac_tests.py`) | **254 / 261 (97.3%)** | `art-core` 57/57, `art-opcodes` 28/28, `openjdk-lang` 64/64, `openjdk-util` 58/58, `openjdk-hotspot` 47/54 + 14/14 positive & 8/8 negative diagnostic fixtures. |
-| **AOT Runtime Unit Suite** (`src/native/runtime/runtime_test.cpp`) | **384 / 384 (`stw`) & 394 / 394 (`none`)** | 0 warnings on host GCC 15.2 (`-O2` + ASan/UBSan) and Android NDK ARM64 Clang (`MCJ_HAS_OPENSSL=0`). |
+| **AOT Runtime Unit Suite** (`src/native/runtime/runtime_test.cpp`) | **408 / 408 (`stw`) & 418 / 418 (`none`)** | 0 warnings on host Clang (`-O2` + ASan/UBSan), GCC 15.2, and Android NDK ARM64 Clang (`MCJ_HAS_OPENSSL=0`). |
 
 ### Pure Android Java (11 files, 5,702 LOC -> 53 classes -> verified `classes.dex`)
 
@@ -85,15 +90,17 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 | `javac` (17) + `d8` | 1,297 ms | 1,496 ms | **2,793 ms** |
 | **`mcj`** (warm `.mcjidx` cache) | 33.9 ms | 10.9 ms | **44.8 ms (62× faster)** |
 
-### AOT Compile Speed (`mcj aot -O3 -j 16`, LOC-sharded TUs + cached PCH + `.o` cache + `gold`)
+### Pure Clang/LLVM IR AOT Compile Speed vs. Legacy C++20 (`572f80c` Baseline, `-j 16`, Zero PCH / Zero `.cpp` Glue)
 
-| Target | Classes (TUs) | Cold `.o` (warm rt+PCH) | Warm `.o` Cache |
-|---|---:|---:|---:|
-| `CoreTest` | 1 (1 TU) | ~315 ms | **64.6 ms** |
-| `commons-lang3` | 17 (6 TUs) | ~685 ms | **94.5 ms** |
-| `gson` | 69 (12 TUs) | ~750 ms | **108.7 ms** |
-| `okio-kotlin` | 118 (26 TUs) | ~1,210 ms | **179.8 ms** |
-| `junit4` | 183 (16 TUs) | ~1,196 ms | **195.1 ms** |
+| Target | Classes (LLVM TUs) | User `tu-cc` (`-O1`, C++20 -> LLVM IR) | Binary Size (`-O3`, C++20 -> LLVM IR) | Warm `.o` Cache (`-O3`) |
+|---|---:|---:|---:|---:|
+| `CoreTest` | 1 (1 TU) | 411 ms -> **85.5 ms (4.8×)** | 1.98 MB -> **1.76 MB (-11%)** | **~75 ms** |
+| `commons-lang3` | 17 (6 TUs) | 344 ms -> **200 ms (1.7×)** | 2.34 MB -> **2.02 MB (-13%)** | **~95 ms** |
+| `gson` | 69 (12 TUs) | 618 ms -> **353 ms (1.8×)** | 3.06 MB -> **2.48 MB (-19%)** | **~105 ms** |
+| `okio-kotlin` | 118 (24 TUs) | 738 ms -> **455 ms (1.6×)** | 3.92 MB -> **3.20 MB (-18%)** | **~170 ms** |
+| `junit4` | 183 (16 TUs) | 672 ms -> **323 ms (2.1×)** | 3.92 MB -> **3.01 MB (-23%)** | **~125 ms** |
+| `apksigner.jar` | 265 (58 TUs) | 2,297 ms -> **1,081 ms (2.1×)** | 6.94 MB -> **4.99 MB (-28%)** | **~220 ms** |
+| `d8.jar` (`D8`, `-j64`) | 5,506 (324 TUs) | `-O0`: 36.8 s (177 MB) -> **4.9 s (92 MB, 7.5×)** | `-O3`: **11.4 s warm-rt, 65 MB (-63%)** | — |
 
 ### AOT Runtime Execution & GC Modes (`-O3`, OpenJDK vs `--gc=stw` vs `--gc=none` TLAB block allocator)
 
@@ -101,16 +108,16 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 |---|---:|---:|---:|
 | Cold startup (`CoreTest`, 20-run avg) | 33.32 ms | **2.18 ms (15.3× faster)** | **~2 ms** |
 | Compute (`fib(40)` + 200M-iter loop) | 590 ms | **387 ms (1.52× faster)** | **387 ms** |
-| `GcAllocBench` short (2M objects) | 58.7 ms (65.9 MB) | 594.1 ms (332.8 MB) | **99.4 ms (6.0× vs `stw`, 188.1 MB)** |
-| `GcAllocBench` medium (500k objects) | 60.1 ms (82.9 MB) | 290.7 ms (193.9 MB) | **68.6 ms (4.2× vs `stw`, 157.9 MB)** |
-| `GcAllocBench` stress (100k arrays) | 102.4 ms (308.5 MB) | 315.6 ms (409.5 MB) | **156.6 ms (2.0× vs `stw`, 402.2 MB)** |
+| `GcAllocBench` short (2M objects) | 58.7 ms (67.2 MB) | 665.7 ms (335.7 MB) | **137.1 ms (4.9× vs `stw`, 191.9 MB)** |
+| `GcAllocBench` medium (500k objects) | 60.2 ms (82.8 MB) | 215.4 ms (197.3 MB) | **70.2 ms (3.1× vs `stw`, 161.1 MB)** |
+| `GcAllocBench` stress (100k arrays) | 101.8 ms (309.2 MB) | 336.7 ms (412.9 MB) | **182.9 ms (1.8× vs `stw`, 405.6 MB)** |
 
-### Android SDK Tool Dogfooding (`mcj aot` on Official SDK JARs)
+### Android SDK Tool Dogfooding (`mcj aot` Pure LLVM IR on Official SDK JARs)
 
-| SDK Tool JAR | AOT Compile (`-j --gc=none`) | Native Execution vs. SDK JVM | Status |
+| SDK Tool JAR | Pure LLVM IR Compile (`-j --gc=none`, warm `rt-lib`) | Native Execution vs. SDK JVM | Status |
 |---|---:|---|---|
-| **`apksigner.jar`** (`ApkSignerTool`, 265/628 cls, 57 TUs) | **1.56 s** (`-O1`, 5.7 MB ELF; `load=22ms, ir-gen=24ms`) | `verify --verbose` (46.5 MB APK): **0.17–0.19 s** (vs 0.37–1.31 s JVM, **2–7× faster**)<br>Default v2+v3+v4 `sign`: **0.52–0.53 s** (vs 1.03–3.55 s JVM, **2–6× faster**) | **100% Native** (PKCS#12 & JKS, v1/v2/v3/v4 sign, v2/v3/v4 verify; auto-dogfooded by `mcj build --apk` incl. `--no-java-fallback`) |
-| **`d8.jar`** (`D8`, 5,506/6,591 cls, 36,373 mth, 253 TUs) | **36.8 s** (`-O0`, 177 MB ELF; `load=329ms, ir-gen=753ms, pch=13.3s, tu-cc=19.3s, link=2.46s`) | Compiles & links with 0 errors; enters `D8.main -> D8Command.parse` | **Compiles & links natively**; runtime execution falls back to JVM pending Phase B `java.nio.file.*` / stream stdlib |
+| **`apksigner.jar`** (`ApkSignerTool`, 265/628 cls, 58 TUs) | **~1.1 s** (`-O1`, **4.8 MB** ELF; `ir-gen=23ms, tu-cc=771ms`) | `verify --verbose` (46.5 MB APK): **0.17 s** (vs 0.37–1.31 s JVM, **2–7× faster**)<br>Default v2+v3+v4 `sign`: **0.51 s** (vs 1.03–3.55 s JVM, **2–6× faster**) | **100% Native** (PKCS#12 & JKS, v1/v2/v3/v4 sign, v2/v3/v4 verify; auto-dogfooded by `mcj build --apk` incl. `--no-java-fallback`) |
+| **`d8.jar`** (`D8`, 5,506/6,591 cls, 36,373 mth, 324 TUs) | **`-O0`: 4.9 s** (`92 MB`); **`-O1`: 10.5 s** (`64 MB`); **`-O3`: 11.4 s** (`65 MB`) | Compiles & links with 0 errors; enters `D8.main -> D8Command.parse` with full line-numbered stack traces | **Compiles & links natively**; Phase B runtime stdlib (`java.nio.file.*`, `ZipFile`, streams) in progress |
 
 ### `memories` Android App (46k LOC Kotlin + Jetpack Compose + `kotlinx.serialization` -> 1,703 classes)
 
