@@ -155,6 +155,8 @@ mcj dex dep1.jar dep2.jar -o out_dex_dir/ --stats
 |---|---|
 | `MCJ_CACHE_DIR` | Override global cache root (default: `~/.cache/mcj`, fallback `/tmp/mcj-cache`). **Use a scratch dir in tests/CI** if testing `--clean-global-cache` or isolated caches. |
 | `MCJ_NOS` | `0`: disable Linux `x86_64` `mcj-nos` stock-JDK Kotlin K2 checkpoint/restore zygote and always use plain one-shot `java` (default: enabled automatically when `mcj-nos` sits beside `mcj`). |
+| `MCJ_NOS_PROJECT` | `1`: enable optional per-project `mcj-nos` zygote under `<cache>/nos-proj/<hash>/`, pre-warmed on a scratch copy of the project's sources + classpath/plugins for fastest 1-file incremental K2 edits (~1.8 s on 46k-LOC `memories`, zero background daemons). |
+| `MCJ_K2_BACKEND_THREADS` | Non-negative integer forwarded as `-Xbackend-threads=<N>` to Kotlin K2 JVM backend codegen (default: `0` = auto-all-cores; set `1` for strictly bit-exact `@kotlin.Metadata.d1` on Kotlin 2.0.x, or `4` for bounded parallelism). |
 | `MCJ_NATIVE_TOOLS` | `0`: force JVM for SDK tools (`apksigner`/`d8`/`r8`). `1`: ignore cached `.fail` markers and retry native AOT compile/run. Unset: auto-compile & run natively with automatic `.fail` fallback to JVM. |
 | `MCJ_NO_JAVA_FALLBACK` | `1`: fail instead of falling back to JVM when a native SDK tool fails or when `.kt` inputs require the Kotlin K2 runner (equivalent to `--no-java-fallback`). |
 | `MCJ_NATIVE_TOOLS_DIR` | Override directory for auto-compiled SDK tools & `.fail` sidecars (default: `<cache>/native-tools`). |
@@ -181,7 +183,8 @@ mcj dex dep1.jar dep2.jar -o out_dex_dir/ --stats
 | `aot-obj-llvm/` | 128-bit content-addressed per-TU `.o` cache for `mcj aot` | Bypass with `--no-obj-cache`; safe to `rm -rf` anytime to reclaim disk |
 | `third_party/` | On-demand fetched & compiled static C/C++ libs (e.g. `openssl-3.5.10/<target>/lib/libcrypto.a`) | Safe to keep permanently; auto-rebuilt if deleted |
 | `idx-*.mcjidx` | Parallel classpath binary indexes | Auto-invalidated by JAR/dir mtime+size |
-| `nos/` | Private (`0700`/`0600`) Linux `x86_64` `mcj-nos` stock-JDK Kotlin K2 zygote images (`<hash>/`, `<hash>.key`, `<hash>.fail`) built with scrubbed env (zero user secrets); auto-invalidated across reboots or JDK/JAR updates (exit `42` triggers automatic single re-warm) | Safe to `rm -rf` anytime to reclaim disk or force fresh warm-up; delete `.fail` (or rebuild `mcj-nos`) to retry after failure |
+| `cp-snaps/` | Global content-addressed K2 classpath snapshots (`<sha1>.snap`) for immutable external JARs (Maven/Gradle/`android.jar`); mutable dirs (`java-classes`) and project-local JARs (`R.jar`) stay project-local | Survives `mcj build --clean`; purged only by `--clean-global-cache` or `rm -rf` |
+| `nos/`, `nos-proj/` | Private (`0700`/`0600`) Linux `x86_64` `mcj-nos` stock-JDK Kotlin K2 demand-paged (`MAP_PRIVATE`, heap-compacted) zygote images (`<hash>/`, `<hash>.key`, `<hash>.fail`; `nos-proj/` for `MCJ_NOS_PROJECT=1`) built with scrubbed env (zero user secrets); auto-invalidated across reboots or JDK/JAR updates (exit `42` triggers automatic single re-warm) | Safe to `rm -rf` anytime to reclaim disk or force fresh warm-up; delete `.fail` (or rebuild `mcj-nos`) to retry after failure |
 | `k2-runner-*`, `cli-k2/`, `junit-runner/`, `debug.keystore` | Kotlin K2 incremental caches, JUnit runner JAR, auto-generated debug keystore | Safe to delete if K2 incremental state ever gets wedged |
 
 **Rule of thumb:** Use `mcj build <dir> --clean` for normal clean rebuilds (fast — keeps `lib-dex/`, `maven/`, `native-tools/`, and `aot-rt/` warm!). Reserve `--clean-global-cache` for debugging cache corruption or testing true cold-machine behavior (preferably with `MCJ_CACHE_DIR=/tmp/scratch`).
