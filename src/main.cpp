@@ -28,7 +28,7 @@ void print_usage() {
         "\n"
         "Usage:\n"
         "  mcj [options] <source.java|source.kt ...>\n"
-        "  mcj build <project-dir> [--debug|--release] [--no-dex] [--apk <out.apk>] [--bump-version] [--clean] [--clean-global-cache] [--check] [--no-java-fallback]\n"
+        "  mcj build <project-dir> [--debug|--release] [--no-dex] [--apk <out.apk>] [--abi <abis>] [--bump-version] [--clean] [--clean-global-cache] [--check] [--no-java-fallback]\n"
         "  mcj test <project-dir> [--filter <pattern>] [--compile-only] [--clean] [-Dkey=value ...]\n"
         "  mcj lint <project-dir> [--strict] [--sdk-lint]\n"
         "  mcj dex <input.class|dir|jar ...> -o <classes.dex|out_dir>\n"
@@ -645,6 +645,30 @@ int run_build_subcommand(int argc, char** argv) {
         else if (a == "--version-name" && i + 1 < argc) opts.version_name = argv[++i];
         else if (a == "--stats") opts.stats = true;
         else if (a == "--apk" && i + 1 < argc) { opts.apk_out = argv[++i]; opts.emit_dex = true; }
+        else if (a == "--abi" || mcj::starts_with(a, "--abi=")) {
+            std::string val;
+            if (a == "--abi") {
+                if (i + 1 >= argc) {
+                    std::cerr << "mcj build: --abi requires a comma-separated ABI list\n";
+                    return 1;
+                }
+                val = argv[++i];
+            } else {
+                val = a.substr(6);
+            }
+            bool got_any = false;
+            for (const auto& tok : mcj::split_string(val, ',')) {
+                std::string t = mcj::trim(tok);
+                if (!t.empty()) {
+                    opts.abi_filters.push_back(std::move(t));
+                    got_any = true;
+                }
+            }
+            if (!got_any) {
+                std::cerr << "mcj build: --abi requires at least one non-empty ABI name\n";
+                return 1;
+            }
+        }
         else if ((a == "-o" || a == "-d") && i + 1 < argc) opts.out_dir = argv[++i];
         else if (a == "-h" || a == "--help") { print_usage(); return 0; }
         else if (!got_dir) { opts.project_dir = a; got_dir = true; }
