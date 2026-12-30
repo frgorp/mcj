@@ -1,3 +1,4 @@
+#include "android/project_builder.h"
 #include "classpath/classpath.h"
 #include "classpath/zip_reader.h"
 #include "common/util.h"
@@ -5,6 +6,7 @@
 #include "java/codegen.h"
 #include "java/parser.h"
 #include "java/sema.h"
+#include "kotlin/daemon_client.h"
 
 #include <filesystem>
 #include <iostream>
@@ -17,11 +19,13 @@ namespace {
 
 void print_usage() {
     std::cout <<
-        "mcj (my crappy javac) v0.1 — ultra-fast native Android Java -> .class & .dex compiler\n"
+        "mcj (my crappy javac) v0.2 — ultra-fast native Android Java/Kotlin -> .class & .dex compiler\n"
         "\n"
         "Usage:\n"
         "  mcj [options] <source.java ...>\n"
+        "  mcj build <android-project-dir> [--debug|--release] [--no-dex] [--clean] [--check] [-o <dir>]\n"
         "  mcj dex <input.class|dir|jar ...> -o <classes.dex>\n"
+        "  mcj daemon [status|start|stop]\n"
         "\n"
         "Options:\n"
         "  -d <dir>               Output directory for .class files (default: .)\n"
@@ -101,6 +105,55 @@ int run_dex_subcommand(int argc, char** argv) {
     return 0;
 }
 
+int run_build_subcommand(int argc, char** argv) {
+    mcj::AndroidBuildOptions opts;
+    opts.project_dir = ".";
+    bool got_dir = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--debug") opts.variant = "debug";
+        else if (a == "--release") opts.variant = "release";
+        else if (a == "--no-dex") opts.emit_dex = false;
+        else if (a == "--dex") opts.emit_dex = true;
+        else if (a == "--clean") opts.clean = true;
+        else if (a == "--check") opts.check_only = true;
+        else if (a == "--stats") opts.stats = true;
+        else if ((a == "-o" || a == "-d") && i + 1 < argc) opts.out_dir = argv[++i];
+        else if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        else if (!got_dir) { opts.project_dir = a; got_dir = true; }
+    }
+    return mcj::build_android_project(opts);
+}
+
+int run_daemon_subcommand(int argc, char** argv) {
+    std::string action = (argc >= 3) ? argv[2] : "status";
+    if (action == "status") {
+        std::cout << "mcjd (" << mcj::get_daemon_socket_path() << "): "
+                  << (mcj::is_daemon_running() ? "running" : "stopped") << "\n";
+        return 0;
+    }
+    if (action == "stop") {
+        if (mcj::stop_daemon()) {
+            std::cout << "mcjd stopped\n";
+            return 0;
+        }
+        std::cout << "mcjd was not running\n";
+        return 0;
+    }
+    if (action == "start") {
+        auto tc = mcj::locate_kotlin_toolchain();
+        std::string err;
+        if (!mcj::ensure_daemon_started(tc, err)) {
+            std::cerr << "mcjd start failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << "mcjd started (Kotlin " << tc.version << ") at " << mcj::get_daemon_socket_path() << "\n";
+        return 0;
+    }
+    std::cerr << "Unknown daemon action: " << action << " (use status|start|stop)\n";
+    return 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -110,9 +163,10 @@ int main(int argc, char** argv) {
         print_usage();
         return 1;
     }
-    if (std::string(argv[1]) == "dex") {
-        return run_dex_subcommand(argc, argv);
-    }
+    std::string sub = argv[1];
+    if (sub == "dex") return run_dex_subcommand(argc, argv);
+    if (sub == "build") return run_build_subcommand(argc, argv);
+    if (sub == "daemon") return run_daemon_subcommand(argc, argv);
 
     // Expand @argfiles
     std::vector<std::string> args;

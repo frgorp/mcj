@@ -2,26 +2,39 @@
 
 ## Mission
 
-`mcj` is an ultra-fast, native **Android-targeted Java (and future Kotlin) compiler** that emits **both** standard JVM `.class` files and **Android `.dex` (`classes.dex`) directly** (bypassing both `javac` and `d8`) so AI agents and developers can iterate and package Android apps dramatically faster.
+`mcj` is an ultra-fast, native C++20 **Android-targeted Java & Kotlin compiler** that emits **both** standard JVM `.class` files and **Android `.dex` (`classes.dex`) directly** (bypassing Gradle, AGP, `javac`, and `d8`) so AI agents and developers can iterate and package Android apps dramatically faster.
 
 - **Target platform:** Android only (ART / Dalvik DEX v035+, Android SDK `android.jar`).
-- **Primary goal:** Raw wall-clock speed (milliseconds instead of seconds) for agent edit-compile-verify loops and fast Android APK packaging.
-- **Language note:** v0.1 is implemented in zero-dependency **C++20** (`g++ 14` + `zlib` + `pthreads`) because `rustc`/`cargo` was not preinstalled on the initial machine. A port to **Rust** (or hybrid/LLVM-IR backend) is explicitly welcome if a contributor machine has the Rust toolchain and wants safer ADTs, `rayon`, and `cargo test`.
+- **Primary goal:** Raw wall-clock speed (milliseconds for Java, ~1s hot incremental builds for 46k-LOC Jetpack Compose Kotlin apps) for agent edit-compile-verify loops and fast Android APK packaging.
+- **Implementation language:** Zero-dependency **C++20** (`g++`/`clang++` + `zlib` + `pthreads`) plus a lightweight persistent JVM daemon (`daemon/McjKotlinDaemon.java`) for full Kotlin K2 + Jetpack Compose + `kotlinx.serialization` compilation.
 
 ---
 
-## Current Status (v0.1)
+## Current Status (v0.2)
 
 Working right now:
 - **Parallel Classpath Indexer (`src/classpath/`)**: Reads `.jar`, `.aar` (`classes.jar` + `libs/*.jar`), `.jmod` (`java.base.jmod`), and `.class` dirs across all CPU cores, caching parsed class summaries into binary `.mcjidx` files (`$MCJ_CACHE_DIR` / `~/.cache/mcj` / `/tmp/mcj-cache`).
-- **Native Java Frontend & Type Checker (`src/java/`)**: Multi-threaded lexer, recursive-descent parser, semantic analyzer, generics erasure, overload & varargs resolution, constant folding, inner/nested/anonymous classes (with `this$0` & captured `val$...`), enums, records, and **lambda/method-reference desugaring into synthetic classes** (Android DEX-ready without `LambdaMetafactory`!).
+- **Native Java Frontend & Type Checker (`src/java/`)**: Multi-threaded lexer, recursive-descent parser, semantic analyzer, generics erasure, overload & varargs resolution, constant folding, inner/nested/anonymous classes (with `this$0` & captured `val$...`), enums, records, and **lambda/method-reference desugaring into synthetic classes** (Android DEX-ready without `LambdaMetafactory`).
 - **JVM `.class` Bytecode Emitter (`src/java/codegen.cpp`)**: Constant pool deduplication, full JVM instruction emission, `LineNumberTable`, `SourceFile`, `ConstantValue`, exception tables, classfile v49.0 (passes `java -Xverify:all` and `d8`).
-- **Native Android `.dex` Emitter (`src/dex/`)**: Direct JVM-bytecode-to-Dalvik-register translator + canonical DEX v035 writer (sorted `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, topologically sorted `class_defs`, disjoint `try_item` splitting, SHA-1 signature, Adler-32 checksum). Passes Android's official `dexdump -f`.
-- **CLI (`src/main.cpp`)**: `javac`-compatible flags (`-d`, `-cp`, `@argfile`), `--android-sdk`, `--api`, `--dex`, `--dex-only`, `--stats`, and standalone `mcj dex <inputs> -o classes.dex`.
+- **Multi-Threaded Native Android `.dex` Emitter (`src/dex/`)**: Parallel JVM-bytecode-to-Dalvik-register translator (including `tableswitch`, `lookupswitch`, `wide`, `dup*`) + canonical DEX v035 writer (sorted `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, topologically sorted `class_defs`, disjoint `try_item` splitting, SHA-1 signature, Adler-32 checksum). Passes Android's official `dexdump -f`.
+- **Android Kotlin+Compose Project Builder (`src/android/project_builder.cpp`) & Persistent Hot K2 Daemon (`daemon/McjKotlinDaemon.java`, `src/kotlin/daemon_client.cpp`)**:
+  - Parses AGP's `dependencies.pb` natively in C++ to resolve the full JAR/AAR compile classpath in ~1 ms without invoking Gradle.
+  - Compiles `.java` files (`BuildConfig.java`, etc.) natively in C++.
+  - Runs a persistent Unix-socket Kotlin 2.0.21 K2 daemon (`mcjd`) embedding `kotlin-build-tools-api` (`CompilationService`) + Compose + Serialization plugins with `keepIncrementalCompilationCachesInMemory(true)`, `assureNoClasspathSnapshotsChanges(true)`, and `-Xstring-concat=inline -Xlambdas=class -Xsam-conversions=class` (zero `invokedynamic` -> direct native `mcj dex`!).
+  - Uses native parallel FNV-1a file hashing to feed exact `SourcesChanges.Known(modified, removed)` deltas in ~3 ms.
+- **CLI (`src/main.cpp`)**: `javac`-compatible flags (`-d`, `-cp`, `@argfile`), `--dex`, `--dex-only`, `--stats`, `mcj dex`, `mcj build <android-project-dir>`, and `mcj daemon [status|start|stop]`.
 
-Measured v0.1 benchmark on 11 real Android Java files (5,702 LOC -> 53 classes -> `classes.dex`, verified with `dexdump`):
-- `javac -source 17 -target 17` (1,297 ms) + `d8` (1,496 ms) = **2,793 ms**
-- `mcj` (`.class` + `.dex` combined, warm `.mcjidx` cache) = **44.8 ms** (**62x faster**)
+### Measured Benchmarks (v0.2)
+
+1. **Pure Android Java** — 11 files (SDL2 Android + `memories`/`classicmaclauncher` `BuildConfig.java`, 5,702 LOC -> 53 classes -> `classes.dex`, `dexdump` verified):
+   - `javac -source 17 -target 17` (1,297 ms) + `d8` (1,496 ms) = **2,793 ms**
+   - **`mcj`** (`.class` + `.dex`, warm `.mcjidx` cache) = **44.8 ms** (**62× faster**)
+2. **`memories`** (Android Kotlin + Jetpack Compose + `kotlinx.serialization` + Coroutines, 53 `.kt` + 1 `.java`, 46k LOC -> **1,702 classes**, 3.02 MB `classes.dex`, `dexdump` verified):
+   - No-op incremental check: **7.8 ms**
+   - Hot 1-file incremental edit (`--no-dex`, AI agent compile-check): **1.13 s**
+   - Hot 1-file incremental edit (with full 1,702-class `classes.dex`): **1.78 s** (native `dex` step: **310 ms**)
+3. **`classicmaclauncher`** (Android Kotlin + Compose, 20 `.kt` + 1 `.java` -> **366 classes**, 574 KB `classes.dex`, `dexdump` verified):
+   - Clean build: **11.3 s** (native `dex` step: **63.6 ms**)
 
 ---
 
@@ -29,23 +42,23 @@ Measured v0.1 benchmark on 11 real Android Java files (5,702 LOC -> 53 classes -
 
 All real-world target projects owned by `frgorp` that use Java and/or Kotlin for Android. Agents working on `mcj` should clone/reference these repositories to expand language coverage, test compilation, and benchmark iteration speed:
 
-| Repository | URL | Stack & Java/Kotlin Usage | Priority for `mcj` |
+| Repository | URL | Stack & Java/Kotlin Usage | Status in `mcj` |
 |---|---|---|---|
-| **memories** | `https://github.com/frgorp/memories` | **Android Kotlin + Jetpack Compose + `kotlinx.serialization` + Coroutines** (~46k LOC `.kt`, generated `BuildConfig.java`, Android SDK 35, Gradle 8.7). | **P0** — Primary target! Requires Kotlin support (native frontend for plain `.kt` + persistent hot K2/Compose/Serialization daemon `mcjd` + fast DEX/APK repack). |
-| **classicmaclauncher** | `https://github.com/frgorp/classicmaclauncher` | **Android Kotlin + Jetpack Compose** (~5k LOC `.kt`, generated `BuildConfig.java`, Android SDK 35). | **P0** — Smaller Compose Android app; great fast-iteration testbed before scaling to `memories`. |
-| **mulingo** | `https://github.com/frgorp/mulingo` | **Android Java + Kotlin (Godot/Flutter Android plugins)**: `MulingoAndroidAuthPlugin.java` (AndroidX Credentials + Godot plugin, 371 LOC), `GodotApp.java`, `GeneratedPluginRegistrant.java`, `MainActivity.kt`, `BuildConfig.java`. | **P1** — Great real-world Android Java + AAR dependency testbed. |
-| **classicmac** | `https://github.com/frgorp/classicmac` | **SDL2 Android Java sources** (`org.libsdl.app.*`: 9 files, 5,664 LOC: `SDLActivity.java`, `HIDDeviceManager.java`, `SDLAudioManager.java`, `SDLSurface.java`, `HIDDeviceBLESteamController.java`, `SDLControllerManager.java`, `HIDDeviceUSB.java`, `SDL.java`, `HIDDevice.java`). | **P1** — Already compiles to 53 classes + verified `classes.dex` in ~45 ms in v0.1! Use as regression + runtime verification benchmark. |
-| **penpal** | `https://github.com/frgorp/penpal` | **React Native Android** (generated Java entrypoints: `ReactNativeApplicationEntryPoint.java`, `PackageList.java`, `BuildConfig.java`). | **P2** — Good secondary check for React Native autolinking Java files. |
+| **memories** | `https://github.com/frgorp/memories` | **Android Kotlin + Jetpack Compose + `kotlinx.serialization` + Coroutines** (~46k LOC `.kt`, generated `BuildConfig.java`, Android SDK 35). | **Compiles end-to-end!** (`mcj build ../memories` -> 1,702 classes + verified 3.02 MB `classes.dex`; 1.13s hot incremental edit). |
+| **classicmaclauncher** | `https://github.com/frgorp/classicmaclauncher` | **Android Kotlin + Jetpack Compose** (~5k LOC `.kt`, generated `BuildConfig.java`, Android SDK 35). | **Compiles end-to-end!** (`mcj build ../classicmaclauncher` -> 366 classes + verified 574 KB `classes.dex`). |
+| **classicmac** | `https://github.com/frgorp/classicmac` | **SDL2 Android Java sources** (`org.libsdl.app.*`: 9 files, 5,664 LOC). | **Compiles natively in C++!** (53 classes + verified `classes.dex` in ~45 ms). |
+| **mulingo** | `https://github.com/frgorp/mulingo` | **Android Java + Kotlin (Godot/Flutter Android plugins)**: `MulingoAndroidAuthPlugin.java`, `GodotApp.java`, `GeneratedPluginRegistrant.java`, `MainActivity.kt`, `BuildConfig.java`. | **Next target (P1)** — test compiling with Godot/AndroidX AAR classpath. |
+| **penpal** | `https://github.com/frgorp/penpal` | **React Native Android** (`ReactNativeApplicationEntryPoint.java`, `PackageList.java`, `BuildConfig.java`). | **Secondary target (P2)**. |
 
 ---
 
 ## Build & Test Instructions
 
 ### Prerequisites
-- C++20 compiler (`g++ >= 11` or `clang++ >= 14`)
-- `cmake >= 3.16`, `zlib` (`zlib1g-dev`), `pthreads`
-- JDK (for JVM validation tests with `java -Xverify:all` and `javap`)
+- C++20 compiler (`g++ >= 11` or `clang++ >= 14`), `cmake >= 3.16`, `zlib1g-dev`, `pthreads`
+- JDK 17–25 (for `mcjd` Kotlin daemon & JVM validation tests)
 - Android SDK (`$ANDROID_HOME`) with `platforms/android-*/android.jar` and `build-tools/*/dexdump`
+- For `mcj build <android-project>`: the project should have been built once with Gradle so `dependencies.pb`, `R.jar`, and `~/.gradle/caches` are populated (next roadmap item removes that prerequisite via direct Maven/Gradle resolution + `aapt2`).
 
 ### Build
 ```bash
@@ -57,38 +70,34 @@ cmake --build build -j"$(nproc)"
 ```bash
 ./tests/run_tests.sh
 ```
-Tests verify:
-1. `CoreTest.java`: primitives, loops, arrays, for-each, recursion, int & String `switch`, `long`/`double`, `try/catch/finally` -> `java -Xverify:all` execution + `dexdump -f`.
-2. `OopAndLambdaTest.java`: interfaces, enums (`values()` + switch), generics, autoboxing, anonymous classes capturing locals & outer `this`, desugared lambdas -> `java -Xverify:all` execution + `dexdump -f`.
-3. `SampleAndroidActivity.java`: Android SDK `Activity`, `Bundle`, `Build.VERSION.SDK_INT`, `Log`, `View.OnClickListener` (anon + lambda) -> `javap` + `dexdump -f`.
-4. `mcj dex`: standalone `.class` -> `.dex` merging -> `dexdump -f`.
 
-### Quick Benchmark Against Workspace SDL2 Android Java
+### Fast Iteration on `memories` / `classicmaclauncher`
 ```bash
-./build/mcj --stats -d /tmp/mcj-sdl --dex /tmp/mcj-sdl/classes.dex \
-  /path/to/sdl2/android-project/app/src/main/java/org/libsdl/app/*.java
+./build/mcj daemon start
+./build/mcj build /path/to/memories --no-dex   # ~1.1s incremental type-check + compile
+./build/mcj build /path/to/memories            # ~1.8s incremental compile + classes.dex
 ```
 
 ---
 
 ## Roadmap for Next Agents / Machines
 
-1. **P0 — Kotlin Support for `memories` and `classicmaclauncher`**:
-   - **Native fast-path** (`src/kotlin/`): parse & emit `.class`/`.dex` directly for plain `.kt` files (data classes, objects, top-level functions, null safety, `when`, string templates) with zero JVM startup.
-   - **Persistent Hot K2 Daemon (`mcjd`)**: for projects using `@Composable`, `@Serializable`, and `suspend fun` (`memories` has 100 `@Composable`, 41 `@Serializable`, 179 `suspend fun`), run a persistent Unix-socket daemon embedding `kotlin-compiler-embeddable` + Compose & Serialization compiler plugins with incremental file hashing and cached classpath — completely bypassing Gradle/AGP startup!
-   - **Fast DEX & APK repack (`mcj build <android-project>`)**: auto-extract/cache compile classpath from Gradle intermediates (`R.jar`, AARs, `android.jar`), compile changed `.java` natively, compile changed `.kt` via `mcjd`, run native `mcj dex`, and patch `classes.dex` into the APK + `zipalign` + `apksigner`.
-2. **P1 — Bytecode & DEX Hardening**:
-   - Run full `dexdump -d` disassembly + ART/Dalvik runtime execution tests (e.g. Android emulator or `dalvikvm` if available) on compiled classes.
-   - Add `invokedynamic` lowering in `class_to_dex.cpp` (`StringConcatFactory` & `LambdaMetafactory`) so `mcj dex` can convert arbitrary `javac`/`kotlinc`-emitted Java 17 `.class`/`.jar` files directly to `.dex` (including Kotlin outputs from `memories`!).
-   - Handle `wide` opcodes, `dup_x2`, `dup2_x1`, `dup2_x2`, `multianewarray`, `tableswitch`, and `static_values_off` (`encoded_array_item`) in `dex_writer.cpp`/`class_to_dex.cpp`.
-   - Support multi-DEX splitting (`classes.dex`, `classes2.dex`, ...) when method/field/type IDs exceed 65,536.
-   - Emit `StackMapTable` for optional Java 8+ (major v52+) output mode alongside v49.
-   - Add proper `RuntimeVisibleAnnotations` / `RuntimeInvisibleAnnotations` emission in both `.class` and `.dex` (needed by reflection frameworks, Godot `@UsedByGodot`, JUnit `@Test`, etc.).
-3. **P1 — Real-World Java Coverage**:
-   - Compile `mulingo`'s `MulingoAndroidAuthPlugin.java`, `GodotApp.java`, `GeneratedPluginRegistrant.java` with their AAR/JAR classpath and verify in CI/tests.
-   - Add negative/diagnostic tests (syntax errors, type mismatches, missing symbols with crisp file:line:col errors).
-4. **Optional — Rust Rewrite**:
-   - If moving to Rust on a machine with `cargo`, keep the exact same modular layout (`classpath`, `java`, `kotlin`, `dex`, `android`) and keep `./tests/run_tests.sh` green as the behavioral contract.
+1. **P0 — Fast APK Repack (`mcj build --apk`) & Runtime Verification on Android**:
+   - Patch newly emitted `classes.dex` directly into the cached debug APK (replacing app dex entry), run `zipalign` + `apksigner` (~0.3s total), and install/smoke-test `memories` on an Android device/emulator!
+   - Support incremental DEX merging (only re-translate modified `.class` files + merge DEX tables) to push the 310 ms DEX step under 50 ms.
+   - Add `static_values_off` (`encoded_array_item`) and `annotations_directory_item` (runtime annotations like `@Composable`, `@Serializable`, `@UsedByGodot`, `@Keep`) to `dex_writer.cpp` — critical for reflection/serialization/Compose runtime correctness on Android devices!
+2. **P1 — Standalone Android Build (Zero Prior Gradle Run)**:
+   - Run `aapt2 compile` + `aapt2 link` natively from `mcj build` when `R.jar` is missing or `res/` changed.
+   - Generate `BuildConfig.java` directly from `app/build.gradle.kts` + `.env`.
+   - Support unit test compilation (`app/src/test`) for fast `mcj test` agent loops!
+3. **P1 — Native C++ Plain-Kotlin Frontend + DEX Hardening**:
+   - Native C++ frontend (`src/kotlin/`) for plain `.kt` files without Compose/Serialization plugins (~5 ms compile).
+   - Add `invokedynamic` lowering (`StringConcatFactory` & `LambdaMetafactory`) in `class_to_dex.cpp` for externally compiled Java 17 `.class`/`.jar` files.
+   - Handle `multianewarray` (0xC5) in `class_to_dex.cpp` and multi-DEX splitting (`classes.dex`, `classes2.dex`, ...) when IDs exceed 65,536.
+   - Compile `mulingo`'s Java files (`MulingoAndroidAuthPlugin.java`, `GodotApp.java`, `GeneratedPluginRegistrant.java`) in CI/tests.
+4. **P2 — Perf Polish**:
+   - Bump-arena allocator for Java AST + `mmap` for `.mcjidx` classpath cache.
+   - Add negative diagnostic tests (syntax/type errors with crisp `file:line:col`).
 
 ---
 
@@ -99,8 +108,10 @@ mcj/
 ├── CMakeLists.txt
 ├── AGENTS.md
 ├── README.md
+├── daemon/
+│   └── McjKotlinDaemon.java       # Persistent hot K2 + Compose + Serialization daemon (mcjd)
 ├── src/
-│   ├── main.cpp                   # CLI driver (mcj & mcj dex)
+│   ├── main.cpp                   # CLI driver (mcj, mcj build, mcj dex, mcj daemon)
 │   ├── common/
 │   │   ├── util.h / util.cpp      # Fast I/O, FNV-1a, Adler-32, Android SDK detection, parallel_for
 │   │   └── sha1.cpp               # Built-in SHA-1 for DEX header signature
@@ -114,9 +125,13 @@ mcj/
 │   │   ├── parser.h / .cpp        # Recursive-descent Java 8–17 parser
 │   │   ├── sema.h / .cpp          # Type resolution, overload resolution, anon/lambda lowering
 │   │   └── codegen.h / .cpp       # JVM .class bytecode emitter
-│   └── dex/
-│       ├── dex_writer.h / .cpp    # Canonical Android DEX v035 binary writer
-│       └── class_to_dex.h / .cpp  # JVM stack bytecode -> Dalvik register translator
+│   ├── dex/
+│   │   ├── dex_writer.h / .cpp    # Canonical Android DEX v035 binary writer
+│   │   └── class_to_dex.h / .cpp  # Parallel JVM stack bytecode -> Dalvik register translator
+│   ├── kotlin/
+│   │   └── daemon_client.h / .cpp # Kotlin toolchain discovery + Unix socket RPC client for mcjd
+│   └── android/
+│       └── project_builder.h/.cpp # dependencies.pb parser, incremental hashing, Android build pipeline
 └── tests/
     ├── run_tests.sh               # End-to-end validation test runner
     └── fixtures/

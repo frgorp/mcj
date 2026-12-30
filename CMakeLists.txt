@@ -25,6 +25,8 @@ add_executable(mcj
   src/java/codegen.cpp
   src/dex/dex_writer.cpp
   src/dex/class_to_dex.cpp
+  src/kotlin/daemon_client.cpp
+  src/android/project_builder.cpp
 )
 
 target_include_directories(mcj PRIVATE src)

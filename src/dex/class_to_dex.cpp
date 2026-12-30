@@ -239,6 +239,15 @@ public:
                 case 0xC0: popn(1); push1(SK_REF); break;
                 case 0xC1: popn(1); push1(SK_INT); break;
                 case 0xC2: case 0xC3: popn(1); break;
+                case 0xC4: { // wide load/store/iinc stack effect
+                    uint8_t sub = bc_[pc + 1];
+                    if (sub == 0x15 || sub == 0x17) push1(SK_INT);
+                    else if (sub == 0x16 || sub == 0x18) push2();
+                    else if (sub == 0x19) push1(SK_REF);
+                    else if (sub == 0x36 || sub == 0x38 || sub == 0x3A) popn(1);
+                    else if (sub == 0x37 || sub == 0x39) popn(2);
+                    break;
+                }
                 case 0xC5: popn(bc_[pc + 3]); push1(SK_REF); break;
                 default: break;
             }
@@ -461,10 +470,37 @@ public:
                     emit_mov(sp - 2, sp, k1);
                     break;
                 }
+                case 0x5B: { // dup_x2
+                    SlotKind k1 = st[st.size() - 1], k2 = st[st.size() - 2], k3 = st[st.size() - 3];
+                    emit_mov(sp, sp - 1, k1);
+                    emit_mov(sp - 1, sp - 2, k2);
+                    emit_mov(sp - 2, sp - 3, k3);
+                    emit_mov(sp - 3, sp, k1);
+                    break;
+                }
                 case 0x5C: { // dup2
                     SlotKind k1 = st[st.size() - 1], k2 = st[st.size() - 2];
                     if (k1 == SK_WIDE) emit_mov(sp, sp - 2, SK_WIDE);
                     else { emit_mov(sp, sp - 2, k2); emit_mov(sp + 1, sp - 1, k1); }
+                    break;
+                }
+                case 0x5D: { // dup2_x1
+                    SlotKind k1 = st[st.size() - 1], k2 = st[st.size() - 2], k3 = st[st.size() - 3];
+                    emit_mov(sp + 1, sp - 1, k1);
+                    emit_mov(sp, sp - 2, k2);
+                    emit_mov(sp - 1, sp - 3, k3);
+                    emit_mov(sp - 2, sp + 1, k1);
+                    emit_mov(sp - 3, sp, k2);
+                    break;
+                }
+                case 0x5E: { // dup2_x2
+                    SlotKind k1 = st[st.size() - 1], k2 = st[st.size() - 2], k3 = st[st.size() - 3], k4 = st[st.size() - 4];
+                    emit_mov(sp + 1, sp - 1, k1);
+                    emit_mov(sp, sp - 2, k2);
+                    emit_mov(sp - 1, sp - 3, k3);
+                    emit_mov(sp - 2, sp - 4, k4);
+                    emit_mov(sp - 3, sp + 1, k1);
+                    emit_mov(sp - 4, sp, k2);
                     break;
                 }
                 case 0x5F: { // swap
@@ -566,6 +602,19 @@ public:
                 case 0xA7: emit_goto(size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
                 case 0xC8: emit_goto(size_t(int32_t(pc) + rd_i4(bc_, pc + 1))); break;
 
+                case 0xAA: { // tableswitch -> range check + if-eq chain + goto default
+                    size_t p = (pc + 4) & ~size_t(3);
+                    size_t def_pc = size_t(int32_t(pc) + rd_i4(bc_, p));
+                    int32_t lo = rd_i4(bc_, p + 4);
+                    int32_t hi = rd_i4(bc_, p + 8);
+                    for (int32_t k = 0; k <= hi - lo; ++k) {
+                        size_t tgt = size_t(int32_t(pc) + rd_i4(bc_, p + 12 + k * 4));
+                        emit_const32(tmp0, lo + k);
+                        emit_cond_branch(0x32, sp - 1, tmp0, false, tgt);
+                    }
+                    emit_goto(def_pc);
+                    break;
+                }
                 case 0xAB: { // lookupswitch -> if-eq chain + goto default
                     size_t p = (pc + 4) & ~size_t(3);
                     size_t def_pc = size_t(int32_t(pc) + rd_i4(bc_, p));
@@ -716,6 +765,22 @@ public:
                 case 0xC2: emit1(0x001D | ((sp - 1) << 8)); break; // monitor-enter
                 case 0xC3: emit1(0x001E | ((sp - 1) << 8)); break; // monitor-exit
 
+                case 0xC4: { // wide load/store/iinc
+                    uint8_t sub = bc_[pc + 1];
+                    uint16_t lv = rd_u2(bc_, pc + 2);
+                    if (sub == 0x15 || sub == 0x17) emit_mov(sp, lv, SK_INT);
+                    else if (sub == 0x16 || sub == 0x18) emit_mov(sp, lv, SK_WIDE);
+                    else if (sub == 0x19) emit_mov(sp, lv, SK_REF);
+                    else if (sub == 0x36 || sub == 0x38) emit_mov(lv, sp - 1, SK_INT);
+                    else if (sub == 0x37 || sub == 0x39) emit_mov(lv, sp - 2, SK_WIDE);
+                    else if (sub == 0x3A) emit_mov(lv, sp - 1, SK_REF);
+                    else if (sub == 0x84) {
+                        int16_t delta = rd_i2(bc_, pc + 4);
+                        emit_const32(tmp0, delta);
+                        emit_binop(0x90, lv, lv, tmp0);
+                    }
+                    break;
+                }
                 default:
                     emit1(0x0000);
                     break;
@@ -801,10 +866,13 @@ private:
 bool compile_classes_to_dex(
     const std::vector<std::vector<uint8_t>>& class_buffers,
     std::vector<uint8_t>& out_dex) {
-    DexBuilder builder;
-    for (const auto& buf : class_buffers) {
+    std::vector<DexClassBuild> built(class_buffers.size());
+    std::vector<uint8_t> ok_flags(class_buffers.size(), 0);
+
+    parallel_for(class_buffers.size(), [&](size_t i) {
+        const auto& buf = class_buffers[i];
         ParsedClass pc;
-        if (!parse_class_full(buf.data(), buf.size(), pc)) return false;
+        if (!parse_class_full(buf.data(), buf.size(), pc)) return;
 
         DexClassBuild cb;
         cb.def.access_flags = jvm_to_dex_class_flags(pc.access_flags);
@@ -843,7 +911,14 @@ bool compile_classes_to_dex(
                 cb.virtual_patches.push_back(std::move(patches));
             }
         }
-        builder.add_class(std::move(cb));
+        built[i] = std::move(cb);
+        ok_flags[i] = 1;
+    });
+
+    DexBuilder builder;
+    for (size_t i = 0; i < built.size(); ++i) {
+        if (!ok_flags[i]) return false;
+        builder.add_class(std::move(built[i]));
     }
     out_dex = builder.build();
     return !out_dex.empty();
