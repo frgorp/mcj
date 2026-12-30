@@ -804,6 +804,58 @@ void test_milestone3_fixes() {
     // 9. List.of/String.intern literal vs dynamic pinning
     McjString* lit = mcj_str_literal("m3_pinned_lit", 13);
     CHECK((lit->gc_bits & MCJ_GC_PINNED) != 0);
+
+    // 10. Runtime annotation registry (direct, @Inherited, @Repeatable, Method/Field/Ctor)
+    static const McjClassInfo ci_ann_a{19001, "AnnA", "AnnA", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_ANNOTATION, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    static const McjClassInfo ci_ann_b{19002, "AnnB", "AnnB", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_ANNOTATION, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    static const McjClassInfo ci_ann_bs{19003, "AnnBs", "AnnBs", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_ANNOTATION, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    static const McjFieldInfo f_test{"x", "I", MCJ_ACC_PUBLIC, 0, nullptr};
+    static const McjMethodInfo m_test{"run", "()V", MCJ_ACC_PUBLIC, nullptr};
+    static const McjMethodInfo c_test{"<init>", "()V", MCJ_ACC_PUBLIC, nullptr};
+    static const McjMethodInfo m_arr[2] = {m_test, c_test};
+    static const McjClassInfo ci_base{19004, "AnnBase", "AnnBase", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, &f_test, 1, m_arr, 2, nullptr};
+    static const McjClassInfo ci_sub{19005, "AnnSub", "AnnSub", MCJ_ACC_PUBLIC, &ci_base, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    static const McjClassInfo* const kAnnAIface[] = {&ci_ann_a, &MCJ_CLS_java_lang_annotation_Annotation};
+    static const McjClassInfo* const kAnnBIface[] = {&ci_ann_b, &MCJ_CLS_java_lang_annotation_Annotation};
+    static const McjClassInfo* const kAnnBsIface[] = {&ci_ann_bs, &MCJ_CLS_java_lang_annotation_Annotation};
+    static const McjClassInfo ci_proxy_a{19006, "ProxyA", "ProxyA", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kAnnAIface, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    static const McjClassInfo ci_proxy_b{19007, "ProxyB", "ProxyB", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kAnnBIface, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    static const McjClassInfo ci_proxy_bs{19008, "ProxyBs", "ProxyBs", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kAnnBsIface, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+    auto mk_a = +[]() -> McjObj* { return mcj_alloc<McjObj>(&ci_proxy_a); };
+    auto mk_bs = +[]() -> McjObj* { return mcj_alloc<McjObj>(&ci_proxy_bs); };
+    auto ext_bs = +[](McjObj*) -> McjObj* {
+        auto* a = mcj_new_obj_array(&ci_ann_b, 2);
+        a->elems[0] = mcj_alloc<McjObj>(&ci_proxy_b);
+        a->elems[1] = mcj_alloc<McjObj>(&ci_proxy_b);
+        return a;
+    };
+    mcj_register_inherited_annotation(&ci_ann_a);
+    mcj_register_inherited_annotation(&ci_ann_b);
+    mcj_register_repeatable_annotation(&ci_ann_b, &ci_ann_bs, ext_bs);
+    mcj_register_annotation(&ci_base, &ci_ann_a, mk_a);
+    mcj_register_annotation(&ci_base, &ci_ann_bs, mk_bs);
+    mcj_register_annotation(&f_test, &ci_ann_a, mk_a);
+    mcj_register_annotation(&m_arr[0], &ci_ann_a, mk_a);
+    mcj_register_annotation(&m_arr[1], &ci_ann_a, mk_a);
+    McjObj* cls_sub = mcj_get_class_obj(&ci_sub);
+    McjObj* cls_base = mcj_get_class_obj(&ci_base);
+    McjObj* got_a = rt_Class_getAnnotation(cls_sub, mcj_get_class_obj(&ci_ann_a));
+    CHECK(got_a != nullptr);
+    CHECK(rt_Annotation_annotationType(got_a) == mcj_get_class_obj(&ci_ann_a));
+    CHECK(rt_Class_getDeclaredAnnotation(cls_sub, mcj_get_class_obj(&ci_ann_a)) == nullptr);
+    CHECK(static_cast<McjObjArray*>(rt_Class_getAnnotations(cls_sub))->length == 1);
+    CHECK(static_cast<McjObjArray*>(rt_Class_getDeclaredAnnotations(cls_base))->length == 2);
+    CHECK(static_cast<McjObjArray*>(rt_Class_getAnnotationsByType(cls_sub, mcj_get_class_obj(&ci_ann_b)))->length == 2);
+    CHECK(static_cast<McjObjArray*>(rt_Class_getDeclaredAnnotationsByType(cls_sub, mcj_get_class_obj(&ci_ann_b)))->length == 0);
+    McjObj* rf = static_cast<McjObjArray*>(rt_Class_getDeclaredFields(cls_base))->elems[0];
+    CHECK(rt_Field_isAnnotationPresent(rf, mcj_get_class_obj(&ci_ann_a)) == 1);
+    CHECK(static_cast<McjObjArray*>(rt_Field_getAnnotations(rf))->length == 1);
+    McjObj* rm = rt_Class_getDeclaredMethod(cls_base, S("run"), mcj_new_obj_array(&MCJ_CLS_java_lang_Class, 0));
+    CHECK(rt_Method_isAnnotationPresent(rm, mcj_get_class_obj(&ci_ann_a)) == 1);
+    CHECK(static_cast<McjObjArray*>(rt_Method_getAnnotations(rm))->length == 1);
+    McjObj* rc = rt_Class_getDeclaredConstructor(cls_base, mcj_new_obj_array(&MCJ_CLS_java_lang_Class, 0));
+    CHECK(rt_Constructor_isAnnotationPresent(rc, mcj_get_class_obj(&ci_ann_a)) == 1);
+    CHECK(static_cast<McjObjArray*>(rt_Constructor_getAnnotations(rc))->length == 1);
 }
 
 } // namespace

@@ -1080,6 +1080,7 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_AbstractList, MCJ_CID_ABSTRACT_LIST, "ja
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_AbstractSet, MCJ_CID_ABSTRACT_SET, "java/util/AbstractSet", "java.util.AbstractSet", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfSet, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_AbstractQueue, MCJ_CID_ABSTRACT_QUEUE, "java/util/AbstractQueue", "java.util.AbstractQueue", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfQueue, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_AbstractMap, MCJ_CID_ABSTRACT_MAP, "java/util/AbstractMap", "java.util.AbstractMap", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_annotation_Annotation, MCJ_CID_ANNOTATION, "java/lang/annotation/Annotation", "java.lang.annotation.Annotation", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 
 #undef MCJ_DEFINE_CLASS_INFO
 
@@ -1248,6 +1249,7 @@ struct ClassRegistry {
             &MCJ_CLS_java_util_Enumeration, &MCJ_CLS_java_net_URLDecoder, &MCJ_CLS_java_util_EnumMap,
             &MCJ_CLS_java_util_AbstractCollection, &MCJ_CLS_java_util_AbstractList,
             &MCJ_CLS_java_util_AbstractSet, &MCJ_CLS_java_util_AbstractQueue, &MCJ_CLS_java_util_AbstractMap,
+            &MCJ_CLS_java_lang_annotation_Annotation,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }

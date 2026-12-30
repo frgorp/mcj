@@ -2285,3 +2285,28 @@ McjObj* rt_Pattern_namedGroups(McjObj* self);
 McjObj* rt_Matcher_toMatchResult(McjObj* self);
 McjObj* rt_Matcher_usePattern(McjObj* self, McjObj* new_pat);
 McjObj* rt_Matcher_results(McjObj* self);
+
+// Runtime annotation registry (zero-ABI-break, keyed by &g_ci_C / &g_fields_C[i] / &g_methods_C[i])
+#define MCJ_RT_HAS_ANNOTATION_REGISTRY 1
+void mcj_register_annotation(const void* target_key, const McjClassInfo* ann_type, McjObj* (*factory)());
+void mcj_register_inherited_annotation(const McjClassInfo* ann_type);
+void mcj_register_repeatable_annotation(const McjClassInfo* elem_ann, const McjClassInfo* container_ann,
+                                        McjObj* (*extract_arr)(McjObj* container));
+McjObj* rt_Annotation_annotationType(McjObj* self);
+McjObj* rt_Class_getAnnotations(McjObj* self);
+McjObj* rt_Class_getDeclaredAnnotations(McjObj* self);
+McjObj* rt_Method_getAnnotations(McjObj* self);
+McjObj* rt_Method_getDeclaredAnnotations(McjObj* self);
+McjObj* rt_Field_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls);
+int32_t rt_Field_isAnnotationPresent(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Field_getAnnotations(McjObj* self);
+McjObj* rt_Field_getDeclaredAnnotations(McjObj* self);
+McjObj* rt_Field_getAnnotationsByType(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Field_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Constructor_getAnnotation(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Constructor_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls);
+int32_t rt_Constructor_isAnnotationPresent(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Constructor_getAnnotations(McjObj* self);
+McjObj* rt_Constructor_getDeclaredAnnotations(McjObj* self);
+McjObj* rt_Constructor_getAnnotationsByType(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Constructor_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls);

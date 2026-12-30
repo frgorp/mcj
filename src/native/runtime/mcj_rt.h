@@ -427,6 +427,7 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_ABSTRACT_SET = 456,
     MCJ_CID_ABSTRACT_QUEUE = 457,
     MCJ_CID_ABSTRACT_MAP = 458,
+    MCJ_CID_ANNOTATION = 459,
 
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
@@ -1102,6 +1103,7 @@ extern const McjClassInfo MCJ_CLS_java_util_AbstractList;
 extern const McjClassInfo MCJ_CLS_java_util_AbstractSet;
 extern const McjClassInfo MCJ_CLS_java_util_AbstractQueue;
 extern const McjClassInfo MCJ_CLS_java_util_AbstractMap;
+extern const McjClassInfo MCJ_CLS_java_lang_annotation_Annotation;
 
 // ---------------------------------------------------------------------------
 // 11. Core Inheritable Java Object Structs

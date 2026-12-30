@@ -3110,6 +3110,27 @@ MCJ_BUILTIN_METHOD("java/util/AbstractSet", "<init>", "()V", "rt_Object_init", M
 MCJ_BUILTIN_METHOD("java/util/AbstractQueue", "<init>", "()V", "rt_Object_init", MCJ_BM_CTOR)
 MCJ_BUILTIN_METHOD("java/util/AbstractMap", "<init>", "()V", "rt_Object_init", MCJ_BM_CTOR)
 
+// Runtime annotation registry support
+MCJ_BUILTIN_CLASS("java/lang/annotation/Annotation", "McjObj", "MCJ_CLS_java_lang_annotation_Annotation", "java/lang/Object", "")
+MCJ_BUILTIN_METHOD("java/lang/annotation/Annotation", "annotationType", "()Ljava/lang/Class;", "rt_Annotation_annotationType", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/Class", "getAnnotations", "()[Ljava/lang/annotation/Annotation;", "rt_Class_getAnnotations", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/Class", "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", "rt_Class_getDeclaredAnnotations", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getAnnotations", "()[Ljava/lang/annotation/Annotation;", "rt_Method_getAnnotations", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", "rt_Method_getDeclaredAnnotations", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "getDeclaredAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", "rt_Field_getDeclaredAnnotation", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "isAnnotationPresent", "(Ljava/lang/Class;)Z", "rt_Field_isAnnotationPresent", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "getAnnotations", "()[Ljava/lang/annotation/Annotation;", "rt_Field_getAnnotations", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", "rt_Field_getDeclaredAnnotations", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "getAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", "rt_Field_getAnnotationsByType", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "getDeclaredAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", "rt_Field_getDeclaredAnnotationsByType", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", "rt_Constructor_getAnnotation", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getDeclaredAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", "rt_Constructor_getDeclaredAnnotation", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "isAnnotationPresent", "(Ljava/lang/Class;)Z", "rt_Constructor_isAnnotationPresent", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getAnnotations", "()[Ljava/lang/annotation/Annotation;", "rt_Constructor_getAnnotations", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", "rt_Constructor_getDeclaredAnnotations", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", "rt_Constructor_getAnnotationsByType", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getDeclaredAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", "rt_Constructor_getDeclaredAnnotationsByType", MCJ_BM_VIRTUAL)
+
 #ifdef MCJ_UNDEF_BUILTIN_FIELD
 #undef MCJ_BUILTIN_FIELD
 #undef MCJ_UNDEF_BUILTIN_FIELD

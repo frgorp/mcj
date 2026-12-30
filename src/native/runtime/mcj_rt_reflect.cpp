@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1135,9 +1136,200 @@ McjObj* rt_Class_getConstructor(McjObj* self, McjObj* param_types) {
     }
     throw_ex(&MCJ_CLS_java_lang_NoSuchMethodException, "<init>");
 }
-McjObj* rt_Class_getAnnotation(McjObj* self, McjObj* ann_cls) { mcj_check_null(self); mcj_check_null(ann_cls); return nullptr; }
-McjObj* rt_Class_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls) { return rt_Class_getAnnotation(self, ann_cls); }
-int32_t rt_Class_isAnnotationPresent(McjObj* self, McjObj* ann_cls) { return rt_Class_getAnnotation(self, ann_cls) != nullptr ? 1 : 0; }
+namespace {
+struct AnnEntry {
+    const McjClassInfo* ann_type = nullptr;
+    McjObj* (*factory)() = nullptr;
+};
+struct RepeatableInfo {
+    const McjClassInfo* container_ann = nullptr;
+    McjObj* (*extract_arr)(McjObj* container) = nullptr;
+};
+struct AnnotationRegistry {
+    std::mutex mu;
+    std::unordered_map<const void*, std::vector<AnnEntry>> by_target;
+    std::unordered_set<const McjClassInfo*> inherited;
+    std::unordered_map<const McjClassInfo*, RepeatableInfo> repeatable;
+};
+AnnotationRegistry& ann_registry() {
+    static AnnotationRegistry reg;
+    return reg;
+}
+
+std::vector<AnnEntry> snapshot_declared_anns(const void* target_key) {
+    auto& reg = ann_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.by_target.find(target_key);
+    if (it == reg.by_target.end()) return {};
+    return it->second;
+}
+
+bool is_ann_inherited(const McjClassInfo* ann_type) {
+    auto& reg = ann_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    return reg.inherited.count(ann_type) != 0;
+}
+
+bool get_repeatable_info(const McjClassInfo* elem_ann, RepeatableInfo& out) {
+    auto& reg = ann_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.repeatable.find(elem_ann);
+    if (it == reg.repeatable.end()) return false;
+    out = it->second;
+    return true;
+}
+
+McjObj* find_declared_ann(const void* target_key, const McjClassInfo* want) {
+    McjObj* (*fn)() = nullptr;
+    {
+        auto& reg = ann_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.by_target.find(target_key);
+        if (it != reg.by_target.end()) {
+            for (const auto& e : it->second) {
+                if (e.ann_type == want) { fn = e.factory; break; }
+            }
+        }
+    }
+    return fn ? fn() : nullptr;
+}
+
+McjObj* collect_declared_anns_arr(const void* target_key) {
+    auto entries = snapshot_declared_anns(target_key);
+    std::vector<McjObj*> out;
+    out.reserve(entries.size());
+    for (const auto& e : entries) {
+        if (e.factory) {
+            if (McjObj* obj = e.factory()) out.push_back(obj);
+        }
+    }
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_annotation_Annotation, static_cast<int32_t>(out.size()));
+    for (size_t i = 0; i < out.size(); ++i) arr->elems[i] = out[i];
+    return arr;
+}
+
+std::vector<McjObj*> collect_declared_by_type_vec(const void* target_key, const McjClassInfo* want) {
+    auto entries = snapshot_declared_anns(target_key);
+    RepeatableInfo rep{};
+    bool has_rep = get_repeatable_info(want, rep);
+    std::vector<McjObj*> out;
+    for (const auto& e : entries) {
+        if (!e.factory) continue;
+        if (e.ann_type == want) {
+            if (McjObj* obj = e.factory()) out.push_back(obj);
+        } else if (has_rep && e.ann_type == rep.container_ann && rep.extract_arr) {
+            McjObj* cont = e.factory();
+            if (cont) {
+                McjObj* sub = rep.extract_arr(cont);
+                if (auto* sa = dynamic_cast<McjObjArray*>(sub)) {
+                    for (int32_t i = 0; i < sa->length; ++i) {
+                        if (sa->elems[static_cast<size_t>(i)]) out.push_back(sa->elems[static_cast<size_t>(i)]);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+McjObj* wrap_ann_vec(const McjClassInfo* comp_ci, const std::vector<McjObj*>& items) {
+    auto* arr = mcj_new_obj_array(comp_ci, static_cast<int32_t>(items.size()));
+    for (size_t i = 0; i < items.size(); ++i) arr->elems[i] = items[i];
+    return arr;
+}
+} // namespace
+
+void mcj_register_annotation(const void* target_key, const McjClassInfo* ann_type, McjObj* (*factory)()) {
+    if (!target_key || !ann_type || !factory) return;
+    auto& reg = ann_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto& vec = reg.by_target[target_key];
+    for (const auto& e : vec) {
+        if (e.ann_type == ann_type) return;
+    }
+    vec.push_back(AnnEntry{ann_type, factory});
+}
+
+void mcj_register_inherited_annotation(const McjClassInfo* ann_type) {
+    if (!ann_type) return;
+    auto& reg = ann_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.inherited.insert(ann_type);
+}
+
+void mcj_register_repeatable_annotation(const McjClassInfo* elem_ann, const McjClassInfo* container_ann,
+                                        McjObj* (*extract_arr)(McjObj* container)) {
+    if (!elem_ann || !container_ann || !extract_arr) return;
+    auto& reg = ann_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.repeatable[elem_ann] = RepeatableInfo{container_ann, extract_arr};
+}
+
+McjObj* rt_Annotation_annotationType(McjObj* self) {
+    const McjClassInfo* ci = mcj_check_null(self)->klass;
+    if (ci && ci->interface_count > 0 && ci->interfaces) {
+        for (uint32_t i = 0; i < ci->interface_count; ++i) {
+            if (ci->interfaces[i] && ci->interfaces[i] != &MCJ_CLS_java_lang_annotation_Annotation) {
+                return mcj_get_class_obj(ci->interfaces[i]);
+            }
+        }
+    }
+    return mcj_get_class_obj(ci);
+}
+
+McjObj* rt_Class_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls) {
+    return find_declared_ann(as_ci(self), as_ci(ann_cls));
+}
+McjObj* rt_Class_getAnnotation(McjObj* self, McjObj* ann_cls) {
+    const McjClassInfo* ci = as_ci(self);
+    const McjClassInfo* want = as_ci(ann_cls);
+    if (McjObj* direct = find_declared_ann(ci, want)) return direct;
+    if ((ci->flags & MCJ_ACC_INTERFACE) != 0 || !is_ann_inherited(want)) return nullptr;
+    for (const McjClassInfo* s = ci->super_class; s; s = s->super_class) {
+        if (McjObj* inh = find_declared_ann(s, want)) return inh;
+    }
+    return nullptr;
+}
+int32_t rt_Class_isAnnotationPresent(McjObj* self, McjObj* ann_cls) {
+    return rt_Class_getAnnotation(self, ann_cls) != nullptr ? 1 : 0;
+}
+McjObj* rt_Class_getDeclaredAnnotations(McjObj* self) {
+    return collect_declared_anns_arr(as_ci(self));
+}
+McjObj* rt_Class_getAnnotations(McjObj* self) {
+    const McjClassInfo* ci = as_ci(self);
+    std::vector<AnnEntry> chosen;
+    std::unordered_set<const McjClassInfo*> seen;
+    {
+        auto& reg = ann_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.by_target.find(ci);
+        if (it != reg.by_target.end()) {
+            for (const auto& e : it->second) {
+                if (seen.insert(e.ann_type).second) chosen.push_back(e);
+            }
+        }
+        if ((ci->flags & MCJ_ACC_INTERFACE) == 0) {
+            for (const McjClassInfo* s = ci->super_class; s; s = s->super_class) {
+                auto sit = reg.by_target.find(s);
+                if (sit == reg.by_target.end()) continue;
+                for (const auto& e : sit->second) {
+                    if (reg.inherited.count(e.ann_type) && seen.insert(e.ann_type).second) {
+                        chosen.push_back(e);
+                    }
+                }
+            }
+        }
+    }
+    std::vector<McjObj*> out;
+    out.reserve(chosen.size());
+    for (const auto& e : chosen) {
+        if (e.factory) {
+            if (McjObj* obj = e.factory()) out.push_back(obj);
+        }
+    }
+    return wrap_ann_vec(&MCJ_CLS_java_lang_annotation_Annotation, out);
+}
 
 int32_t rt_Field_isSynthetic(McjObj* self) {
     return (static_cast<McjReflectFieldObj*>(mcj_check_null(self))->info->flags & MCJ_ACC_SYNTHETIC) ? 1 : 0;
@@ -1145,7 +1337,23 @@ int32_t rt_Field_isSynthetic(McjObj* self) {
 int32_t rt_Field_isEnumConstant(McjObj* self) {
     return (static_cast<McjReflectFieldObj*>(mcj_check_null(self))->info->flags & MCJ_ACC_ENUM) ? 1 : 0;
 }
-McjObj* rt_Field_getAnnotation(McjObj* self, McjObj* ann_cls) { mcj_check_null(self); mcj_check_null(ann_cls); return nullptr; }
+McjObj* rt_Field_getAnnotation(McjObj* self, McjObj* ann_cls) {
+    auto* rf = static_cast<McjReflectFieldObj*>(mcj_check_null(self));
+    return find_declared_ann(rf->info, as_ci(ann_cls));
+}
+McjObj* rt_Field_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls) { return rt_Field_getAnnotation(self, ann_cls); }
+int32_t rt_Field_isAnnotationPresent(McjObj* self, McjObj* ann_cls) { return rt_Field_getAnnotation(self, ann_cls) != nullptr ? 1 : 0; }
+McjObj* rt_Field_getDeclaredAnnotations(McjObj* self) {
+    auto* rf = static_cast<McjReflectFieldObj*>(mcj_check_null(self));
+    return collect_declared_anns_arr(rf->info);
+}
+McjObj* rt_Field_getAnnotations(McjObj* self) { return rt_Field_getDeclaredAnnotations(self); }
+McjObj* rt_Field_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls) {
+    auto* rf = static_cast<McjReflectFieldObj*>(mcj_check_null(self));
+    const McjClassInfo* want = as_ci(ann_cls);
+    return wrap_ann_vec(want, collect_declared_by_type_vec(rf->info, want));
+}
+McjObj* rt_Field_getAnnotationsByType(McjObj* self, McjObj* ann_cls) { return rt_Field_getDeclaredAnnotationsByType(self, ann_cls); }
 
 int32_t rt_Method_isDefault(McjObj* self) {
     auto* rm = static_cast<McjReflectMethodObj*>(mcj_check_null(self));
@@ -1162,8 +1370,16 @@ int32_t rt_Method_isBridge(McjObj* self) {
 int32_t rt_Method_isVarArgs(McjObj* self) {
     return (static_cast<McjReflectMethodObj*>(mcj_check_null(self))->info->flags & 0x0080u) ? 1 : 0;
 }
-McjObj* rt_Method_getAnnotation(McjObj* self, McjObj* ann_cls) { mcj_check_null(self); mcj_check_null(ann_cls); return nullptr; }
+McjObj* rt_Method_getAnnotation(McjObj* self, McjObj* ann_cls) {
+    auto* rm = static_cast<McjReflectMethodObj*>(mcj_check_null(self));
+    return find_declared_ann(rm->info, as_ci(ann_cls));
+}
 int32_t rt_Method_isAnnotationPresent(McjObj* self, McjObj* ann_cls) { return rt_Method_getAnnotation(self, ann_cls) != nullptr ? 1 : 0; }
+McjObj* rt_Method_getDeclaredAnnotations(McjObj* self) {
+    auto* rm = static_cast<McjReflectMethodObj*>(mcj_check_null(self));
+    return collect_declared_anns_arr(rm->info);
+}
+McjObj* rt_Method_getAnnotations(McjObj* self) { return rt_Method_getDeclaredAnnotations(self); }
 
 McjObj* rt_Constructor_getName(McjObj* self) {
     return mcj_str_from_utf8(static_cast<McjReflectCtorObj*>(mcj_check_null(self))->owner->dot_name);
@@ -1267,22 +1483,51 @@ McjObj* rt_MethodHandles_lookup() {
     return &lookup;
 }
 
-McjObj* rt_Class_getAnnotationsByType(McjObj* self, McjObj* ann_cls) {
-    mcj_check_null(self);
-    return mcj_new_obj_array(as_ci(ann_cls), 0);
-}
 McjObj* rt_Class_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls) {
-    return rt_Class_getAnnotationsByType(self, ann_cls);
+    const McjClassInfo* ci = as_ci(self);
+    const McjClassInfo* want = as_ci(ann_cls);
+    return wrap_ann_vec(want, collect_declared_by_type_vec(ci, want));
+}
+McjObj* rt_Class_getAnnotationsByType(McjObj* self, McjObj* ann_cls) {
+    const McjClassInfo* ci = as_ci(self);
+    const McjClassInfo* want = as_ci(ann_cls);
+    auto items = collect_declared_by_type_vec(ci, want);
+    if (items.empty() && (ci->flags & MCJ_ACC_INTERFACE) == 0 && is_ann_inherited(want)) {
+        for (const McjClassInfo* s = ci->super_class; s; s = s->super_class) {
+            items = collect_declared_by_type_vec(s, want);
+            if (!items.empty()) break;
+        }
+    }
+    return wrap_ann_vec(want, items);
 }
 McjObj* rt_Method_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls) {
-    mcj_check_null(self); mcj_check_null(ann_cls); return nullptr;
-}
-McjObj* rt_Method_getAnnotationsByType(McjObj* self, McjObj* ann_cls) {
-    mcj_check_null(self); return mcj_new_obj_array(as_ci(ann_cls), 0);
+    return rt_Method_getAnnotation(self, ann_cls);
 }
 McjObj* rt_Method_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls) {
-    mcj_check_null(self); return mcj_new_obj_array(as_ci(ann_cls), 0);
+    auto* rm = static_cast<McjReflectMethodObj*>(mcj_check_null(self));
+    const McjClassInfo* want = as_ci(ann_cls);
+    return wrap_ann_vec(want, collect_declared_by_type_vec(rm->info, want));
 }
+McjObj* rt_Method_getAnnotationsByType(McjObj* self, McjObj* ann_cls) {
+    return rt_Method_getDeclaredAnnotationsByType(self, ann_cls);
+}
+McjObj* rt_Constructor_getAnnotation(McjObj* self, McjObj* ann_cls) {
+    auto* rc = static_cast<McjReflectCtorObj*>(mcj_check_null(self));
+    return find_declared_ann(rc->info, as_ci(ann_cls));
+}
+McjObj* rt_Constructor_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls) { return rt_Constructor_getAnnotation(self, ann_cls); }
+int32_t rt_Constructor_isAnnotationPresent(McjObj* self, McjObj* ann_cls) { return rt_Constructor_getAnnotation(self, ann_cls) != nullptr ? 1 : 0; }
+McjObj* rt_Constructor_getDeclaredAnnotations(McjObj* self) {
+    auto* rc = static_cast<McjReflectCtorObj*>(mcj_check_null(self));
+    return collect_declared_anns_arr(rc->info);
+}
+McjObj* rt_Constructor_getAnnotations(McjObj* self) { return rt_Constructor_getDeclaredAnnotations(self); }
+McjObj* rt_Constructor_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls) {
+    auto* rc = static_cast<McjReflectCtorObj*>(mcj_check_null(self));
+    const McjClassInfo* want = as_ci(ann_cls);
+    return wrap_ann_vec(want, collect_declared_by_type_vec(rc->info, want));
+}
+McjObj* rt_Constructor_getAnnotationsByType(McjObj* self, McjObj* ann_cls) { return rt_Constructor_getDeclaredAnnotationsByType(self, ann_cls); }
 McjObj* rt_ObjectStreamClass_getFields(McjObj* self) {
     mcj_check_null(self);
     return mcj_new_obj_array(&MCJ_CLS_java_io_ObjectStreamField, 0);
