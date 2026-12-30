@@ -507,11 +507,21 @@ int build_android_project(const AndroidBuildOptions& opts) {
     if (opts.emit_dex && (any_compiled || !fs::is_regular_file(dex_path, ec))) {
         Timer t_dex;
         std::vector<std::string> cls_files;
-        for (const auto& entry : fs::recursive_directory_iterator(classes_dir, ec)) {
-            if (entry.is_regular_file() && ends_with(entry.path().string(), ".class")) {
-                cls_files.push_back(entry.path().string());
+        std::unordered_set<std::string> rel_seen;
+        auto collect_classes = [&](const fs::path& root) {
+            if (!fs::is_directory(root, ec)) return;
+            for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
+                if (entry.is_regular_file() && ends_with(entry.path().string(), ".class")) {
+                    std::string rel = fs::relative(entry.path(), root, ec).string();
+                    if (rel_seen.insert(rel).second) {
+                        cls_files.push_back(entry.path().string());
+                    }
+                }
             }
-        }
+        };
+        // Collect Kotlin classes first, then merge Java classes (e.g. BuildConfig) even if IC cleaned classes_dir
+        collect_classes(classes_dir);
+        collect_classes(java_classes_dir);
         class_count = cls_files.size();
         std::vector<std::vector<uint8_t>> bufs(cls_files.size());
         parallel_for(cls_files.size(), [&](size_t i) {

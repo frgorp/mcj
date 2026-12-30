@@ -1,5 +1,6 @@
 #pragma once
 
+#include "classpath/class_reader.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -30,6 +31,8 @@ struct DexFieldDef {
     uint32_t access_flags = 0;
     std::string name;
     std::string type_desc; // JVM descriptor e.g. "I", "Ljava/lang/String;"
+    ConstValue const_value;
+    std::vector<ParsedAnnotation> annotations;
 };
 
 struct DexMethodDef {
@@ -39,6 +42,8 @@ struct DexMethodDef {
     std::vector<std::string> param_descs;
     bool has_code = false;
     DexCode code;
+    std::vector<ParsedAnnotation> annotations;
+    std::vector<std::vector<ParsedAnnotation>> param_annotations;
 };
 
 struct DexClassDef {
@@ -51,6 +56,7 @@ struct DexClassDef {
     std::vector<DexFieldDef> instance_fields;
     std::vector<DexMethodDef> direct_methods;  // static, private, <init>, <clinit>
     std::vector<DexMethodDef> virtual_methods;
+    std::vector<ParsedAnnotation> annotations;
 };
 
 // Reference pools accumulated during bytecode translation

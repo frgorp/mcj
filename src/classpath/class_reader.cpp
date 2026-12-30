@@ -133,6 +133,125 @@ ConstValue get_const_val(const std::vector<CpEntry>& cp, uint16_t idx) {
     return cv;
 }
 
+bool parse_anno_value(ByteReader& r, const std::vector<CpEntry>& cp, ParsedAnnoValue& out);
+
+bool parse_annotation(ByteReader& r, const std::vector<CpEntry>& cp, uint8_t vis, ParsedAnnotation& out) {
+    out.type_desc = get_utf8(cp, r.u2());
+    out.visibility = vis;
+    uint16_t num_pairs = r.u2();
+    out.elements.reserve(num_pairs);
+    for (uint16_t i = 0; i < num_pairs && r.ok; ++i) {
+        std::string name = get_utf8(cp, r.u2());
+        ParsedAnnoValue val;
+        if (!parse_anno_value(r, cp, val)) return false;
+        out.elements.push_back({std::move(name), std::move(val)});
+    }
+    return r.ok && !out.type_desc.empty();
+}
+
+bool parse_anno_value(ByteReader& r, const std::vector<CpEntry>& cp, ParsedAnnoValue& out) {
+    uint8_t tag = r.u1();
+    if (!r.ok) return false;
+    switch (tag) {
+        case 'B': case 'C': case 'S': case 'I': case 'Z': {
+            uint16_t ci = r.u2();
+            int64_t v = (ci < cp.size()) ? cp[ci].int_val : 0;
+            if (tag == 'B') out.kind = ParsedAnnoValue::BYTE;
+            else if (tag == 'C') out.kind = ParsedAnnoValue::CHAR;
+            else if (tag == 'S') out.kind = ParsedAnnoValue::SHORT;
+            else if (tag == 'Z') out.kind = ParsedAnnoValue::BOOLEAN;
+            else out.kind = ParsedAnnoValue::INT;
+            out.i = v;
+            return r.ok;
+        }
+        case 'J': {
+            uint16_t ci = r.u2();
+            out.kind = ParsedAnnoValue::LONG;
+            out.i = (ci < cp.size()) ? cp[ci].long_val : 0;
+            return r.ok;
+        }
+        case 'F': {
+            uint16_t ci = r.u2();
+            out.kind = ParsedAnnoValue::FLOAT;
+            out.d = (ci < cp.size()) ? cp[ci].float_val : 0.0;
+            return r.ok;
+        }
+        case 'D': {
+            uint16_t ci = r.u2();
+            out.kind = ParsedAnnoValue::DOUBLE;
+            out.d = (ci < cp.size()) ? cp[ci].double_val : 0.0;
+            return r.ok;
+        }
+        case 's': {
+            out.kind = ParsedAnnoValue::STRING;
+            out.s1 = get_utf8(cp, r.u2());
+            return r.ok;
+        }
+        case 'c': {
+            out.kind = ParsedAnnoValue::CLASS;
+            out.s1 = get_utf8(cp, r.u2());
+            return r.ok;
+        }
+        case 'e': {
+            out.kind = ParsedAnnoValue::ENUM;
+            out.s1 = get_utf8(cp, r.u2());
+            out.s2 = get_utf8(cp, r.u2());
+            return r.ok;
+        }
+        case '@': {
+            out.kind = ParsedAnnoValue::ANNOTATION;
+            ParsedAnnotation sub;
+            if (!parse_annotation(r, cp, 1, sub)) return false;
+            out.nested.push_back(std::move(sub));
+            return true;
+        }
+        case '[': {
+            out.kind = ParsedAnnoValue::ARRAY;
+            uint16_t cnt = r.u2();
+            out.array.reserve(cnt);
+            for (uint16_t i = 0; i < cnt && r.ok; ++i) {
+                ParsedAnnoValue el;
+                if (!parse_anno_value(r, cp, el)) return false;
+                out.array.push_back(std::move(el));
+            }
+            return r.ok;
+        }
+        default:
+            r.ok = false;
+            return false;
+    }
+}
+
+void parse_annotations_attr(ByteReader& r, size_t end_a, const std::vector<CpEntry>& cp,
+                            uint8_t vis, std::vector<ParsedAnnotation>& out) {
+    uint16_t num = r.u2();
+    for (uint16_t i = 0; i < num && r.pos < end_a && r.ok; ++i) {
+        ParsedAnnotation pa;
+        if (parse_annotation(r, cp, vis, pa)) {
+            out.push_back(std::move(pa));
+        }
+    }
+    r.pos = end_a;
+    r.ok = true;
+}
+
+void parse_param_annotations_attr(ByteReader& r, size_t end_a, const std::vector<CpEntry>& cp,
+                                  uint8_t vis, std::vector<std::vector<ParsedAnnotation>>& out) {
+    uint8_t np = r.u1();
+    if (out.size() < np) out.resize(np);
+    for (uint8_t p = 0; p < np && r.pos < end_a && r.ok; ++p) {
+        uint16_t num = r.u2();
+        for (uint16_t i = 0; i < num && r.pos < end_a && r.ok; ++i) {
+            ParsedAnnotation pa;
+            if (parse_annotation(r, cp, vis, pa)) {
+                out[p].push_back(std::move(pa));
+            }
+        }
+    }
+    r.pos = end_a;
+    r.ok = true;
+}
+
 } // namespace
 
 std::string ParsedClass::cp_utf8(uint16_t idx) const {
@@ -265,8 +384,13 @@ bool parse_class_full(const uint8_t* data, size_t len, ParsedClass& out) {
         for (uint16_t a = 0; a < attr_count; ++a) {
             std::string aname = out.cp_utf8(r.u2());
             uint32_t alen = r.u4();
+            size_t end_a = r.pos + alen;
             if (aname == "ConstantValue" && alen == 2) {
                 f.const_value = get_const_val(out.cp, r.u2());
+            } else if (aname == "RuntimeVisibleAnnotations") {
+                parse_annotations_attr(r, end_a, out.cp, 1, f.annotations);
+            } else if (aname == "RuntimeInvisibleAnnotations") {
+                parse_annotations_attr(r, end_a, out.cp, 0, f.annotations);
             } else {
                 r.skip(alen);
             }
@@ -307,6 +431,14 @@ bool parse_class_full(const uint8_t* data, size_t len, ParsedClass& out) {
                     m.code.exceptions.push_back(std::move(eh));
                 }
                 r.pos = end_a;
+            } else if (aname == "RuntimeVisibleAnnotations") {
+                parse_annotations_attr(r, r.pos + alen, out.cp, 1, m.annotations);
+            } else if (aname == "RuntimeInvisibleAnnotations") {
+                parse_annotations_attr(r, r.pos + alen, out.cp, 0, m.annotations);
+            } else if (aname == "RuntimeVisibleParameterAnnotations") {
+                parse_param_annotations_attr(r, r.pos + alen, out.cp, 1, m.param_annotations);
+            } else if (aname == "RuntimeInvisibleParameterAnnotations") {
+                parse_param_annotations_attr(r, r.pos + alen, out.cp, 0, m.param_annotations);
             } else {
                 r.skip(alen);
             }
@@ -337,6 +469,10 @@ bool parse_class_full(const uint8_t* data, size_t len, ParsedClass& out) {
                 out.bootstrap_methods.push_back(std::move(bm));
             }
             r.pos = end_a;
+        } else if (aname == "RuntimeVisibleAnnotations") {
+            parse_annotations_attr(r, r.pos + alen, out.cp, 1, out.annotations);
+        } else if (aname == "RuntimeInvisibleAnnotations") {
+            parse_annotations_attr(r, r.pos + alen, out.cp, 0, out.annotations);
         } else {
             r.skip(alen);
         }

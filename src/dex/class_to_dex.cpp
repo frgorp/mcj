@@ -255,13 +255,9 @@ public:
             for (size_t t : targets) enqueue(t, st);
         }
 
-        // 2. Register frame layout:
-        //   v0 .. v(locals-1): JVM locals
-        //   v(locals) .. v(locals+stack-1): JVM operand stack
-        //   v(tmp0), v(tmp1): scratch registers for constants/temp moves
-        //   v(param_base) .. v(param_base+ins-1): DEX incoming parameters (at top of frame!)
+        // 2. Register frame layout (tight stack sizing from actual max_stack_seen!):
         uint16_t locals = std::max<uint16_t>(m_.code.max_locals, ins);
-        uint16_t stack_sz = static_cast<uint16_t>(std::max<size_t>(max_stack_seen + 4, m_.code.max_stack));
+        uint16_t stack_sz = static_cast<uint16_t>(max_stack_seen + 2);
         uint16_t tmp0 = locals + stack_sz;
         uint16_t tmp1 = tmp0 + 2;
         uint16_t param_base = tmp1 + 2;
@@ -879,10 +875,11 @@ bool compile_classes_to_dex(
         cb.def.class_desc = class_to_descriptor(pc.name);
         cb.def.super_desc = pc.super_name.empty() ? "" : class_to_descriptor(pc.super_name);
         cb.def.source_file = pc.source_file;
+        cb.def.annotations = pc.annotations;
         for (const auto& inf : pc.interfaces) cb.def.interface_descs.push_back(class_to_descriptor(inf));
 
         for (const auto& f : pc.fields) {
-            DexFieldDef df{f.access_flags, f.name, f.descriptor};
+            DexFieldDef df{f.access_flags, f.name, f.descriptor, f.const_value, f.annotations};
             if (f.access_flags & ACC_STATIC) cb.def.static_fields.push_back(std::move(df));
             else cb.def.instance_fields.push_back(std::move(df));
         }
@@ -894,6 +891,8 @@ bool compile_classes_to_dex(
             dm.return_desc = parse_method_return_desc(m.descriptor);
             dm.param_descs = parse_method_param_descs(m.descriptor);
             dm.has_code = m.has_code;
+            dm.annotations = m.annotations;
+            dm.param_annotations = m.param_annotations;
 
             std::vector<DexIdPatch> patches;
             if (m.has_code) {

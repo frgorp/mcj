@@ -16,7 +16,7 @@ Working right now:
 - **Parallel Classpath Indexer (`src/classpath/`)**: Reads `.jar`, `.aar` (`classes.jar` + `libs/*.jar`), `.jmod` (`java.base.jmod`), and `.class` dirs across all CPU cores, caching parsed class summaries into binary `.mcjidx` files (`$MCJ_CACHE_DIR` / `~/.cache/mcj` / `/tmp/mcj-cache`).
 - **Native Java Frontend & Type Checker (`src/java/`)**: Multi-threaded lexer, recursive-descent parser, semantic analyzer, generics erasure, overload & varargs resolution, constant folding, inner/nested/anonymous classes (with `this$0` & captured `val$...`), enums, records, and **lambda/method-reference desugaring into synthetic classes** (Android DEX-ready without `LambdaMetafactory`).
 - **JVM `.class` Bytecode Emitter (`src/java/codegen.cpp`)**: Constant pool deduplication, full JVM instruction emission, `LineNumberTable`, `SourceFile`, `ConstantValue`, exception tables, classfile v49.0 (passes `java -Xverify:all` and `d8`).
-- **Multi-Threaded Native Android `.dex` Emitter (`src/dex/`)**: Parallel JVM-bytecode-to-Dalvik-register translator (including `tableswitch`, `lookupswitch`, `wide`, `dup*`) + canonical DEX v035 writer (sorted `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, topologically sorted `class_defs`, disjoint `try_item` splitting, SHA-1 signature, Adler-32 checksum). Passes Android's official `dexdump -f`.
+- **Multi-Threaded Native Android `.dex` Emitter (`src/dex/`)**: Parallel JVM-bytecode-to-Dalvik-register translator (tight `max_stack_seen` register sizing, `tableswitch`, `lookupswitch`, `wide`, `dup*`) + canonical DEX v035 writer (exact unsigned MUTF-8/UTF-16 sorted `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, topologically sorted `class_defs`, `static_values_off` `encoded_array_item`s, full class/field/method/parameter `annotations_directory_item`s, disjoint `try_item` splitting, SHA-1 signature, Adler-32 checksum). Passes Android's official `dexdump -d` across all 1,703 classes of `memories`.
 - **Android Kotlin+Compose Project Builder (`src/android/project_builder.cpp`) & Persistent Hot K2 Daemon (`daemon/McjKotlinDaemon.java`, `src/kotlin/daemon_client.cpp`)**:
   - Parses AGP's `dependencies.pb` natively in C++ to resolve the full JAR/AAR compile classpath in ~1 ms without invoking Gradle.
   - Compiles `.java` files (`BuildConfig.java`, etc.) natively in C++.
@@ -93,8 +93,8 @@ source dist/mcj-jdk/env.sh
 
 1. **P0 — Fast APK Repack (`mcj build --apk`) & Runtime Verification on Android**:
    - Patch newly emitted `classes.dex` directly into the cached debug APK (replacing app dex entry), run `zipalign` + `apksigner` (~0.3s total), and install/smoke-test `memories` on an Android device/emulator!
-   - Support incremental DEX merging (only re-translate modified `.class` files + merge DEX tables) to push the 310 ms DEX step under 50 ms.
-   - Add `static_values_off` (`encoded_array_item`) and `annotations_directory_item` (runtime annotations like `@Composable`, `@Serializable`, `@UsedByGodot`, `@Keep`) to `dex_writer.cpp` — critical for reflection/serialization/Compose runtime correctness on Android devices!
+   - Support incremental DEX merging (only re-translate modified `.class` files + merge DEX tables) to push the ~400 ms DEX step under 50 ms.
+   - Emit `RuntimeVisibleAnnotations` directly in `src/java/codegen.cpp` for Java-compiled annotations (e.g. `@UsedByGodot`, `@Test`) so pure-Java builds carry annotations into `.class` and `.dex` too.
 2. **P1 — Standalone Android Build (Zero Prior Gradle Run)**:
    - Run `aapt2 compile` + `aapt2 link` natively from `mcj build` when `R.jar` is missing or `res/` changed.
    - Generate `BuildConfig.java` directly from `app/build.gradle.kts` + `.env`.

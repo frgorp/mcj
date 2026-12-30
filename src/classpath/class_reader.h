@@ -84,11 +84,33 @@ struct ParsedCode {
     std::vector<ExceptionHandler> exceptions;
 };
 
+struct ParsedAnnoValue;
+
+struct ParsedAnnotation {
+    std::string type_desc; // e.g. "Lkotlin/Metadata;"
+    uint8_t visibility = 1; // 0 = BUILD (RuntimeInvisible), 1 = RUNTIME (RuntimeVisible)
+    std::vector<std::pair<std::string, ParsedAnnoValue>> elements;
+};
+
+struct ParsedAnnoValue {
+    enum Kind : uint8_t {
+        BYTE, SHORT, CHAR, INT, LONG, FLOAT, DOUBLE, BOOLEAN,
+        STRING, CLASS, ENUM, ANNOTATION, ARRAY
+    } kind = INT;
+    int64_t i = 0;
+    double d = 0.0;
+    std::string s1; // string value, class desc, or enum type desc
+    std::string s2; // enum const name
+    std::vector<ParsedAnnotation> nested; // size 1 when kind == ANNOTATION
+    std::vector<ParsedAnnoValue> array;
+};
+
 struct ParsedField {
     uint16_t access_flags = 0;
     std::string name;
     std::string descriptor;
     ConstValue const_value;
+    std::vector<ParsedAnnotation> annotations;
 };
 
 struct ParsedMethod {
@@ -97,6 +119,8 @@ struct ParsedMethod {
     std::string descriptor;
     bool has_code = false;
     ParsedCode code;
+    std::vector<ParsedAnnotation> annotations;
+    std::vector<std::vector<ParsedAnnotation>> param_annotations;
 };
 
 struct BootstrapMethodInfo {
@@ -119,6 +143,7 @@ struct ParsedClass {
     std::vector<CpEntry> cp;
     std::vector<ParsedField> fields;
     std::vector<ParsedMethod> methods;
+    std::vector<ParsedAnnotation> annotations;
     std::vector<BootstrapMethodInfo> bootstrap_methods;
 
     std::string cp_utf8(uint16_t idx) const;
