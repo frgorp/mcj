@@ -142,6 +142,20 @@ HostClangToolchain detect_host_clang() {
             tc.clang = find_in_path("clang");
             tc.clangxx = find_in_path("clang++");
         }
+        if (tc.clang.empty()) {
+            // Fallback to Android NDK's bundled Clang/Clang++ (supports host x86_64 + lld out of the box!)
+            std::string sdk = detect_android_sdk();
+            if (!sdk.empty()) {
+                std::string ndk_c = find_ndk_arm64_tool(sdk, "clang", false);
+                std::string ndk_cxx = find_ndk_arm64_tool(sdk, "clang++", false);
+                if (!ndk_c.empty() && !ndk_cxx.empty() && is_exec_file(ndk_c) && is_exec_file(ndk_cxx)) {
+                    tc.clang = ndk_c;
+                    tc.clangxx = ndk_cxx;
+                    std::string ndk_ar = find_ndk_arm64_tool(sdk, "llvm-ar", false);
+                    if (!ndk_ar.empty() && is_exec_file(ndk_ar)) tc.ar = ndk_ar;
+                }
+            }
+        }
         if (tc.ar.empty()) {
             tc.ar = find_in_path("llvm-ar");
             if (tc.ar.empty()) tc.ar = "ar";
