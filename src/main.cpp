@@ -50,6 +50,7 @@ void print_usage() {
         "  --keep <class|glob>        Preserve class/package pattern during AOT tree-shaking (repeatable)\n"
         "  --all-classes              Disable AOT reachability tree-shaking\n"
         "  --shake-methods            Enable method-level RTA tree-shaking in AOT loader\n"
+        "  --no-shake-methods         Disable method-level RTA tree-shaking (use class-level only)\n"
         "  --no-resources             Do not embed non-.class JAR resources in AOT binary\n"
         "  --release-version <N>      Target Java version for Multi-Release JARs (default: 25)\n"
         "  -j, --jobs <N>             Parallel C++ compilation jobs for AOT (default: auto)\n"
@@ -188,7 +189,7 @@ int run_aot_subcommand(int argc, char** argv) {
     std::vector<std::string> cp_entries;
     std::vector<std::string> keep_patterns;
     bool all_classes = false;
-    bool shake_methods = false;
+    bool shake_methods = mcj::AotLoadOptions{}.shake_methods;
     bool embed_resources = true;
     int release_version = 25;
     int jobs = 0;
@@ -211,6 +212,7 @@ int run_aot_subcommand(int argc, char** argv) {
         else if (a == "--verbose" || a == "-v") verbose = true;
         else if (a == "--all-classes") all_classes = true;
         else if (a == "--shake-methods") shake_methods = true;
+        else if (a == "--no-shake-methods") shake_methods = false;
         else if (a == "--no-resources") embed_resources = false;
         else if (a == "--keep" && i + 1 < args.size()) keep_patterns.push_back(args[++i]);
         else if ((a == "-j" || a == "--jobs") && i + 1 < args.size()) jobs = std::atoi(args[++i].c_str());
@@ -494,7 +496,7 @@ int main(int argc, char** argv) {
     mcj::AotOptions aot_opts;
     std::vector<std::string> aot_keep_patterns;
     bool aot_all_classes = false;
-    bool aot_shake_methods = false;
+    bool aot_shake_methods = mcj::AotLoadOptions{}.shake_methods;
     bool aot_embed_resources = true;
     int aot_release_version = 25;
     int aot_jobs = 0;
@@ -533,6 +535,7 @@ int main(int argc, char** argv) {
         else if (a == "--keep" && i + 1 < args.size()) { aot_keep_patterns.push_back(args[++i]); }
         else if (a == "--all-classes") { aot_all_classes = true; }
         else if (a == "--shake-methods") { aot_shake_methods = true; }
+        else if (a == "--no-shake-methods") { aot_shake_methods = false; }
         else if (a == "--no-resources") { aot_embed_resources = false; }
         else if ((a == "--release-version" || a == "--java-version") && i + 1 < args.size()) {
             aot_release_version = std::atoi(args[++i].c_str());
