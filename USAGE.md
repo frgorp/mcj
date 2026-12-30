@@ -21,7 +21,7 @@ For migrating an existing Gradle Android project to `mcj.toml`, see [`MIGRATE_FR
 | **Run static Android lint checks** | `mcj lint <dir> [--strict] [--sdk-lint]` | ~50 ms native manifest/res/BuildConfig/security checks |
 | **Verify `mcj.toml`, Maven deps, resources & `BuildConfig` only** | `mcj build <dir> --check` | Stops before compiling Kotlin/Java |
 | **Convert `.class` / `.jar` / dirs to Android `.dex` (multi-DEX)** | `mcj dex <inputs...> -o <out.dex\|out_dir>` | Native C++ multi-DEX v035/v037 + `invokedynamic` desugaring; auto-splits at 65,000 refs |
-| **Compile `.java` or plain `.kt` directly to `.class` (+ `.dex`)** | `mcj [-d out] [--dex out/classes.dex] <files...>` | ~20–45 ms zero-JVM native C++20 compiler (auto-hands off `@Composable`/`suspend` `.kt` to K2) |
+| **Compile `.java` (native C++) or `.kt` (Kotlin K2) to `.class` (+ `.dex`)** | `mcj [-d out] [--dex out/classes.dex] <files...>` | ~20–45 ms zero-JVM native C++20 compiler for `.java`; routes `.kt` directly through Kotlin K2 |
 | **AOT-compile Java / Kotlin / `.class` / `.jar` to native ELF / `.so`** | `mcj aot <inputs...> -o <bin> [aot flags]` | Pure Clang/LLVM IR (`.ll`) + `libmcj_rt.a`; Linux `x86_64` & Android `arm64` |
 | **Drop-in `javac` replacement for existing scripts / Gradle** | `make jdk && source dist/mcj-jdk/env.sh` | Wraps installed JDK, routes `javac` to native `mcj` with safe fallback to `javac.real` |
 
@@ -144,8 +144,8 @@ mcj dex dep1.jar dep2.jar -o out_dex_dir/ --stats
 - `--verbose`, `-v`, `--stats`, `@argfile`
 
 ### Direct `mcj [options] <source.java|source.kt ...>`
-- `-d <dir>` (default `.`), `-cp`/`-classpath <cp>`, `--android-sdk <path>`, `--api <level>`, `--no-android`, `--k2` (force all `.kt` through Kotlin K2 instead of native C++ partitioning), `--no-java-fallback` (disable automatic K2 fallback if native `.kt` compilation fails), `--dex <out.dex>`, `--dex-only <out.dex>`, `--native <out>` (accepts all AOT flags above), `--stats`, `@argfile`, `-v`/`--version`.
-- **Hybrid native Kotlin + K2 routing (both `mcj build` and direct `mcj`):** Simple plain `.kt` files (`enum class`, plain `class`/`interface`, `data class`, `object`, top-level `fun`/`val`) are automatically partitioned and compiled natively in C++ (~20–40 ms, zero JVM when no K2 files are present; in mixed `mcj build` projects, body-only edits to native `.kt` files with an unchanged ABI skip K2 completely). Complex `.kt` files (`@Composable`, `@Serializable`, `suspend`, `sealed`, `by`, annotations, etc.) and any native failure automatically fall back to Kotlin K2 unless `--no-java-fallback` is set.
+- `-d <dir>` (default `.`), `-cp`/`-classpath <cp>`, `--android-sdk <path>`, `--api <level>`, `--no-android`, `--no-java-fallback` (fail if `.kt` inputs require Kotlin K2; pure `.java` compiles 100% natively in C++), `--dex <out.dex>`, `--dex-only <out.dex>`, `--native <out>` (accepts all AOT flags above), `--stats`, `@argfile`, `-v`/`--version`.
+- **Java vs. Kotlin routing:** `.java` files compile 100% natively in C++20 (`src/java/`, ~20–45 ms zero JVM). All `.kt` inputs route directly through Kotlin K2 (`McjKotlinRunner`, accelerated via `mcj-nos` Linux x86_64 checkpoint/restore) with paired `.java` files compiled natively against K2 output.
 
 ---
 
@@ -155,8 +155,7 @@ mcj dex dep1.jar dep2.jar -o out_dex_dir/ --stats
 |---|---|
 | `MCJ_CACHE_DIR` | Override global cache root (default: `~/.cache/mcj`, fallback `/tmp/mcj-cache`). **Use a scratch dir in tests/CI** if testing `--clean-global-cache` or isolated caches. |
 | `MCJ_NATIVE_TOOLS` | `0`: force JVM for SDK tools (`apksigner`/`d8`/`r8`). `1`: ignore cached `.fail` markers and retry native AOT compile/run. Unset: auto-compile & run natively with automatic `.fail` fallback to JVM. |
-| `MCJ_NO_JAVA_FALLBACK` | `1`: fail instead of falling back to JVM when a native SDK tool or native `.kt` compile fails (equivalent to `--no-java-fallback`). |
-| `MCJ_FORCE_K2` | `1`: force all `.kt` files in `mcj build` through Kotlin K2 (disables hybrid native `.kt` partitioning). |
+| `MCJ_NO_JAVA_FALLBACK` | `1`: fail instead of falling back to JVM when a native SDK tool fails or when `.kt` inputs require the Kotlin K2 runner (equivalent to `--no-java-fallback`). |
 | `MCJ_NATIVE_TOOLS_DIR` | Override directory for auto-compiled SDK tools & `.fail` sidecars (default: `<cache>/native-tools`). |
 | `MCJ_UNCOMPRESSED_DEX` | `1`: store DEX uncompressed (`zip -0`) in debug/release APKs instead of default DEFLATE (`zip -6`). |
 | `MCJ_RELEASE_STORE_FILE`, `MCJ_RELEASE_STORE_PASSWORD`, `MCJ_RELEASE_KEY_ALIAS`, `MCJ_RELEASE_KEY_PASSWORD` | Custom release APK keystore credentials (resolved from shell env or project `.env`; falls back to debug keystore if unset). |

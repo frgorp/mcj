@@ -66,7 +66,7 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 # Fast native static Android lint checks
 ./build/mcj lint /path/to/memories
 
-# Compile Java or plain Kotlin -> .class AND direct Android classes.dex natively in C++
+# Compile Java natively in C++ (or Kotlin via K2) -> .class AND direct Android classes.dex
 ./build/mcj --stats -d out --dex out/classes.dex MyActivity.java
 
 # Standalone native multi-threaded .class/.jar -> .dex (fast d8 replacement)

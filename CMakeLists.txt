@@ -25,7 +25,6 @@ add_executable(mcj
   src/java/codegen.cpp
   src/dex/dex_writer.cpp
   src/dex/class_to_dex.cpp
-  src/kotlin/kt_frontend.cpp
   src/kotlin/kotlin_runner.cpp
   src/android/mcj_toml.cpp
   src/android/maven_resolver.cpp

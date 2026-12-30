@@ -18,7 +18,7 @@ Reference migration: [`frgorp/memories`](https://github.com/frgorp/memories) (46
 |---|---|---|
 | **Declarative project manifest** | `mcj.toml` | `[project]`, `[sources]`, `[release]`, `[packaging]`, `[build_config]`, `[repositories]`, `[dependencies]`, `[debug_dependencies]`, `[test_dependencies]` |
 | **Native Maven & Gradle Module Resolver** | Automatic in `mcj build` / `mcj test` | Resolves BOMs (`boms = [...]`), Gradle `.module` JSON (`available-at` Android variants like `compose.ui:ui` → `ui-android`), Maven `.pom` XML, highest-version conflict resolution, offline lockfile (`<1 ms`), caches in `~/.cache/mcj/maven/` (reuses `~/.gradle/caches/` read-only if present) |
-| **Java & Plain Kotlin** | Native C++20 | Zero-JVM `.java` (Java 8–17) & plain `.kt` compilation (~20 ms) |
+| **Java Compilation** | Native C++20 (`src/java/`) | Zero-JVM `.java` (Java 8–21) compilation (~20–45 ms, `254/261` spec suite) |
 | **Kotlin K2 + Compose + Serialization** | `compose = true`, `serialization = true` | One-shot incremental K2 compiler (`McjKotlinRunner`), auto-downloads K2 + plugin JARs from Maven Central if missing |
 | **`.env` → `BuildConfig.java`** | `[build_config]` in `mcj.toml` | Resolves `shell env → .env` with ordered fallback key lists; never echoes secrets; only rewrites on change |
 | **Monotonic `versionCode` / `versionName`** | `--bump-version`, `--version-code`, `--version-name`, `VERSION_CODE`/`VERSION_NAME` | Persists monotonic counter (`.memories-version-code` / `.mcj-version-code`) using `max(git rev-list --count HEAD, prev + 1)` |
