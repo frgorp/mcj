@@ -158,12 +158,15 @@ def hash_files(paths: list[Path], extra_str: str = "") -> str:
 
 
 def classify_compile_failure(output: str, rc: int) -> tuple[str, str]:
-    """Distinguish CXX_COMPILE_FAIL from AOT_COMPILE_FAIL and extract concise root cause."""
+    """Distinguish backend (clang/LLVM/C++) compile failures from AOT_COMPILE_FAIL."""
     clean = strip_java_opts_noise(output)
     is_cxx = (
         "Native backend compilation failed" in clean
+        or "LLVM" in clean and "error:" in clean
         or ": error:" in clean
         or "undefined reference to" in clean
+        or "undefined symbol:" in clean
+        or "ld.lld:" in clean
         or "ld returned" in clean
         or "collect2: error" in clean
     )
@@ -175,12 +178,11 @@ def classify_compile_failure(output: str, rc: int) -> tuple[str, str]:
             m = re.search(r"error:\s*(.+)$", line)
             if m:
                 msg = m.group(1).strip()
-                # Normalize variable/temp identifiers for clean bucketing
                 msg = re.sub(r"‘[^’]{1,80}’|'[^']{1,80}'", lambda mm: mm.group(0), msg)
                 return bucket, f"cxx: {msg[:140]}"
-            m2 = re.search(r"undefined reference to\s+(.+)$", line)
+            m2 = re.search(r"undefined (?:reference to|symbol:)\s*(.+)$", line)
             if m2:
-                return bucket, f"link: undefined reference to {m2.group(1).strip()[:120]}"
+                return bucket, f"link: undefined symbol {m2.group(1).strip()[:120]}"
         return bucket, f"cxx: exit {rc}"
     else:
         if rc < 0:
@@ -234,6 +236,17 @@ class SpecRunner:
         self.openjdk_root = self.cache_dir / "openjdk"
         self.jar_cache_dir = self.cache_dir / "built_jars"
         self.javac_ver = get_javac_version()
+        self.keep_ir_flag = None
+        if args.keep_artifacts:
+            try:
+                hr = subprocess.run([str(self.mcj_bin), "aot", "--help"], capture_output=True, text=True, timeout=10)
+                htxt = hr.stdout + "\n" + hr.stderr
+                if re.search(r"(?<!\w)--keep-ir\b", htxt):
+                    self.keep_ir_flag = "--keep-ir"
+                elif re.search(r"(?<!\w)--keep-cpp\b", htxt):
+                    self.keep_ir_flag = "--keep-cpp"
+            except Exception:
+                self.keep_ir_flag = None
         if not args.no_jar_cache:
             self.jar_cache_dir.mkdir(parents=True, exist_ok=True)
         if args.keep_artifacts:
@@ -438,8 +451,8 @@ class SpecRunner:
             ) and not spec.get("test_manifest_auto_main", False)
             if explicit_main:
                 cmd += ["--main", main_class]
-            if self.args.keep_artifacts:
-                cmd += ["--keep-cpp"]
+            if self.args.keep_artifacts and self.keep_ir_flag:
+                cmd += [self.keep_ir_flag]
             cmd += ["-o", str(native_bin)]
 
             t0 = time.perf_counter()
@@ -517,7 +530,7 @@ class SpecRunner:
         (dst / "error.log").write_text(err_log, encoding="utf-8", errors="replace")
         (dst / "ref.stdout").write_text(ref_out, encoding="utf-8", errors="replace")
         (dst / "aot.stdout").write_text(aot_out, encoding="utf-8", errors="replace")
-        for f in ("aot_bin.cpp", "aot_bin"):
+        for f in ("aot_bin.ll", "aot_bin.cpp", "aot_bin"):
             src = workdir / f
             if src.is_file():
                 shutil.copy2(src, dst / f)

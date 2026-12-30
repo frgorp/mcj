@@ -45,10 +45,10 @@ ART tests requiring JNI (`.cc`), `smali`, `jasmin`, `dalvik.system.*`, or ART-sp
    python3 tests/aot_spec/run_spec_tests.py --all --gc=none --aot-flag=--no-obj-cache --jobs 16
    ```
 
-3. **Run AOT compile-speed & GC/allocator benchmarks**:
+3. **Run AOT compile-speed & GC/allocator benchmarks** (`CoreTest`, `gson`, `okio-kotlin`, `commons-lang3`, `junit4`, `apksigner`, `d8`):
    ```bash
    python3 tests/aot_spec/bench_aot.py --json /tmp/mcj-aot-bench.json
-   python3 tests/aot_spec/bench_aot.py --only CoreTest,gson,okio-kotlin --opts 0,1,2,3 --jobs-list 1,16
+   python3 tests/aot_spec/bench_aot.py --only CoreTest,gson,okio-kotlin,apksigner,d8 --opts 1,3 --jobs-list 1,16 --baseline-json /tmp/mcj-aot-bench-572f80c.json
    python3 tests/aot_spec/bench_aot.py --skip-compile --rt-opt 3
    ```
 

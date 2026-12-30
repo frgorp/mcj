@@ -33,7 +33,12 @@ DEFAULT_CACHE_DIR = Path.home() / ".cache" / "mcj" / "spec-tests"
 sys.path.insert(0, str(SCRIPT_DIR))
 import run_spec_tests as rst  # noqa: E402
 
-COMPILE_TARGETS = ["CoreTest", "gson", "okio-kotlin", "commons-lang3", "junit4"]
+COMPILE_TARGETS = ["CoreTest", "gson", "okio-kotlin", "commons-lang3", "junit4", "apksigner", "d8"]
+
+SDK_TOOL_MAIN = {
+    "apksigner": ("apksigner.jar", "com.android.apksigner.ApkSignerTool"),
+    "d8": ("d8.jar", "com.android.tools.r8.D8"),
+}
 
 
 @dataclass
@@ -80,6 +85,24 @@ def probe_mcj_flags(mcj_bin: Path) -> set[str]:
     return supported
 
 
+def find_sdk_tool_jar(jar_name: str) -> str | None:
+    """Locate an Android SDK build-tools JAR (newest build-tools version)."""
+    sdk_roots = []
+    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(env_key)
+        if val:
+            sdk_roots.append(Path(val))
+    sdk_roots.append(Path.home() / ".cache" / "classicmaclauncher-sdk")
+    for root in sdk_roots:
+        bt_dir = root / "build-tools"
+        if not bt_dir.is_dir():
+            continue
+        candidates = sorted(bt_dir.glob(f"*/lib/{jar_name}"))
+        if candidates:
+            return str(candidates[-1])
+    return None
+
+
 def build_compile_bundles(cache_dir: Path, targets: list[str]) -> dict[str, dict]:
     """Build reusable executable/multi-JAR bundles for compile-speed benchmarks."""
     real_manifest = json.loads((MANIFEST_DIR / "real-jars.json").read_text(encoding="utf-8"))
@@ -104,6 +127,13 @@ def build_compile_bundles(cache_dir: Path, targets: list[str]) -> dict[str, dict
             subprocess.check_call(["javac", "-encoding", "UTF-8", "-d", str(cls_dir), str(src)])
             rst.create_jar(jar_path, cls_dir, main_class="test.CoreTest")
             bundles[t] = {"app_jar": str(jar_path), "dep_jars": [], "main_class": "test.CoreTest"}
+        elif t in SDK_TOOL_MAIN:
+            jar_name, main_cls = SDK_TOOL_MAIN[t]
+            jar_p = find_sdk_tool_jar(jar_name)
+            if not jar_p:
+                print(f"[bench] WARNING: {jar_name} not found in Android SDK; skipping {t}", file=sys.stderr)
+                continue
+            bundles[t] = {"app_jar": jar_p, "dep_jars": [], "main_class": main_cls}
         else:
             spec = by_name.get(t)
             if not spec:
@@ -347,6 +377,47 @@ def run_runtime_suite(args, mcj_bin: Path, supported_flags: set[str], bench_jar:
     return results
 
 
+def print_baseline_comparison(baseline_path: Path, compile_results: list[CompileBenchResult],
+                              runtime_results: list[RuntimeBenchResult]):
+    """Compare current benchmark results against a saved JSON report (e.g. 572f80c C++20 baseline)."""
+    if not baseline_path.is_file():
+        print(f"WARNING: baseline JSON not found: {baseline_path}", file=sys.stderr)
+        return
+    base = json.loads(baseline_path.read_text(encoding="utf-8"))
+    b_comp = {
+        (r["target"], r["cache_mode"], r["opt"], r["jobs"]): r
+        for r in base.get("compile", []) if r.get("status") == "PASS"
+    }
+    comp_rows = [
+        (b_comp[k], r)
+        for r in compile_results if r.status == "PASS"
+        for k in [(r.target, r.cache_mode, r.opt, r.jobs)]
+        if k in b_comp
+    ]
+    if comp_rows:
+        print(f"\n=== Compile Comparison vs {baseline_path.name} ===")
+        print(f"  {'Target':14s} {'Mode':4s} {'Opt':>3s} {'J':>3s} {'base ms':>9s} {'curr ms':>9s} {'speedup':>8s} {'base KB':>8s} {'curr KB':>8s}")
+        for br, cr in comp_rows:
+            spd = (br["wall_ms"] / cr.wall_ms) if cr.wall_ms > 0 else 0.0
+            print(
+                f"  {cr.target:14s} {cr.cache_mode:4s} -O{cr.opt} {cr.jobs:3d} "
+                f"{br['wall_ms']:9.1f} {cr.wall_ms:9.1f} {spd:7.2f}x "
+                f"{br.get('bin_bytes', 0)/1024:8.0f} {cr.bin_bytes/1024:8.0f}"
+            )
+
+    b_rt = {(r["workload"], r["runtime"]): r for r in base.get("runtime", []) if r.get("status") == "PASS"}
+    rt_rows = [(b_rt[(r.workload, r.runtime)], r) for r in runtime_results if r.status == "PASS" and (r.workload, r.runtime) in b_rt]
+    if rt_rows:
+        print(f"\n=== Runtime Comparison vs {baseline_path.name} ===")
+        print(f"  {'Workload':8s} {'Runtime':9s} {'base ms':>9s} {'curr ms':>9s} {'speedup':>8s} {'base RSS':>9s} {'curr RSS':>9s}")
+        for br, cr in rt_rows:
+            spd = (br["wall_ms"] / cr.wall_ms) if cr.wall_ms > 0 else 0.0
+            print(
+                f"  {cr.workload:8s} {cr.runtime:9s} {br['wall_ms']:9.1f} {cr.wall_ms:9.1f} {spd:7.2f}x "
+                f"{br.get('peak_rss_kb', 0)/1024:8.1f}M {cr.peak_rss_kb/1024:8.1f}M"
+            )
+
+
 def main():
     default_jobs = min(16, os.cpu_count() or 4)
     ap = argparse.ArgumentParser(description="Compile-speed & GC/allocator benchmark harness for mcj aot.")
@@ -354,7 +425,7 @@ def main():
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR), help="JAR cache directory")
     ap.add_argument("--skip-compile", action="store_true", help="Skip compile-speed suite")
     ap.add_argument("--skip-runtime", action="store_true", help="Skip runtime allocation/GC suite")
-    ap.add_argument("--only", help="Comma-separated compile targets (default: CoreTest,gson,okio-kotlin,commons-lang3,junit4)")
+    ap.add_argument("--only", help="Comma-separated compile targets (default: CoreTest,gson,okio-kotlin,commons-lang3,junit4,apksigner,d8)")
     ap.add_argument("--modes", default="cold,warm", help="Compile cache modes: cold,warm")
     ap.add_argument("--jobs-list", default=f"1,{default_jobs}", help=f"Comma-separated -j values (default: 1,{default_jobs})")
     ap.add_argument("--opts", default="0,1,2,3", help="Comma-separated -O levels (default: 0,1,2,3)")
@@ -365,6 +436,7 @@ def main():
     ap.add_argument("--stress-iters", type=int, default=100_000)
     ap.add_argument("--compile-timeout", type=int, default=180)
     ap.add_argument("--run-timeout", type=int, default=60)
+    ap.add_argument("--baseline-json", type=Path, help="Compare current results against a saved bench_aot.py JSON report")
     ap.add_argument("--json", help="Write JSON report to path")
     args = ap.parse_args()
 
@@ -389,6 +461,9 @@ def main():
     if not args.skip_runtime:
         bench_jar = build_gc_bench_jar(cache_dir)
         runtime_results = run_runtime_suite(args, mcj_bin, supported, bench_jar)
+
+    if args.baseline_json:
+        print_baseline_comparison(args.baseline_json, compile_results, runtime_results)
 
     if args.json:
         out_p = Path(args.json)
