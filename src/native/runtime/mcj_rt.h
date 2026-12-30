@@ -532,6 +532,79 @@ struct McjMethodInfo {
     McjTrampolineFn invoke;
 };
 
+enum McjBaseKind : int32_t {
+    MCJ_BASE_OBJ = 0,
+    MCJ_BASE_THROWABLE = 1,
+    MCJ_BASE_ENUM = 2,
+    MCJ_BASE_NUMBER = 3,
+    MCJ_BASE_INPUT_STREAM = 4,
+    MCJ_BASE_FILTER_INPUT_STREAM = 5,
+    MCJ_BASE_OUTPUT_STREAM = 6,
+    MCJ_BASE_FILTER_OUTPUT_STREAM = 7,
+    MCJ_BASE_DATA_OUTPUT_STREAM = 8,
+    MCJ_BASE_PRINT_STREAM = 9,
+    MCJ_BASE_READER = 10,
+    MCJ_BASE_WRITER = 11,
+    MCJ_BASE_RANDOM = 12,
+    MCJ_BASE_LIST = 13,
+    MCJ_BASE_SET = 14,
+    MCJ_BASE_MAP = 15,
+    MCJ_BASE_THREAD = 16,
+    MCJ_BASE_COUNT = 17,
+};
+
+struct McjObjHooks {
+    int32_t base_kind;                                              // [0]
+    uint32_t ref_offset_count;                                      // [1]
+    const uint32_t* ref_offsets;                                    // [2]
+    McjObj* (*j_toString)(McjObj*);                                 // [3]
+    int32_t (*j_equals)(McjObj*, McjObj*);                          // [4]
+    int32_t (*j_hashCode)(McjObj*);                                 // [5]
+    McjObj* (*j_clone)(McjObj*);                                    // [6]
+    int32_t (*j_compareTo)(McjObj*, McjObj*);                       // [7]
+    int32_t (*j_compare)(McjObj*, McjObj*, McjObj*);                // [8]
+    void (*j_run)(McjObj*);                                         // [9]
+    void (*j_close)(McjObj*);                                       // [10]
+    McjObj* (*j_iterator)(McjObj*);                                 // [11]
+    int32_t (*j_hasNext)(McjObj*);                                  // [12]
+    McjObj* (*j_next)(McjObj*);                                     // [13]
+    int32_t (*j_charSequenceLength)(McjObj*);                       // [14]
+    int32_t (*j_charSequenceCharAt)(McjObj*, int32_t);              // [15]
+    McjObj* (*j_apply)(McjObj*, McjObj*);                           // [16]
+    McjObj* (*j_biApply)(McjObj*, McjObj*, McjObj*);                // [17]
+    int32_t (*j_test)(McjObj*, McjObj*);                            // [18]
+    void (*j_accept)(McjObj*, McjObj*);                             // [19]
+    void (*j_biAccept)(McjObj*, McjObj*, McjObj*);                  // [20]
+    McjObj* (*j_get)(McjObj*);                                      // [21]
+    int32_t (*j_removeEldestEntry)(McjObj*, McjObj*);               // [22]
+    int32_t (*num_int_value)(McjObj*);                              // [23]
+    int64_t (*num_long_value)(McjObj*);                             // [24]
+    float (*num_float_value)(McjObj*);                              // [25]
+    double (*num_double_value)(McjObj*);                            // [26]
+    int32_t (*is_read)(McjObj*);                                    // [27]
+    int32_t (*is_read_buf)(McjObj*, McjObj*, int32_t, int32_t);     // [28]
+    int64_t (*is_skip)(McjObj*, int64_t);                           // [29]
+    int32_t (*is_available)(McjObj*);                               // [30]
+    void (*is_close)(McjObj*);                                      // [31]
+    void (*is_mark)(McjObj*, int32_t);                              // [32]
+    void (*is_reset)(McjObj*);                                      // [33]
+    int32_t (*is_mark_supported)(McjObj*);                          // [34]
+    void (*os_write)(McjObj*, int32_t);                             // [35]
+    void (*os_write_buf)(McjObj*, McjObj*, int32_t, int32_t);       // [36]
+    void (*os_flush)(McjObj*);                                      // [37]
+    void (*os_close)(McjObj*);                                      // [38]
+    int32_t (*rdr_read)(McjObj*);                                   // [39]
+    int32_t (*rdr_read_buf)(McjObj*, McjObj*, int32_t, int32_t);    // [40]
+    int32_t (*rdr_ready)(McjObj*);                                  // [41]
+    void (*rdr_close)(McjObj*);                                     // [42]
+    void (*wr_write_char)(McjObj*, int32_t);                        // [43]
+    void (*wr_write_buf)(McjObj*, McjObj*, int32_t, int32_t);       // [44]
+    void (*wr_write_str)(McjObj*, McjObj*, int32_t, int32_t);       // [45]
+    void (*wr_flush)(McjObj*);                                      // [46]
+    void (*wr_close)(McjObj*);                                      // [47]
+    int32_t (*rnd_next)(McjObj*, int32_t);                          // [48]
+};
+
 struct McjClassInfo {
     int32_t cls_id;
     const char* name;       // internal JVM name e.g. "java/lang/String", "[I"
@@ -552,6 +625,7 @@ struct McjClassInfo {
     const McjMethodInfo* methods;
     uint32_t method_count;
     mutable McjClass* java_class_obj;
+    const McjObjHooks* hooks = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -563,10 +637,11 @@ struct McjGcVisitor {
 };
 
 enum McjGcBits : uint32_t {
-    MCJ_GC_NONE    = 0,
-    MCJ_GC_MANAGED = 1u << 0, // allocated via mcj_alloc<T>, tracked by GC
-    MCJ_GC_MARKED  = 1u << 1, // reachable during current mark phase
-    MCJ_GC_PINNED  = 1u << 2, // never collected (interned strings, boxed cache, etc.)
+    MCJ_GC_NONE          = 0,
+    MCJ_GC_MANAGED       = 1u << 0, // allocated via mcj_alloc<T>, tracked by GC
+    MCJ_GC_MARKED        = 1u << 1, // reachable during current mark phase
+    MCJ_GC_PINNED        = 1u << 2, // never collected (interned strings, boxed cache, etc.)
+    MCJ_GC_UNSIZED_ALLOC = 1u << 3, // allocated via ::operator new(total_size) in mcjc_new_subobj/clone
 };
 
 void mcj_gc_register_object(McjObj* obj, size_t approx_bytes);
@@ -1549,7 +1624,10 @@ struct McjEnumBase : McjObj {
     explicit McjEnumBase(const McjClassInfo* k) : McjObj(k) {}
 
     McjString* j_toString() override;
-    bool j_equals(McjObj* other) override { return this == other; }
+    bool j_equals(McjObj* other) override {
+        if (klass && klass->hooks && klass->hooks->j_equals) return klass->hooks->j_equals(this, other) != 0;
+        return this == other;
+    }
     int32_t j_hashCode() override;
     int32_t j_compareTo(McjObj* other) override;
     void mcj_trace(McjGcVisitor& v) override;
@@ -1583,11 +1661,27 @@ struct McjBoxChar : McjObj {
 };
 
 struct McjNumber : McjObj {
-    explicit McjNumber(const McjClassInfo* k) : McjObj(k) {}
-    virtual int32_t num_int_value() const { mcj_throw_abstract_method("java/lang/Number.intValue()I"); }
-    virtual int64_t num_long_value() const { mcj_throw_abstract_method("java/lang/Number.longValue()J"); }
-    virtual float num_float_value() const { mcj_throw_abstract_method("java/lang/Number.floatValue()F"); }
-    virtual double num_double_value() const { mcj_throw_abstract_method("java/lang/Number.doubleValue()D"); }
+    explicit McjNumber(const McjClassInfo* k = &MCJ_CLS_java_lang_Number) : McjObj(k) {}
+    virtual int32_t num_int_value() const {
+        if (klass && klass->hooks && klass->hooks->num_int_value)
+            return klass->hooks->num_int_value(const_cast<McjNumber*>(this));
+        mcj_throw_abstract_method("java/lang/Number.intValue()I");
+    }
+    virtual int64_t num_long_value() const {
+        if (klass && klass->hooks && klass->hooks->num_long_value)
+            return klass->hooks->num_long_value(const_cast<McjNumber*>(this));
+        mcj_throw_abstract_method("java/lang/Number.longValue()J");
+    }
+    virtual float num_float_value() const {
+        if (klass && klass->hooks && klass->hooks->num_float_value)
+            return klass->hooks->num_float_value(const_cast<McjNumber*>(this));
+        mcj_throw_abstract_method("java/lang/Number.floatValue()F");
+    }
+    virtual double num_double_value() const {
+        if (klass && klass->hooks && klass->hooks->num_double_value)
+            return klass->hooks->num_double_value(const_cast<McjNumber*>(this));
+        mcj_throw_abstract_method("java/lang/Number.doubleValue()D");
+    }
 };
 
 struct McjBoxByte : McjNumber {
@@ -1679,7 +1773,10 @@ struct McjInputStream : McjObj {
     virtual void is_mark(int32_t readlimit);
     virtual void is_reset();
     virtual bool is_mark_supported();
-    void j_close() override { is_close(); }
+    void j_close() override {
+        if (klass && klass->hooks && klass->hooks->j_close) { klass->hooks->j_close(this); return; }
+        is_close();
+    }
 };
 
 struct McjOutputStream : McjObj {
@@ -1688,7 +1785,10 @@ struct McjOutputStream : McjObj {
     virtual void os_write_buf(McjByteArray* b, int32_t off, int32_t len);
     virtual void os_flush();
     virtual void os_close();
-    void j_close() override { os_close(); }
+    void j_close() override {
+        if (klass && klass->hooks && klass->hooks->j_close) { klass->hooks->j_close(this); return; }
+        os_close();
+    }
 };
 
 struct McjReader : McjObj {
@@ -1697,7 +1797,10 @@ struct McjReader : McjObj {
     virtual int32_t rdr_read_buf(McjCharArray* cbuf, int32_t off, int32_t len);
     virtual bool rdr_ready();
     virtual void rdr_close();
-    void j_close() override { rdr_close(); }
+    void j_close() override {
+        if (klass && klass->hooks && klass->hooks->j_close) { klass->hooks->j_close(this); return; }
+        rdr_close();
+    }
 };
 
 struct McjWriter : McjObj {
@@ -1707,7 +1810,10 @@ struct McjWriter : McjObj {
     virtual void wr_write_str(McjString* s, int32_t off, int32_t len);
     virtual void wr_flush();
     virtual void wr_close();
-    void j_close() override { wr_close(); }
+    void j_close() override {
+        if (klass && klass->hooks && klass->hooks->j_close) { klass->hooks->j_close(this); return; }
+        wr_close();
+    }
 };
 
 struct McjFilterInputStream : McjInputStream {
@@ -1813,7 +1919,11 @@ struct McjMapBase : McjObj {
     bool j_equals(McjObj* other) override;
     int32_t j_hashCode() override;
     McjObj* j_clone() override;
-    virtual bool j_removeEldestEntry(McjObj* /*eldest*/) { return false; }
+    virtual bool j_removeEldestEntry(McjObj* eldest) {
+        if (klass && klass->hooks && klass->hooks->j_removeEldestEntry)
+            return klass->hooks->j_removeEldestEntry(this, eldest) != 0;
+        return false;
+    }
     void mcj_trace(McjGcVisitor& v) override;
 };
 
@@ -1830,7 +1940,8 @@ struct McjSetBase : McjObj {
     void mcj_trace(McjGcVisitor& v) override;
 };
 
-// System.in / System.out / System.err globals (accessible from MCJ_BUILTIN_SFIELD)
+// System.in / System.out / System.err & static singleton getters (extern "C" for LLVM IR)
+extern "C" {
 McjObj* mcj_sys_in();
 McjObj* mcj_sys_out();
 McjObj* mcj_sys_err();
@@ -1864,6 +1975,114 @@ McjObj* mcj_collections_empty_list();
 McjObj* mcj_collections_empty_set();
 McjObj* mcj_collections_empty_map();
 McjObj* mcj_string_case_insensitive_order();
+
+// Pure LLVM IR C-ABI shims (defined in mcj_rt_cabi.cpp)
+void mcjc_rt_init(int32_t argc, char** argv);
+void mcjc_rt_shutdown();
+McjObj* mcjc_make_main_args(int32_t argc, char** argv);
+void mcjc_print_uncaught_exception(McjObj* ex);
+void mcjc_register_class(const McjClassInfo* ci);
+void mcjc_register_static_root(McjObj** root_ptr);
+void mcjc_register_resources(const McjResourceEntry* entries, size_t count);
+void mcjc_register_inherited_annotation(const McjClassInfo* ann_type);
+const void* mcjc_mcjobj_ptr_typeinfo();
+
+McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_size);
+McjObj* mcjc_clone_subobj(const McjObj* src);
+
+void mcjc_frame_push(McjStackFrame* f, const McjMethodMeta* meta, const int32_t* pc);
+void mcjc_frame_pop(McjStackFrame* f);
+
+void mcjc_clinit_exec(McjClinitState* st, const McjClassInfo* ci, void (*body)());
+void mcjc_clinit_exec_slow(McjClinitState* st, const McjClassInfo* ci, void (*body)());
+void mcjc_monitorenter(McjObj* obj);
+void mcjc_monitorexit(McjObj* obj);
+
+[[noreturn]] void mcjc_throw(McjObj* ex);
+[[noreturn]] void mcjc_throw_npe(const char* detail);
+[[noreturn]] void mcjc_throw_arith(const char* detail);
+[[noreturn]] void mcjc_throw_class_cast(const char* detail);
+[[noreturn]] void mcjc_throw_abstract_method(const char* detail);
+[[noreturn]] void mcjc_throw_no_such_method(const char* detail);
+[[noreturn]] void mcjc_throw_icce(const char* detail);
+[[noreturn]] void mcjc_throw_unsatisfied_link(const char* detail);
+[[noreturn]] void mcjc_throw_clone_not_supported(const char* detail);
+[[noreturn]] void mcjc_throw_aioobe(int32_t idx, int32_t len);
+[[noreturn]] void mcjc_throw_negative_array_size(int32_t size);
+
+int32_t mcjc_instanceof(McjObj* obj, const McjClassInfo* ci);
+McjObj* mcjc_checkcast(McjObj* obj, const McjClassInfo* ci);
+McjObj* mcjc_get_class_obj(const McjClassInfo* ci);
+const McjClassInfo* mcjc_array_class(const McjClassInfo* comp);
+const McjClassInfo* mcjc_find_class_info(const char* internal_name);
+McjObj* mcjc_make_method_type(const char* desc);
+McjObj* mcjc_make_method_handle(uint8_t ref_kind, const char* owner, const char* name,
+                                const char* desc, McjTrampolineFn fn);
+
+McjObj* mcjc_str_literal(const char* mutf8, size_t len);
+McjObj* mcjc_str_concat(McjObj* const* parts, int32_t n);
+McjObj* mcjc_val_str_i(int32_t v);
+McjObj* mcjc_val_str_j(int64_t v);
+McjObj* mcjc_val_str_f(float v);
+McjObj* mcjc_val_str_d(double v);
+McjObj* mcjc_val_str_z(int32_t v);
+McjObj* mcjc_val_str_c(int32_t v);
+McjObj* mcjc_val_str_b(int32_t v);
+McjObj* mcjc_val_str_s(int32_t v);
+McjObj* mcjc_val_str_r(McjObj* o);
+
+McjObj* mcjc_new_prim_array(uint8_t atype, int32_t len);
+McjObj* mcjc_new_obj_array(const McjClassInfo* comp, int32_t len);
+McjObj* mcjc_multianewarray(const McjClassInfo* arr_cls, const int32_t* dims, int32_t ndims);
+int32_t mcjc_array_length(McjObj* arr);
+McjObj* mcjc_array_clone(McjObj* arr);
+int32_t mcjc_iaload(McjObj* arr, int32_t idx);
+int64_t mcjc_laload(McjObj* arr, int32_t idx);
+float mcjc_faload(McjObj* arr, int32_t idx);
+double mcjc_daload(McjObj* arr, int32_t idx);
+McjObj* mcjc_aaload(McjObj* arr, int32_t idx);
+int32_t mcjc_baload(McjObj* arr, int32_t idx);
+int32_t mcjc_caload(McjObj* arr, int32_t idx);
+int32_t mcjc_saload(McjObj* arr, int32_t idx);
+void mcjc_iastore(McjObj* arr, int32_t idx, int32_t val);
+void mcjc_lastore(McjObj* arr, int32_t idx, int64_t val);
+void mcjc_fastore(McjObj* arr, int32_t idx, float val);
+void mcjc_dastore(McjObj* arr, int32_t idx, double val);
+void mcjc_aastore(McjObj* arr, int32_t idx, McjObj* val);
+void mcjc_bastore(McjObj* arr, int32_t idx, int32_t val);
+void mcjc_castore(McjObj* arr, int32_t idx, int32_t val);
+void mcjc_sastore(McjObj* arr, int32_t idx, int32_t val);
+
+McjObj* mcjc_box_bool(int32_t v);
+McjObj* mcjc_box_byte(int32_t v);
+McjObj* mcjc_box_char(int32_t v);
+McjObj* mcjc_box_short(int32_t v);
+McjObj* mcjc_box_int(int32_t v);
+McjObj* mcjc_box_long(int64_t v);
+McjObj* mcjc_box_float(float v);
+McjObj* mcjc_box_double(double v);
+int32_t mcjc_unbox_bool(McjObj* o);
+int32_t mcjc_unbox_byte(McjObj* o);
+int32_t mcjc_unbox_char(McjObj* o);
+int32_t mcjc_unbox_short(McjObj* o);
+int32_t mcjc_unbox_int(McjObj* o);
+int64_t mcjc_unbox_long(McjObj* o);
+float mcjc_unbox_float(McjObj* o);
+double mcjc_unbox_double(McjObj* o);
+int32_t mcjc_Objects_equals(McjObj* a, McjObj* b);
+int32_t mcjc_Objects_hashCode(McjObj* o);
+float mcjc_frem(float a, float b);
+double mcjc_drem(double a, double b);
+
+McjObj* mcjc_obj_virt_toString(McjObj* o);
+int32_t mcjc_obj_virt_equals(McjObj* a, McjObj* b);
+int32_t mcjc_obj_virt_hashCode(McjObj* o);
+McjObj* mcjc_obj_virt_clone(McjObj* o);
+McjObj* mcjc_obj_base_toString(McjObj* o);
+int32_t mcjc_obj_base_equals(McjObj* a, McjObj* b);
+int32_t mcjc_obj_base_hashCode(McjObj* o);
+McjObj* mcjc_obj_base_clone(McjObj* o);
+} // extern "C"
 
 // Runtime factory & method API declarations
 #include "mcj_rt_api.h"

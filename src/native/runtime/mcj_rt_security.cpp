@@ -111,7 +111,7 @@ static const McjClassInfo* const kIfDsaParams[] = { &MCJ_CLS_java_security_inter
 static const McjClassInfo kClsDsaParamsImpl = {
     MCJ_CID_DSA_PARAMS, "java/security/interfaces/DSAParams$Impl", "java.security.interfaces.DSAParams$Impl",
     MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kIfDsaParams, 1,
-    nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, 0
+    nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
 };
 
 struct McjDSAParamsObj : McjObj {
@@ -148,7 +148,7 @@ static const McjClassInfo* const kIfSecretKey[] = { &MCJ_CLS_javax_crypto_Secret
 static const McjClassInfo kClsSecretKeyImpl = {
     MCJ_CID_SECRET_KEY, "javax/crypto/SecretKey$Impl", "javax.crypto.SecretKey$Impl",
     MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kIfSecretKey, 1,
-    nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, 0
+    nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
 };
 
 struct McjSecretKeyObj : McjObj {
@@ -249,7 +249,7 @@ static const McjClassInfo* const kIfPrvGen[] = { &MCJ_CLS_java_security_PrivateK
     static const McjClassInfo var = { \
         cid, iname, dname, MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, \
         ifaces, n, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), \
-        nullptr, nullptr, nullptr, 0, nullptr, 0, 0 \
+        nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr \
     }
 
 DEF_KEY_CI(kClsPubRsa, MCJ_CID_PUBLIC_KEY,  "java/security/interfaces/RSAPublicKeyImpl",  "java.security.interfaces.RSAPublicKeyImpl",  kIfPubRsa, 2);

@@ -162,12 +162,14 @@ McjThread::~McjThread() {
 }
 
 void McjThread::j_run() {
+    if (klass && klass->hooks && klass->hooks->j_run) { klass->hooks->j_run(this); return; }
     if (impl && impl->target) {
         impl->target->j_run();
     }
 }
 
 McjString* McjThread::j_toString() {
+    if (klass && klass->hooks && klass->hooks->j_toString) return static_cast<McjString*>(klass->hooks->j_toString(this));
     std::string nm = "Thread";
     int32_t prio = 5;
     if (impl) {

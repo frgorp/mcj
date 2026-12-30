@@ -1130,6 +1130,145 @@ void test_phase_a_apksigner() {
 #endif
 }
 
+static McjObj* hook_test_toString(McjObj* /*o*/) { return mcj_str_from_utf8("HOOKED"); }
+static int32_t hook_test_hashCode(McjObj* /*o*/) { return 0x1234; }
+static int32_t hook_test_equals(McjObj* /*a*/, McjObj* b) { return b != nullptr ? 1 : 0; }
+static int32_t hook_test_num_int(McjObj* /*o*/) { return 77; }
+static int32_t hook_test_is_read(McjObj* /*o*/) { return 0x5A; }
+static int32_t hook_test_remove_eldest(McjObj* m, McjObj* /*e*/) { return rt_Map_size(m) > 1 ? 1 : 0; }
+static McjObj* hook_test_throwable_ts(McjObj* /*o*/) { return mcj_str_from_utf8("HOOK_EX"); }
+static McjObj* hook_test_enum_ts(McjObj* /*o*/) { return mcj_str_from_utf8("HOOK_ENUM"); }
+
+void test_llvm_cabi_and_hooks() {
+    static_assert(sizeof(McjObjHooks) == 384);
+    CHECK(mcjc_mcjobj_ptr_typeinfo() != nullptr);
+
+    // 1. McjObj subclass via mcjc_new_subobj + hooks + non-recursing base calls + clone
+    static const uint32_t kTailOff = static_cast<uint32_t>((sizeof(McjObj) + 7u) & ~size_t(7u));
+    static const uint32_t kRefOffs[1] = { kTailOff + 8u };
+    static McjObjHooks obj_hooks{};
+    obj_hooks.base_kind = MCJ_BASE_OBJ;
+    obj_hooks.ref_offset_count = 1;
+    obj_hooks.ref_offsets = kRefOffs;
+    obj_hooks.j_toString = hook_test_toString;
+    obj_hooks.j_hashCode = hook_test_hashCode;
+    obj_hooks.j_equals = hook_test_equals;
+    static const McjClassInfo* const kCloneIf[] = { &MCJ_CLS_java_lang_Cloneable };
+    static McjClassInfo ci_obj = {
+        9901, "test/HookObj", "test.HookObj", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_lang_Object, kCloneIf, 1, nullptr, nullptr, 0, MCJ_PRIM_REF,
+        kTailOff + 16u, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, &obj_hooks
+    };
+    McjObj* o = mcjc_new_subobj(&ci_obj, MCJ_BASE_OBJ, kTailOff + 16u);
+    CHECK(o->klass == &ci_obj);
+    uint64_t val = 0;
+    std::memcpy(&val, reinterpret_cast<uint8_t*>(o) + kTailOff, 8);
+    CHECK(val == 0);
+    val = 0xCAFEBABE12345678ULL;
+    std::memcpy(reinterpret_cast<uint8_t*>(o) + kTailOff, &val, 8);
+    McjObj* tag = mcj_str_from_utf8("kept");
+    std::memcpy(reinterpret_cast<uint8_t*>(o) + kTailOff + 8u, &tag, sizeof(tag));
+
+    CHECK(mcj_obj_to_utf8(mcjc_obj_virt_toString(o)) == "HOOKED");
+    CHECK(mcjc_obj_virt_hashCode(o) == 0x1234);
+    CHECK(mcjc_obj_virt_equals(o, tag) == 1);
+    // Base calls MUST NOT recurse into hooks->j_toString / j_hashCode / j_equals
+    CHECK(mcj_obj_to_utf8(mcjc_obj_base_toString(o)) == "test.HookObj@1234");
+    CHECK(mcjc_obj_base_hashCode(o) != 0);
+    CHECK(mcjc_obj_base_equals(o, o) == 1 && mcjc_obj_base_equals(o, tag) == 0);
+
+    // Clone copies trailing user payload
+    McjObj* c = mcjc_obj_base_clone(o);
+    CHECK(c != o && c->klass == &ci_obj);
+    uint64_t cval = 0;
+    std::memcpy(&cval, reinterpret_cast<uint8_t*>(c) + kTailOff, 8);
+    CHECK(cval == 0xCAFEBABE12345678ULL);
+    McjObj* ctag = nullptr;
+    std::memcpy(&ctag, reinterpret_cast<uint8_t*>(c) + kTailOff + 8u, sizeof(ctag));
+    CHECK(ctag == tag);
+
+    // 2. McjNumber hook
+    static McjObjHooks num_hooks{};
+    num_hooks.base_kind = MCJ_BASE_NUMBER;
+    num_hooks.num_int_value = hook_test_num_int;
+    static McjClassInfo ci_num = {
+        9902, "test/HookNum", "test.HookNum", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_lang_Number, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+        sizeof(McjNumber), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, &num_hooks
+    };
+    McjObj* num = mcjc_new_subobj(&ci_num, MCJ_BASE_NUMBER, sizeof(McjNumber));
+    CHECK(mcjc_unbox_int(num) == 77);
+
+    // 3. McjInputStream hook
+    static McjObjHooks is_hooks{};
+    is_hooks.base_kind = MCJ_BASE_INPUT_STREAM;
+    is_hooks.is_read = hook_test_is_read;
+    static McjClassInfo ci_is = {
+        9903, "test/HookIS", "test.HookIS", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_io_InputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+        sizeof(McjInputStream), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, &is_hooks
+    };
+    McjObj* is = mcjc_new_subobj(&ci_is, MCJ_BASE_INPUT_STREAM, sizeof(McjInputStream));
+    CHECK(rt_InputStream_read(is) == 0x5A);
+
+    // 4. McjThrowable / McjEnumBase / McjMapBase hooks + clone
+    static McjObjHooks ex_hooks{};
+    ex_hooks.base_kind = MCJ_BASE_THROWABLE;
+    ex_hooks.j_toString = hook_test_throwable_ts;
+    static McjClassInfo ci_ex = {
+        9904, "test/HookEx", "test.HookEx", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_lang_Exception, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+        sizeof(McjThrowable), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, &ex_hooks
+    };
+    CHECK(mcj_obj_to_utf8(mcjc_obj_virt_toString(mcjc_new_subobj(&ci_ex, MCJ_BASE_THROWABLE, sizeof(McjThrowable)))) == "HOOK_EX");
+
+    static McjObjHooks en_hooks{};
+    en_hooks.base_kind = MCJ_BASE_ENUM;
+    en_hooks.j_toString = hook_test_enum_ts;
+    static McjClassInfo ci_en = {
+        9905, "test/HookEnum", "test.HookEnum", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+        sizeof(McjEnumBase), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, &en_hooks
+    };
+    CHECK(mcj_obj_to_utf8(mcjc_obj_virt_toString(mcjc_new_subobj(&ci_en, MCJ_BASE_ENUM, sizeof(McjEnumBase)))) == "HOOK_ENUM");
+
+    static McjObjHooks map_hooks{};
+    map_hooks.base_kind = MCJ_BASE_MAP;
+    map_hooks.j_removeEldestEntry = hook_test_remove_eldest;
+    static McjClassInfo ci_map = {
+        9906, "test/HookMap", "test.HookMap", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_util_LinkedHashMap, kCloneIf, 1, nullptr, nullptr, 0, MCJ_PRIM_REF,
+        sizeof(McjMapBase) + 8u, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, &map_hooks
+    };
+    McjObj* mp = mcjc_new_subobj(&ci_map, MCJ_BASE_MAP, sizeof(McjMapBase) + 8u);
+    rt_Map_put(mp, mcj_str_from_utf8("k1"), mcj_str_from_utf8("v1"));
+    CHECK(static_cast<McjMapBase*>(mp)->j_removeEldestEntry(nullptr) == false);
+    rt_Map_put(mp, mcj_str_from_utf8("k"), mcj_str_from_utf8("v"));
+    CHECK(rt_Map_size(mp) == 1 && mcj_obj_to_utf8(rt_Map_get(mp, mcj_str_from_utf8("k"))) == "v");
+    McjObj* mpc = mcjc_clone_subobj(mp);
+    CHECK(mpc != mp && mcj_obj_to_utf8(rt_Map_get(mpc, mcj_str_from_utf8("k"))) == "v");
+
+    // 5. Frame push/pop, class cast throw, string/array/math shims
+    alignas(McjStackFrame) uint8_t fbuf[sizeof(McjStackFrame)];
+    static const McjMethodMeta meta = { "test.Foo", "bar", "Foo.java", nullptr, 0 };
+    int32_t pc = 0;
+    mcjc_frame_push(reinterpret_cast<McjStackFrame*>(fbuf), &meta, &pc);
+    mcjc_frame_pop(reinterpret_cast<McjStackFrame*>(fbuf));
+    bool caught_cce = false;
+    try { mcjc_throw_class_cast("bad cast"); } catch (McjObj* ex) {
+        caught_cce = mcjc_instanceof(ex, &MCJ_CLS_java_lang_ClassCastException) != 0;
+    }
+    CHECK(caught_cce);
+    McjObj* iarr = mcjc_new_prim_array(10, 2);
+    mcjc_iastore(iarr, 0, 11);
+    mcjc_iastore(iarr, 1, 22);
+    CHECK(mcjc_array_length(iarr) == 2 && mcjc_iaload(iarr, 1) == 22);
+    McjObj* parts[2] = { mcjc_str_literal("hi-", 3), mcjc_val_str_i(42) };
+    CHECK(mcj_obj_to_utf8(mcjc_str_concat(parts, 2)) == "hi-42");
+    CHECK(mcjc_Objects_equals(mcjc_box_int(5), mcjc_box_int(5)) == 1);
+    CHECK(mcjc_frem(7.5f, 2.0f) == 1.5f && mcjc_drem(7.5, 2.0) == 1.5);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1148,6 +1287,7 @@ int main(int argc, char** argv) {
         test_milestone2_fixes();
         test_milestone3_fixes();
         test_phase_a_apksigner();
+        test_llvm_cabi_and_hooks();
     } catch (McjObj* ex) {
         mcj_print_uncaught_exception(ex);
         return 2;

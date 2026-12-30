@@ -532,8 +532,12 @@ McjObj* create_default_sys_err() { return new McjPrintStream(&MCJ_CLS_java_io_Pr
 // ===========================================================================
 // 1. Base InputStream / OutputStream / Reader / Writer / Filter / PrintStream
 // ===========================================================================
-int32_t McjInputStream::is_read() { return -1; }
+int32_t McjInputStream::is_read() {
+    if (klass && klass->hooks && klass->hooks->is_read) return klass->hooks->is_read(this);
+    return -1;
+}
 int32_t McjInputStream::is_read_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->is_read_buf) return klass->hooks->is_read_buf(this, b, off, len);
     if (len == 0) return 0;
     int32_t c = is_read();
     if (c == -1) return -1;
@@ -547,6 +551,7 @@ int32_t McjInputStream::is_read_buf(McjByteArray* b, int32_t off, int32_t len) {
     return i;
 }
 int64_t McjInputStream::is_skip(int64_t n) {
+    if (klass && klass->hooks && klass->hooks->is_skip) return klass->hooks->is_skip(this, n);
     if (n <= 0) return 0;
     int64_t remaining = n;
     auto* tmp = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, 2048);
@@ -557,21 +562,45 @@ int64_t McjInputStream::is_skip(int64_t n) {
     }
     return n - remaining;
 }
-int32_t McjInputStream::is_available() { return 0; }
-void McjInputStream::is_close() {}
-void McjInputStream::is_mark(int32_t) {}
-void McjInputStream::is_reset() { mcj_throw_ioe("mark/reset not supported"); }
-bool McjInputStream::is_mark_supported() { return false; }
+int32_t McjInputStream::is_available() {
+    if (klass && klass->hooks && klass->hooks->is_available) return klass->hooks->is_available(this);
+    return 0;
+}
+void McjInputStream::is_close() {
+    if (klass && klass->hooks && klass->hooks->is_close) { klass->hooks->is_close(this); return; }
+}
+void McjInputStream::is_mark(int32_t rl) {
+    if (klass && klass->hooks && klass->hooks->is_mark) { klass->hooks->is_mark(this, rl); return; }
+}
+void McjInputStream::is_reset() {
+    if (klass && klass->hooks && klass->hooks->is_reset) { klass->hooks->is_reset(this); return; }
+    mcj_throw_ioe("mark/reset not supported");
+}
+bool McjInputStream::is_mark_supported() {
+    if (klass && klass->hooks && klass->hooks->is_mark_supported) return klass->hooks->is_mark_supported(this) != 0;
+    return false;
+}
 
-void McjOutputStream::os_write(int32_t) {}
+void McjOutputStream::os_write(int32_t b) {
+    if (klass && klass->hooks && klass->hooks->os_write) { klass->hooks->os_write(this, b); return; }
+}
 void McjOutputStream::os_write_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->os_write_buf) { klass->hooks->os_write_buf(this, b, off, len); return; }
     for (int32_t i = 0; i < len; ++i) os_write(static_cast<uint8_t>(b->elems[static_cast<size_t>(off + i)]));
 }
-void McjOutputStream::os_flush() {}
-void McjOutputStream::os_close() {}
+void McjOutputStream::os_flush() {
+    if (klass && klass->hooks && klass->hooks->os_flush) { klass->hooks->os_flush(this); return; }
+}
+void McjOutputStream::os_close() {
+    if (klass && klass->hooks && klass->hooks->os_close) { klass->hooks->os_close(this); return; }
+}
 
-int32_t McjReader::rdr_read() { return -1; }
+int32_t McjReader::rdr_read() {
+    if (klass && klass->hooks && klass->hooks->rdr_read) return klass->hooks->rdr_read(this);
+    return -1;
+}
 int32_t McjReader::rdr_read_buf(McjCharArray* cbuf, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->rdr_read_buf) return klass->hooks->rdr_read_buf(this, cbuf, off, len);
     if (len == 0) return 0;
     int32_t c = rdr_read();
     if (c == -1) return -1;
@@ -584,40 +613,91 @@ int32_t McjReader::rdr_read_buf(McjCharArray* cbuf, int32_t off, int32_t len) {
     }
     return i;
 }
-bool McjReader::rdr_ready() { return false; }
-void McjReader::rdr_close() {}
+bool McjReader::rdr_ready() {
+    if (klass && klass->hooks && klass->hooks->rdr_ready) return klass->hooks->rdr_ready(this) != 0;
+    return false;
+}
+void McjReader::rdr_close() {
+    if (klass && klass->hooks && klass->hooks->rdr_close) { klass->hooks->rdr_close(this); return; }
+}
 
-void McjWriter::wr_write_char(int32_t) {}
+void McjWriter::wr_write_char(int32_t c) {
+    if (klass && klass->hooks && klass->hooks->wr_write_char) { klass->hooks->wr_write_char(this, c); return; }
+}
 void McjWriter::wr_write_buf(McjCharArray* cbuf, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->wr_write_buf) { klass->hooks->wr_write_buf(this, cbuf, off, len); return; }
     for (int32_t i = 0; i < len; ++i) wr_write_char(cbuf->elems[static_cast<size_t>(off + i)]);
 }
 void McjWriter::wr_write_str(McjString* s, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->wr_write_str) { klass->hooks->wr_write_str(this, s, off, len); return; }
     for (int32_t i = 0; i < len; ++i) wr_write_char(static_cast<uint16_t>(s->data[static_cast<size_t>(off + i)]));
 }
-void McjWriter::wr_flush() {}
-void McjWriter::wr_close() {}
+void McjWriter::wr_flush() {
+    if (klass && klass->hooks && klass->hooks->wr_flush) { klass->hooks->wr_flush(this); return; }
+}
+void McjWriter::wr_close() {
+    if (klass && klass->hooks && klass->hooks->wr_close) { klass->hooks->wr_close(this); return; }
+}
 
-int32_t McjFilterInputStream::is_read() { return in ? in->is_read() : -1; }
-int32_t McjFilterInputStream::is_read_buf(McjByteArray* b, int32_t off, int32_t len) { return in ? in->is_read_buf(b, off, len) : -1; }
-int64_t McjFilterInputStream::is_skip(int64_t n) { return in ? in->is_skip(n) : 0; }
-int32_t McjFilterInputStream::is_available() { return in ? in->is_available() : 0; }
-void McjFilterInputStream::is_close() { if (in) in->is_close(); }
-void McjFilterInputStream::is_mark(int32_t rl) { if (in) in->is_mark(rl); }
-void McjFilterInputStream::is_reset() { if (in) in->is_reset(); }
-bool McjFilterInputStream::is_mark_supported() { return in ? in->is_mark_supported() : false; }
+int32_t McjFilterInputStream::is_read() {
+    if (klass && klass->hooks && klass->hooks->is_read) return klass->hooks->is_read(this);
+    return in ? in->is_read() : -1;
+}
+int32_t McjFilterInputStream::is_read_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->is_read_buf) return klass->hooks->is_read_buf(this, b, off, len);
+    return in ? in->is_read_buf(b, off, len) : -1;
+}
+int64_t McjFilterInputStream::is_skip(int64_t n) {
+    if (klass && klass->hooks && klass->hooks->is_skip) return klass->hooks->is_skip(this, n);
+    return in ? in->is_skip(n) : 0;
+}
+int32_t McjFilterInputStream::is_available() {
+    if (klass && klass->hooks && klass->hooks->is_available) return klass->hooks->is_available(this);
+    return in ? in->is_available() : 0;
+}
+void McjFilterInputStream::is_close() {
+    if (klass && klass->hooks && klass->hooks->is_close) { klass->hooks->is_close(this); return; }
+    if (in) in->is_close();
+}
+void McjFilterInputStream::is_mark(int32_t rl) {
+    if (klass && klass->hooks && klass->hooks->is_mark) { klass->hooks->is_mark(this, rl); return; }
+    if (in) in->is_mark(rl);
+}
+void McjFilterInputStream::is_reset() {
+    if (klass && klass->hooks && klass->hooks->is_reset) { klass->hooks->is_reset(this); return; }
+    if (in) in->is_reset();
+}
+bool McjFilterInputStream::is_mark_supported() {
+    if (klass && klass->hooks && klass->hooks->is_mark_supported) return klass->hooks->is_mark_supported(this) != 0;
+    return in ? in->is_mark_supported() : false;
+}
 void McjFilterInputStream::mcj_trace(McjGcVisitor& v) { v.visit(in); }
 
-void McjFilterOutputStream::os_write(int32_t b) { if (out) out->os_write(b); }
-void McjFilterOutputStream::os_write_buf(McjByteArray* b, int32_t off, int32_t len) { if (out) out->os_write_buf(b, off, len); }
-void McjFilterOutputStream::os_flush() { if (out) out->os_flush(); }
-void McjFilterOutputStream::os_close() { if (out) { out->os_flush(); out->os_close(); } }
+void McjFilterOutputStream::os_write(int32_t b) {
+    if (klass && klass->hooks && klass->hooks->os_write) { klass->hooks->os_write(this, b); return; }
+    if (out) out->os_write(b);
+}
+void McjFilterOutputStream::os_write_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->os_write_buf) { klass->hooks->os_write_buf(this, b, off, len); return; }
+    if (out) out->os_write_buf(b, off, len);
+}
+void McjFilterOutputStream::os_flush() {
+    if (klass && klass->hooks && klass->hooks->os_flush) { klass->hooks->os_flush(this); return; }
+    if (out) out->os_flush();
+}
+void McjFilterOutputStream::os_close() {
+    if (klass && klass->hooks && klass->hooks->os_close) { klass->hooks->os_close(this); return; }
+    if (out) { out->os_flush(); out->os_close(); }
+}
 void McjFilterOutputStream::mcj_trace(McjGcVisitor& v) { v.visit(out); }
 
 void McjDataOutputStream::os_write(int32_t b) {
+    if (klass && klass->hooks && klass->hooks->os_write) { klass->hooks->os_write(this, b); return; }
     if (out) out->os_write(b);
     if (written < INT32_MAX) ++written;
 }
 void McjDataOutputStream::os_write_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->os_write_buf) { klass->hooks->os_write_buf(this, b, off, len); return; }
     if (out) out->os_write_buf(b, off, len);
     int64_t next = static_cast<int64_t>(written) + static_cast<int64_t>(len);
     written = (next > INT32_MAX || next < 0) ? INT32_MAX : static_cast<int32_t>(next);
@@ -636,6 +716,7 @@ void flush_stdout_raw_buf() {
 } // namespace
 
 void McjPrintStream::os_write(int32_t b) {
+    if (klass && klass->hooks && klass->hooks->os_write) { klass->hooks->os_write(this, b); return; }
     // OpenJDK System.out wraps a BufferedOutputStream so single-byte writes stay buffered until newline/flush.
     if (std_fd == 1) {
         if (b == '\n') {
@@ -656,17 +737,20 @@ void McjPrintStream::os_write(int32_t b) {
     if (out) { out->os_write(b); if (auto_flush && b == '\n') out->os_flush(); }
 }
 void McjPrintStream::os_write_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->os_write_buf) { klass->hooks->os_write_buf(this, b, off, len); return; }
     if (len <= 0) return;
     if (std_fd == 1) { flush_stdout_raw_buf(); std::fwrite(b->elems.data() + off, 1, static_cast<size_t>(len), stdout); if (auto_flush) std::fflush(stdout); return; }
     if (std_fd == 2) { std::fwrite(b->elems.data() + off, 1, static_cast<size_t>(len), stderr); if (auto_flush) std::fflush(stderr); return; }
     if (out) { out->os_write_buf(b, off, len); if (auto_flush) out->os_flush(); }
 }
 void McjPrintStream::os_flush() {
+    if (klass && klass->hooks && klass->hooks->os_flush) { klass->hooks->os_flush(this); return; }
     if (std_fd == 1) { flush_stdout_raw_buf(); std::fflush(stdout); }
     else if (std_fd == 2) std::fflush(stderr);
     else if (out) out->os_flush();
 }
 void McjPrintStream::os_close() {
+    if (klass && klass->hooks && klass->hooks->os_close) { klass->hooks->os_close(this); return; }
     os_flush();
     if (std_fd == 0 && out) out->os_close();
 }

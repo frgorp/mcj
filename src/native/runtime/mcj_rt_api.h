@@ -6,6 +6,11 @@
 #include <cstdint>
 
 struct McjObj;
+struct McjClassInfo;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 // ===========================================================================
 // 1. Factories (alloc_fn for MCJ_BUILTIN_CLASS)
@@ -2568,3 +2573,7 @@ McjObj* rt_KeyStore_getKey(McjObj* self, McjObj* alias, McjObj* pw);
 McjObj* rt_KeyStore_getCertificateChain(McjObj* self, McjObj* alias);
 McjObj* rt_KeyStore_getCertificate(McjObj* self, McjObj* alias);
 int32_t rt_KeyStore_size(McjObj* self);
+
+#ifdef __cplusplus
+} // extern "C"
+#endif

@@ -457,6 +457,7 @@ inline bool find_abstract_list_ops(McjObj* o, McjTrampolineFn& sz_fn, McjTrampol
 // 1. McjListBase, McjMapBase, McjSetBase & PriorityQueue Virtuals
 // ===========================================================================
 McjString* McjListBase::j_toString() {
+    if (klass && klass->hooks && klass->hooks->j_toString) return static_cast<McjString*>(klass->hooks->j_toString(this));
     std::string out = "[";
     for (size_t i = 0; i < items.size(); ++i) {
         if (i) out += ", ";
@@ -467,6 +468,7 @@ McjString* McjListBase::j_toString() {
 }
 
 bool McjListBase::j_equals(McjObj* other) {
+    if (klass && klass->hooks && klass->hooks->j_equals) return klass->hooks->j_equals(this, other) != 0;
     if (this == other) return true;
     ColDepthGuard dg;
     if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_List)) return false;
@@ -480,6 +482,7 @@ bool McjListBase::j_equals(McjObj* other) {
     return !it1->j_hasNext() && !it2->j_hasNext();
 }
 int32_t McjListBase::j_hashCode() {
+    if (klass && klass->hooks && klass->hooks->j_hashCode) return klass->hooks->j_hashCode(this);
     ColDepthGuard dg;
     McjTrampolineFn sz_fn = nullptr, get_fn = nullptr;
     if (find_abstract_list_ops(this, sz_fn, get_fn)) {
@@ -503,6 +506,7 @@ int32_t McjListBase::j_hashCode() {
     return static_cast<int32_t>(h);
 }
 McjObj* McjListBase::j_iterator() {
+    if (klass && klass->hooks && klass->hooks->j_iterator) return klass->hooks->j_iterator(this);
     if (this == mcj_collections_empty_list()) return make_empty_iterator();
     McjTrampolineFn sz_fn = nullptr, get_fn = nullptr;
     if (find_abstract_list_ops(this, sz_fn, get_fn)) {
@@ -528,6 +532,7 @@ McjObj* McjListBase::j_iterator() {
     return it;
 }
 McjObj* McjListBase::j_clone() {
+    if (klass && klass->hooks && klass->hooks->j_clone) return klass->hooks->j_clone(this);
     auto* c = mcj_alloc<McjListBase>(klass);
     int32_t n = list_len(this);
     McjListBase* r = list_root(this);
@@ -580,6 +585,7 @@ McjMapBase::McjMapBase(const McjClassInfo* k) : McjObj(k) {
 }
 McjMapBase::~McjMapBase() { delete impl; }
 McjString* McjMapBase::j_toString() {
+    if (klass && klass->hooks && klass->hooks->j_toString) return static_cast<McjString*>(klass->hooks->j_toString(this));
     std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
     if (impl->synchronized_ops) lk.lock();
     std::string out = "{";
@@ -596,6 +602,7 @@ McjString* McjMapBase::j_toString() {
 }
 
 bool McjMapBase::j_equals(McjObj* other) {
+    if (klass && klass->hooks && klass->hooks->j_equals) return klass->hooks->j_equals(this, other) != 0;
     if (this == other) return true;
     ColDepthGuard dg;
     if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Map)) return false;
@@ -609,6 +616,7 @@ bool McjMapBase::j_equals(McjObj* other) {
     return true;
 }
 int32_t McjMapBase::j_hashCode() {
+    if (klass && klass->hooks && klass->hooks->j_hashCode) return klass->hooks->j_hashCode(this);
     ColDepthGuard dg;
     uint32_t h = 0;
     for (const auto& kv : impl->entries) {
@@ -619,6 +627,7 @@ int32_t McjMapBase::j_hashCode() {
     return static_cast<int32_t>(h);
 }
 McjObj* McjMapBase::j_clone() {
+    if (klass && klass->hooks && klass->hooks->j_clone) return klass->hooks->j_clone(this);
     auto* c = mcj_alloc<McjMapBase>(klass);
     c->impl->comparator = impl->comparator;
     c->impl->access_order = impl->access_order;
@@ -644,6 +653,7 @@ McjSetBase::McjSetBase(const McjClassInfo* k) : McjObj(k) {
     backing = mcj_alloc<McjMapBase>(mcls);
 }
 McjString* McjSetBase::j_toString() {
+    if (klass && klass->hooks && klass->hooks->j_toString) return static_cast<McjString*>(klass->hooks->j_toString(this));
     std::string out = "[";
     bool first = true;
     for (const auto& kv : backing->impl->entries) {
@@ -656,6 +666,7 @@ McjString* McjSetBase::j_toString() {
 }
 
 bool McjSetBase::j_equals(McjObj* other) {
+    if (klass && klass->hooks && klass->hooks->j_equals) return klass->hooks->j_equals(this, other) != 0;
     if (this == other) return true;
     ColDepthGuard dg;
     if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Set)) return false;
@@ -667,6 +678,7 @@ bool McjSetBase::j_equals(McjObj* other) {
     return true;
 }
 int32_t McjSetBase::j_hashCode() {
+    if (klass && klass->hooks && klass->hooks->j_hashCode) return klass->hooks->j_hashCode(this);
     ColDepthGuard dg;
     uint32_t h = 0;
     for (const auto& kv : backing->impl->entries) {
@@ -675,6 +687,7 @@ int32_t McjSetBase::j_hashCode() {
     return static_cast<int32_t>(h);
 }
 McjObj* McjSetBase::j_iterator() {
+    if (klass && klass->hooks && klass->hooks->j_iterator) return klass->hooks->j_iterator(this);
     if (this == mcj_collections_empty_set()) return make_empty_iterator();
     std::vector<McjObj*> keys;
     keys.reserve(backing->impl->entries.size());
@@ -689,6 +702,7 @@ McjObj* McjSetBase::j_iterator() {
     return it;
 }
 McjObj* McjSetBase::j_clone() {
+    if (klass && klass->hooks && klass->hooks->j_clone) return klass->hooks->j_clone(this);
     auto* c = mcj_alloc<McjSetBase>(klass);
     c->backing = static_cast<McjMapBase*>(backing->j_clone());
     return c;
@@ -2178,6 +2192,7 @@ void McjRandom::rnd_set_seed(int64_t s) {
     have_next_next_gaussian = false;
 }
 int32_t McjRandom::rnd_next(int32_t bits) {
+    if (klass && klass->hooks && klass->hooks->rnd_next) return klass->hooks->rnd_next(this, bits);
     int64_t old_s = seed.load(std::memory_order_acquire);
     int64_t next_s;
     do {

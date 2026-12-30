@@ -428,7 +428,15 @@ void mcj_gc_collect() {
             McjObj* cur = visitor.worklist.back();
             visitor.worklist.pop_back();
             cur->mcj_trace(visitor);
-            if (cur->klass && cur->klass->instance_size > sizeof(McjObj)) {
+            if (cur->klass && cur->klass->hooks && cur->klass->hooks->ref_offsets) {
+                const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
+                const auto* h = cur->klass->hooks;
+                for (uint32_t i = 0; i < h->ref_offset_count; ++i) {
+                    McjObj* ref = nullptr;
+                    std::memcpy(&ref, base + h->ref_offsets[i], sizeof(ref));
+                    if (ref) visitor.visit(ref);
+                }
+            } else if (cur->klass && cur->klass->instance_size > sizeof(McjObj)) {
                 const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
                 size_t sz = cur->klass->instance_size;
                 for (size_t off = sizeof(McjObj); off + sizeof(uintptr_t) <= sz; off += sizeof(uintptr_t)) {
@@ -477,7 +485,12 @@ void mcj_gc_collect() {
     }
 
     for (McjObj* dead : to_delete) {
-        delete dead;
+        if ((dead->gc_bits & MCJ_GC_UNSIZED_ALLOC) != 0 || (dead->klass && dead->klass->hooks != nullptr)) {
+            dead->~McjObj();
+            ::operator delete(dead);
+        } else {
+            delete dead;
+        }
     }
 #endif
 }
@@ -790,6 +803,9 @@ static uint32_t compute_identity_hash(McjObj* obj) {
 }
 
 McjString* McjObj::j_toString() {
+    if (klass && klass->hooks && klass->hooks->j_toString) {
+        return static_cast<McjString*>(klass->hooks->j_toString(this));
+    }
     const char* cname = (klass && klass->dot_name) ? klass->dot_name : "java.lang.Object";
     uint32_t h = static_cast<uint32_t>(j_hashCode());
     char buf[256];
@@ -797,57 +813,118 @@ McjString* McjObj::j_toString() {
     return mcj_str_from_utf8(buf);
 }
 
-bool McjObj::j_equals(McjObj* other) { return this == other; }
+bool McjObj::j_equals(McjObj* other) {
+    if (klass && klass->hooks && klass->hooks->j_equals) {
+        return klass->hooks->j_equals(this, other) != 0;
+    }
+    return this == other;
+}
 
-int32_t McjObj::j_hashCode() { return static_cast<int32_t>(compute_identity_hash(this)); }
+int32_t McjObj::j_hashCode() {
+    if (klass && klass->hooks && klass->hooks->j_hashCode) {
+        return klass->hooks->j_hashCode(this);
+    }
+    return static_cast<int32_t>(compute_identity_hash(this));
+}
 
 McjObj* McjObj::j_clone() {
+    if (klass && klass->hooks && klass->hooks->j_clone) {
+        return klass->hooks->j_clone(this);
+    }
     if (!klass || !mcj_is_assignable_from(&MCJ_CLS_java_lang_Cloneable, klass)) {
         mcj_throw_clone_not_supported(klass ? klass->dot_name : nullptr);
     }
     if (klass->clone_fn) {
         return klass->clone_fn(this);
     }
+    if (klass->hooks) {
+        return mcjc_clone_subobj(this);
+    }
     mcj_throw_clone_not_supported(klass->dot_name);
 }
 
-int32_t McjObj::j_compareTo(McjObj* /*other*/) {
+int32_t McjObj::j_compareTo(McjObj* other) {
+    if (klass && klass->hooks && klass->hooks->j_compareTo) {
+        return klass->hooks->j_compareTo(this, other);
+    }
     mcj_throw_class_cast(klass, &MCJ_CLS_java_lang_Comparable);
 }
 
-int32_t McjObj::j_compare(McjObj* /*a*/, McjObj* /*b*/) {
+int32_t McjObj::j_compare(McjObj* a, McjObj* b) {
+    if (klass && klass->hooks && klass->hooks->j_compare) {
+        return klass->hooks->j_compare(this, a, b);
+    }
     mcj_throw_class_cast(klass, &MCJ_CLS_java_util_Comparator);
 }
 
-void McjObj::j_run() {}
-void McjObj::j_close() {}
+void McjObj::j_run() {
+    if (klass && klass->hooks && klass->hooks->j_run) klass->hooks->j_run(this);
+}
+void McjObj::j_close() {
+    if (klass && klass->hooks && klass->hooks->j_close) klass->hooks->j_close(this);
+}
 
 McjObj* McjObj::j_iterator() {
+    if (klass && klass->hooks && klass->hooks->j_iterator) {
+        return klass->hooks->j_iterator(this);
+    }
     mcj_throw_uoe("iterator() not supported");
 }
 
-bool McjObj::j_hasNext() { return false; }
+bool McjObj::j_hasNext() {
+    if (klass && klass->hooks && klass->hooks->j_hasNext) {
+        return klass->hooks->j_hasNext(this) != 0;
+    }
+    return false;
+}
 
 McjObj* McjObj::j_next() {
+    if (klass && klass->hooks && klass->hooks->j_next) {
+        return klass->hooks->j_next(this);
+    }
     mcj_throw_nsee();
 }
 
 int32_t McjObj::j_charSequenceLength() {
+    if (klass && klass->hooks && klass->hooks->j_charSequenceLength) {
+        return klass->hooks->j_charSequenceLength(this);
+    }
     McjString* s = j_toString();
     return s ? s->length() : 0;
 }
 
 uint16_t McjObj::j_charSequenceCharAt(int32_t idx) {
+    if (klass && klass->hooks && klass->hooks->j_charSequenceCharAt) {
+        return static_cast<uint16_t>(klass->hooks->j_charSequenceCharAt(this, idx) & 0xFFFF);
+    }
     McjString* s = j_toString();
     return s ? s->j_charSequenceCharAt(idx) : 0;
 }
 
-McjObj* McjObj::j_apply(McjObj* /*arg*/) { mcj_throw_uoe("Function.apply not implemented"); }
-McjObj* McjObj::j_biApply(McjObj* /*a*/, McjObj* /*b*/) { mcj_throw_uoe("BiFunction.apply not implemented"); }
-bool McjObj::j_test(McjObj* /*arg*/) { mcj_throw_uoe("Predicate.test not implemented"); }
-void McjObj::j_accept(McjObj* /*arg*/) { mcj_throw_uoe("Consumer.accept not implemented"); }
-void McjObj::j_biAccept(McjObj* /*a*/, McjObj* /*b*/) { mcj_throw_uoe("BiConsumer.accept not implemented"); }
-McjObj* McjObj::j_get() { mcj_throw_uoe("Supplier.get not implemented"); }
+McjObj* McjObj::j_apply(McjObj* arg) {
+    if (klass && klass->hooks && klass->hooks->j_apply) return klass->hooks->j_apply(this, arg);
+    mcj_throw_uoe("Function.apply not implemented");
+}
+McjObj* McjObj::j_biApply(McjObj* a, McjObj* b) {
+    if (klass && klass->hooks && klass->hooks->j_biApply) return klass->hooks->j_biApply(this, a, b);
+    mcj_throw_uoe("BiFunction.apply not implemented");
+}
+bool McjObj::j_test(McjObj* arg) {
+    if (klass && klass->hooks && klass->hooks->j_test) return klass->hooks->j_test(this, arg) != 0;
+    mcj_throw_uoe("Predicate.test not implemented");
+}
+void McjObj::j_accept(McjObj* arg) {
+    if (klass && klass->hooks && klass->hooks->j_accept) { klass->hooks->j_accept(this, arg); return; }
+    mcj_throw_uoe("Consumer.accept not implemented");
+}
+void McjObj::j_biAccept(McjObj* a, McjObj* b) {
+    if (klass && klass->hooks && klass->hooks->j_biAccept) { klass->hooks->j_biAccept(this, a, b); return; }
+    mcj_throw_uoe("BiConsumer.accept not implemented");
+}
+McjObj* McjObj::j_get() {
+    if (klass && klass->hooks && klass->hooks->j_get) return klass->hooks->j_get(this);
+    mcj_throw_uoe("Supplier.get not implemented");
+}
 void McjObj::mcj_trace(McjGcVisitor& /*v*/) {}
 
 // ===========================================================================
@@ -856,7 +933,7 @@ void McjObj::mcj_trace(McjGcVisitor& /*v*/) {}
 #define MCJ_DEFINE_CLASS_INFO(sym, cid, iname, dname, flgs, sup, ifaces, niface, comp, elem, dims, pkind, isz, cfn, nfn) \
     const McjClassInfo sym = {                                                                                         \
         cid, iname, dname, flgs, sup, ifaces, niface, comp, elem, dims, pkind, isz, cfn, nfn, nullptr, 0, nullptr, 0, \
-        nullptr                                                                                                        \
+        nullptr, nullptr                                                                                               \
     }
 
 // Primitive types
@@ -1771,6 +1848,9 @@ void McjThrowable::capture_stack_trace() {
 }
 
 McjString* McjThrowable::j_toString() {
+    if (klass && klass->hooks && klass->hooks->j_toString) {
+        return static_cast<McjString*>(klass->hooks->j_toString(this));
+    }
     std::string s = (klass && klass->dot_name) ? klass->dot_name : "java.lang.Throwable";
     if (detail_message) {
         s += ": ";
@@ -2360,12 +2440,21 @@ McjObj* rt_StackTraceElement_toString(McjObj* self) { return mcj_check_null(self
 
 // Enum
 McjString* McjEnumBase::j_toString() {
+    if (klass && klass->hooks && klass->hooks->j_toString) {
+        return static_cast<McjString*>(klass->hooks->j_toString(this));
+    }
     return enum_name ? enum_name : mcj_str_from_utf8("Enum");
 }
 int32_t McjEnumBase::j_hashCode() {
+    if (klass && klass->hooks && klass->hooks->j_hashCode) {
+        return klass->hooks->j_hashCode(this);
+    }
     return McjObj::j_hashCode();
 }
 int32_t McjEnumBase::j_compareTo(McjObj* other) {
+    if (klass && klass->hooks && klass->hooks->j_compareTo) {
+        return klass->hooks->j_compareTo(this, other);
+    }
     mcj_check_null(other);
     if (other->klass != klass) {
         mcj_throw_class_cast(other->klass, klass);
