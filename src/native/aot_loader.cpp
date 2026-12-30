@@ -788,8 +788,39 @@ struct LoaderState {
         out.load_stats.classes_pruned = loaded_classes.size() - out.classes.size();
     }
 
+    // Builtin class hierarchy loaded once from mcj_rt_builtins.def so RTA subtype checks
+    // cross JDK/runtime classes (e.g. AbstractQueue -> Queue, AbstractList -> List).
+    struct BuiltinHierarchy {
+        std::unordered_map<std::string, std::string> super_of;
+        std::unordered_map<std::string, std::vector<std::string>> ifaces_of;
+    };
+
+    static const BuiltinHierarchy& builtin_hierarchy() {
+        static const BuiltinHierarchy h = []() {
+            BuiltinHierarchy bh;
+#if __has_include("native/runtime/mcj_rt_builtins.def")
+#define MCJ_BUILTIN_CLASS(iname, cstruct, cisym, sup, allocfn) \
+    do { const char* s_ = (sup); if (s_ && s_[0] != '\0') bh.super_of[iname] = s_; } while (0);
+#define MCJ_BUILTIN_IFACE(iname, iface) \
+    do { bh.ifaces_of[iname].emplace_back(iface); } while (0);
+#define MCJ_BUILTIN_METHOD(owner, name, desc, cppfn, flags)
+#define MCJ_BUILTIN_SFIELD(owner, name, desc, expr)
+#define MCJ_BUILTIN_FIELD(owner, name, desc, getter, setter)
+#include "native/runtime/mcj_rt_builtins.def"
+#undef MCJ_BUILTIN_CLASS
+#undef MCJ_BUILTIN_IFACE
+#undef MCJ_BUILTIN_METHOD
+#undef MCJ_BUILTIN_SFIELD
+#undef MCJ_BUILTIN_FIELD
+#endif
+            return bh;
+        }();
+        return h;
+    }
+
     // Method-level Rapid Type Analysis (when shake_methods == true).
     void tree_shake_methods_rta() {
+        const BuiltinHierarchy& builtins = builtin_hierarchy();
         auto find_cls = [&](const std::string& name) -> const ParsedClass* {
             auto it = class_index.find(name);
             return (it == class_index.end()) ? nullptr : &loaded_classes[it->second].cls;
@@ -805,10 +836,17 @@ struct LoaderState {
                 q.pop();
                 if (cur == sup) return true;
                 if (!vis.insert(cur).second) continue;
-                const ParsedClass* pc = find_cls(cur);
-                if (!pc) continue;
-                if (!pc->super_name.empty()) q.push(pc->super_name);
-                for (const auto& ifc : pc->interfaces) q.push(ifc);
+                if (const ParsedClass* pc = find_cls(cur)) {
+                    if (!pc->super_name.empty()) q.push(pc->super_name);
+                    for (const auto& ifc : pc->interfaces) q.push(ifc);
+                } else {
+                    if (auto sit = builtins.super_of.find(cur); sit != builtins.super_of.end()) {
+                        q.push(sit->second);
+                    }
+                    if (auto iit = builtins.ifaces_of.find(cur); iit != builtins.ifaces_of.end()) {
+                        for (const auto& ifc : iit->second) q.push(ifc);
+                    }
+                }
             }
             return false;
         };
@@ -833,9 +871,13 @@ struct LoaderState {
             std::unordered_set<std::string> vis;
             while (!cur.empty() && vis.insert(cur).second) {
                 if (cur == sup) return true;
-                const ParsedClass* pc = find_cls(cur);
-                if (!pc) break;
-                cur = pc->super_name;
+                if (const ParsedClass* pc = find_cls(cur)) {
+                    cur = pc->super_name;
+                } else if (auto sit = builtins.super_of.find(cur); sit != builtins.super_of.end()) {
+                    cur = sit->second;
+                } else {
+                    break;
+                }
             }
             return false;
         };
@@ -1178,6 +1220,18 @@ struct LoaderState {
                 {"getAsBoolean", "()Z"},
                 // java.util.LinkedHashMap hook
                 {"removeEldestEntry", "(Ljava/util/Map$Entry;)Z"},
+                // java.util.stream.Collector hooks (invoked via McjMethodInfo::invoke)
+                {"supplier", "()Ljava/util/function/Supplier;"},
+                {"accumulator", "()Ljava/util/function/BiConsumer;"},
+                {"combiner", "()Ljava/util/function/BinaryOperator;"},
+                {"finisher", "()Ljava/util/function/Function;"},
+                {"characteristics", "()Ljava/util/Set;"},
+                // java.util.List / Collection hooks (invoked via McjMethodInfo::invoke)
+                {"size", "()I"},
+                {"get", "(I)Ljava/lang/Object;"},
+                {"add", "(ILjava/lang/Object;)V"},
+                // java.util.concurrent.Callable hook (invoked via McjMethodInfo::invoke)
+                {"call", "()Ljava/lang/Object;"},
                 // java.lang.Number hooks
                 {"intValue", "()I"},
                 {"longValue", "()J"},
