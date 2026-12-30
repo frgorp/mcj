@@ -58,6 +58,8 @@ void print_usage() {
         "  --max-classes-per-tu <N>   Classes per generated AOT C++ translation unit (default: 24)\n"
         "  --max-loc-per-tu <N>       Target LOC budget per generated AOT C++ TU (default: 3000; 0 = class-count only)\n"
         "  --no-obj-cache             Disable incremental per-TU .o disk cache for AOT builds\n"
+        "  --emit-llvm, --emit-ir     Write generated AOT LLVM IR (.ll) instead of invoking Clang\n"
+        "  --keep-ir                  Keep generated intermediate .ll file(s) alongside AOT binary\n"
         "  --emit-cpp                 Write generated AOT C++ source instead of invoking C++ compiler\n"
         "  --keep-cpp                 Keep generated intermediate .cpp file(s) alongside AOT binary\n"
         "  -O0..-O3                   AOT native optimization level (default: -O3)\n"
@@ -385,6 +387,8 @@ int run_aot_subcommand(int argc, char** argv) {
         else if (a == "--main" && i + 1 < args.size()) opts.main_class = args[++i];
         else if (a == "--target" && i + 1 < args.size()) opts.target = args[++i];
         else if (a == "--shared") opts.shared_lib = true;
+        else if (a == "--emit-llvm" || a == "--emit-ir") opts.emit_llvm_only = true;
+        else if (a == "--keep-ir") opts.keep_ir = true;
         else if (a == "--emit-cpp") opts.emit_cpp_only = true;
         else if (a == "--keep-cpp") opts.keep_cpp = true;
         else if (a == "--stats") opts.stats = true;
@@ -423,7 +427,9 @@ int run_aot_subcommand(int argc, char** argv) {
         return 1;
     }
     if (opts.output_path.empty()) {
-        opts.output_path = opts.emit_cpp_only ? "a.out.cpp" : (opts.shared_lib ? "libmcj_app.so" : "a.out");
+        opts.output_path = opts.emit_llvm_only ? "a.out.ll"
+                         : (opts.emit_cpp_only ? "a.out.cpp"
+                         : (opts.shared_lib ? "libmcj_app.so" : "a.out"));
     }
 
     mcj::AotLoadOptions load_opts;
@@ -733,6 +739,8 @@ int main(int argc, char** argv) {
             aot_release_version = std::atoi(args[++i].c_str());
         }
         else if (a == "--verbose") { aot_verbose = true; }
+        else if (a == "--emit-llvm" || a == "--emit-ir") { aot_opts.emit_llvm_only = true; }
+        else if (a == "--keep-ir") { aot_opts.keep_ir = true; }
         else if (a == "--emit-cpp") { aot_opts.emit_cpp_only = true; }
         else if (a == "--keep-cpp") { aot_opts.keep_cpp = true; }
         else if (a == "-O0") { aot_opts.opt_level = 0; }
