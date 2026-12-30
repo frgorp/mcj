@@ -822,15 +822,66 @@ struct LoaderState {
             return nullptr;
         };
 
+        auto package_of = [](std::string_view cls) -> std::string_view {
+            size_t slash = cls.rfind('/');
+            return (slash == std::string_view::npos) ? std::string_view{} : cls.substr(0, slash);
+        };
+
+        auto is_subclass_of = [&](const std::string& sub, const std::string& sup) -> bool {
+            if (sub == sup || sup == "java/lang/Object") return true;
+            std::string cur = sub;
+            std::unordered_set<std::string> vis;
+            while (!cur.empty() && vis.insert(cur).second) {
+                if (cur == sup) return true;
+                const ParsedClass* pc = find_cls(cur);
+                if (!pc) break;
+                cur = pc->super_name;
+            }
+            return false;
+        };
+
+        // JVMS §5.4.5 Method Overriding (including transitive package-private chains)
+        std::function<bool(const ParsedClass&, const ParsedMethod&,
+                           const ParsedClass&, const ParsedMethod&)> method_overrides;
+        method_overrides = [&](const ParsedClass& sub_cls, const ParsedMethod& sub_m,
+                               const ParsedClass& sup_cls, const ParsedMethod& sup_m) -> bool {
+            if (&sub_cls == &sup_cls) return true;
+            if (sub_m.name != sup_m.name || sub_m.descriptor != sup_m.descriptor) return false;
+            if ((sub_m.access_flags & (ACC_PRIVATE | ACC_STATIC)) ||
+                (sup_m.access_flags & (ACC_PRIVATE | ACC_STATIC))) return false;
+            if (!is_subclass_of(sub_cls.name, sup_cls.name)) return false;
+            if (sup_m.access_flags & (ACC_PUBLIC | ACC_PROTECTED)) return true;
+            if (package_of(sub_cls.name) == package_of(sup_cls.name)) return true;
+
+            std::string cur = sub_cls.super_name;
+            std::unordered_set<std::string> vis;
+            while (!cur.empty() && cur != sup_cls.name && vis.insert(cur).second) {
+                const ParsedClass* mid = find_cls(cur);
+                if (!mid) break;
+                for (const auto& mid_m : mid->methods) {
+                    if (mid_m.name == sup_m.name && mid_m.descriptor == sup_m.descriptor &&
+                        !(mid_m.access_flags & (ACC_PRIVATE | ACC_STATIC))) {
+                        if (method_overrides(sub_cls, sub_m, *mid, mid_m) &&
+                            method_overrides(*mid, mid_m, sup_cls, sup_m)) {
+                            return true;
+                        }
+                    }
+                }
+                cur = mid->super_name;
+            }
+            return false;
+        };
+
         // Resolve method(s) per JVMS §5.4.3.3 / §5.4.3.4 / §5.4.5:
         // - Filters ACC_STATIC and ACC_PRIVATE according to invocation kind
+        // - Enforces JVMS §5.4.5 package-private override checks relative to declared_owner
         // - Uses maximally-specific superinterface resolution for default methods
         enum class ResolveKind : uint8_t { VIRTUAL, STATIC, SPECIAL };
         using ResolvedMethod = std::pair<const ParsedClass*, const ParsedMethod*>;
 
         auto resolve_methods = [&](const std::string& start_cls, const std::string& name,
-                                   const std::string& desc,
-                                   ResolveKind kind) -> std::vector<ResolvedMethod> {
+                                   const std::string& desc, ResolveKind kind,
+                                   const std::string& declared_owner = "") -> std::vector<ResolvedMethod> {
             std::vector<ResolvedMethod> result;
             const ParsedClass* start_pc = find_cls(start_cls);
             if (!start_pc) return result;
@@ -864,6 +915,25 @@ struct LoaderState {
                     return result;
                 }
             } else if (!(start_pc->access_flags & ACC_INTERFACE)) {
+                // For VIRTUAL dispatch, check if declared_owner resolves to a package-private method
+                const ParsedClass* decl_cls = nullptr;
+                const ParsedMethod* decl_m = nullptr;
+                if (kind == ResolveKind::VIRTUAL && !declared_owner.empty()) {
+                    std::string dcur = declared_owner;
+                    std::unordered_set<std::string> dvis;
+                    while (!dcur.empty() && dvis.insert(dcur).second) {
+                        const ParsedClass* dc = find_cls(dcur);
+                        if (!dc) break;
+                        const ParsedMethod* dm = find_declared_method(dc, name, desc);
+                        if (dm && !(dm->access_flags & (ACC_STATIC | ACC_PRIVATE))) {
+                            decl_cls = dc;
+                            decl_m = dm;
+                            break;
+                        }
+                        dcur = dc->super_name;
+                    }
+                }
+
                 std::string cur = start_cls;
                 std::unordered_set<std::string> vis;
                 while (!cur.empty() && vis.insert(cur).second) {
@@ -874,6 +944,11 @@ struct LoaderState {
                         bool is_priv = (m->access_flags & ACC_PRIVATE) != 0;
                         // Private methods never participate in virtual dispatch or superclass lookup
                         if (is_priv && (kind == ResolveKind::VIRTUAL || cur != start_cls)) {
+                            cur = pc->super_name;
+                            continue;
+                        }
+                        if (decl_cls && decl_m && !(decl_m->access_flags & (ACC_PUBLIC | ACC_PROTECTED)) &&
+                            !method_overrides(*pc, *m, *decl_cls, *decl_m)) {
                             cur = pc->super_name;
                             continue;
                         }
@@ -1062,7 +1137,7 @@ struct LoaderState {
             };
             for (const auto& hk : kRuntimeHooks) {
                 for (const auto& [impl_cls, impl_m] :
-                     resolve_methods(cls_name, hk.first, hk.second, ResolveKind::VIRTUAL)) {
+                     resolve_methods(cls_name, hk.first, hk.second, ResolveKind::VIRTUAL, cls_name)) {
                     mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
                 }
             }
@@ -1071,7 +1146,7 @@ struct LoaderState {
             for (const auto& vd : dispatched_virtuals) {
                 if (is_subtype(cls_name, vd.owner)) {
                     for (const auto& [impl_cls, impl_m] :
-                         resolve_methods(cls_name, vd.name, vd.desc, ResolveKind::VIRTUAL)) {
+                         resolve_methods(cls_name, vd.name, vd.desc, ResolveKind::VIRTUAL, vd.owner)) {
                         mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
                     }
                 }
@@ -1095,7 +1170,7 @@ struct LoaderState {
             for (const auto& inst : instantiated_list) {
                 if (is_subtype(inst, owner)) {
                     for (const auto& [impl_cls, impl_m] :
-                         resolve_methods(inst, name, desc, ResolveKind::VIRTUAL)) {
+                         resolve_methods(inst, name, desc, ResolveKind::VIRTUAL, owner)) {
                         mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
                     }
                 }
