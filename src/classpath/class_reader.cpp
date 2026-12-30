@@ -630,6 +630,12 @@ bool parse_class_full(const uint8_t* data, size_t len, ParsedClass& out) {
                             lne.line_number = csub.u2();
                             if (csub.ok) m.code.line_numbers.push_back(lne);
                         }
+                    } else if (cname == "StackMapTable") {
+                        if (csub.len > 0) {
+                            m.code.stack_map_table.assign(csub.data, csub.data + csub.len);
+                        } else {
+                            m.code.stack_map_table.clear();
+                        }
                     }
                 }
             } else if (aname == "Exceptions") {

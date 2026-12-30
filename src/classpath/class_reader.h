@@ -128,6 +128,7 @@ struct ParsedCode {
     std::vector<uint8_t> bytecode;
     std::vector<ExceptionHandler> exceptions;
     std::vector<LineNumberEntry> line_numbers;
+    std::vector<uint8_t> stack_map_table; // raw StackMapTable attribute bytes (empty if absent)
 
     // Resolve JVM source line number for a bytecode PC (-1 if unavailable).
     int line_for_pc(size_t pc) const;
