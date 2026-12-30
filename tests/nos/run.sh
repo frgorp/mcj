@@ -31,7 +31,7 @@ payload() {
     grep -q "$expected" "$name"
     if [[ $name == im* ]]; then
         grep -qx "received $name" "$name.err"
-        grep -q "cow=${name:2:1} " "$name"
+        grep -q "private=${name:2:1} " "$name"
     fi
 }
 series() {

@@ -92,47 +92,57 @@ void spawn(State* s, int index, Entry entry, Word tid, Word tls, Word clear_tid)
                    "r"(fs), "r"(state), "r"(slot), "b"(entry) : "rcx", "r11", "memory", "cc");
     ok(result, "clone");
 }
-// Aligned runs stay file-backed until written. Each restore gets independent
-// COW pages, and the kernel retains the backing inode after close/unlink.
-void overlay(int fd, const Run& r, int prot) {
-    if (r.offset == Guard) return;
-    if (r.offset == Zero) {
-        clear(r.addr, r.size); // explicit private override of original file data
-        return;
-    }
-    if ((r.addr | r.size | r.offset) % Page == 0) {
-        ok(raw(SYS_mmap, r.addr, r.size, prot, MAP_PRIVATE | MAP_FIXED, fd, r.offset),
-           "map private image pages");
-        return;
-    }
-    // A partial run cannot replace its neighbors. Copy just its bytes into
-    // the initial writable VMA; executable mappings must obey mount policy.
-    if (prot & PROT_EXEC) fail("unaligned executable run", 0);
-    for (Word off = 0; off < r.size;) {
-        long n = raw(SYS_pread64, fd, r.addr + off, r.size - off, r.offset + off);
-        if (n <= 0) fail("pread", n);
-        off += n;
+// v3 runs can span hundreds of MiB of contiguous heap. Distribute bounded
+// chunks rather than whole runs so even one large region uses all workers.
+void load(State* s) {
+    constexpr Word Chunk = 1 << 20;
+    const auto& im = s->image;
+    Word index = __atomic_fetch_add(&s->next_chunk, 1, __ATOMIC_RELAXED);
+    Word base = 0;
+    for (int i = 0; i < im.h.runs; ++i) {
+        const Run& r = im.runs[i];
+        if (r.offset == Guard) continue;
+        Word limit = base + (r.size + Chunk - 1) / Chunk;
+        while (index < limit) {
+            Word off = (index - base) * Chunk;
+            Word end = off + Chunk < r.size ? off + Chunk : r.size;
+            if (r.offset == Zero) {
+                clear(r.addr + off, end - off);
+            } else {
+                while (off < end) {
+                    long n = raw(SYS_pread64, s->pages, r.addr + off, end - off, r.offset + off);
+                    if (n <= 0) fail("pread", n);
+                    off += n;
+                }
+            }
+            index = __atomic_fetch_add(&s->next_chunk, 1, __ATOMIC_RELAXED);
+        }
+        base = limit;
     }
 }
+void worker(State* s, int) {
+    load(s);
+    raw(SYS_exit, 0);
+    __builtin_unreachable();
+}
 void pages(State* s) {
-    auto& im = s->image;
-    int run = 0;
+    // The launcher is the fourth worker. CLONE_CHILD_CLEARTID clears and
+    // wakes a shared futex on exit, before closing the FD or changing VMAs.
+    for (int i = 1; i < Workers; ++i) {
+        Word tid = Word(&s->workers[i]);
+        spawn(s, MaxThreads + i, worker, tid, 0, tid);
+    }
+    load(s);
+    for (int i = 1; i < Workers; ++i)
+        while (int tid = __atomic_load_n(&s->workers[i], __ATOMIC_ACQUIRE))
+            raw(SYS_futex, Word(&s->workers[i]), FUTEX_WAIT, tid);
+    ok(raw(SYS_close, s->pages), "close pages");
+    const auto& im = s->image;
     for (int i = 0; i < im.h.maps; ++i) {
         const auto& m = im.maps[i];
-        if (m.kind >= Vvar || m.shared) continue;
-        const Word end = m.start + m.size;
-        while (run < im.h.runs && im.runs[run].addr < end) {
-            const auto& r = im.runs[run++];
-            if (r.addr < m.start || r.size > end - r.addr ||
-                (r.offset < Guard && (r.offset > im.h.bytes || r.size > im.h.bytes - r.offset)))
-                fail("invalid image run", 0);
-            overlay(s->pages, r, m.prot);
-        }
-        if (m.prot != (PROT_READ | PROT_WRITE))
+        if (m.kind < Vvar && !m.shared && m.prot != (PROT_READ | PROT_WRITE))
             ok(raw(SYS_mprotect, m.start, m.size, m.prot), "mprotect");
     }
-    if (run != im.h.runs) fail("unmapped image run", 0);
-    ok(raw(SYS_close, s->pages), "close pages");
     for (int i = 0; i < im.h.runs; ++i) {
         const auto& r = im.runs[i];
         if (r.offset == Guard)

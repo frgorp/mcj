@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <sys/resource.h>
 #include <sys/rseq.h>
+#include <sys/statvfs.h>
 #include <sys/utsname.h>
 
 namespace nos {
@@ -194,6 +195,30 @@ State* island(const Image& im, Word size) {
     }
     throw std::runtime_error("no disjoint scratch island");
 }
+// Validate once before the launcher is unmapped. Eagerly copying bytes into
+// writable memory must still honor the backing filesystem's noexec policy.
+void validate_runs(const Image& im, int pages) {
+    struct statvfs fs;
+    check(fstatvfs(pages, &fs), "pages.bin filesystem");
+    int run = 0;
+    for (int i = 0; i < im.h.maps; ++i) {
+        const auto& m = im.maps[i];
+        if (m.kind >= Vvar || m.shared) continue;
+        Word start = m.start;
+        const Word end = m.start + m.size;
+        while (run < im.h.runs && im.runs[run].addr < end) {
+            const Run& r = im.runs[run++];
+            require(r.addr >= start && r.size && r.size <= end - r.addr, "invalid image run");
+            if (r.offset < Guard)
+                require(r.offset <= im.h.bytes && r.size <= im.h.bytes - r.offset,
+                        "image run outside pages.bin");
+            require(!(m.prot & PROT_EXEC) || !(fs.f_flag & ST_NOEXEC),
+                    "executable image pages on a noexec filesystem");
+            start = r.addr + r.size;
+        }
+    }
+    require(run == im.h.runs, "unmapped image run");
+}
 void restore(const Options& opt) {
     rlimit limit;
     check(getrlimit(RLIMIT_NOFILE, &limit), "getrlimit");
@@ -213,6 +238,7 @@ void restore(const Options& opt) {
     require(key(opt.key) == h.key, "image key mismatch");
     check(fstat(pages, &st), "pages.bin");
     require(Word(st.st_size) == h.bytes, "incorrect pages.bin length");
+    validate_runs(saved, pages);
     Word code_size = Word(nos_end) - Word(nos_begin);
     Word total = sizeof(State) + ((code_size + Page-1) & -Word(Page));
     State* s = island(saved, total);
