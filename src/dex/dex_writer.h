@@ -33,6 +33,7 @@ struct DexFieldDef {
     std::string type_desc; // JVM descriptor e.g. "I", "Ljava/lang/String;"
     ConstValue const_value;
     std::vector<ParsedAnnotation> annotations;
+    bool requires_v037 = false; // interface default/static/private methods or interface invoke-static/direct/super
 };
 
 struct DexMethodDef {
@@ -57,6 +58,7 @@ struct DexClassDef {
     std::vector<DexMethodDef> direct_methods;  // static, private, <init>, <clinit>
     std::vector<DexMethodDef> virtual_methods;
     std::vector<ParsedAnnotation> annotations;
+    bool requires_v037 = false; // interface default/static/private methods or interface invoke-static/direct/super
 };
 
 // Reference pools accumulated during bytecode translation
@@ -100,10 +102,13 @@ struct DexClassBuild {
 class DexBuilder {
 public:
     void add_class(DexClassBuild cls);
-    std::vector<uint8_t> build();
+    void set_min_version(int ver) { min_version_ = ver; }
+    // Returns empty vector if any 16-bit-indexed table exceeds max_refs (clamped to <= 65535).
+    std::vector<uint8_t> build(uint32_t max_refs = 65535);
 
 private:
     std::vector<DexClassBuild> classes_;
+    int min_version_ = 35;
 };
 
 } // namespace mcj

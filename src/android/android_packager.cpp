@@ -2,6 +2,7 @@
 #include "classpath/classpath.h"
 #include "classpath/zip_reader.h"
 #include "common/util.h"
+#include "dex/class_to_dex.h"
 #include "java/codegen.h"
 #include "java/parser.h"
 #include "java/sema.h"
@@ -1415,29 +1416,37 @@ bool package_standalone_apk(
             return false;
         }
     } else {
-        // Cached dependency library DEXes:
+        // Cached dependency library DEXes (FR-9 + FR-10):
         //  1) Fast per-project stat check (0 ms on hot incremental rebuilds).
-        //  2) Global content-addressed cache under `<cache>/lib-dex/<dep-sig>/` (matching
-        //     `aar-unpacked` and `aar-flat`), populated atomically via temp-dir rename and
-        //     hardlinked (fallback: copied) into `out_base/lib-dex/` so `--clean` builds reuse
-        //     unchanged dependency shards instantaneously without re-running `d8`.
+        //  2) Global content-addressed cache under `<cache>/lib-dex/<tool-tag>-<hash>/`
+        //     (populated atomically via temp-dir rename, hardlinked into `out_base/lib-dex/`).
+        //  3) Prefers native C++ multi-DEX `mcj dex` (`mcj-dex-v1-*`) for debug builds (no `d8`
+        //     process!), falling back cleanly to `d8` (`d8-v3-*`) only on unsupported exotic
+        //     bytecode / bootstrap methods.
         fs::path lib_dex_dir = out_base / "lib-dex";
         fs::path lib_dex_sig_path = out_base / "lib-dex.sig";
-        const std::string dex_tool_tag = "d8-v3";
+        const std::string mcj_dex_tag = "mcj-dex-v4";
+        const std::string d8_dex_tag = "d8-v3";
 
         std::vector<std::string> sorted_deps = dep_jars;
         std::sort(sorted_deps.begin(), sorted_deps.end());
 
-        std::ostringstream fast_ss;
-        fast_ss << dex_tool_tag << "|" << cfg.min_sdk << "|" << cfg.compile_sdk
-                << "|" << d8_jar << ":" << file_stat_sig(d8_jar)
-                << "|" << res_out.r_jar_path << ":" << file_stat_sig(res_out.r_jar_path) << "|";
-        for (const auto& dj : sorted_deps) fast_ss << dj << ":" << file_stat_sig(dj) << ";";
-        std::string want_sig = hex64(fnv1a_64(fast_ss.str()));
+        std::ostringstream deps_fast_ss;
+        deps_fast_ss << "|" << cfg.min_sdk << "|" << cfg.compile_sdk
+                     << "|" << res_out.r_jar_path << ":" << file_stat_sig(res_out.r_jar_path) << "|";
+        for (const auto& dj : sorted_deps) deps_fast_ss << dj << ":" << file_stat_sig(dj) << ";";
+        std::string want_mcj_sig = hex64(fnv1a_64(mcj_dex_tag + deps_fast_ss.str()));
+        std::string want_d8_sig = hex64(fnv1a_64(d8_dex_tag + "|" + d8_jar + ":" + file_stat_sig(d8_jar) + deps_fast_ss.str()));
+        std::string want_sig = want_mcj_sig;
 
         std::string prev_sig;
-        bool lib_dex_valid = read_file_string(lib_dex_sig_path.string(), prev_sig) &&
-                             prev_sig == want_sig && fs::is_regular_file(lib_dex_dir / "classes.dex", ec);
+        bool lib_dex_valid = false;
+        if (read_file_string(lib_dex_sig_path.string(), prev_sig) &&
+            fs::is_regular_file(lib_dex_dir / "classes.dex", ec) &&
+            (prev_sig == want_mcj_sig || prev_sig == want_d8_sig)) {
+            want_sig = prev_sig;
+            lib_dex_valid = true;
+        }
         if (!lib_dex_valid) {
             Timer t_libdex;
             // Content-addressed signature (ignores local R.jar timestamps/paths so `--clean` hits!).
@@ -1448,69 +1457,18 @@ bool package_standalone_apk(
             uint64_t r_hash = (!res_out.r_jar_path.empty() && fs::is_regular_file(res_out.r_jar_path, ec))
                                   ? hash_jar_contents(res_out.r_jar_path)
                                   : 0;
-            std::ostringstream gsig_ss;
-            gsig_ss << dex_tool_tag << "|" << cfg.min_sdk << "|" << cfg.compile_sdk
-                    << "|" << fs::path(d8_jar).parent_path().parent_path().filename().string()
-                    << ":" << hex64(hash_single_file(d8_jar))
-                    << "|R:" << hex64(r_hash) << "|";
+            std::ostringstream gdeps_ss;
+            gdeps_ss << "|" << cfg.min_sdk << "|R:" << hex64(r_hash) << "|";
             for (size_t i = 0; i < sorted_deps.size(); ++i) {
-                gsig_ss << fs::path(sorted_deps[i]).filename().string() << ":" << hex64(dep_hashes[i]) << ";";
+                gdeps_ss << fs::path(sorted_deps[i]).filename().string() << ":" << hex64(dep_hashes[i]) << ";";
             }
-            std::string global_sig = dex_tool_tag + "-" + hex64(fnv1a_64(gsig_ss.str()));
-
+            std::string global_mcj_sig = mcj_dex_tag + "-" + hex64(fnv1a_64(mcj_dex_tag + gdeps_ss.str()));
             fs::path global_root = fs::path(get_cache_dir()) / "lib-dex";
-            fs::path global_dir = global_root / global_sig;
-            bool global_hit = fs::is_regular_file(global_dir / ".complete", ec) &&
-                              fs::is_regular_file(global_dir / "classes.dex", ec);
 
-            if (global_hit) {
-                int nshards = link_or_copy_dex_shards(global_dir, lib_dex_dir);
-                if (nshards > 0) {
-                    if (!quiet) {
-                        std::cout << "==> lib-dex: global cache hit (" << nshards << " shard(s) in "
-                                  << t_libdex.elapsed_ms() << " ms)" << std::endl;
-                    }
-                    lib_dex_valid = true;
-                }
-            }
-
-            if (!lib_dex_valid) {
-                if (!quiet) {
-                    std::cout << "==> Pre-dexing " << dep_jars.size() << " dependency JAR(s) (cached globally in "
-                              << global_root.string() << ")..." << std::endl;
-                }
-                fs::create_directories(global_root, ec);
-                fs::path tmp_dir = global_root / (global_sig + ".tmp." + std::to_string(::getpid()));
-                fs::remove_all(tmp_dir, ec);
-                fs::create_directories(tmp_dir, ec);
-
-                fs::path d8_args = out_base / "d8-libs.args";
-                {
-                    std::ofstream do_s(d8_args);
-                    do_s << "--min-api\n" << cfg.min_sdk << "\n";
-                    do_s << "--lib\n" << android_jar << "\n";
-                    do_s << "--output\n" << tmp_dir.string() << "\n";
-                    if (!res_out.r_jar_path.empty() && fs::is_regular_file(res_out.r_jar_path, ec)) {
-                        do_s << res_out.r_jar_path << "\n";
-                    }
-                    for (const auto& dj : dep_jars) {
-                        if (fs::is_regular_file(dj, ec)) do_s << dj << "\n";
-                    }
-                }
-                std::string d8_log, d8_err;
-                std::string d8_tool_args = "@\"" + d8_args.string() + "\"";
-                std::string d8_cmd = java_env_prefix + "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.D8 " + d8_tool_args;
-                if (!run_sdk_tool_aot_or_jvm("d8", d8_jar, "com.android.tools.r8.D8", "none",
-                                             d8_tool_args, d8_cmd, 180, /*auto_compile=*/true, quiet, d8_log, d8_err)) {
-                    fs::remove_all(tmp_dir, ec);
-                    err_out = "Dependency pre-dexing (d8) failed:\n" + d8_err;
-                    return false;
-                }
+            auto publish_and_link = [&](fs::path& tmp_dir, const fs::path& global_dir, int& out_shards) -> bool {
                 const std::string ok_mark = "ok\n";
                 write_file_bytes((tmp_dir / ".complete").string(),
                                  reinterpret_cast<const uint8_t*>(ok_mark.data()), ok_mark.size());
-
-                // Atomic publish into global cache (if a parallel build won the race, reuse its dir).
                 std::error_code rec;
                 fs::rename(tmp_dir, global_dir, rec);
                 if (rec) {
@@ -1523,11 +1481,156 @@ bool package_standalone_apk(
                     }
                 }
                 fs::path src_dir = (!rec || fs::is_regular_file(global_dir / "classes.dex", ec)) ? global_dir : tmp_dir;
-                int nshards = link_or_copy_dex_shards(src_dir, lib_dex_dir);
+                out_shards = link_or_copy_dex_shards(src_dir, lib_dex_dir);
                 if (src_dir == tmp_dir) fs::remove_all(tmp_dir, ec);
-                if (nshards <= 0) {
-                    err_out = "Dependency pre-dexing produced no classes*.dex shards";
-                    return false;
+                return out_shards > 0;
+            };
+
+            // 1) Try native C++ `mcj dex` global cache hit first.
+            fs::path global_mcj_dir = global_root / global_mcj_sig;
+            if (fs::is_regular_file(global_mcj_dir / ".complete", ec) &&
+                fs::is_regular_file(global_mcj_dir / "classes.dex", ec)) {
+                int nshards = link_or_copy_dex_shards(global_mcj_dir, lib_dex_dir);
+                if (nshards > 0) {
+                    if (!quiet) {
+                        std::cout << "==> lib-dex: global cache hit (" << nshards << " native shard(s) in "
+                                  << t_libdex.elapsed_ms() << " ms)" << std::endl;
+                    }
+                    want_sig = want_mcj_sig;
+                    lib_dex_valid = true;
+                }
+            }
+
+            // 2) Try native C++ multi-DEX `mcj dex` on R.jar + dep_jars.
+            if (!lib_dex_valid) {
+                Timer t_native;
+                std::vector<std::string> input_jars;
+                if (!res_out.r_jar_path.empty() && fs::is_regular_file(res_out.r_jar_path, ec)) {
+                    input_jars.push_back(res_out.r_jar_path);
+                }
+                for (const auto& dj : dep_jars) {
+                    if (fs::is_regular_file(dj, ec)) input_jars.push_back(dj);
+                }
+                if (!quiet) {
+                    std::cout << "==> Pre-dexing " << dep_jars.size() << " dependency JAR(s) natively with mcj dex..."
+                              << std::endl;
+                }
+                struct JarClasses { std::vector<std::pair<std::string, std::vector<uint8_t>>> items; };
+                std::vector<JarClasses> per_jar(input_jars.size());
+                parallel_for(input_jars.size(), [&](size_t ji) {
+                    ZipArchive za;
+                    if (!za.open_file(input_jars[ji])) return;
+                    for (const auto& e : za.entries()) {
+                        if (e.is_directory() || !ends_with(e.name, ".class")) continue;
+                        if (e.name == "module-info.class" || ends_with(e.name, "/module-info.class")) continue;
+                        if (starts_with(e.name, "META-INF/versions/")) continue;
+                        std::vector<uint8_t> d;
+                        if (za.extract_entry(e, d) && !d.empty()) {
+                            per_jar[ji].items.emplace_back(e.name, std::move(d));
+                        }
+                    }
+                });
+                std::vector<std::vector<uint8_t>> class_bufs;
+                size_t est = 0;
+                for (const auto& jc : per_jar) est += jc.items.size();
+                class_bufs.reserve(est);
+                std::unordered_set<std::string> seen_cls;
+                seen_cls.reserve(est * 2);
+                for (auto& jc : per_jar) {
+                    for (auto& kv : jc.items) {
+                        if (seen_cls.insert(kv.first).second) class_bufs.push_back(std::move(kv.second));
+                    }
+                    jc.items.clear();
+                }
+
+                std::vector<std::vector<uint8_t>> shards;
+                std::string dex_err;
+                if (compile_classes_to_multi_dex(class_bufs, shards, 65000, &dex_err) && !shards.empty()) {
+                    fs::create_directories(global_root, ec);
+                    fs::path tmp_dir = global_root / (global_mcj_sig + ".tmp." + std::to_string(::getpid()));
+                    fs::remove_all(tmp_dir, ec);
+                    fs::create_directories(tmp_dir, ec);
+                    bool wrote_ok = true;
+                    for (size_t si = 0; si < shards.size(); ++si) {
+                        std::string fn = (si == 0) ? "classes.dex" : ("classes" + std::to_string(si + 1) + ".dex");
+                        if (!write_file_bytes((tmp_dir / fn).string(), shards[si])) { wrote_ok = false; break; }
+                    }
+                    int nshards = 0;
+                    if (wrote_ok && publish_and_link(tmp_dir, global_mcj_dir, nshards)) {
+                        if (!quiet) {
+                            std::cout << "    Pre-dexed " << class_bufs.size() << " class(es) -> " << nshards
+                                      << " shard(s) natively in " << t_native.elapsed_ms() << " ms" << std::endl;
+                        }
+                        want_sig = want_mcj_sig;
+                        lib_dex_valid = true;
+                    } else {
+                        fs::remove_all(tmp_dir, ec);
+                    }
+                } else if (!quiet) {
+                    std::cout << "    [mcj] native mcj dex unavailable ("
+                              << (dex_err.empty() ? "unknown error" : dex_err) << "); falling back to d8" << std::endl;
+                }
+            }
+
+            // 3) Fallback to `d8` (with its own global `d8-v3-*` cache slot).
+            if (!lib_dex_valid) {
+                std::ostringstream gd8_ss;
+                gd8_ss << d8_dex_tag << "|" << cfg.min_sdk << "|" << cfg.compile_sdk
+                       << "|" << fs::path(d8_jar).parent_path().parent_path().filename().string()
+                       << ":" << hex64(hash_single_file(d8_jar))
+                       << "|R:" << hex64(r_hash) << "|";
+                for (size_t i = 0; i < sorted_deps.size(); ++i) {
+                    gd8_ss << fs::path(sorted_deps[i]).filename().string() << ":" << hex64(dep_hashes[i]) << ";";
+                }
+                std::string global_d8_sig = d8_dex_tag + "-" + hex64(fnv1a_64(gd8_ss.str()));
+                fs::path global_d8_dir = global_root / global_d8_sig;
+
+                if (fs::is_regular_file(global_d8_dir / ".complete", ec) &&
+                    fs::is_regular_file(global_d8_dir / "classes.dex", ec)) {
+                    int nshards = link_or_copy_dex_shards(global_d8_dir, lib_dex_dir);
+                    if (nshards > 0) {
+                        if (!quiet) {
+                            std::cout << "==> lib-dex: global cache hit (" << nshards << " d8 shard(s) in "
+                                      << t_libdex.elapsed_ms() << " ms)" << std::endl;
+                        }
+                        want_sig = want_d8_sig;
+                        lib_dex_valid = true;
+                    }
+                }
+                if (!lib_dex_valid) {
+                    fs::create_directories(global_root, ec);
+                    fs::path tmp_dir = global_root / (global_d8_sig + ".tmp." + std::to_string(::getpid()));
+                    fs::remove_all(tmp_dir, ec);
+                    fs::create_directories(tmp_dir, ec);
+
+                    fs::path d8_args = out_base / "d8-libs.args";
+                    {
+                        std::ofstream do_s(d8_args);
+                        do_s << "--min-api\n" << cfg.min_sdk << "\n";
+                        do_s << "--lib\n" << android_jar << "\n";
+                        do_s << "--output\n" << tmp_dir.string() << "\n";
+                        if (!res_out.r_jar_path.empty() && fs::is_regular_file(res_out.r_jar_path, ec)) {
+                            do_s << res_out.r_jar_path << "\n";
+                        }
+                        for (const auto& dj : dep_jars) {
+                            if (fs::is_regular_file(dj, ec)) do_s << dj << "\n";
+                        }
+                    }
+                    std::string d8_log, d8_err;
+                    std::string d8_tool_args = "@\"" + d8_args.string() + "\"";
+                    std::string d8_cmd = java_env_prefix + "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.D8 " + d8_tool_args;
+                    if (!run_sdk_tool_aot_or_jvm("d8", d8_jar, "com.android.tools.r8.D8", "none",
+                                                 d8_tool_args, d8_cmd, 180, /*auto_compile=*/true, quiet, d8_log, d8_err)) {
+                        fs::remove_all(tmp_dir, ec);
+                        err_out = "Dependency pre-dexing (d8) failed:\n" + d8_err;
+                        return false;
+                    }
+                    int nshards = 0;
+                    if (!publish_and_link(tmp_dir, global_d8_dir, nshards)) {
+                        err_out = "Dependency pre-dexing produced no classes*.dex shards";
+                        return false;
+                    }
+                    want_sig = want_d8_sig;
                 }
             }
             write_file_bytes(lib_dex_sig_path.string(), reinterpret_cast<const uint8_t*>(want_sig.data()), want_sig.size());

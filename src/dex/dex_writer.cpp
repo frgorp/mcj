@@ -202,7 +202,8 @@ void DexBuilder::add_class(DexClassBuild cls) {
     classes_.push_back(std::move(cls));
 }
 
-std::vector<uint8_t> DexBuilder::build() {
+std::vector<uint8_t> DexBuilder::build(uint32_t max_refs) {
+    const size_t limit = std::min<size_t>(max_refs, 65535);
     // 1. Collect all unique strings, types, protos, fields, methods
     std::set<std::string, Mutf8Less> str_set;
     std::set<std::string> type_set;
@@ -302,6 +303,7 @@ std::vector<uint8_t> DexBuilder::build() {
     }
 
     // 2. Build sorted string_ids
+    if (str_set.size() > limit || type_set.size() > limit) return {};
     std::vector<std::string> strings(str_set.begin(), str_set.end());
     std::unordered_map<std::string, uint32_t> str_idx;
     str_idx.reserve(strings.size() * 2);
@@ -329,6 +331,7 @@ std::vector<uint8_t> DexBuilder::build() {
     }
     std::sort(protos.begin(), protos.end());
     protos.erase(std::unique(protos.begin(), protos.end()), protos.end());
+    if (protos.size() > limit) return {};
 
     auto find_proto_idx = [&](const std::string& ret, const std::vector<std::string>& params) -> uint32_t {
         ProtoItem key;
@@ -346,6 +349,7 @@ std::vector<uint8_t> DexBuilder::build() {
     }
     std::sort(fields.begin(), fields.end());
     fields.erase(std::unique(fields.begin(), fields.end()), fields.end());
+    if (fields.size() > limit) return {};
 
     auto find_field_idx = [&](const std::string& cls, const std::string& name, const std::string& type) -> uint32_t {
         FieldItem key{uint16_t(type_idx[cls]), uint16_t(type_idx[type]), str_idx[name]};
@@ -361,6 +365,7 @@ std::vector<uint8_t> DexBuilder::build() {
     }
     std::sort(methods.begin(), methods.end());
     methods.erase(std::unique(methods.begin(), methods.end()), methods.end());
+    if (methods.size() > limit) return {};
 
     auto find_method_idx = [&](const std::string& cls, const std::string& name, const std::string& ret, const std::vector<std::string>& params) -> uint32_t {
         MethodItem key{uint16_t(type_idx[cls]), uint16_t(find_proto_idx(ret, params)), str_idx[name]};
@@ -898,7 +903,24 @@ std::vector<uint8_t> DexBuilder::build() {
     std::vector<uint8_t> out;
     out.reserve(file_size);
 
-    const char magic[8] = {'d', 'e', 'x', '\n', '0', '3', '5', '\0'};
+    bool needs_v037 = (min_version_ >= 37);
+    if (!needs_v037) {
+        for (const auto& cb : classes_) {
+            if (cb.def.requires_v037) { needs_v037 = true; break; }
+            if ((cb.def.access_flags & ACC_INTERFACE) != 0) {
+                for (const auto& m : cb.def.direct_methods) {
+                    if (m.has_code) { needs_v037 = true; break; }
+                }
+                if (!needs_v037) {
+                    for (const auto& m : cb.def.virtual_methods) {
+                        if (m.has_code) { needs_v037 = true; break; }
+                    }
+                }
+                if (needs_v037) break;
+            }
+        }
+    }
+    const char magic[8] = {'d', 'e', 'x', '\n', '0', '3', needs_v037 ? '7' : '5', '\0'};
     out.insert(out.end(), magic, magic + 8);
     put_u32_le(out, 0); // checksum placeholder
     for (int i = 0; i < 20; ++i) out.push_back(0); // SHA-1 placeholder
