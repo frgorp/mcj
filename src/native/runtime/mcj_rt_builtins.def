@@ -3130,6 +3130,11 @@ MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getAnnotations", "()[Ljava/
 MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getDeclaredAnnotations", "()[Ljava/lang/annotation/Annotation;", "rt_Constructor_getDeclaredAnnotations", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", "rt_Constructor_getAnnotationsByType", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getDeclaredAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", "rt_Constructor_getDeclaredAnnotationsByType", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/TreeSet", "descendingIterator", "()Ljava/util/Iterator;", "rt_Collection_descendingIterator", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/NavigableSet", "descendingIterator", "()Ljava/util/Iterator;", "rt_Collection_descendingIterator", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Deque", "descendingIterator", "()Ljava/util/Iterator;", "rt_Collection_descendingIterator", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/ArrayDeque", "descendingIterator", "()Ljava/util/Iterator;", "rt_Collection_descendingIterator", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/LinkedList", "descendingIterator", "()Ljava/util/Iterator;", "rt_Collection_descendingIterator", MCJ_BM_VIRTUAL)
 
 #ifdef MCJ_UNDEF_BUILTIN_FIELD
 #undef MCJ_BUILTIN_FIELD

@@ -1833,6 +1833,30 @@ McjObj* rt_NavSet_pollLast(McjObj* self) {
     McjObj* e = rt_Map_pollLastEntry(static_cast<McjSetBase*>(mcj_check_null(self))->backing);
     return e ? rt_MapEntry_getKey(e) : nullptr;
 }
+McjObj* rt_Collection_descendingIterator(McjObj* self) {
+    mcj_check_null(self);
+    if (is_set_like(self)) {
+        auto* s = static_cast<McjSetBase*>(self);
+        std::vector<McjObj*> keys;
+        keys.reserve(s->backing->impl->entries.size());
+        for (auto it = s->backing->impl->entries.rbegin(); it != s->backing->impl->entries.rend(); ++it) {
+            keys.push_back(it->first);
+        }
+        auto* vit = mcj_alloc<McjVecIterator>(std::move(keys));
+        if (!s->unmodifiable) {
+            vit->live_map = s->backing;
+            vit->is_map_keys = true;
+            vit->check_map_mod = true;
+            vit->expected_mod = s->backing->impl->mod_count;
+        }
+        return vit;
+    }
+    std::vector<McjObj*> snap;
+    McjObj* it = self->j_iterator();
+    while (it->j_hasNext()) snap.push_back(it->j_next());
+    std::reverse(snap.begin(), snap.end());
+    return mcj_alloc<McjVecIterator>(std::move(snap));
+}
 
 // ===========================================================================
 // 4. Comparator & Collections

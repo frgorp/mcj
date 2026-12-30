@@ -2310,3 +2310,4 @@ McjObj* rt_Constructor_getAnnotations(McjObj* self);
 McjObj* rt_Constructor_getDeclaredAnnotations(McjObj* self);
 McjObj* rt_Constructor_getAnnotationsByType(McjObj* self, McjObj* ann_cls);
 McjObj* rt_Constructor_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Collection_descendingIterator(McjObj* self);

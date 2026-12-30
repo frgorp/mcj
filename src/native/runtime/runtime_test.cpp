@@ -856,6 +856,17 @@ void test_milestone3_fixes() {
     McjObj* rc = rt_Class_getDeclaredConstructor(cls_base, mcj_new_obj_array(&MCJ_CLS_java_lang_Class, 0));
     CHECK(rt_Constructor_isAnnotationPresent(rc, mcj_get_class_obj(&ci_ann_a)) == 1);
     CHECK(static_cast<McjObjArray*>(rt_Constructor_getAnnotations(rc))->length == 1);
+
+    // 11. TreeSet.descendingIterator()
+    McjObj* ts = mcj_new_TreeSet();
+    rt_Collection_add(ts, S("a"));
+    rt_Collection_add(ts, S("b"));
+    rt_Collection_add(ts, S("c"));
+    McjObj* dit = rt_Collection_descendingIterator(ts);
+    CHECK(static_cast<McjString*>(dit->j_next())->to_utf8() == "c");
+    rt_Iterator_remove(dit);
+    CHECK(static_cast<McjString*>(dit->j_next())->to_utf8() == "b");
+    CHECK(rt_Collection_size(ts) == 2);
 }
 
 } // namespace
