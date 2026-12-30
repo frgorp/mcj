@@ -143,9 +143,9 @@ Verified on a live Android 16 (API 36 `x86_64`) emulator (`cmd package compile -
 | Clean build (`--clean`) library DEX via global cache (`~/.cache/mcj/lib-dex/`) | ~51 s (`d8`) | **74–105 ms** (hardlink hit, `--clean-global-cache` purges) | — |
 | No-op check (`UP-TO-DATE`) | ~3–5 s | **24.5 ms** | — |
 | Hot APK repack + zipalign + **native `apksigner`** (`--no-java-fallback`) | ~15–30 s | **898–914 ms** (zero JVM!) | — |
-| Clean K2 build (`--clean`, global `cp-snaps/` + `-Xbackend-threads=0`) | ~45–60 s | **29.4 s** K2 (`-11.5 s` vs `40.9 s` cold single-threaded: `-3.32 s` global `cp-snaps/` + `-8.20 s` `-Xbackend-threads=0`) | — |
+| Clean K2 build (`--clean`, global `cp-snaps/`, single-threaded deterministic default) | ~45–60 s | **37.6 s** K2 (`-3.32 s` via global `cp-snaps/`; `-Xbackend-threads` kept off by default due to upstream Kotlin 2.0.21 `@kotlin.Metadata.d1` race — opt-in via `MCJ_K2_BACKEND_THREADS`) | — |
 | 1-file `strings.xml` value-only edit (`R.txt` unchanged -> `kt=0 ms`) | ~10–25 s | **812 ms** (`--no-dex`) / **4.53 s** (`--apk`) — down from `49.7 s` | — |
-| 1-file incremental `.kt` edit (Linux `x86_64` `mcj-nos` v3 eager 4-worker `pread64` + heap compaction) | ~20–40 s | **`70.7 ms`** median pure restore (`78.3 ms` first restore vs `844 ms` lazy; `492 MB` generic / `323 MB` CLI image); **`1.03 s`** (`MCJ_NOS_PROJECT=1`, 1,702/1,702 SHA-256 identical vs `8.04 s` `MCJ_NOS=0`, **7.8× faster**; CLI `KotlinCoreTest.kt` **`1.01 s`** vs `4.31 s` = **4.2×**) | — |
+| 1-file incremental `.kt` edit (Linux `x86_64` `mcj-nos` v3 eager 4-worker `pread64`, default `nos-proj/`) | ~20–40 s | **`997 ms`** wall (`kt=963 ms`, **9.2×** vs `9.19 s` `MCJ_NOS=0`, 1,702/1,702 SHA-256 identical; `70.7 ms` median / `78.3 ms` first pure restore; `MCJ_NOS_PROJECT=0` generic `4.63 s`; CLI `KotlinCoreTest.kt` **`1.01 s`** vs `4.31 s` = **4.2×**) | — |
 | 1-file incremental edit -> signed APK (one-shot K2) | 2m 01s | **~6.8 s** | — |
 
 ## Known Compatibility Issues
