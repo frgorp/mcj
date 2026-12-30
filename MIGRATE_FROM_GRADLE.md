@@ -23,8 +23,8 @@ Reference migration: [`frgorp/memories`](https://github.com/frgorp/memories) (46
 | **`.env` → `BuildConfig.java`** | `[build_config]` in `mcj.toml` | Resolves `shell env → .env` with ordered fallback key lists; never echoes secrets; only rewrites on change |
 | **Monotonic `versionCode` / `versionName`** | `--bump-version`, `--version-code`, `--version-name`, `VERSION_CODE`/`VERSION_NAME` | Persists monotonic counter (`.memories-version-code` / `.mcj-version-code`) using `max(git rev-list --count HEAD, prev + 1)` |
 | **Standalone Resources & Manifest Merge** | Automatic (`aapt2`) | Incremental `aapt2 compile`/`link`, AAR `AndroidManifest.xml` merging (`tools:node="remove"`, `${applicationId}`, relative AAR component expansion, shared-component `<meta-data>` merging for Firebase/AndroidX), native `mcj` `R.java` → `R.jar` |
-| **Standalone Fresh Debug APK** | `mcj build . --apk app.apk` | **100% native C++ multi-DEX** (`mcj dex`, DEX v035/v037 + `invokedynamic` desugaring — **zero `d8`**, ~5.6 s cold for 156 JARs / 42k classes) + global `~/.cache/mcj/lib-dex/` cache (~105 ms hardlink hit across `--clean`, `--clean-global-cache` purges) + DEFLATE-compressed DEX (`MCJ_UNCOMPRESSED_DEX=1` for `-0`) + **auto-compiled native AOT `apksigner`** (~0.9 s hot repack, zero JVM with `--no-java-fallback`; `memories` debug APK `41.44 MB` vs `48.04 MB` Gradle) |
-| **Release R8 Shrinking & Custom Signing** | `mcj build . --release --apk app-rel.apk` | Runs Google R8 (`com.android.tools.r8.R8` from SDK `d8.jar`; auto-compiles native `apksigner`/`d8`/`r8` at `-O3` with `.fail` JVM fallback unless `--no-java-fallback`, native `D8` bit-exact and `R8` Phase B2 wrapping up) with `proguard_files` + AAR `proguard.txt` + `aapt2 --proguard`; signs with `MCJ_RELEASE_STORE_*` env/dotenv (falls back to `debug.keystore`) |
+| **Standalone Fresh Debug APK** | `mcj build . --apk app.apk` | **100% native C++ multi-DEX** (`mcj dex`, DEX v035/v037 + `invokedynamic` desugaring — **zero `d8`**, ~5.6 s cold for 156 JARs / 42k classes) + global `~/.cache/mcj/lib-dex/` cache (~105 ms hardlink hit across `--clean`, `--clean-global-cache` purges) + 16 KB page alignment (`zipalign -P 16 4`) + v2+v3 signing (`--v1-signing-enabled false` for `min_sdk >= 24`) + `[packaging].abi_filters` / `--abi` + DEFLATE-compressed DEX (`MCJ_UNCOMPRESSED_DEX=1` for `-0`) + **auto-compiled native AOT `apksigner`** (~0.9 s hot repack, zero JVM with `--no-java-fallback`; `memories` debug APK `39.46 MiB` unfiltered / `24.61 MiB` `arm64-v8a`) |
+| **Release R8 Shrinking & Custom Signing** | `mcj build . --release --apk app-rel.apk` | Runs Google R8 (`com.android.tools.r8.R8` from SDK `d8.jar`; auto-compiles native `apksigner`/`d8`/`r8` at `-O3` with `.fail` JVM fallback unless `--no-java-fallback`, native `D8` bit-exact and `R8` Phase B2 wrapping up) with `proguard_files` + AAR `proguard.txt` + `aapt2 --proguard`, strips non-runtime metadata (`*.proto`, `META-INF/*.kotlin_module`, `META-INF/*.version`, `DebugProbesKt.bin`, `META-INF/com.android.tools/**`, empty dirs; overridable via `[packaging].release_excludes`), and signs with `MCJ_RELEASE_STORE_*` env/dotenv (`memories` release APK `25.92 MiB` unfiltered / `11.07 MiB` `arm64-v8a`) |
 | **Unit, Robolectric & Roborazzi Tests** | `mcj test . [--filter <pat>] [-Dkey=val]` | Compiles `app/src/test` with `-Xfriend-paths`, stages Robolectric `test_config.properties` + local `android-all-instrumented`, runs JUnit 4 / Coroutines / MockWebServer / Compose UI / Roborazzi (245/245 passing on `memories`) |
 | **Static Android Lint** | `mcj lint . [--strict] [--sdk-lint]` | Fast native checks (~50 ms) on `mcj.toml`, `AndroidManifest.xml`, `res/`, `BuildConfig.*`, hardcoded secrets, permissions; optional `--sdk-lint` delegation |
 | **Live Build Progress & Quiet Mode** | Default / `-q`, `--quiet` | Flushed `==> ...` phase lines (including Maven download counts & global `lib-dex` cache hits); completely silent on `UP-TO-DATE` no-ops |
@@ -50,8 +50,8 @@ Do **not** delete Gradle if your project depends on any of the following without
    - Prebuilt `.so` files inside AAR dependencies (`jni/<abi>/*.so`) **are** packaged automatically, but compiling project-local C/C++ JNI code (`externalNativeBuild`) must be triggered separately in your `Makefile`.
 7. **On-Device Instrumented Tests (`app/src/androidTest`)**:
    - `mcj test` runs JVM + Robolectric tests (`app/src/test`), not instrumentation test APKs.
-8. **Per-ABI APK Splits & Unused Resource Shrinking (`shrink_resources`)**:
-   - R8 shrinks Java/Kotlin bytecode (`minify = true`), while unused XML/drawable resource stripping and per-ABI split APKs are not yet wired (APKs are universal across AAR ABIs).
+8. **Unused Resource Shrinking (`shrink_resources`)**:
+   - R8 shrinks Java/Kotlin bytecode (`minify = true`) and `[packaging].abi_filters` / `--abi` filters native `.so` ABIs (`arm64-v8a`, etc.), while unused XML/drawable resource stripping (`shrink_resources = true`) is tracked in `FEATURE_REQUESTS.md` (FR-14).
 9. **Private / Authenticated Maven Repos & Local `libs/*.jar` Dependencies**:
    - `[repositories]` supports unauthenticated HTTPS Maven repos (Google Maven, Maven Central, JitPack, etc.). Local `files("libs/foo.jar")` declarations in `mcj.toml` are not yet supported.
 10. **Runtime Prerequisite — JRE 17–21 & Android SDK (Auto-Detected):**
@@ -103,6 +103,11 @@ proguard_files = ["app/proguard-rules.pro"]
 
 [packaging]
 excludes = ["/META-INF/AL2.0", "/META-INF/LGPL2.1"]
+# Optional native ABI filter (also overridable via CLI `--abi arm64-v8a[,armeabi-v7a]`):
+# abi_filters = ["arm64-v8a"]
+# Optional override for default release metadata excludes (defaults strip *.proto,
+# META-INF/*.kotlin_module, META-INF/*.version, DebugProbesKt.bin, META-INF/com.android.tools/**):
+# release_excludes = []
 
 # Optional: each key generates `public static final String <FIELD> = "...";`
 # Values are resolved in order from shell env -> .env (empty string if unset).

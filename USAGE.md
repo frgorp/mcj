@@ -57,8 +57,8 @@ mcj build . --no-java-fallback --apk ./app-debug.apk
 # Clean project build (still hits global ~/.cache/mcj/lib-dex/ in ~105 ms!)
 mcj build . --clean --apk ./app-debug.apk
 
-# Release APK with R8 shrinking + monotonic versionCode bump
-mcj build . --release --bump-version --apk ./app-release.apk
+# Release APK with R8 shrinking + single ABI + monotonic versionCode bump
+mcj build . --release --abi arm64-v8a --bump-version --apk ./app-release.apk
 ```
 
 ### AOT-Compiling a JAR or Java/Kotlin Program
@@ -97,7 +97,8 @@ mcj dex dep1.jar dep2.jar -o out_dex_dir/ --stats
 ### `mcj build <project-dir>`
 - `--debug` (default) / `--release` — select variant (`release` runs R8 minification if `minify = true` in `mcj.toml`)
 - `--no-dex` / `--dex` (default: emit DEX) — skip or enable `classes.dex` emission
-- `--apk <out.apk>` — assemble, `zipalign`, and sign APK (implies `--dex`)
+- `--apk <out.apk>` — assemble, 16 KB page-align (`zipalign -f -P 16 4`, fallback `-f -p 4`), and sign APK (`--v1-signing-enabled false` when `min_sdk >= 24`, implies `--dex`)
+- `--abi <abis>` / `--abi=<abis>` — comma-separated ABI filter (e.g. `--abi arm64-v8a` or `--abi arm64-v8a,armeabi-v7a`); overrides `[packaging].abi_filters` in `mcj.toml`
 - `--check` — resolve Maven deps, link resources (`R.jar`), and generate `BuildConfig.java`, then exit without compiling sources
 - `--clean` — wipe project-local `app/build/mcj/` (preserves global `~/.cache/mcj/`, including `lib-dex/`!)
 - `--clean-global-cache` — purge the entire global cache (`$MCJ_CACHE_DIR` / `~/.cache/mcj/`) before building
