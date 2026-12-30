@@ -55,7 +55,14 @@
 
     {"id": "openjdk-util/io/ByteArrayInputStreamSkip", "path": "test/jdk/java/io/ByteArrayInputStream/Skip.java", "main_class": "Skip", "tags": ["io"]},
     {"id": "openjdk-util/io/ByteArrayOutputStreamToString", "path": "test/jdk/java/io/ByteArrayOutputStream/ToString.java", "main_class": "ToString", "tags": ["io"]},
-    {"id": "openjdk-util/io/DataInputStreamOpsAfterClose", "path": "test/jdk/java/io/DataInputStream/OpsAfterClose.java", "main_class": "OpsAfterClose", "tags": ["io"]},
+    {
+      "id": "openjdk-util/io/DataInputStreamOpsAfterClose",
+      "path": "test/jdk/java/io/DataInputStream/OpsAfterClose.java",
+      "main_class": "OpsAfterClose",
+      "tags": ["io"],
+      "normalize_patterns": [["(java\\.io\\.DataInputStream)@[0-9a-f]+", "\\1@<HASH>"]],
+      "note": "Prints DataInputStream.toString(), whose @<hex identityHashCode> is non-deterministic across runtimes."
+    },
     {"id": "openjdk-util/io/DataInputStreamReadUTF", "path": "test/jdk/java/io/DataInputStream/ReadUTF.java", "main_class": "ReadUTF", "tags": ["io", "utf8"]},
     {"id": "openjdk-util/io/DataInputStreamSkipBytes", "path": "test/jdk/java/io/DataInputStream/SkipBytes.java", "main_class": "SkipBytes", "tags": ["io"]},
     {"id": "openjdk-util/io/DataOutputStreamCounterOverflow", "path": "test/jdk/java/io/DataOutputStream/CounterOverflow.java", "main_class": "CounterOverflow", "tags": ["io"]},
