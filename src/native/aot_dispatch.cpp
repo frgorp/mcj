@@ -1314,6 +1314,49 @@ constexpr BaseHookSpec kBaseHooks[] = {
     {"java/io/Writer",       "McjWriter",       "flush",         "()V",     "void",    "wr_flush",          "",                                               "void", 0},
     {"java/io/Writer",       "McjWriter",       "close",         "()V",     "void",    "wr_close",          "",                                               "void", 0},
     {"java/util/Random",     "McjRandom",       "next",          "(I)I",    "int32_t", "rnd_next",          "int32_t a0",                                     "int",  1},
+    {"java/util/LinkedHashMap", "McjMapBase",   "removeEldestEntry", "(Ljava/util/Map$Entry;)Z", "bool", "j_removeEldestEntry", "McjObj* a0",                   "bool", 1},
+};
+
+struct PrimFuncHookSpec {
+    const char* iface;
+    const char* slot;       // "j_apply", "j_biApply", "j_test", "j_accept", "j_biAccept", "j_get"
+    const char* boxed_name;
+    const char* boxed_desc;
+    const char* jname;
+    const char* jdesc;
+    const char* cpp_ret;
+    const char* cpp_params;
+    const char* arg0_expr;  // nullptr if 0-arg
+    const char* arg1_expr;  // nullptr if <2-arg
+    const char* wrap_ret;   // "mcj_box_int", "mcj_box_long", "mcj_box_double", "mcj_box_bool", "bool", "void", ""
+};
+
+constexpr PrimFuncHookSpec kPrimFuncHooks[] = {
+    {"java/util/function/IntPredicate",       "j_test",     "test",   "(Ljava/lang/Object;)Z",                   "test",          "(I)Z",                   "bool",    "McjObj* a0",            "mcj_unbox_int(a0)",    nullptr,                   "bool"},
+    {"java/util/function/LongPredicate",      "j_test",     "test",   "(Ljava/lang/Object;)Z",                   "test",          "(J)Z",                   "bool",    "McjObj* a0",            "mcj_unbox_long(a0)",   nullptr,                   "bool"},
+    {"java/util/function/DoublePredicate",    "j_test",     "test",   "(Ljava/lang/Object;)Z",                   "test",          "(D)Z",                   "bool",    "McjObj* a0",            "mcj_unbox_double(a0)", nullptr,                   "bool"},
+    {"java/util/function/IntConsumer",        "j_accept",   "accept", "(Ljava/lang/Object;)V",                   "accept",        "(I)V",                   "void",    "McjObj* a0",            "mcj_unbox_int(a0)",    nullptr,                   "void"},
+    {"java/util/function/LongConsumer",       "j_accept",   "accept", "(Ljava/lang/Object;)V",                   "accept",        "(J)V",                   "void",    "McjObj* a0",            "mcj_unbox_long(a0)",   nullptr,                   "void"},
+    {"java/util/function/DoubleConsumer",     "j_accept",   "accept", "(Ljava/lang/Object;)V",                   "accept",        "(D)V",                   "void",    "McjObj* a0",            "mcj_unbox_double(a0)", nullptr,                   "void"},
+    {"java/util/function/ObjIntConsumer",     "j_biAccept", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", "accept",        "(Ljava/lang/Object;I)V", "void",    "McjObj* a0, McjObj* a1","a0",                   "mcj_unbox_int(a1)",       "void"},
+    {"java/util/function/ObjLongConsumer",    "j_biAccept", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", "accept",        "(Ljava/lang/Object;J)V", "void",    "McjObj* a0, McjObj* a1","a0",                   "mcj_unbox_long(a1)",      "void"},
+    {"java/util/function/ObjDoubleConsumer",  "j_biAccept", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", "accept",        "(Ljava/lang/Object;D)V", "void",    "McjObj* a0, McjObj* a1","a0",                   "mcj_unbox_double(a1)",    "void"},
+    {"java/util/function/IntUnaryOperator",   "j_apply",    "apply",  "(Ljava/lang/Object;)Ljava/lang/Object;",  "applyAsInt",    "(I)I",                   "McjObj*", "McjObj* a0",            "mcj_unbox_int(a0)",    nullptr,                   "mcj_box_int"},
+    {"java/util/function/IntFunction",        "j_apply",    "apply",  "(Ljava/lang/Object;)Ljava/lang/Object;",  "apply",         "(I)Ljava/lang/Object;",  "McjObj*", "McjObj* a0",            "mcj_unbox_int(a0)",    nullptr,                   ""},
+    {"java/util/function/ToIntFunction",      "j_apply",    "apply",  "(Ljava/lang/Object;)Ljava/lang/Object;",  "applyAsInt",    "(Ljava/lang/Object;)I",  "McjObj*", "McjObj* a0",            "a0",                   nullptr,                   "mcj_box_int"},
+    {"java/util/function/LongUnaryOperator",  "j_apply",    "apply",  "(Ljava/lang/Object;)Ljava/lang/Object;",  "applyAsLong",   "(J)J",                   "McjObj*", "McjObj* a0",            "mcj_unbox_long(a0)",   nullptr,                   "mcj_box_long"},
+    {"java/util/function/LongFunction",       "j_apply",    "apply",  "(Ljava/lang/Object;)Ljava/lang/Object;",  "apply",         "(J)Ljava/lang/Object;",  "McjObj*", "McjObj* a0",            "mcj_unbox_long(a0)",   nullptr,                   ""},
+    {"java/util/function/ToLongFunction",     "j_apply",    "apply",  "(Ljava/lang/Object;)Ljava/lang/Object;",  "applyAsLong",   "(Ljava/lang/Object;)J",  "McjObj*", "McjObj* a0",            "a0",                   nullptr,                   "mcj_box_long"},
+    {"java/util/function/DoubleUnaryOperator","j_apply",    "apply",  "(Ljava/lang/Object;)Ljava/lang/Object;",  "applyAsDouble", "(D)D",                   "McjObj*", "McjObj* a0",            "mcj_unbox_double(a0)", nullptr,                   "mcj_box_double"},
+    {"java/util/function/DoubleFunction",     "j_apply",    "apply",  "(Ljava/lang/Object;)Ljava/lang/Object;",  "apply",         "(D)Ljava/lang/Object;",  "McjObj*", "McjObj* a0",            "mcj_unbox_double(a0)", nullptr,                   ""},
+    {"java/util/function/ToDoubleFunction",   "j_apply",    "apply",  "(Ljava/lang/Object;)Ljava/lang/Object;",  "applyAsDouble", "(Ljava/lang/Object;)D",  "McjObj*", "McjObj* a0",            "a0",                   nullptr,                   "mcj_box_double"},
+    {"java/util/function/IntBinaryOperator",  "j_biApply",  "apply",  "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "applyAsInt",    "(II)I", "McjObj*", "McjObj* a0, McjObj* a1", "mcj_unbox_int(a0)",    "mcj_unbox_int(a1)",    "mcj_box_int"},
+    {"java/util/function/LongBinaryOperator", "j_biApply",  "apply",  "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "applyAsLong",   "(JJ)J", "McjObj*", "McjObj* a0, McjObj* a1", "mcj_unbox_long(a0)",   "mcj_unbox_long(a1)",   "mcj_box_long"},
+    {"java/util/function/DoubleBinaryOperator","j_biApply", "apply",  "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "applyAsDouble", "(DD)D", "McjObj*", "McjObj* a0, McjObj* a1", "mcj_unbox_double(a0)", "mcj_unbox_double(a1)", "mcj_box_double"},
+    {"java/util/function/IntSupplier",        "j_get",      "get",    "()Ljava/lang/Object;",                    "getAsInt",      "()I",                    "McjObj*", "",                      nullptr,                nullptr,                   "mcj_box_int"},
+    {"java/util/function/LongSupplier",       "j_get",      "get",    "()Ljava/lang/Object;",                    "getAsLong",     "()J",                    "McjObj*", "",                      nullptr,                nullptr,                   "mcj_box_long"},
+    {"java/util/function/DoubleSupplier",     "j_get",      "get",    "()Ljava/lang/Object;",                    "getAsDouble",   "()D",                    "McjObj*", "",                      nullptr,                nullptr,                   "mcj_box_double"},
+    {"java/util/function/BooleanSupplier",    "j_get",      "get",    "()Ljava/lang/Object;",                    "getAsBoolean",  "()Z",                    "McjObj*", "",                      nullptr,                nullptr,                   "mcj_box_bool"},
 };
 
 bool has_rt_base_struct(const AotContext& ctx, const ParsedClass& c, const char* java_base, const char* expected_cpp_base) {
@@ -1333,7 +1376,7 @@ bool has_rt_base_struct(const AotContext& ctx, const ParsedClass& c, const char*
     if (b == expected_cpp_base) return true;
     if (std::string_view(expected_cpp_base) == "McjInputStream" && b == "McjFilterInputStream") return true;
     if (std::string_view(expected_cpp_base) == "McjOutputStream" &&
-        (b == "McjFilterOutputStream" || b == "McjPrintStream")) return true;
+        (b == "McjFilterOutputStream" || b == "McjPrintStream" || b == "McjDataOutputStream")) return true;
     return false;
 }
 
@@ -1401,6 +1444,26 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
             if (sup_impl && !is_sig_compiled(sup_impl, hk.jname, hk.jdesc)) sup_impl = nullptr;
             if (impl != sup_impl) {
                 out << "    " << hk.cpp_decl << ";\n";
+            }
+        }
+        // Bridge primitive java.util.function.* hooks onto McjObj's j_* slots (when boxed variant is absent)
+        {
+            std::unordered_set<std::string_view> emitted_slots;
+            for (const auto& pf : kPrimFuncHooks) {
+                if (emitted_slots.count(pf.slot)) continue;
+                if (!class_implements_iface(*this, *c, pf.iface)) continue;
+                const ParsedClass* boxed = resolve_virtual_impl(c->name, c->name, pf.boxed_name, pf.boxed_desc);
+                if (boxed && is_sig_compiled(boxed, pf.boxed_name, pf.boxed_desc)) continue;
+                const ParsedClass* impl = resolve_virtual_impl(c->name, c->name, pf.jname, pf.jdesc);
+                if (!impl || !is_sig_compiled(impl, pf.jname, pf.jdesc)) continue;
+                const ParsedClass* sup_impl = find_class(c->super_name)
+                    ? resolve_virtual_impl(c->super_name, c->super_name, pf.jname, pf.jdesc)
+                    : nullptr;
+                if (sup_impl && !is_sig_compiled(sup_impl, pf.jname, pf.jdesc)) sup_impl = nullptr;
+                if (impl != sup_impl) {
+                    out << "    " << pf.cpp_ret << " " << pf.slot << "(" << pf.cpp_params << ") override;\n";
+                    emitted_slots.insert(pf.slot);
+                }
             }
         }
         // Bridge inheritable runtime base-class virtual hooks (InputStream, OutputStream, Reader, Writer, Random)
@@ -1514,6 +1577,36 @@ void AotContext::emit_class_clinit_and_hooks(std::ostream& out, const ParsedClas
             out << "    return " << call << ";\n";
         }
         out << "}\n";
+    }
+
+    {
+        std::unordered_set<std::string_view> emitted_slots;
+        for (const auto& pf : kPrimFuncHooks) {
+            if (emitted_slots.count(pf.slot)) continue;
+            if (!class_implements_iface(*this, c, pf.iface)) continue;
+            const ParsedClass* boxed = resolve_virtual_impl(c.name, c.name, pf.boxed_name, pf.boxed_desc);
+            if (boxed && is_sig_compiled(boxed, pf.boxed_name, pf.boxed_desc)) continue;
+            const ParsedClass* impl = resolve_virtual_impl(c.name, c.name, pf.jname, pf.jdesc);
+            if (!impl || !is_sig_compiled(impl, pf.jname, pf.jdesc)) continue;
+            const ParsedClass* sup_impl = find_class(c.super_name)
+                ? resolve_virtual_impl(c.super_name, c.super_name, pf.jname, pf.jdesc)
+                : nullptr;
+            if (sup_impl && !is_sig_compiled(sup_impl, pf.jname, pf.jdesc)) sup_impl = nullptr;
+            if (impl == sup_impl) continue;
+            std::string call = aot_fn_name(impl->name, pf.jname, pf.jdesc) + "(this";
+            if (pf.arg0_expr) call += std::string(", ") + pf.arg0_expr;
+            if (pf.arg1_expr) call += std::string(", ") + pf.arg1_expr;
+            call += ")";
+            out << pf.cpp_ret << " " << aot_struct_name(c.name) << "::" << pf.slot
+                << "(" << pf.cpp_params << ") {\n";
+            std::string_view wr(pf.wrap_ret);
+            if (wr == "void") out << "    " << call << ";\n";
+            else if (wr == "bool") out << "    return " << call << " != 0;\n";
+            else if (wr.empty()) out << "    return " << call << ";\n";
+            else out << "    return " << wr << "(" << call << ");\n";
+            out << "}\n";
+            emitted_slots.insert(pf.slot);
+        }
     }
 
     for (const auto& bh : kBaseHooks) {
@@ -1840,14 +1933,45 @@ void AotContext::emit_meta_unit(std::ostream& out,
             out << "};\n";
         }
 
-        // Reflection method metadata table
+        // Reflection method metadata table (+ McjTrampolineFn invoke wrappers for compiled methods)
         std::string methods_sym = "nullptr";
         if (!c->methods.empty()) {
-            methods_sym = "g_methods_" + aot_mangle(c->name);
+            std::string cm = aot_mangle(c->name);
+            std::vector<std::string> tr_syms(c->methods.size(), "nullptr");
+            for (size_t mi = 0; mi < c->methods.size(); ++mi) {
+                const auto& m = c->methods[mi];
+                if (!is_method_compiled(*c, m)) continue;
+                bool is_stat = (m.access_flags & ACC_STATIC) != 0;
+                std::string tsym = "tr_" + cm + "_" + std::to_string(mi);
+                tr_syms[mi] = tsym;
+                out << "static McjSlot " << tsym << "(McjObj* self, const McjSlot* args, int32_t argc) {\n"
+                    << "    (void)self; (void)args; (void)argc; McjSlot r{};\n";
+                if (is_stat && m.name == "<clinit>" && m.descriptor == "()V") {
+                    out << "    " << aot_clinit_name(c->name) << "();\n";
+                } else {
+                    if (is_stat) out << "    " << aot_clinit_name(c->name) << "();\n";
+                    auto params = parse_method_param_descs(m.descriptor);
+                    std::string ret = parse_method_return_desc(m.descriptor);
+                    out << "    ";
+                    if (ret != "V") out << "r." << aot_slot_field(ret) << " = ";
+                    out << aot_fn_name(c->name, m.name, m.descriptor) << "(";
+                    bool first = true;
+                    if (!is_stat) { out << "self"; first = false; }
+                    for (size_t pi = 0; pi < params.size(); ++pi) {
+                        if (!first) out << ", ";
+                        out << "args[" << pi << "]." << aot_slot_field(params[pi]);
+                        first = false;
+                    }
+                    out << ");\n";
+                }
+                out << "    return r;\n}\n";
+            }
+            methods_sym = "g_methods_" + cm;
             out << "static const McjMethodInfo " << methods_sym << "[" << c->methods.size() << "] = {\n";
-            for (const auto& m : c->methods) {
+            for (size_t mi = 0; mi < c->methods.size(); ++mi) {
+                const auto& m = c->methods[mi];
                 out << "    {" << aot_octal_str_lit(m.name) << ", " << aot_octal_str_lit(m.descriptor)
-                    << ", " << m.access_flags << "u, nullptr},\n";
+                    << ", " << m.access_flags << "u, " << tr_syms[mi] << "},\n";
             }
             out << "};\n";
         }

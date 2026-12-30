@@ -370,16 +370,44 @@ void aot_emit_indy_lambda_decls(std::ostream& out, const AotContext& ctx) {
             }
             return false;
         };
+        // Virtual hook overrides (Object/Runnable/Comparator/Comparable/Closeable + boxed & primitive java.util.function.*)
+        auto lam_has_any = [&](std::initializer_list<std::pair<const char*, const char*>> sigs) {
+            for (auto [hn, hd] : sigs) {
+                if (lam_matches_hook(hn, hd, nullptr)) return true;
+            }
+            return false;
+        };
         if (lam_matches_hook("run", "()V", nullptr)) out << "    void j_run() override;\n";
         if (lam_matches_hook("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", nullptr)) out << "    int32_t j_compare(McjObj* a0, McjObj* a1) override;\n";
         if (lam_matches_hook("compareTo", "(Ljava/lang/Object;)I", nullptr)) out << "    int32_t j_compareTo(McjObj* a0) override;\n";
         if (lam_matches_hook("close", "()V", nullptr)) out << "    void j_close() override;\n";
-        if (lam_matches_hook("apply", "(Ljava/lang/Object;)Ljava/lang/Object;", nullptr)) out << "    McjObj* j_apply(McjObj* a0) override;\n";
-        if (lam_matches_hook("apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", nullptr)) out << "    McjObj* j_biApply(McjObj* a0, McjObj* a1) override;\n";
-        if (lam_matches_hook("test", "(Ljava/lang/Object;)Z", nullptr)) out << "    bool j_test(McjObj* a0) override;\n";
-        if (lam_matches_hook("accept", "(Ljava/lang/Object;)V", nullptr)) out << "    void j_accept(McjObj* a0) override;\n";
-        if (lam_matches_hook("accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", nullptr)) out << "    void j_biAccept(McjObj* a0, McjObj* a1) override;\n";
-        if (lam_matches_hook("get", "()Ljava/lang/Object;", nullptr)) out << "    McjObj* j_get() override;\n";
+        if (lam_has_any({
+                {"apply", "(Ljava/lang/Object;)Ljava/lang/Object;"},
+                {"applyAsInt", "(I)I"}, {"apply", "(I)Ljava/lang/Object;"}, {"applyAsInt", "(Ljava/lang/Object;)I"},
+                {"applyAsLong", "(J)J"}, {"apply", "(J)Ljava/lang/Object;"}, {"applyAsLong", "(Ljava/lang/Object;)J"},
+                {"applyAsDouble", "(D)D"}, {"apply", "(D)Ljava/lang/Object;"}, {"applyAsDouble", "(Ljava/lang/Object;)D"},
+                {"applyAsLong", "(I)J"}, {"applyAsDouble", "(I)D"},
+                {"applyAsInt", "(J)I"}, {"applyAsDouble", "(J)D"},
+                {"applyAsInt", "(D)I"}, {"applyAsLong", "(D)J"},
+            })) out << "    McjObj* j_apply(McjObj* a0) override;\n";
+        if (lam_has_any({
+                {"apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"},
+                {"applyAsInt", "(II)I"}, {"applyAsLong", "(JJ)J"}, {"applyAsDouble", "(DD)D"},
+            })) out << "    McjObj* j_biApply(McjObj* a0, McjObj* a1) override;\n";
+        if (lam_has_any({
+                {"test", "(Ljava/lang/Object;)Z"}, {"test", "(I)Z"}, {"test", "(J)Z"}, {"test", "(D)Z"},
+            })) out << "    bool j_test(McjObj* a0) override;\n";
+        if (lam_has_any({
+                {"accept", "(Ljava/lang/Object;)V"}, {"accept", "(I)V"}, {"accept", "(J)V"}, {"accept", "(D)V"},
+            })) out << "    void j_accept(McjObj* a0) override;\n";
+        if (lam_has_any({
+                {"accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"},
+                {"accept", "(Ljava/lang/Object;I)V"}, {"accept", "(Ljava/lang/Object;J)V"}, {"accept", "(Ljava/lang/Object;D)V"},
+            })) out << "    void j_biAccept(McjObj* a0, McjObj* a1) override;\n";
+        if (lam_has_any({
+                {"get", "()Ljava/lang/Object;"}, {"getAsInt", "()I"}, {"getAsLong", "()J"},
+                {"getAsDouble", "()D"}, {"getAsBoolean", "()Z"},
+            })) out << "    McjObj* j_get() override;\n";
 
         bool has_ref_cap = false;
         for (const auto& d : lam.cap_descs) if (is_ref_desc(d)) { has_ref_cap = true; break; }
@@ -551,11 +579,47 @@ void aot_emit_indy_lambda_defs(std::ostream& out, const AotContext& ctx) {
         if (auto f = lam_hook_fn("compareTo", "(Ljava/lang/Object;)I"); !f.empty()) out << "int32_t " << ls << "::j_compareTo(McjObj* a0) { return " << f << "(this, a0); }\n";
         if (auto f = lam_hook_fn("close", "()V"); !f.empty()) out << "void " << ls << "::j_close() { " << f << "(this); }\n";
         if (auto f = lam_hook_fn("apply", "(Ljava/lang/Object;)Ljava/lang/Object;"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return " << f << "(this, a0); }\n";
+        else if (auto f = lam_hook_fn("applyAsInt", "(I)I"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_int(" << f << "(this, mcj_unbox_int(a0))); }\n";
+        else if (auto f = lam_hook_fn("apply", "(I)Ljava/lang/Object;"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return " << f << "(this, mcj_unbox_int(a0)); }\n";
+        else if (auto f = lam_hook_fn("applyAsInt", "(Ljava/lang/Object;)I"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_int(" << f << "(this, a0)); }\n";
+        else if (auto f = lam_hook_fn("applyAsLong", "(J)J"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_long(" << f << "(this, mcj_unbox_long(a0))); }\n";
+        else if (auto f = lam_hook_fn("apply", "(J)Ljava/lang/Object;"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return " << f << "(this, mcj_unbox_long(a0)); }\n";
+        else if (auto f = lam_hook_fn("applyAsLong", "(Ljava/lang/Object;)J"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_long(" << f << "(this, a0)); }\n";
+        else if (auto f = lam_hook_fn("applyAsDouble", "(D)D"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_double(" << f << "(this, mcj_unbox_double(a0))); }\n";
+        else if (auto f = lam_hook_fn("apply", "(D)Ljava/lang/Object;"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return " << f << "(this, mcj_unbox_double(a0)); }\n";
+        else if (auto f = lam_hook_fn("applyAsDouble", "(Ljava/lang/Object;)D"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_double(" << f << "(this, a0)); }\n";
+        else if (auto f = lam_hook_fn("applyAsLong", "(I)J"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_long(" << f << "(this, mcj_unbox_int(a0))); }\n";
+        else if (auto f = lam_hook_fn("applyAsDouble", "(I)D"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_double(" << f << "(this, mcj_unbox_int(a0))); }\n";
+        else if (auto f = lam_hook_fn("applyAsInt", "(J)I"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_int(" << f << "(this, mcj_unbox_long(a0))); }\n";
+        else if (auto f = lam_hook_fn("applyAsDouble", "(J)D"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_double(" << f << "(this, mcj_unbox_long(a0))); }\n";
+        else if (auto f = lam_hook_fn("applyAsInt", "(D)I"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_int(" << f << "(this, mcj_unbox_double(a0))); }\n";
+        else if (auto f = lam_hook_fn("applyAsLong", "(D)J"); !f.empty()) out << "McjObj* " << ls << "::j_apply(McjObj* a0) { return mcj_box_long(" << f << "(this, mcj_unbox_double(a0))); }\n";
+
         if (auto f = lam_hook_fn("apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"); !f.empty()) out << "McjObj* " << ls << "::j_biApply(McjObj* a0, McjObj* a1) { return " << f << "(this, a0, a1); }\n";
+        else if (auto f = lam_hook_fn("applyAsInt", "(II)I"); !f.empty()) out << "McjObj* " << ls << "::j_biApply(McjObj* a0, McjObj* a1) { return mcj_box_int(" << f << "(this, mcj_unbox_int(a0), mcj_unbox_int(a1))); }\n";
+        else if (auto f = lam_hook_fn("applyAsLong", "(JJ)J"); !f.empty()) out << "McjObj* " << ls << "::j_biApply(McjObj* a0, McjObj* a1) { return mcj_box_long(" << f << "(this, mcj_unbox_long(a0), mcj_unbox_long(a1))); }\n";
+        else if (auto f = lam_hook_fn("applyAsDouble", "(DD)D"); !f.empty()) out << "McjObj* " << ls << "::j_biApply(McjObj* a0, McjObj* a1) { return mcj_box_double(" << f << "(this, mcj_unbox_double(a0), mcj_unbox_double(a1))); }\n";
+
         if (auto f = lam_hook_fn("test", "(Ljava/lang/Object;)Z"); !f.empty()) out << "bool " << ls << "::j_test(McjObj* a0) { return " << f << "(this, a0) != 0; }\n";
+        else if (auto f = lam_hook_fn("test", "(I)Z"); !f.empty()) out << "bool " << ls << "::j_test(McjObj* a0) { return " << f << "(this, mcj_unbox_int(a0)) != 0; }\n";
+        else if (auto f = lam_hook_fn("test", "(J)Z"); !f.empty()) out << "bool " << ls << "::j_test(McjObj* a0) { return " << f << "(this, mcj_unbox_long(a0)) != 0; }\n";
+        else if (auto f = lam_hook_fn("test", "(D)Z"); !f.empty()) out << "bool " << ls << "::j_test(McjObj* a0) { return " << f << "(this, mcj_unbox_double(a0)) != 0; }\n";
+
         if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;)V"); !f.empty()) out << "void " << ls << "::j_accept(McjObj* a0) { " << f << "(this, a0); }\n";
+        else if (auto f = lam_hook_fn("accept", "(I)V"); !f.empty()) out << "void " << ls << "::j_accept(McjObj* a0) { " << f << "(this, mcj_unbox_int(a0)); }\n";
+        else if (auto f = lam_hook_fn("accept", "(J)V"); !f.empty()) out << "void " << ls << "::j_accept(McjObj* a0) { " << f << "(this, mcj_unbox_long(a0)); }\n";
+        else if (auto f = lam_hook_fn("accept", "(D)V"); !f.empty()) out << "void " << ls << "::j_accept(McjObj* a0) { " << f << "(this, mcj_unbox_double(a0)); }\n";
+
         if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"); !f.empty()) out << "void " << ls << "::j_biAccept(McjObj* a0, McjObj* a1) { " << f << "(this, a0, a1); }\n";
+        else if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;I)V"); !f.empty()) out << "void " << ls << "::j_biAccept(McjObj* a0, McjObj* a1) { " << f << "(this, a0, mcj_unbox_int(a1)); }\n";
+        else if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;J)V"); !f.empty()) out << "void " << ls << "::j_biAccept(McjObj* a0, McjObj* a1) { " << f << "(this, a0, mcj_unbox_long(a1)); }\n";
+        else if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;D)V"); !f.empty()) out << "void " << ls << "::j_biAccept(McjObj* a0, McjObj* a1) { " << f << "(this, a0, mcj_unbox_double(a1)); }\n";
+
         if (auto f = lam_hook_fn("get", "()Ljava/lang/Object;"); !f.empty()) out << "McjObj* " << ls << "::j_get() { return " << f << "(this); }\n";
+        else if (auto f = lam_hook_fn("getAsInt", "()I"); !f.empty()) out << "McjObj* " << ls << "::j_get() { return mcj_box_int(" << f << "(this)); }\n";
+        else if (auto f = lam_hook_fn("getAsLong", "()J"); !f.empty()) out << "McjObj* " << ls << "::j_get() { return mcj_box_long(" << f << "(this)); }\n";
+        else if (auto f = lam_hook_fn("getAsDouble", "()D"); !f.empty()) out << "McjObj* " << ls << "::j_get() { return mcj_box_double(" << f << "(this)); }\n";
+        else if (auto f = lam_hook_fn("getAsBoolean", "()Z"); !f.empty()) out << "McjObj* " << ls << "::j_get() { return mcj_box_bool(" << f << "(this)); }\n";
         out << "\n";
     }
 }
