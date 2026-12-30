@@ -143,6 +143,7 @@ Verified on a live Android 16 (API 36 `x86_64`) emulator (`cmd package compile -
 | Clean build (`--clean`) library DEX via global cache (`~/.cache/mcj/lib-dex/`) | ~51 s (`d8`) | **74–105 ms** (hardlink hit, `--clean-global-cache` purges) | — |
 | No-op check (`UP-TO-DATE`) | ~3–5 s | **24.5 ms** | — |
 | Hot APK repack + zipalign + **native `apksigner`** (`--no-java-fallback`) | ~15–30 s | **898–914 ms** (zero JVM!) | — |
+| 1-file incremental edit -> `.class` (Linux `x86_64` `mcj-nos` stock-JDK K2 zygote vs one-shot) | ~20–40 s | **4.18 s** (`mcj-nos` restore, 1,702/1,702 SHA-256 identical; **2.03×** vs 8.49 s one-shot `MCJ_NOS=0`; CLI `KotlinCoreTest.kt` **1.02 s** vs 4.31 s = **4.24×**) | — |
 | 1-file incremental edit -> signed APK (one-shot K2) | 2m 01s | **~6.8 s** | — |
 
 ## Known Compatibility Issues
