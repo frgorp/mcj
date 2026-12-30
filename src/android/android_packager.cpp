@@ -604,18 +604,69 @@ std::string find_debug_keystore_path() {
     return "";
 }
 
-bool is_packaging_excluded(const std::string& entry_name, const std::vector<std::string>& excludes) {
+bool glob_match_path(const std::string& pat, size_t pi, const std::string& str, size_t si) {
+    while (pi < pat.size()) {
+        if (pi + 1 < pat.size() && pat[pi] == '*' && pat[pi + 1] == '*') {
+            size_t next_p = pi + 2;
+            if (next_p < pat.size() && pat[next_p] == '/') ++next_p;
+            for (size_t k = si; k <= str.size(); ++k) {
+                if (glob_match_path(pat, next_p, str, k)) return true;
+            }
+            return false;
+        }
+        if (pat[pi] == '*') {
+            for (size_t k = si; k <= str.size(); ++k) {
+                if (k > si && str[k - 1] == '/') break;
+                if (glob_match_path(pat, pi + 1, str, k)) return true;
+            }
+            return false;
+        }
+        if (si < str.size() && (pat[pi] == '?' ? str[si] != '/' : pat[pi] == str[si])) {
+            ++pi; ++si;
+        } else {
+            return false;
+        }
+    }
+    return si == str.size();
+}
+
+bool matches_packaging_pattern(const std::string& entry_name, const std::string& raw_pat) {
+    std::string norm = raw_pat;
+    if (!norm.empty() && norm[0] == '/') norm = norm.substr(1);
+    if (norm.empty()) return false;
+    bool has_glob = (norm.find('*') != std::string::npos || norm.find('?') != std::string::npos);
+    bool has_slash = (norm.find('/') != std::string::npos);
+    if (!has_glob) {
+        if (entry_name == norm) return true;
+        if (norm.back() == '/' && starts_with(entry_name, norm)) return true;
+        if (!has_slash) {
+            auto pos = entry_name.rfind('/');
+            if (pos != std::string::npos && entry_name.compare(pos + 1, std::string::npos, norm) == 0) return true;
+        }
+        return starts_with(entry_name, norm + "/");
+    }
+    if (glob_match_path(norm, 0, entry_name, 0)) return true;
+    if (!has_slash) {
+        auto pos = entry_name.rfind('/');
+        if (pos != std::string::npos) {
+            std::string base = entry_name.substr(pos + 1);
+            if (glob_match_path(norm, 0, base, 0)) return true;
+        }
+    }
+    return false;
+}
+
+bool is_packaging_excluded(
+    const std::string& entry_name,
+    const std::vector<std::string>& excludes,
+    const std::vector<std::string>& release_excludes,
+    bool is_release) {
     if (ends_with(entry_name, ".class") || ends_with(entry_name, "/")) return true;
     if (starts_with(entry_name, "META-INF/")) {
         if (entry_name == "META-INF/MANIFEST.MF") return true;
         if (ends_with(entry_name, ".SF") || ends_with(entry_name, ".RSA") ||
-            ends_with(entry_name, ".DSA") || ends_with(entry_name, ".EC") ||
-            ends_with(entry_name, ".kotlin_module") || ends_with(entry_name, ".version")) {
-            // Keep .kotlin_module and .version? Actually Kotlin runtime reflection doesn't need them unless kotlin-reflect is used; keep services!
-            if (ends_with(entry_name, ".SF") || ends_with(entry_name, ".RSA") ||
-                ends_with(entry_name, ".DSA") || ends_with(entry_name, ".EC")) {
-                return true;
-            }
+            ends_with(entry_name, ".DSA") || ends_with(entry_name, ".EC")) {
+            return true;
         }
         if (ends_with(entry_name, "LICENSE") || ends_with(entry_name, "LICENSE.txt") ||
             ends_with(entry_name, "NOTICE") || ends_with(entry_name, "NOTICE.txt") ||
@@ -625,11 +676,54 @@ bool is_packaging_excluded(const std::string& entry_name, const std::vector<std:
         }
     }
     for (const auto& ex : excludes) {
-        std::string norm = ex;
-        if (!norm.empty() && norm[0] == '/') norm = norm.substr(1);
-        if (entry_name == norm || starts_with(entry_name, norm)) return true;
+        if (matches_packaging_pattern(entry_name, ex)) return true;
+    }
+    if (is_release) {
+        // Strictly preserve ServiceLoader descriptors and OkHttp's public suffix list.
+        if (starts_with(entry_name, "META-INF/services/") ||
+            entry_name == "okhttp3/internal/publicsuffix/publicsuffixes.gz") {
+            return false;
+        }
+        for (const auto& rx : release_excludes) {
+            if (matches_packaging_pattern(entry_name, rx)) return true;
+        }
     }
     return false;
+}
+
+bool copy_dir_files_only(const fs::path& src, const fs::path& dst) {
+    std::error_code ec;
+    bool copied_any = false;
+    for (const auto& e : fs::recursive_directory_iterator(src, ec)) {
+        if (!e.is_regular_file()) continue;
+        fs::path rel = fs::relative(e.path(), src, ec);
+        if (ec || rel.empty()) continue;
+        fs::path out = dst / rel;
+        fs::create_directories(out.parent_path(), ec);
+        fs::copy_file(e.path(), out, fs::copy_options::overwrite_existing, ec);
+        if (!ec) copied_any = true;
+    }
+    return copied_any;
+}
+
+bool copy_jni_libs_filtered(const fs::path& src_jni, const fs::path& dst_lib, const std::set<std::string>& abi_allow) {
+    std::error_code ec;
+    bool copied_any = false;
+    for (const auto& e : fs::recursive_directory_iterator(src_jni, ec)) {
+        if (!e.is_regular_file() || !ends_with(e.path().string(), ".so")) continue;
+        fs::path rel = fs::relative(e.path(), src_jni, ec);
+        if (ec || rel.empty()) continue;
+        if (!abi_allow.empty()) {
+            if (!rel.has_parent_path()) continue;
+            std::string abi = rel.begin()->string();
+            if (abi_allow.find(abi) == abi_allow.end()) continue;
+        }
+        fs::path dst = dst_lib / rel;
+        fs::create_directories(dst.parent_path(), ec);
+        fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
+        if (!ec) copied_any = true;
+    }
+    return copied_any;
 }
 
 } // namespace
@@ -1237,6 +1331,26 @@ ResourceBuildResult build_android_resources(
     return res;
 }
 
+bool run_zipalign_16k(
+    const std::string& zipalign_bin,
+    const std::string& in_apk,
+    const std::string& out_apk,
+    std::string& log_out) {
+    std::error_code ec;
+    fs::remove(out_apk, ec);
+    std::string log16;
+    int rc = run_cmd_capture("\"" + zipalign_bin + "\" -f -P 16 4 \"" + in_apk + "\" \"" + out_apk + "\"", log16);
+    if (rc == 0 && fs::is_regular_file(out_apk, ec)) {
+        log_out = std::move(log16);
+        return true;
+    }
+    fs::remove(out_apk, ec);
+    std::string log4;
+    rc = run_cmd_capture("\"" + zipalign_bin + "\" -f -p 4 \"" + in_apk + "\" \"" + out_apk + "\"", log4);
+    log_out = log16 + log4;
+    return rc == 0 && fs::is_regular_file(out_apk, ec);
+}
+
 bool package_standalone_apk(
     const fs::path& project_dir,
     const McjProjectConfig& cfg,
@@ -1659,10 +1773,25 @@ bool package_standalone_apk(
     fs::path payload_sig_path = out_base / "base-payload.sig";
     fs::path app_assets_dir = project_dir / "app/src/main/assets";
     fs::path app_jnilibs_dir = project_dir / "app/src/main/jniLibs";
+
+    std::set<std::string> abi_allow;
+    for (const auto& raw_abi : cfg.abi_filters) {
+        std::string a = trim(raw_abi);
+        if (!a.empty()) abi_allow.insert(a);
+    }
+
     std::ostringstream psig;
-    psig << "v2|" << res_out.resources_ap_path << "|" << hex64(hash_single_file(res_out.resources_ap_path))
+    psig << "v3|" << (is_release ? "rel" : "dbg") << "|" << res_out.resources_ap_path
+         << "|" << hex64(hash_single_file(res_out.resources_ap_path))
          << "|" << hex64(hash_dir_contents(app_assets_dir)) << "|" << hex64(hash_dir_contents(app_jnilibs_dir))
-         << "|" << aars.size() << "|" << dep_jars.size();
+         << "|" << aars.size() << "|" << dep_jars.size() << "|abis:";
+    for (const auto& a : abi_allow) psig << a << ",";
+    psig << "|ex:";
+    for (const auto& ex : cfg.packaging_excludes) psig << ex << ";";
+    if (is_release) {
+        psig << "|rex:";
+        for (const auto& rx : cfg.release_excludes) psig << rx << ";";
+    }
     std::string want_psig = hex64(fnv1a_64(psig.str()));
     std::string prev_psig;
 
@@ -1679,42 +1808,22 @@ bool package_standalone_apk(
         bool has_extras = false;
         bool has_libs = false;
 
-        // Collect AAR assets/ and jni/<abi>/*.so -> lib/<abi>/*.so
+        // Collect AAR assets/ and jni/<abi>/*.so -> lib/<abi>/*.so (filtered by exact ABI when set)
         for (const auto& aar : aars) {
             if (!aar.assets_dir.empty() && fs::is_directory(aar.assets_dir, ec)) {
-                fs::create_directories(assets_res_stage / "assets", ec);
-                fs::copy(aar.assets_dir, assets_res_stage / "assets",
-                         fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-                has_extras = true;
+                if (copy_dir_files_only(aar.assets_dir, assets_res_stage / "assets")) has_extras = true;
             }
             if (!aar.jni_dir.empty() && fs::is_directory(aar.jni_dir, ec)) {
-                for (const auto& e : fs::recursive_directory_iterator(aar.jni_dir, ec)) {
-                    if (!e.is_regular_file() || !ends_with(e.path().string(), ".so")) continue;
-                    fs::path rel = fs::relative(e.path(), aar.jni_dir, ec);
-                    fs::path dst = native_lib_stage / "lib" / rel;
-                    fs::create_directories(dst.parent_path(), ec);
-                    fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
-                    has_libs = true;
-                }
+                if (copy_jni_libs_filtered(aar.jni_dir, native_lib_stage / "lib", abi_allow)) has_libs = true;
             }
         }
 
         // Overlay app-level assets/ and jniLibs/<abi>/*.so if present
         if (fs::is_directory(app_assets_dir, ec)) {
-            fs::create_directories(assets_res_stage / "assets", ec);
-            fs::copy(app_assets_dir, assets_res_stage / "assets",
-                     fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-            has_extras = true;
+            if (copy_dir_files_only(app_assets_dir, assets_res_stage / "assets")) has_extras = true;
         }
         if (fs::is_directory(app_jnilibs_dir, ec)) {
-            for (const auto& e : fs::recursive_directory_iterator(app_jnilibs_dir, ec)) {
-                if (!e.is_regular_file() || !ends_with(e.path().string(), ".so")) continue;
-                fs::path rel = fs::relative(e.path(), app_jnilibs_dir, ec);
-                fs::path dst = native_lib_stage / "lib" / rel;
-                fs::create_directories(dst.parent_path(), ec);
-                fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
-                has_libs = true;
-            }
+            if (copy_jni_libs_filtered(app_jnilibs_dir, native_lib_stage / "lib", abi_allow)) has_libs = true;
         }
 
         // Merge META-INF/services/* (append lines across JARs!) and other non-class resources from dependency JARs
@@ -1724,7 +1833,7 @@ bool package_standalone_apk(
             ZipArchive za;
             if (!za.open_file(dj)) continue;
             for (const auto& e : za.entries()) {
-                if (is_packaging_excluded(e.name, cfg.packaging_excludes)) continue;
+                if (is_packaging_excluded(e.name, cfg.packaging_excludes, cfg.release_excludes, is_release)) continue;
                 if (starts_with(e.name, "META-INF/services/")) {
                     std::vector<uint8_t> d;
                     if (za.extract_entry(e, d) && !d.empty()) {
@@ -1761,15 +1870,15 @@ bool package_standalone_apk(
                 ".mid:.midi:.smf:.jet:.rtttl:.imy:.xmf:.mp4:.m4a:.m4v:.3gp:.3gpp:"
                 ".3g2:.3gpp2:.amr:.awb:.wma:.wmv:.webm:.mkv:.flac:.opus:"
                 ".gz:.zip:.7z:.rar:.jar";
-            if (run_cmd_capture("cd \"" + assets_res_stage.string() + "\" && zip -q -r -n \"" + no_compress +
+            if (run_cmd_capture("cd \"" + assets_res_stage.string() + "\" && zip -q -D -r -n \"" + no_compress +
                                 "\" \"" + base_payload.string() + "\" .", zlog) != 0) {
                 err_out = "Failed to package AAR assets/resources into APK:\n" + zlog;
                 return false;
             }
         }
         if (has_libs) {
-            // Store native .so libraries uncompressed (-0) for 4KB page alignment via zipalign -p 4
-            if (run_cmd_capture("cd \"" + native_lib_stage.string() + "\" && zip -q -0 -r \"" + base_payload.string() + "\" lib", zlog) != 0) {
+            // Store native .so libraries uncompressed (-0) for 16 KB page alignment via zipalign -P 16 4
+            if (run_cmd_capture("cd \"" + native_lib_stage.string() + "\" && zip -q -D -0 -r \"" + base_payload.string() + "\" lib", zlog) != 0) {
                 err_out = "Failed to package native .so libraries into APK:\n" + zlog;
                 return false;
             }
@@ -1798,7 +1907,7 @@ bool package_standalone_apk(
         if (!read_file_string(base_libdex_sig.string(), prev_ldsig) || prev_ldsig != want_ldsig ||
             !fs::is_regular_file(base_libdex, ec)) {
             fs::copy_file(base_payload, base_libdex, fs::copy_options::overwrite_existing, ec);
-            if (run_cmd_capture("cd \"" + cached_lib_dex_dir.string() + "\" && zip -q " + dex_zip_flag +
+            if (run_cmd_capture("cd \"" + cached_lib_dex_dir.string() + "\" && zip -q -D " + dex_zip_flag +
                                 " \"" + base_libdex.string() + "\" classes*.dex", zlog) != 0) {
                 err_out = "Failed to compress library DEX files into base APK:\n" + zlog;
                 return false;
@@ -1807,14 +1916,14 @@ bool package_standalone_apk(
                              reinterpret_cast<const uint8_t*>(want_ldsig.data()), want_ldsig.size());
         }
         fs::copy_file(base_libdex, unsigned_apk, fs::copy_options::overwrite_existing, ec);
-        if (run_cmd_capture("cd \"" + stage_dex.string() + "\" && zip -q " + dex_zip_flag +
+        if (run_cmd_capture("cd \"" + stage_dex.string() + "\" && zip -q -D " + dex_zip_flag +
                             " \"" + unsigned_apk.string() + "\" \"" + app_slot_name + "\"", zlog) != 0) {
             err_out = "Failed to inject app DEX into APK:\n" + zlog;
             return false;
         }
     } else {
         fs::copy_file(base_payload, unsigned_apk, fs::copy_options::overwrite_existing, ec);
-        if (run_cmd_capture("cd \"" + stage_dex.string() + "\" && zip -q " + dex_zip_flag +
+        if (run_cmd_capture("cd \"" + stage_dex.string() + "\" && zip -q -D " + dex_zip_flag +
                             " \"" + unsigned_apk.string() + "\" classes*.dex", zlog) != 0) {
             err_out = "Failed to inject DEX files into APK:\n" + zlog;
             return false;
@@ -1822,7 +1931,7 @@ bool package_standalone_apk(
     }
 
     std::string alog;
-    if (run_cmd_capture("\"" + zipalign + "\" -f -p 4 \"" + unsigned_apk.string() + "\" \"" + aligned_apk.string() + "\"", alog) != 0) {
+    if (!run_zipalign_16k(zipalign, unsigned_apk.string(), aligned_apk.string(), alog)) {
         err_out = "zipalign failed:\n" + alog;
         return false;
     }
@@ -1871,7 +1980,8 @@ bool package_standalone_apk(
     if (final_apk.has_parent_path()) fs::create_directories(final_apk.parent_path(), ec);
 
     std::string slog, serr;
-    std::string sign_args = "sign --v4-signing-enabled false --ks \"" + ks_path +
+    std::string v1_flag = (cfg.min_sdk >= 24) ? " --v1-signing-enabled false" : "";
+    std::string sign_args = "sign" + v1_flag + " --v4-signing-enabled false --ks \"" + ks_path +
                             "\" --ks-pass \"pass:" + ks_pass + "\" --key-pass \"pass:" + key_pass +
                             "\" --ks-key-alias \"" + key_alias + "\" --out \"" + final_apk.string() +
                             "\" \"" + aligned_apk.string() + "\"";

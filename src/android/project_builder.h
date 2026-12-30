@@ -18,8 +18,9 @@ struct AndroidBuildOptions {
     bool quiet = false;
     bool offline = false;
     bool bump_version = false;
-    int version_code = 0;          // >0 overrides versionCode
-    std::string version_name;      // non-empty overrides versionName
+    int version_code = 0;                 // >0 overrides versionCode
+    std::string version_name;             // non-empty overrides versionName
+    std::vector<std::string> abi_filters; // non-empty overrides [packaging].abi_filters
 };
 
 // Build an Android Java/Kotlin/Compose project (such as memories or classicmaclauncher)

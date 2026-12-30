@@ -43,6 +43,11 @@ struct McjProjectConfig {
 
     // [packaging]
     std::vector<std::string> packaging_excludes = {"/META-INF/AL2.0", "/META-INF/LGPL2.1"};
+    std::vector<std::string> release_excludes = {
+        "*.proto", "META-INF/*.kotlin_module", "META-INF/*.version",
+        "DebugProbesKt.bin", "META-INF/com.android.tools/**"
+    };
+    std::vector<std::string> abi_filters; // empty = include all ABIs
 
     // [build_config] FIELD -> ordered list of env/.env lookup keys
     std::vector<std::pair<std::string, std::vector<std::string>>> build_config_fields;

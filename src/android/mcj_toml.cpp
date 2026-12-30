@@ -210,6 +210,8 @@ McjProjectConfig load_project_config(const fs::path& project_dir) {
                 else if (key == "proguard_files") cfg.proguard_files = parse_toml_string_array(val);
             } else if (section == "packaging") {
                 if (key == "excludes") cfg.packaging_excludes = parse_toml_string_array(val);
+                else if (key == "release_excludes") cfg.release_excludes = parse_toml_string_array(val);
+                else if (key == "abi_filters") cfg.abi_filters = parse_toml_string_array(val);
             } else if (section == "build_config") {
                 if (!val.empty() && val.front() == '[') {
                     cfg.build_config_fields.push_back({key, parse_toml_string_array(val)});

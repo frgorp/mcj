@@ -265,6 +265,7 @@ bool repack_legacy_gradle_apk(
     const fs::path& dex_path,
     const std::string& namespace_pkg,
     const std::string& sdk_dir,
+    int min_sdk,
     const std::string& apk_out) {
     std::error_code ec;
     fs::path base_apk = proj / "app/build/outputs/apk/debug/app-debug.apk";
@@ -354,13 +355,18 @@ bool repack_legacy_gradle_apk(
     fs::create_directories(stage_dir, ec);
     fs::copy_file(base_nodex, unsigned_apk, fs::copy_options::overwrite_existing, ec);
     fs::copy_file(dex_path, stage_dir / app_dex_name, fs::copy_options::overwrite_existing, ec);
-    if (std::system(("cd \"" + stage_dir.string() + "\" && zip -q -6 \"" + unsigned_apk.string() + "\" \"" + app_dex_name + "\"").c_str()) != 0) return false;
-    if (std::system(("\"" + zipalign + "\" -f -p 4 \"" + unsigned_apk.string() + "\" \"" + aligned_apk.string() + "\"").c_str()) != 0) return false;
+    if (std::system(("cd \"" + stage_dir.string() + "\" && zip -q -D -6 \"" + unsigned_apk.string() + "\" \"" + app_dex_name + "\"").c_str()) != 0) return false;
+    std::string alog;
+    if (!run_zipalign_16k(zipalign, unsigned_apk.string(), aligned_apk.string(), alog)) {
+        std::cerr << "mcj build --apk: zipalign failed:\n" << alog << "\n";
+        return false;
+    }
     fs::path final_apk = fs::absolute(apk_out);
     if (final_apk.has_parent_path()) fs::create_directories(final_apk.parent_path(), ec);
     std::string jh = detect_java_home();
     std::string env_prefix = "JAVA_HOME=\"" + jh + "\" PATH=\"" + jh + "/bin:$PATH\" ";
-    return std::system((env_prefix + "\"" + apksigner + "\" sign --v4-signing-enabled false --ks \"" + keystore +
+    std::string v1_flag = (min_sdk >= 24) ? " --v1-signing-enabled false" : "";
+    return std::system((env_prefix + "\"" + apksigner + "\" sign" + v1_flag + " --v4-signing-enabled false --ks \"" + keystore +
                         "\" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey"
                         " --out \"" + final_apk.string() + "\" \"" + aligned_apk.string() + "\"").c_str()) == 0;
 }
@@ -377,6 +383,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
     }
 
     McjProjectConfig cfg = load_project_config(proj);
+    if (!opts.abi_filters.empty()) cfg.abi_filters = opts.abi_filters;
     auto dotenv = parse_dotenv_file(proj / ".env");
     VersionStamp ver = resolve_version_stamp(proj, cfg, dotenv, opts.bump_version, opts.version_code, opts.version_name);
 
@@ -730,7 +737,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
             if (!opts.quiet) {
                 std::cout << "==> Packaging & signing " << fs::path(opts.apk_out).filename().string() << "..." << std::endl;
             }
-            if (!repack_legacy_gradle_apk(proj, out_base, dex_path, cfg.namespace_pkg, sdk_dir, opts.apk_out)) {
+            if (!repack_legacy_gradle_apk(proj, out_base, dex_path, cfg.namespace_pkg, sdk_dir, cfg.min_sdk, opts.apk_out)) {
                 return 1;
             }
         }

@@ -64,6 +64,14 @@ ResourceBuildResult build_android_resources(
     const std::filesystem::path& out_base,
     bool quiet = false);
 
+// Align an APK with 16 KB uncompressed .so page alignment (`zipalign -f -P 16 4`),
+// falling back to `-f -p 4` if an older build-tools `zipalign` rejects `-P 16`.
+bool run_zipalign_16k(
+    const std::string& zipalign_bin,
+    const std::string& in_apk,
+    const std::string& out_apk,
+    std::string& log_out);
+
 // Build a standalone fresh signed APK (debug or release with R8 shrinking) from scratch —
 // zero Gradle base APK required!
 bool package_standalone_apk(
