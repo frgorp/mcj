@@ -14,7 +14,7 @@ This document tracks architectural, specification, and product questions raised 
   1. Built-in stop-the-world mark-sweep GC in `libmcj_rt.a` (using generated `McjObj::mcj_trace()` + registered static roots + conservative stack scan, triggered by heap threshold or `System.gc()`).
   2. Optional Boehm GC (`libgc`) linked dynamically/statically when installed.
   3. Arena / no-GC mode (`--no-gc`) for tiny short-lived CLI tools.
-- **Pragmatic Default Proceeding Now:** Option 1 behind a clean `mcj_alloc<T>()` / `mcj_alloc_bytes()` abstraction in `libmcj_rt.a`, with `#ifdef MCJ_USE_BOEHM_GC` hookability so the allocator/collector can be swapped without touching bytecode lowering.
+- **Pragmatic Default Proceeding Now:** Option 1 behind a clean `mcj_alloc<T>()` / `mcj_alloc_bytes()` abstraction in `libmcj_rt.a` (default 128 MB threshold configurable via `MCJ_GC_THRESHOLD_MB`, disabled under ASan), with `#ifdef MCJ_USE_BOEHM_GC` hookability so the allocator/collector can be swapped without touching bytecode lowering.
 
 ---
 

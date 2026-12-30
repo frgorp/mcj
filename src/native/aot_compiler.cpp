@@ -1550,7 +1550,7 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
         return true;
     }
 
-    fs::path obj_dir = cache_dir / ("obj_" + hex64(h));
+    fs::path obj_dir = cache_dir / ("obj_" + hex64(h) + "_" + std::to_string(::getpid()));
     fs::create_directories(obj_dir, ec);
 
     std::string extra_c = (opts.target == "android-arm64")
