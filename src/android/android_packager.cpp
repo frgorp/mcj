@@ -726,6 +726,84 @@ bool copy_jni_libs_filtered(const fs::path& src_jni, const fs::path& dst_lib, co
     return copied_any;
 }
 
+struct RTxtTable {
+    std::map<std::string, std::map<std::string, std::string>> scalars; // type -> (name -> value)
+    std::map<std::string, std::map<std::string, std::string>> arrays;  // type -> (name -> "{ ... }")
+    bool empty() const { return scalars.empty() && arrays.empty(); }
+};
+
+void parse_r_txt(const std::string& content, RTxtTable& out) {
+    std::istringstream iss(content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string t = trim(line);
+        if (t.empty()) continue;
+        std::istringstream ls(t);
+        std::string kind, rtype, name;
+        if (!(ls >> kind >> rtype >> name)) continue;
+        std::string rest;
+        std::getline(ls, rest);
+        rest = trim(rest);
+        if (kind == "int") {
+            out.scalars[rtype][name] = rest;
+        } else if (kind == "int[]") {
+            out.arrays[rtype][name] = rest;
+        }
+    }
+}
+
+bool write_scoped_r_java(const fs::path& r_java_dir, const std::string& pkg, const RTxtTable& tbl) {
+    if (tbl.empty()) return false;
+    std::set<std::string> types;
+    for (const auto& kv : tbl.scalars) if (!kv.second.empty()) types.insert(kv.first);
+    for (const auto& kv : tbl.arrays) if (!kv.second.empty()) types.insert(kv.first);
+    if (types.empty()) return false;
+
+    std::string pkg_rel = pkg;
+    std::replace(pkg_rel.begin(), pkg_rel.end(), '.', '/');
+    fs::path out_path = r_java_dir / pkg_rel / "R.java";
+
+    std::ostringstream os;
+    os << "package " << pkg << ";\n\n";
+    os << "public final class R {\n";
+    for (const auto& rt : types) {
+        os << "  public static final class " << rt << " {\n";
+        auto ait = tbl.arrays.find(rt);
+        if (ait != tbl.arrays.end()) {
+            for (const auto& kv : ait->second) {
+                std::string val = kv.second.empty() ? "{}" : kv.second;
+                os << "    public static final int[] " << kv.first << " = " << val << ";\n";
+            }
+        }
+        auto sit = tbl.scalars.find(rt);
+        if (sit != tbl.scalars.end()) {
+            for (const auto& kv : sit->second) {
+                os << "    public static final int " << kv.first << " = " << kv.second << ";\n";
+            }
+        }
+        os << "  }\n";
+    }
+    os << "}\n";
+    std::string body = os.str();
+    return write_file_bytes(out_path.string(), reinterpret_cast<const uint8_t*>(body.data()), body.size());
+}
+
+bool jar_has_entry(const std::string& jar_path, const std::string& entry_name) {
+    static std::unordered_map<std::string, bool> cache;
+    std::string key = jar_path + "|" + entry_name;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    ZipArchive za;
+    bool found = false;
+    if (za.open_file(jar_path)) {
+        for (const auto& e : za.entries()) {
+            if (e.name == entry_name) { found = true; break; }
+        }
+    }
+    cache[key] = found;
+    return found;
+}
+
 } // namespace
 
 void unpack_artifacts_for_android(
@@ -1187,9 +1265,18 @@ ResourceBuildResult build_android_resources(
     std::string mf_bytes;
     read_file_string(merged_mf.string(), mf_bytes);
     std::ostringstream sig_ss;
-    sig_ss << hex64(fnv1a_64(mf_bytes)) << "|" << hex64(app_res_hash) << "|"
+    sig_ss << "v2|" << (cfg.non_transitive_r_class ? "nt" : "tr") << "|"
+           << hex64(fnv1a_64(mf_bytes)) << "|" << hex64(app_res_hash) << "|"
            << ver.version_code << "|" << ver.version_name << "|" << variant << "|";
     for (const auto& z : aar_flat_zips) if (!z.empty()) sig_ss << z << ";";
+    if (cfg.non_transitive_r_class) {
+        for (const auto& aar : aars) {
+            fs::path rt = fs::path(aar.dir) / "R.txt";
+            if (!aar.dir.empty() && fs::is_regular_file(rt, ec)) {
+                sig_ss << aar.manifest_package << ":" << file_stat_sig(rt.string()) << ";";
+            }
+        }
+    }
     std::string link_sig = hex64(fnv1a_64(sig_ss.str()));
 
     fs::path ap_path = res_work / "resources.ap_";
@@ -1219,7 +1306,14 @@ ResourceBuildResult build_android_resources(
 
     std::set<std::string> extra_pkgs;
     for (const auto& aar : aars) {
-        if (!aar.manifest_package.empty() && aar.manifest_package != cfg.namespace_pkg) {
+        if (aar.manifest_package.empty() || aar.manifest_package == cfg.namespace_pkg) continue;
+        if (cfg.non_transitive_r_class) {
+            // Only fall back to transitive --extra-packages if an AAR has res/ without R.txt.
+            fs::path rt = fs::path(aar.dir) / "R.txt";
+            if (!aar.res_dir.empty() && !fs::is_regular_file(rt, ec)) {
+                extra_pkgs.insert(aar.manifest_package);
+            }
+        } else {
             extra_pkgs.insert(aar.manifest_package);
         }
     }
@@ -1263,6 +1357,46 @@ ResourceBuildResult build_android_resources(
     if (run_cmd_capture(link_cmd.str(), link_log) != 0) {
         res.err = "aapt2 link failed:\n" + link_log;
         return res;
+    }
+
+    // 5b. FR-13: When non_transitive_r_class is enabled, emit scoped R.java per AAR package
+    //     containing only symbols declared in that AAR's R.txt with resolved IDs from the master R.txt.
+    if (cfg.non_transitive_r_class) {
+        std::string master_txt;
+        RTxtTable master_r;
+        if (read_file_string((res_work / "R.txt").string(), master_txt)) {
+            parse_r_txt(master_txt, master_r);
+        }
+        std::map<std::string, RTxtTable> scoped_by_pkg;
+        for (const auto& aar : aars) {
+            const std::string& pkg = aar.manifest_package;
+            if (pkg.empty() || pkg == cfg.namespace_pkg || extra_pkgs.count(pkg)) continue;
+            fs::path rt_path = fs::path(aar.dir) / "R.txt";
+            std::string aar_txt;
+            if (!read_file_string(rt_path.string(), aar_txt) || aar_txt.empty()) continue;
+            RTxtTable aar_r;
+            parse_r_txt(aar_txt, aar_r);
+            RTxtTable& dst = scoped_by_pkg[pkg];
+            for (const auto& tkv : aar_r.scalars) {
+                auto mit = master_r.scalars.find(tkv.first);
+                if (mit == master_r.scalars.end()) continue;
+                for (const auto& nkv : tkv.second) {
+                    auto vit = mit->second.find(nkv.first);
+                    if (vit != mit->second.end()) dst.scalars[tkv.first][nkv.first] = vit->second;
+                }
+            }
+            for (const auto& tkv : aar_r.arrays) {
+                auto mit = master_r.arrays.find(tkv.first);
+                if (mit == master_r.arrays.end()) continue;
+                for (const auto& nkv : tkv.second) {
+                    auto vit = mit->second.find(nkv.first);
+                    if (vit != mit->second.end()) dst.arrays[tkv.first][nkv.first] = vit->second;
+                }
+            }
+        }
+        for (const auto& pkv : scoped_by_pkg) {
+            write_scoped_r_java(r_java_dir, pkv.first, pkv.second);
+        }
     }
 
     // 6. Compile all generated R.java files -> R.jar NATIVELY using mcj!
@@ -1319,7 +1453,7 @@ ResourceBuildResult build_android_resources(
 
     fs::remove(r_jar_path, ec);
     std::string jar_log;
-    std::string jar_cmd = "cd \"" + r_cls_dir.string() + "\" && zip -q -0 -r \"" + r_jar_path.string() + "\" .";
+    std::string jar_cmd = "cd \"" + r_cls_dir.string() + "\" && zip -q -D -0 -r \"" + r_jar_path.string() + "\" .";
     if (run_cmd_capture(jar_cmd, jar_log) != 0) {
         res.err = "Failed to create R.jar:\n" + jar_log;
         return res;
@@ -1374,6 +1508,7 @@ bool package_standalone_apk(
         err_out = "Android build-tools not found under " + sdk_dir;
         return false;
     }
+    std::string aapt2 = bt_dir + "/aapt2";
     std::string d8_jar = bt_dir + "/lib/d8.jar";
     std::string zipalign = bt_dir + "/zipalign";
     std::string apksigner = bt_dir + "/apksigner";
@@ -1390,9 +1525,11 @@ bool package_standalone_apk(
     fs::create_directories(stage_dex, ec);
 
     bool use_cached_libdex = false;
+    int lib_dex_shard_count = 0;
     fs::path cached_lib_dex_dir;
     std::string cached_lib_dex_sig;
     std::string app_slot_name;
+    fs::path effective_res_ap = res_out.resources_ap_path;
 
     // 1. Produce DEX files (Release R8 shrinking OR Debug cached library pre-dex + native mcj app dex)
     if (is_release && cfg.minify && fs::is_regular_file(d8_jar, ec)) {
@@ -1467,6 +1604,26 @@ bool package_standalone_apk(
             }
         }
 
+        // FR-14: Prepare proto-format resources for R8 --android-resources shrinking when supported.
+        bool use_r8_res_shrink = is_release && cfg.shrink_resources && fs::is_regular_file(aapt2, ec) &&
+                                 jar_has_entry(d8_jar, "com/android/tools/r8/ArchiveProtoAndroidResourceProvider.class");
+        fs::path res_proto_in = out_base / "resources-proto-in.ap_";
+        fs::path res_proto_out = out_base / "resources-proto-out.ap_";
+        if (use_r8_res_shrink) {
+            std::string clog;
+            fs::remove(res_proto_in, ec);
+            fs::remove(res_proto_out, ec);
+            if (run_cmd_capture("\"" + aapt2 + "\" convert --output-format proto -o \"" + res_proto_in.string() +
+                                "\" \"" + res_out.resources_ap_path + "\"", clog) != 0 ||
+                !fs::is_regular_file(res_proto_in, ec)) {
+                if (!quiet) {
+                    std::cout << "    [mcj] aapt2 convert --output-format proto failed; skipping R8 resource shrinking"
+                              << std::endl;
+                }
+                use_r8_res_shrink = false;
+            }
+        }
+
         // Default Android R8 keep rules to ensure clean shrink with zero missing-class/reflection aborts
         fs::path default_pg = out_base / "mcj-default-proguard.pro";
         {
@@ -1482,8 +1639,10 @@ bool package_standalone_apk(
                << "-keep public class * extends android.app.AppComponentFactory { *; }\n"
                << "-keep class * implements android.os.Parcelable { public static final ** CREATOR; }\n"
                << "-keepclasseswithmembers,includedescriptorclasses class * { native <methods>; }\n"
-               << "-keepclassmembers enum * { public static **[] values(); public static ** valueOf(java.lang.String); }\n"
-               << "-keep class " << cfg.namespace_pkg << ".R$* { *; }\n";
+               << "-keepclassmembers enum * { public static **[] values(); public static ** valueOf(java.lang.String); }\n";
+            if (!use_r8_res_shrink) {
+                po << "-keep class " << cfg.namespace_pkg << ".R$* { *; }\n";
+            }
             for (const auto& impl : service_impls) {
                 po << "-keep class " << impl << " { *; }\n";
             }
@@ -1496,6 +1655,9 @@ bool package_standalone_apk(
             ro << "--min-api\n" << cfg.min_sdk << "\n";
             ro << "--lib\n" << android_jar << "\n";
             ro << "--output\n" << stage_dex.string() << "\n";
+            if (use_r8_res_shrink) {
+                ro << "--android-resources\n" << res_proto_in.string() << "\n" << res_proto_out.string() << "\n";
+            }
             ro << "--pg-conf\n" << default_pg.string() << "\n";
             if (!res_out.aapt_proguard_path.empty() && fs::is_regular_file(res_out.aapt_proguard_path, ec)) {
                 ro << "--pg-conf\n" << res_out.aapt_proguard_path << "\n";
@@ -1528,6 +1690,19 @@ bool package_standalone_apk(
                                      r8_tool_args, r8_cmd, 180, /*auto_compile=*/true, quiet, r8_log, r8_err)) {
             err_out = "R8 release shrinking failed:\n" + r8_err;
             return false;
+        }
+        if (use_r8_res_shrink && fs::is_regular_file(res_proto_out, ec)) {
+            fs::path res_shrunk_bin = out_base / "resources-shrunk.ap_";
+            fs::remove(res_shrunk_bin, ec);
+            std::string clog;
+            if (run_cmd_capture("\"" + aapt2 + "\" convert --output-format binary -o \"" + res_shrunk_bin.string() +
+                                "\" \"" + res_proto_out.string() + "\"", clog) == 0 &&
+                fs::is_regular_file(res_shrunk_bin, ec)) {
+                effective_res_ap = res_shrunk_bin;
+            } else if (!quiet) {
+                std::cout << "    [mcj] aapt2 convert --output-format binary failed; keeping unshrunk resources"
+                          << std::endl;
+            }
         }
     } else {
         // Cached dependency library DEXes (FR-9 + FR-10):
@@ -1572,7 +1747,8 @@ bool package_standalone_apk(
                                   ? hash_jar_contents(res_out.r_jar_path)
                                   : 0;
             std::ostringstream gdeps_ss;
-            gdeps_ss << "|" << cfg.min_sdk << "|R:" << hex64(r_hash) << "|";
+            gdeps_ss << "|" << cfg.min_sdk << "|nt:" << (cfg.non_transitive_r_class ? "1" : "0")
+                     << "|R:" << hex64(r_hash) << "|";
             for (size_t i = 0; i < sorted_deps.size(); ++i) {
                 gdeps_ss << fs::path(sorted_deps[i]).filename().string() << ":" << hex64(dep_hashes[i]) << ";";
             }
@@ -1750,7 +1926,8 @@ bool package_standalone_apk(
             write_file_bytes(lib_dex_sig_path.string(), reinterpret_cast<const uint8_t*>(want_sig.data()), want_sig.size());
         }
 
-        // Determine slot for native mcj app DEX (classes(N+1).dex); lib DEXes are cached compressed below!
+        // FR-13: Place native mcj app DEX first in primary `classes.dex`; library DEX shards are
+        // shifted to `classes2.dex .. classes(N+1).dex` when staging `base-with-libdex.apk`.
         int max_slot = 0;
         for (const auto& e : fs::directory_iterator(lib_dex_dir, ec)) {
             if (!e.is_regular_file()) continue;
@@ -1760,12 +1937,43 @@ bool package_standalone_apk(
                 if (slot > max_slot) max_slot = slot;
             }
         }
-        app_slot_name = (max_slot == 0) ? "classes.dex"
-                                        : ("classes" + std::to_string(max_slot + 1) + ".dex");
+        app_slot_name = "classes.dex";
         fs::copy_file(app_dex_path, stage_dex / app_slot_name, fs::copy_options::overwrite_existing, ec);
+        lib_dex_shard_count = max_slot;
         use_cached_libdex = (max_slot > 0);
         cached_lib_dex_dir = lib_dex_dir;
         cached_lib_dex_sig = want_sig;
+    }
+
+    // 1b. FR-14: Run `aapt2 optimize` in release builds when `shrink_resources = true`.
+    if (is_release && cfg.shrink_resources && fs::is_regular_file(aapt2, ec)) {
+        fs::path res_opt_ap = out_base / "resources-optimized.ap_";
+        fs::path res_opt_sig_path = out_base / "resources-optimized.sig";
+        bool sparse = (cfg.min_sdk >= 32);
+        std::string want_osig = hex64(fnv1a_64(
+            "v1|" + effective_res_ap.string() + "|" + hex64(hash_single_file(effective_res_ap.string())) +
+            "|" + (sparse ? "sparse" : "dense")));
+        std::string prev_osig;
+        if (!read_file_string(res_opt_sig_path.string(), prev_osig) || prev_osig != want_osig ||
+            !fs::is_regular_file(res_opt_ap, ec)) {
+            if (!quiet) {
+                std::cout << "==> Optimizing release resources (aapt2 optimize)..." << std::endl;
+            }
+            fs::remove(res_opt_ap, ec);
+            std::string ocmd = "\"" + aapt2 + "\" optimize --collapse-resource-names --shorten-resource-paths";
+            if (sparse) ocmd += " --enable-sparse-encoding";
+            ocmd += " -o \"" + res_opt_ap.string() + "\" \"" + effective_res_ap.string() + "\"";
+            std::string olog;
+            if (run_cmd_capture(ocmd, olog) == 0 && fs::is_regular_file(res_opt_ap, ec)) {
+                write_file_bytes(res_opt_sig_path.string(),
+                                 reinterpret_cast<const uint8_t*>(want_osig.data()), want_osig.size());
+                effective_res_ap = res_opt_ap;
+            } else if (!quiet) {
+                std::cout << "    [mcj] aapt2 optimize failed; keeping unoptimized resources" << std::endl;
+            }
+        } else {
+            effective_res_ap = res_opt_ap;
+        }
     }
 
     // 2. Stage cached base APK payload: resources.ap_ + AAR/app assets + jni/*.so + JAR resources (META-INF/services)
@@ -1781,8 +1989,8 @@ bool package_standalone_apk(
     }
 
     std::ostringstream psig;
-    psig << "v3|" << (is_release ? "rel" : "dbg") << "|" << res_out.resources_ap_path
-         << "|" << hex64(hash_single_file(res_out.resources_ap_path))
+    psig << "v3|" << (is_release ? "rel" : "dbg") << "|" << effective_res_ap.string()
+         << "|" << hex64(hash_single_file(effective_res_ap.string()))
          << "|" << hex64(hash_dir_contents(app_assets_dir)) << "|" << hex64(hash_dir_contents(app_jnilibs_dir))
          << "|" << aars.size() << "|" << dep_jars.size() << "|abis:";
     for (const auto& a : abi_allow) psig << a << ",";
@@ -1796,7 +2004,7 @@ bool package_standalone_apk(
     std::string prev_psig;
 
     if (!read_file_string(payload_sig_path.string(), prev_psig) || prev_psig != want_psig || !fs::is_regular_file(base_payload, ec)) {
-        fs::copy_file(res_out.resources_ap_path, base_payload, fs::copy_options::overwrite_existing, ec);
+        fs::copy_file(effective_res_ap, base_payload, fs::copy_options::overwrite_existing, ec);
 
         fs::path assets_res_stage = out_base / "apk-extras-stage";
         fs::path native_lib_stage = out_base / "apk-libs-stage";
@@ -1899,16 +2107,31 @@ bool package_standalone_apk(
     std::string zlog;
 
     if (use_cached_libdex) {
-        // Pre-compress library DEXes once into base-with-libdex.apk so hot rebuilds only inject app DEX!
+        // Pre-compress shifted library DEXes (`classes2.dex..classes(N+1).dex`) once into
+        // base-with-libdex.apk so hot rebuilds only inject app DEX into primary `classes.dex`!
         fs::path base_libdex = out_base / "base-with-libdex.apk";
         fs::path base_libdex_sig = out_base / "base-with-libdex.sig";
-        std::string want_ldsig = hex64(fnv1a_64("v3|" + want_psig + "|" + cached_lib_dex_sig + "|" + dex_zip_flag));
+        std::string want_ldsig = hex64(fnv1a_64("v4|" + want_psig + "|" + cached_lib_dex_sig + "|" + dex_zip_flag +
+                                                "|" + std::to_string(lib_dex_shard_count)));
         std::string prev_ldsig;
         if (!read_file_string(base_libdex_sig.string(), prev_ldsig) || prev_ldsig != want_ldsig ||
             !fs::is_regular_file(base_libdex, ec)) {
             fs::copy_file(base_payload, base_libdex, fs::copy_options::overwrite_existing, ec);
-            if (run_cmd_capture("cd \"" + cached_lib_dex_dir.string() + "\" && zip -q -D " + dex_zip_flag +
-                                " \"" + base_libdex.string() + "\" classes*.dex", zlog) != 0) {
+            fs::path shifted = out_base / "lib-dex-shifted";
+            fs::remove_all(shifted, ec);
+            fs::create_directories(shifted, ec);
+            for (int s = 1; s <= lib_dex_shard_count; ++s) {
+                fs::path src = cached_lib_dex_dir / (s == 1 ? "classes.dex" : ("classes" + std::to_string(s) + ".dex"));
+                if (!fs::is_regular_file(src, ec)) continue;
+                fs::path dst = shifted / ("classes" + std::to_string(s + 1) + ".dex");
+                std::error_code lec;
+                fs::create_hard_link(src, dst, lec);
+                if (lec) fs::copy_file(src, dst, fs::copy_options::overwrite_existing, lec);
+            }
+            bool ok_zip = (run_cmd_capture("cd \"" + shifted.string() + "\" && zip -q -D " + dex_zip_flag +
+                                           " \"" + base_libdex.string() + "\" classes*.dex", zlog) == 0);
+            fs::remove_all(shifted, ec);
+            if (!ok_zip) {
                 err_out = "Failed to compress library DEX files into base APK:\n" + zlog;
                 return false;
             }
