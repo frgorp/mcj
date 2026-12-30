@@ -115,3 +115,13 @@ This document tracks architectural, specification, and product questions raised 
 - **On-device smoke test:** No `adb` device/emulator is attached on this host (and no `.env` is present in `../memories`), so after rebuilding `mcj` please verify `make apk` launch and barcode scanner on-device.
 - **`memories` `make distribute` target:** In `memories` `54c64a1`, `make distribute` invokes `make apk` (debug, 100 MB, `versionCode=1` without `--release` or `--bump-version`), and `.gradle/` was removed from `.gitignore`. Confirm if you want `make distribute` switched to `--release --bump-version`.
 - **Minor `mcj dex` parity gaps (0 hits in `memories`):** `mcj dex` does not yet emit `dalvik.annotation.{InnerClass,EnclosingClass,EnclosingMethod,Signature,MemberClasses}`, explicit `monitor-enter`/`exit` for non-native `ACC_SYNCHRONIZED` methods, or `boolean[]` `aget-boolean`/`aput-boolean`. Confirm priority for non-`memories` apps.
+
+---
+
+## 11. Java Frontend: Native C++ `src/java/` vs. AOT-Compiled `javac`/`ecj`
+
+- **Question:** Once `mcj aot` matures, should `mcj`'s Java compiler remain the native C++20 frontend (`src/java/`) or switch to AOT-compiling OpenJDK `javac` / Eclipse `ecj`?
+- **Context:**
+  - `src/java/` compiles simple Android/Java sources in milliseconds (~20 ms warm) with zero external dependency or license entanglement (and shares AST lowering with `src/kotlin/kt_frontend.cpp`).
+  - AOT-compiled `javac`/`ecj` would offer instant 100% JLS coverage (including full annotation processing and complex type inference), at the cost of a much larger stdlib/reflection surface in `libmcj_rt.a`, slower startup/binary size, and GPLv2+CPE / EPL-2.0 licensing.
+- **Pragmatic Default Proceeding Now:** Keep, expand, and optimize the native C++20 `src/java/` frontend (Java 8–21 constructs + bytecode/speed optimizations) while preserving the `javac.real` fallback shim for unsupported edge cases.
