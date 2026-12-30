@@ -1,0 +1,7 @@
+build/
+*.o
+*.a
+*.class
+*.dex
+.mcj-cache/
+.DS_Store

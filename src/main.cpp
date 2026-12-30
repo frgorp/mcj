@@ -1,0 +1,292 @@
+#include "classpath/classpath.h"
+#include "classpath/zip_reader.h"
+#include "common/util.h"
+#include "dex/class_to_dex.h"
+#include "java/codegen.h"
+#include "java/parser.h"
+#include "java/sema.h"
+
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void print_usage() {
+    std::cout <<
+        "mcj (my crappy javac) v0.1 — ultra-fast native Android Java -> .class & .dex compiler\n"
+        "\n"
+        "Usage:\n"
+        "  mcj [options] <source.java ...>\n"
+        "  mcj dex <input.class|dir|jar ...> -o <classes.dex>\n"
+        "\n"
+        "Options:\n"
+        "  -d <dir>               Output directory for .class files (default: .)\n"
+        "  -cp, -classpath <cp>   Colon-separated classpath (.jar, .aar, .jmod, or dirs)\n"
+        "  --android-sdk <path>   Android SDK path (auto-detected from $ANDROID_HOME)\n"
+        "  --api <level>          Android API level for android.jar (default: latest)\n"
+        "  --no-android           Do not auto-load android.jar (use JDK stdlib)\n"
+        "  --dex <out.dex>        Emit Android classes.dex directly (skips d8!)\n"
+        "  --dex-only <out.dex>   Emit only classes.dex (do not write .class files)\n"
+        "  --stats                Print phase timing breakdown\n"
+        "  -v, --version          Show version\n"
+        "  -h, --help             Show this help\n"
+        "  @argfile               Read additional arguments from file\n";
+}
+
+int run_dex_subcommand(int argc, char** argv) {
+    mcj::Timer total_t;
+    std::string out_dex = "classes.dex";
+    std::vector<std::string> inputs;
+    bool stats = false;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "-o" || a == "--output") && i + 1 < argc) out_dex = argv[++i];
+        else if (a == "--stats") stats = true;
+        else if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        else inputs.push_back(a);
+    }
+    if (inputs.empty()) {
+        std::cerr << "mcj dex: no input .class/.jar/directory specified\n";
+        return 1;
+    }
+
+    std::vector<std::vector<uint8_t>> class_bufs;
+    for (const auto& inp : inputs) {
+        std::error_code ec;
+        if (fs::is_directory(inp, ec)) {
+            for (const auto& entry : fs::recursive_directory_iterator(inp, ec)) {
+                if (entry.is_regular_file() && mcj::ends_with(entry.path().string(), ".class")) {
+                    std::vector<uint8_t> b;
+                    if (mcj::read_file_bytes(entry.path().string(), b)) class_bufs.push_back(std::move(b));
+                }
+            }
+        } else if (mcj::ends_with(inp, ".jar") || mcj::ends_with(inp, ".zip")) {
+            mcj::ZipArchive z;
+            if (z.open_file(inp)) {
+                for (const auto& e : z.entries()) {
+                    if (mcj::ends_with(e.name, ".class") && !mcj::ends_with(e.name, "module-info.class")) {
+                        std::vector<uint8_t> b;
+                        if (z.extract_entry(e, b)) class_bufs.push_back(std::move(b));
+                    }
+                }
+            }
+        } else {
+            std::vector<uint8_t> b;
+            if (mcj::read_file_bytes(inp, b)) class_bufs.push_back(std::move(b));
+            else {
+                std::cerr << "mcj dex: cannot read " << inp << "\n";
+                return 1;
+            }
+        }
+    }
+
+    std::vector<uint8_t> dex_bytes;
+    if (!mcj::compile_classes_to_dex(class_bufs, dex_bytes)) {
+        std::cerr << "mcj dex: failed to compile classes to DEX\n";
+        return 1;
+    }
+    if (!mcj::write_file_bytes(out_dex, dex_bytes)) {
+        std::cerr << "mcj dex: failed to write " << out_dex << "\n";
+        return 1;
+    }
+    if (stats) {
+        std::cerr << "[mcj dex] " << class_bufs.size() << " classes -> " << out_dex
+                  << " (" << dex_bytes.size() << " bytes) in " << total_t.elapsed_ms() << " ms\n";
+    }
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    mcj::Timer total_timer;
+
+    if (argc < 2) {
+        print_usage();
+        return 1;
+    }
+    if (std::string(argv[1]) == "dex") {
+        return run_dex_subcommand(argc, argv);
+    }
+
+    // Expand @argfiles
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (!a.empty() && a[0] == '@' && a.size() > 1) {
+            std::string content;
+            if (mcj::read_file_string(a.substr(1), content)) {
+                std::string cur;
+                for (char c : content) {
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                        if (!cur.empty()) { args.push_back(cur); cur.clear(); }
+                    } else cur.push_back(c);
+                }
+                if (!cur.empty()) args.push_back(cur);
+            }
+        } else {
+            args.push_back(std::move(a));
+        }
+    }
+
+    std::string out_dir = ".";
+    std::string dex_out;
+    bool write_classes = true;
+    bool use_android = true;
+    bool show_stats = false;
+    int api_level = 0;
+    std::string android_sdk = mcj::detect_android_sdk();
+    std::vector<std::string> cp_entries;
+    std::vector<std::string> java_files;
+    std::vector<std::string> kt_files;
+
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        if (a == "-v" || a == "--version" || a == "-version") {
+            std::cout << "mcj 0.1.0\n";
+            return 0;
+        }
+        if (a == "-d" && i + 1 < args.size()) { out_dir = args[++i]; }
+        else if ((a == "-cp" || a == "-classpath" || a == "--class-path") && i + 1 < args.size()) {
+            cp_entries.push_back(args[++i]);
+        } else if (a == "--android-sdk" && i + 1 < args.size()) { android_sdk = args[++i]; }
+        else if (a == "--api" && i + 1 < args.size()) { api_level = std::atoi(args[++i].c_str()); }
+        else if (a == "--no-android") { use_android = false; }
+        else if (a == "--dex" && i + 1 < args.size()) { dex_out = args[++i]; }
+        else if (a == "--dex-only" && i + 1 < args.size()) { dex_out = args[++i]; write_classes = false; }
+        else if (a == "--stats") { show_stats = true; }
+        // Ignore common javac compat flags gracefully
+        else if (a == "-source" || a == "-target" || a == "-release" || a == "-encoding" ||
+                 a == "-sourcepath" || a == "-bootclasspath") {
+            if (i + 1 < args.size()) ++i;
+        } else if (mcj::starts_with(a, "-g") || mcj::starts_with(a, "-X") ||
+                   mcj::starts_with(a, "-J") || a == "-nowarn" || a == "-deprecation" ||
+                   a == "-parameters" || a == "-proc:none") {
+            continue;
+        } else if (mcj::ends_with(a, ".java")) {
+            java_files.push_back(a);
+        } else if (mcj::ends_with(a, ".kt")) {
+            kt_files.push_back(a);
+        } else if (fs::is_directory(a)) {
+            std::error_code ec;
+            for (const auto& entry : fs::recursive_directory_iterator(a, ec)) {
+                if (!entry.is_regular_file()) continue;
+                std::string p = entry.path().string();
+                if (mcj::ends_with(p, ".java")) java_files.push_back(p);
+                else if (mcj::ends_with(p, ".kt")) kt_files.push_back(p);
+            }
+        } else {
+            std::cerr << "mcj: unknown option or input: " << a << "\n";
+            return 1;
+        }
+    }
+
+    if (!kt_files.empty()) {
+        std::cerr << "mcj: Kotlin (.kt) frontend is planned for v0.2 (see AGENTS.md); "
+                  << kt_files.size() << " .kt file(s) skipped.\n";
+        if (java_files.empty()) return 1;
+    }
+    if (java_files.empty()) {
+        std::cerr << "mcj: no source files specified\n";
+        return 1;
+    }
+
+    mcj::Diagnostics diag;
+
+    // 1. Load Classpath (parallel + binary .mcjidx cache!)
+    mcj::Timer t_cp;
+    mcj::Classpath cp;
+    for (const auto& cpe : cp_entries) cp.add_classpath(cpe);
+    if (use_android) {
+        std::string ajar = mcj::find_android_jar(android_sdk, api_level);
+        if (!ajar.empty()) cp.add_entry(ajar);
+    }
+    cp.add_jdk_stdlib();
+    double ms_cp = t_cp.elapsed_ms();
+
+    // 2. Read & Parse all Java files in parallel!
+    mcj::Timer t_parse;
+    std::vector<std::unique_ptr<mcj::CompilationUnit>> units(java_files.size());
+    std::vector<mcj::Diagnostics> per_file_diag(java_files.size());
+
+    mcj::parallel_for(java_files.size(), [&](size_t i) {
+        std::string src;
+        if (!mcj::read_file_string(java_files[i], src)) {
+            per_file_diag[i].error(java_files[i], 0, 0, "failed to read source file");
+            return;
+        }
+        units[i] = mcj::parse_java(java_files[i], src, per_file_diag[i]);
+    });
+    for (auto& d : per_file_diag) {
+        for (auto& item : d.items) diag.items.push_back(std::move(item));
+    }
+    if (diag.has_errors()) {
+        diag.print_all();
+        return 1;
+    }
+    double ms_parse = t_parse.elapsed_ms();
+
+    // 3. Semantic analysis & lowering
+    mcj::Timer t_sema;
+    std::vector<std::unique_ptr<mcj::ClassDecl>> extra_classes;
+    std::vector<std::pair<std::string, mcj::ClassDecl*>> all_classes;
+    if (!mcj::analyze_java(units, cp, extra_classes, all_classes, diag)) {
+        diag.print_all();
+        return 1;
+    }
+    double ms_sema = t_sema.elapsed_ms();
+
+    // 4. Emit .class bytecode in parallel!
+    mcj::Timer t_emit;
+    std::vector<mcj::EmittedClass> emitted(all_classes.size());
+    std::vector<mcj::Diagnostics> emit_diags(all_classes.size());
+    mcj::parallel_for(all_classes.size(), [&](size_t i) {
+        mcj::emit_class_file(*all_classes[i].second, all_classes[i].first, cp, emitted[i], emit_diags[i]);
+    });
+    for (auto& d : emit_diags) {
+        for (auto& item : d.items) diag.items.push_back(std::move(item));
+    }
+    if (diag.has_errors()) {
+        diag.print_all();
+        return 1;
+    }
+
+    if (write_classes) {
+        mcj::parallel_for(emitted.size(), [&](size_t i) {
+            std::string path = out_dir + "/" + emitted[i].internal_name + ".class";
+            mcj::write_file_bytes(path, emitted[i].bytes);
+        });
+    }
+    double ms_emit = t_emit.elapsed_ms();
+
+    // 5. Optional direct native DEX emission (skips d8!)
+    double ms_dex = 0.0;
+    if (!dex_out.empty()) {
+        mcj::Timer t_dex;
+        std::vector<std::vector<uint8_t>> bufs;
+        bufs.reserve(emitted.size());
+        for (auto& ec : emitted) bufs.push_back(ec.bytes);
+        std::vector<uint8_t> dex_bytes;
+        if (!mcj::compile_classes_to_dex(bufs, dex_bytes) || !mcj::write_file_bytes(dex_out, dex_bytes)) {
+            std::cerr << "mcj: failed to write DEX output: " << dex_out << "\n";
+            return 1;
+        }
+        ms_dex = t_dex.elapsed_ms();
+    }
+
+    if (show_stats) {
+        std::cerr << "[mcj] compiled " << java_files.size() << " file(s) -> " << emitted.size()
+                  << " class(es) in " << total_timer.elapsed_ms() << " ms "
+                  << "(cp=" << ms_cp << "ms [" << cp.class_count() << " cls], "
+                  << "parse=" << ms_parse << "ms, sema=" << ms_sema << "ms, emit=" << ms_emit << "ms";
+        if (!dex_out.empty()) std::cerr << ", dex=" << ms_dex << "ms";
+        std::cerr << ")\n";
+    }
+    return 0;
+}
