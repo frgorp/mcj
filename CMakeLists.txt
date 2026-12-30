@@ -26,8 +26,9 @@ add_executable(mcj
   src/dex/dex_writer.cpp
   src/dex/class_to_dex.cpp
   src/kotlin/kt_frontend.cpp
-  src/kotlin/daemon_client.cpp
+  src/kotlin/kotlin_runner.cpp
   src/android/project_builder.cpp
+  src/native/aot_compiler.cpp
 )
 
 target_include_directories(mcj PRIVATE src)

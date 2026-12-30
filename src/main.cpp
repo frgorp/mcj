@@ -6,8 +6,9 @@
 #include "java/codegen.h"
 #include "java/parser.h"
 #include "java/sema.h"
-#include "kotlin/daemon_client.h"
+#include "kotlin/kotlin_runner.h"
 #include "kotlin/kt_frontend.h"
+#include "native/aot_compiler.h"
 
 #include <filesystem>
 #include <iostream>
@@ -20,13 +21,13 @@ namespace {
 
 void print_usage() {
     std::cout <<
-        "mcj (my crappy javac) v0.2 — ultra-fast native Android Java/Kotlin -> .class & .dex compiler\n"
+        "mcj (my crappy javac) v0.3 — ultra-fast native Android Java/Kotlin -> .class, .dex & AOT native compiler\n"
         "\n"
         "Usage:\n"
         "  mcj [options] <source.java|source.kt ...>\n"
         "  mcj build <android-project-dir> [--debug|--release] [--no-dex] [--apk <out.apk>] [--clean] [--check] [-o <dir>]\n"
         "  mcj dex <input.class|dir|jar ...> -o <classes.dex>\n"
-        "  mcj daemon [status|start|stop]\n"
+        "  mcj aot <input.java|.kt|.class|.jar|dir ...> -o <out_bin> [--target host|android-arm64] [--shared] [--main <cls>]\n"
         "\n"
         "Options:\n"
         "  -d <dir>               Output directory for .class files (default: .)\n"
@@ -34,13 +35,201 @@ void print_usage() {
         "  --android-sdk <path>   Android SDK path (auto-detected from $ANDROID_HOME)\n"
         "  --api <level>          Android API level for android.jar (default: latest)\n"
         "  --no-android           Do not auto-load android.jar (use JDK stdlib)\n"
-        "  --k2                   Force Kotlin .kt files through hot mcjd K2 daemon\n"
+        "  --k2                   Force Kotlin .kt files through one-shot Kotlin K2 compiler\n"
         "  --dex <out.dex>        Emit Android classes.dex directly (skips d8!)\n"
         "  --dex-only <out.dex>   Emit only classes.dex (do not write .class files)\n"
+        "  --native <out>         AOT-compile to native ELF binary (or .so with --shared)\n"
+        "  --target <arch>        AOT target: host (default) or android-arm64 (NDK)\n"
+        "  --shared               AOT-compile as shared library (.so) instead of executable\n"
+        "  --main <class>         Explicit main class for AOT entry point\n"
+        "  --emit-cpp             Write generated AOT C++ source instead of invoking C++ compiler\n"
+        "  --keep-cpp             Keep generated intermediate .cpp file alongside AOT binary\n"
+        "  -O0..-O3               AOT native optimization level (default: -O3)\n"
         "  --stats                Print phase timing breakdown\n"
         "  -v, --version          Show version\n"
         "  -h, --help             Show this help\n"
         "  @argfile               Read additional arguments from file\n";
+}
+
+bool compile_sources_in_memory(
+    const std::vector<std::string>& java_files,
+    const std::vector<std::string>& kt_files,
+    const std::vector<std::string>& cp_entries,
+    bool use_android,
+    const std::string& android_sdk,
+    int api_level,
+    std::vector<mcj::EmittedClass>& out_emitted,
+    double* ms_cp_out = nullptr,
+    double* ms_parse_out = nullptr,
+    double* ms_sema_out = nullptr,
+    double* ms_emit_out = nullptr,
+    size_t* cp_count_out = nullptr) {
+    mcj::Diagnostics diag;
+
+    mcj::Timer t_cp;
+    mcj::Classpath cp;
+    for (const auto& cpe : cp_entries) cp.add_classpath(cpe);
+    if (use_android) {
+        std::string ajar = mcj::find_android_jar(android_sdk, api_level);
+        if (!ajar.empty()) cp.add_entry(ajar);
+    }
+    cp.add_jdk_stdlib();
+    if (ms_cp_out) *ms_cp_out = t_cp.elapsed_ms();
+    if (cp_count_out) *cp_count_out = cp.class_count();
+
+    mcj::Timer t_parse;
+    std::vector<std::string> kt_sources(kt_files.size());
+    if (!kt_files.empty()) {
+        mcj::parallel_for(kt_files.size(), [&](size_t i) {
+            mcj::read_file_string(kt_files[i], kt_sources[i]);
+        });
+    }
+    size_t total_files = java_files.size() + kt_files.size();
+    std::vector<std::unique_ptr<mcj::CompilationUnit>> units(total_files);
+    std::vector<mcj::Diagnostics> per_file_diag(total_files);
+
+    mcj::parallel_for(total_files, [&](size_t i) {
+        if (i < java_files.size()) {
+            std::string src;
+            if (!mcj::read_file_string(java_files[i], src)) {
+                per_file_diag[i].error(java_files[i], 0, 0, "failed to read source file");
+                return;
+            }
+            units[i] = mcj::parse_java(java_files[i], src, per_file_diag[i]);
+        } else {
+            size_t ki = i - java_files.size();
+            units[i] = mcj::parse_kotlin_to_ast(kt_files[ki], kt_sources[ki], per_file_diag[i]);
+        }
+    });
+    for (auto& d : per_file_diag) {
+        for (auto& item : d.items) diag.items.push_back(std::move(item));
+    }
+    if (diag.has_errors()) {
+        diag.print_all();
+        return false;
+    }
+    if (ms_parse_out) *ms_parse_out = t_parse.elapsed_ms();
+
+    mcj::Timer t_sema;
+    std::vector<std::unique_ptr<mcj::ClassDecl>> extra_classes;
+    std::vector<std::pair<std::string, mcj::ClassDecl*>> all_classes;
+    if (!mcj::analyze_java(units, cp, extra_classes, all_classes, diag)) {
+        diag.print_all();
+        return false;
+    }
+    if (ms_sema_out) *ms_sema_out = t_sema.elapsed_ms();
+
+    mcj::Timer t_emit;
+    out_emitted.resize(all_classes.size());
+    std::vector<mcj::Diagnostics> emit_diags(all_classes.size());
+    mcj::parallel_for(all_classes.size(), [&](size_t i) {
+        mcj::emit_class_file(*all_classes[i].second, all_classes[i].first, cp, out_emitted[i], emit_diags[i]);
+    });
+    for (auto& d : emit_diags) {
+        for (auto& item : d.items) diag.items.push_back(std::move(item));
+    }
+    if (diag.has_errors()) {
+        diag.print_all();
+        return false;
+    }
+    if (ms_emit_out) *ms_emit_out = t_emit.elapsed_ms();
+    return true;
+}
+
+int run_aot_subcommand(int argc, char** argv) {
+    mcj::Timer total_t;
+    mcj::AotOptions opts;
+    std::vector<std::string> java_files;
+    std::vector<std::string> kt_files;
+    std::vector<std::string> bin_inputs;
+    std::vector<std::string> cp_entries;
+    bool use_android = false;
+    int api_level = 0;
+    std::string android_sdk = mcj::detect_android_sdk();
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "-o" || a == "--output") && i + 1 < argc) opts.output_path = argv[++i];
+        else if (a == "--main" && i + 1 < argc) opts.main_class = argv[++i];
+        else if (a == "--target" && i + 1 < argc) opts.target = argv[++i];
+        else if (a == "--shared") opts.shared_lib = true;
+        else if (a == "--emit-cpp") opts.emit_cpp_only = true;
+        else if (a == "--keep-cpp") opts.keep_cpp = true;
+        else if (a == "--stats") opts.stats = true;
+        else if (a == "-O0") opts.opt_level = 0;
+        else if (a == "-O1") opts.opt_level = 1;
+        else if (a == "-O2") opts.opt_level = 2;
+        else if (a == "-O3") opts.opt_level = 3;
+        else if ((a == "-cp" || a == "-classpath") && i + 1 < argc) cp_entries.push_back(argv[++i]);
+        else if (a == "--android-sdk" && i + 1 < argc) { android_sdk = argv[++i]; use_android = true; }
+        else if (a == "--api" && i + 1 < argc) { api_level = std::atoi(argv[++i]); use_android = true; }
+        else if (a == "--android") use_android = true;
+        else if (a == "--no-android") use_android = false;
+        else if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        else if (mcj::ends_with(a, ".java")) java_files.push_back(a);
+        else if (mcj::ends_with(a, ".kt")) kt_files.push_back(a);
+        else bin_inputs.push_back(a);
+    }
+
+    if (java_files.empty() && kt_files.empty() && bin_inputs.empty()) {
+        std::cerr << "mcj aot: no input .java/.kt/.class/.jar/directory specified\n";
+        return 1;
+    }
+    if (opts.output_path.empty()) {
+        opts.output_path = opts.emit_cpp_only ? "a.out.cpp" : (opts.shared_lib ? "libmcj_app.so" : "a.out");
+    }
+
+    std::vector<std::vector<uint8_t>> class_bufs;
+
+    if (!java_files.empty() || !kt_files.empty()) {
+        std::vector<mcj::EmittedClass> emitted;
+        if (!compile_sources_in_memory(java_files, kt_files, cp_entries, use_android, android_sdk, api_level, emitted)) {
+            return 1;
+        }
+        for (auto& ec : emitted) class_bufs.push_back(std::move(ec.bytes));
+    }
+
+    for (const auto& inp : bin_inputs) {
+        std::error_code ec;
+        if (fs::is_directory(inp, ec)) {
+            for (const auto& entry : fs::recursive_directory_iterator(inp, ec)) {
+                if (entry.is_regular_file() && mcj::ends_with(entry.path().string(), ".class")) {
+                    std::vector<uint8_t> b;
+                    if (mcj::read_file_bytes(entry.path().string(), b)) class_bufs.push_back(std::move(b));
+                }
+            }
+        } else if (mcj::ends_with(inp, ".jar") || mcj::ends_with(inp, ".zip")) {
+            mcj::ZipArchive z;
+            if (z.open_file(inp)) {
+                for (const auto& e : z.entries()) {
+                    if (mcj::ends_with(e.name, ".class") && !mcj::ends_with(e.name, "module-info.class")) {
+                        std::vector<uint8_t> b;
+                        if (z.extract_entry(e, b)) class_bufs.push_back(std::move(b));
+                    }
+                }
+            } else {
+                std::cerr << "mcj aot: cannot open archive " << inp << "\n";
+                return 1;
+            }
+        } else {
+            std::vector<uint8_t> b;
+            if (mcj::read_file_bytes(inp, b)) class_bufs.push_back(std::move(b));
+            else {
+                std::cerr << "mcj aot: cannot read " << inp << "\n";
+                return 1;
+            }
+        }
+    }
+
+    std::string err;
+    if (!mcj::compile_classes_to_native(class_bufs, opts, err)) {
+        std::cerr << "mcj aot: " << err << "\n";
+        return 1;
+    }
+    if (opts.stats) {
+        std::cerr << "[mcj aot] total " << total_t.elapsed_ms() << " ms\n";
+    }
+    return 0;
 }
 
 int run_dex_subcommand(int argc, char** argv) {
@@ -128,35 +317,6 @@ int run_build_subcommand(int argc, char** argv) {
     return mcj::build_android_project(opts);
 }
 
-int run_daemon_subcommand(int argc, char** argv) {
-    std::string action = (argc >= 3) ? argv[2] : "status";
-    if (action == "status") {
-        std::cout << "mcjd (" << mcj::get_daemon_socket_path() << "): "
-                  << (mcj::is_daemon_running() ? "running" : "stopped") << "\n";
-        return 0;
-    }
-    if (action == "stop") {
-        if (mcj::stop_daemon()) {
-            std::cout << "mcjd stopped\n";
-            return 0;
-        }
-        std::cout << "mcjd was not running\n";
-        return 0;
-    }
-    if (action == "start") {
-        auto tc = mcj::locate_kotlin_toolchain();
-        std::string err;
-        if (!mcj::ensure_daemon_started(tc, err)) {
-            std::cerr << "mcjd start failed: " << err << "\n";
-            return 1;
-        }
-        std::cout << "mcjd started (Kotlin " << tc.version << ") at " << mcj::get_daemon_socket_path() << "\n";
-        return 0;
-    }
-    std::cerr << "Unknown daemon action: " << action << " (use status|start|stop)\n";
-    return 1;
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -169,7 +329,7 @@ int main(int argc, char** argv) {
     std::string sub = argv[1];
     if (sub == "dex") return run_dex_subcommand(argc, argv);
     if (sub == "build") return run_build_subcommand(argc, argv);
-    if (sub == "daemon") return run_daemon_subcommand(argc, argv);
+    if (sub == "aot") return run_aot_subcommand(argc, argv);
 
     // Expand @argfiles
     std::vector<std::string> args;
@@ -192,7 +352,10 @@ int main(int argc, char** argv) {
     }
 
     std::string out_dir = ".";
+    bool explicit_out_dir = false;
     std::string dex_out;
+    std::string native_out;
+    mcj::AotOptions aot_opts;
     bool write_classes = true;
     bool use_android = true;
     bool show_stats = false;
@@ -207,10 +370,10 @@ int main(int argc, char** argv) {
         const std::string& a = args[i];
         if (a == "-h" || a == "--help") { print_usage(); return 0; }
         if (a == "-v" || a == "--version" || a == "-version") {
-            std::cout << "mcj 0.1.0\n";
+            std::cout << "mcj 0.3.0\n";
             return 0;
         }
-        if (a == "-d" && i + 1 < args.size()) { out_dir = args[++i]; }
+        if (a == "-d" && i + 1 < args.size()) { out_dir = args[++i]; explicit_out_dir = true; }
         else if ((a == "-cp" || a == "-classpath" || a == "--class-path") && i + 1 < args.size()) {
             cp_entries.push_back(args[++i]);
         } else if (a == "--android-sdk" && i + 1 < args.size()) { android_sdk = args[++i]; }
@@ -219,7 +382,17 @@ int main(int argc, char** argv) {
         else if (a == "--k2") { force_k2 = true; }
         else if (a == "--dex" && i + 1 < args.size()) { dex_out = args[++i]; }
         else if (a == "--dex-only" && i + 1 < args.size()) { dex_out = args[++i]; write_classes = false; }
-        else if (a == "--stats") { show_stats = true; }
+        else if (a == "--native" && i + 1 < args.size()) { native_out = args[++i]; }
+        else if (a == "--target" && i + 1 < args.size()) { aot_opts.target = args[++i]; }
+        else if (a == "--shared") { aot_opts.shared_lib = true; }
+        else if (a == "--main" && i + 1 < args.size()) { aot_opts.main_class = args[++i]; }
+        else if (a == "--emit-cpp") { aot_opts.emit_cpp_only = true; }
+        else if (a == "--keep-cpp") { aot_opts.keep_cpp = true; }
+        else if (a == "-O0") { aot_opts.opt_level = 0; }
+        else if (a == "-O1") { aot_opts.opt_level = 1; }
+        else if (a == "-O2") { aot_opts.opt_level = 2; }
+        else if (a == "-O3") { aot_opts.opt_level = 3; }
+        else if (a == "--stats") { show_stats = true; aot_opts.stats = true; }
         // Ignore common javac compat flags gracefully
         else if (a == "-source" || a == "-target" || a == "-release" || a == "-encoding" ||
                  a == "-sourcepath" || a == "-bootclasspath") {
@@ -251,7 +424,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Check if any .kt file requires full Kotlin K2 / Compose / Serialization / Coroutines daemon
+    // Check if any .kt file requires full Kotlin K2 / Compose / Serialization / Coroutines plugins
     bool need_k2 = force_k2 && !kt_files.empty();
     std::vector<std::string> kt_sources(kt_files.size());
     if (!kt_files.empty()) {
@@ -260,7 +433,7 @@ int main(int argc, char** argv) {
         });
         if (!need_k2) {
             for (const auto& s : kt_sources) {
-                if (mcj::kt_needs_k2_daemon(s)) { need_k2 = true; break; }
+                if (mcj::kt_needs_k2(s)) { need_k2 = true; break; }
             }
         }
     }
@@ -291,7 +464,7 @@ int main(int argc, char** argv) {
         req.all_sources = kt_files;
         req.all_sources.insert(req.all_sources.end(), java_files.begin(), java_files.end());
 
-        auto resp = mcj::daemon_compile_kotlin(tc, req);
+        auto resp = mcj::compile_kotlin_k2(tc, req);
         if (!resp.output.empty()) std::cerr << resp.output;
         if (!resp.ok) return 1;
 
@@ -383,7 +556,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (write_classes) {
+    if (write_classes && (native_out.empty() || explicit_out_dir)) {
         mcj::parallel_for(emitted.size(), [&](size_t i) {
             std::string path = out_dir + "/" + emitted[i].internal_name + ".class";
             mcj::write_file_bytes(path, emitted[i].bytes);
@@ -406,12 +579,29 @@ int main(int argc, char** argv) {
         ms_dex = t_dex.elapsed_ms();
     }
 
+    // 6. Optional AOT native machine-code emission!
+    double ms_aot = 0.0;
+    if (!native_out.empty()) {
+        mcj::Timer t_aot;
+        std::vector<std::vector<uint8_t>> bufs;
+        bufs.reserve(emitted.size());
+        for (auto& ec : emitted) bufs.push_back(ec.bytes);
+        aot_opts.output_path = native_out;
+        std::string aot_err;
+        if (!mcj::compile_classes_to_native(bufs, aot_opts, aot_err)) {
+            std::cerr << "mcj: native AOT failed: " << aot_err << "\n";
+            return 1;
+        }
+        ms_aot = t_aot.elapsed_ms();
+    }
+
     if (show_stats) {
         std::cerr << "[mcj] compiled " << total_files << " file(s) -> " << emitted.size()
                   << " class(es) in " << total_timer.elapsed_ms() << " ms "
                   << "(cp=" << ms_cp << "ms [" << cp.class_count() << " cls], "
                   << "parse=" << ms_parse << "ms, sema=" << ms_sema << "ms, emit=" << ms_emit << "ms";
         if (!dex_out.empty()) std::cerr << ", dex=" << ms_dex << "ms";
+        if (!native_out.empty()) std::cerr << ", aot=" << ms_aot << "ms";
         std::cerr << ")\n";
     }
     return 0;

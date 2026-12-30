@@ -6,7 +6,7 @@
 
 - **Target platform:** Android only (ART / Dalvik DEX v035+, Android SDK `android.jar`).
 - **Primary goal:** Raw wall-clock speed (milliseconds for Java, ~1s hot incremental builds for 46k-LOC Jetpack Compose Kotlin apps) for agent edit-compile-verify loops and fast Android APK packaging.
-- **Implementation language:** Zero-dependency **C++20** (`g++`/`clang++` + `zlib` + `pthreads`) plus a lightweight persistent JVM daemon (`daemon/McjKotlinDaemon.java`) for full Kotlin K2 + Jetpack Compose + `kotlinx.serialization` compilation.
+- **Implementation language:** Zero-dependency **C++20** (`g++`/`clang++` + `zlib` + `pthreads`) plus a lightweight one-shot JVM runner (`runner/McjKotlinRunner.java`, prebuilt `runner/mcj-kotlin-runner.jar`) for full Kotlin K2 + Jetpack Compose + `kotlinx.serialization` compilation (no persistent background daemon or sockets).
 
 ---
 
@@ -17,15 +17,16 @@ Working right now:
 - **Native Java Frontend & Type Checker (`src/java/`)**: Multi-threaded lexer, recursive-descent parser, semantic analyzer, generics erasure, overload & varargs resolution, constant folding, inner/nested/anonymous classes (with `this$0` & captured `val$...`), enums, records, and **lambda/method-reference desugaring into synthetic classes** (Android DEX-ready without `LambdaMetafactory`).
 - **JVM `.class` Bytecode Emitter (`src/java/codegen.cpp`)**: Constant pool deduplication, full JVM instruction emission, `LineNumberTable`, `SourceFile`, `ConstantValue`, exception tables, classfile v49.0 (passes `java -Xverify:all` and `d8`).
 - **Multi-Threaded Native Android `.dex` Emitter (`src/dex/`)**: Parallel JVM-bytecode-to-Dalvik-register translator (tight `max_stack_seen` register sizing, `tableswitch`, `lookupswitch`, `wide`, `dup*`) + canonical DEX v035 writer (exact unsigned MUTF-8/UTF-16 sorted `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, topologically sorted `class_defs`, `static_values_off` `encoded_array_item`s, full class/field/method/parameter `annotations_directory_item`s, disjoint `try_item` splitting, SHA-1 signature, Adler-32 checksum). Passes Android's official `dexdump -d` across all 1,703 classes of `memories`.
-- **Native C++ Kotlin Frontend (`src/kotlin/kt_frontend.cpp`)**: Parses plain `.kt` files directly in C++ (`data class`, `object`, `enum class`, `interface`, primary constructors, `when`, ranges `1..5`/`until`, string templates `"$x=${a+b}"`, Elvis `?:`, safe calls `?.`, top-level `fun main()`) and lowers into `mcj`'s AST for **~20 ms zero-JVM** `.class` + `.dex` compilation (including mixed `.kt` + `.java` batches). Automatically hands off to `mcjd` K2 if a `.kt` file uses `@Composable`, `@Serializable`, `suspend`, `sealed`, `by`, etc.
-- **Android Kotlin+Compose Project Builder (`src/android/project_builder.cpp`) & Persistent Hot K2 Daemon (`daemon/McjKotlinDaemon.java`, `daemon/mcjd.jar`)**:
-  - Bundles pre-compiled `daemon/mcjd.jar` so zero `javac`/JDK is required on target machines.
-  - Supports `--apk <out.apk>` to strip old app DEX shards, renumber library DEXes, inject freshly compiled `mcj` `classes.dex`, `zipalign`, and sign via `apksigner` (~0.83 s APK repack; ~2.6 s hot 1-file edit → signed `./memories.apk`).
+- **Native C++ Kotlin Frontend (`src/kotlin/kt_frontend.cpp`)**: Parses plain `.kt` files directly in C++ (`data class`, `object`, `enum class`, `interface`, primary constructors, `when`, ranges `1..5`/`until`, string templates `"$x=${a+b}"`, Elvis `?:`, safe calls `?.`, top-level `fun main()`) and lowers into `mcj`'s AST for **~20 ms zero-JVM** `.class` + `.dex` compilation (including mixed `.kt` + `.java` batches). Automatically hands off to the one-shot Kotlin K2 runner if a `.kt` file uses `@Composable`, `@Serializable`, `suspend`, `sealed`, `by`, etc.
+- **Android Kotlin+Compose Project Builder (`src/android/project_builder.cpp`) & One-Shot K2 Runner (`runner/McjKotlinRunner.java`, `runner/mcj-kotlin-runner.jar`)**:
+  - Bundles pre-compiled `runner/mcj-kotlin-runner.jar` so zero `javac`/JDK is required on target machines.
+  - Supports `--apk <out.apk>` to strip old app DEX shards, renumber library DEXes, inject freshly compiled `mcj` `classes.dex`, `zipalign`, and sign via `apksigner` (~0.8 s APK repack).
   - Parses AGP's `dependencies.pb` natively in C++ to resolve the full JAR/AAR compile classpath in ~1 ms without invoking Gradle.
   - Compiles `.java` files (`BuildConfig.java`, etc.) natively in C++.
-  - Runs a persistent Unix-socket Kotlin 2.0.21 K2 daemon (`mcjd`) embedding `kotlin-build-tools-api` (`CompilationService`) + Compose + Serialization plugins with `keepIncrementalCompilationCachesInMemory(true)`, `assureNoClasspathSnapshotsChanges(true)`, and `-Xstring-concat=inline -Xlambdas=class -Xsam-conversions=class` (zero `invokedynamic` -> direct native `mcj dex`!).
+  - Invokes a clean one-shot Kotlin 2.0.21 K2 runner (`McjKotlinRunner`) embedding `kotlin-build-tools-api` (`CompilationService`) + Compose + Serialization plugins with disk-backed incremental caches, `assureNoClasspathSnapshotsChanges(true)`, and `-Xstring-concat=inline -Xlambdas=class -Xsam-conversions=class` (zero `invokedynamic` -> direct native `mcj dex`!), exiting immediately after compiling with no lingering background daemon.
   - Uses native parallel FNV-1a file hashing to feed exact `SourcesChanges.Known(modified, removed)` deltas in ~3 ms.
-- **CLI (`src/main.cpp`)**: `javac`-compatible flags (`-d`, `-cp`, `@argfile`), `--dex`, `--dex-only`, `--stats`, `mcj dex`, `mcj build <android-project-dir>`, and `mcj daemon [status|start|stop]`.
+- **AOT Native Machine-Code Compiler (`src/native/aot_compiler.h/.cpp`)**: Ahead-of-time compiles JVM `.class` bytecode (from `.java`, `.kt`, `.class`, or `.jar`) into standalone native ELF executables or `.so` shared libraries (similar to Android ART `dex2oat`). Lowers JVM stack bytecode to SSA-friendly C++20 with an embedded zero-JVM native runtime (objects, virtual switch dispatchers, `instanceof`/type hierarchy tables, `<clinit>` guards, C++ `try/catch` JVM exception table lowering, strings, `StringBuilder`, typed arrays, boxed primitives, `ArrayList`/`Iterator`, `Enum`), compiled via host `g++ -O3 -march=native` (`x86_64`) or Android NDK `aarch64-linux-android26-clang++` (`--target android-arm64`, PIE ELF or `.so` exporting `mcj_aot_main`).
+- **CLI (`src/main.cpp`)**: `javac`-compatible flags (`-d`, `-cp`, `@argfile`), `--dex`, `--dex-only`, `--native`, `--target`, `--shared`, `--emit-cpp`, `--stats`, `mcj dex`, `mcj aot`, and `mcj build <android-project-dir>`.
 
 ### Measured Benchmarks (v0.3)
 
@@ -41,6 +42,10 @@ Working right now:
    - Hot 1-file incremental edit → signed sideloadable `./memories.apk` (`make apk` / `mcj build --apk`): **2.62 s** (vs Gradle `make apk`: **2m 01s** — **46× faster**)
 4. **`classicmaclauncher`** (Android Kotlin + Compose, 20 `.kt` + 1 `.java` -> **366 classes**, 574 KB `classes.dex`, `dexdump` verified):
    - Clean build: **11.3 s** (native DEX: **63.6 ms**)
+5. **AOT Native Compilation (`mcj aot -O3` vs OpenJDK JVM)**:
+   - Cold startup (`CoreTest`, 20-run avg): **2.18 ms** native ELF (29 KB) vs **33.32 ms** JVM (**15.3× faster**)
+   - Compute (`fib(40)` + 200M-iter loop): **387 ms** native ELF vs **590 ms** HotSpot C2 (**1.52× faster**, zero JVM)
+   - Android ARM64 cross-compile (`--target android-arm64`): **62 KB** PIE executable / `.so` exporting `mcj_aot_main` via NDK Clang++
 
 ---
 
@@ -62,7 +67,7 @@ All real-world target projects owned by `frgorp` that use Java and/or Kotlin for
 
 ### Prerequisites
 - C++20 compiler (`g++ >= 11` or `clang++ >= 14`), `cmake >= 3.16`, `zlib1g-dev`, `pthreads`
-- JDK 17–25 (for `mcjd` Kotlin daemon & JVM validation tests)
+- JRE/JDK 17–25 (for one-shot Kotlin K2 compilation & JVM validation tests)
 - Android SDK (`$ANDROID_HOME`) with `platforms/android-*/android.jar` and `build-tools/*/dexdump`
 - For `mcj build <android-project>`: the project should have been built once with Gradle so `dependencies.pb`, `R.jar`, and `~/.gradle/caches` are populated (next roadmap item removes that prerequisite via direct Maven/Gradle resolution + `aapt2`).
 
@@ -88,9 +93,9 @@ source dist/mcj-jdk/env.sh
 
 ### Fast Iteration on `memories` / `classicmaclauncher`
 ```bash
-./build/mcj daemon start
-./build/mcj build /path/to/memories --no-dex   # ~1.1s incremental type-check + compile
-./build/mcj build /path/to/memories            # ~1.8s incremental compile + classes.dex
+./build/mcj build /path/to/memories --no-dex                     # fast incremental type-check + compile
+./build/mcj build /path/to/memories                              # fast incremental compile + classes.dex
+./build/mcj build /path/to/memories --apk /path/to/memories.apk  # fast incremental compile + signed APK
 ```
 
 ---
@@ -123,10 +128,11 @@ mcj/
 ├── CMakeLists.txt
 ├── AGENTS.md
 ├── README.md
-├── daemon/
-│   └── McjKotlinDaemon.java       # Persistent hot K2 + Compose + Serialization daemon (mcjd)
+├── runner/
+│   ├── McjKotlinRunner.java       # One-shot K2 + Compose + Serialization incremental runner
+│   └── mcj-kotlin-runner.jar      # Prebuilt Java 17 runner JAR (no javac required)
 ├── src/
-│   ├── main.cpp                   # CLI driver (mcj, mcj build, mcj dex, mcj daemon)
+│   ├── main.cpp                   # CLI driver (mcj, mcj build, mcj dex)
 │   ├── common/
 │   │   ├── util.h / util.cpp      # Fast I/O, FNV-1a, Adler-32, Android SDK detection, parallel_for
 │   │   └── sha1.cpp               # Built-in SHA-1 for DEX header signature
@@ -144,13 +150,17 @@ mcj/
 │   │   ├── dex_writer.h / .cpp    # Canonical Android DEX v035 binary writer
 │   │   └── class_to_dex.h / .cpp  # Parallel JVM stack bytecode -> Dalvik register translator
 │   ├── kotlin/
-│   │   └── daemon_client.h / .cpp # Kotlin toolchain discovery + Unix socket RPC client for mcjd
+│   │   ├── kt_frontend.h / .cpp   # Native C++ plain-Kotlin frontend
+│   │   └── kotlin_runner.h / .cpp # Kotlin toolchain discovery + one-shot K2 runner invoker
+│   ├── native/
+│   │   └── aot_compiler.h / .cpp  # JVM bytecode -> native C++20/ELF/ARM64 AOT compiler + runtime
 │   └── android/
 │       └── project_builder.h/.cpp # dependencies.pb parser, incremental hashing, Android build pipeline
 └── tests/
-    ├── run_tests.sh               # End-to-end validation test runner
+    ├── run_tests.sh               # End-to-end validation test runner (8 suites incl. AOT)
     └── fixtures/
         ├── CoreTest.java
+        ├── KotlinCoreTest.kt
         ├── OopAndLambdaTest.java
         └── SampleAndroidActivity.java
 ```

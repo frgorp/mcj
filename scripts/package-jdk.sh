@@ -11,7 +11,8 @@ set -euo pipefail
 #     bin/mcj-d8       -> d8-compatible wrapper backed by native `mcj dex`
 #     bin/java, jar, javap, jlink, keytool, ... -> symlinks to base JDK
 #     lib, conf, include, jmods, legal, release -> symlinks to base JDK
-#     daemon/McjKotlinDaemon.java
+#     runner/McjKotlinRunner.java
+#     runner/mcj-kotlin-runner.jar
 #     gradle/mcj-init.gradle
 #     env.sh
 
@@ -98,7 +99,7 @@ if [[ "$SKIP_BUILD" != true || ! -x "$ROOT_DIR/build/mcj" ]]; then
 fi
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/bin" "$OUT_DIR/daemon" "$OUT_DIR/gradle"
+mkdir -p "$OUT_DIR/bin" "$OUT_DIR/runner" "$OUT_DIR/gradle"
 
 # 1. Symlink top-level JDK directories & release metadata
 for item in lib conf include jmods legal man release; do
@@ -117,11 +118,11 @@ for bin in "$BASE_JDK/bin"/*; do
   fi
 done
 
-# 3. Install native mcj binary and Kotlin daemon source
+# 3. Install native mcj binary and one-shot Kotlin K2 runner
 cp "$ROOT_DIR/build/mcj" "$OUT_DIR/bin/mcj"
 chmod 755 "$OUT_DIR/bin/mcj"
-cp "$ROOT_DIR/daemon/McjKotlinDaemon.java" "$OUT_DIR/daemon/McjKotlinDaemon.java"
-[[ -f "$ROOT_DIR/daemon/mcjd.jar" ]] && cp "$ROOT_DIR/daemon/mcjd.jar" "$OUT_DIR/daemon/mcjd.jar"
+cp "$ROOT_DIR/runner/McjKotlinRunner.java" "$OUT_DIR/runner/McjKotlinRunner.java"
+[[ -f "$ROOT_DIR/runner/mcj-kotlin-runner.jar" ]] && cp "$ROOT_DIR/runner/mcj-kotlin-runner.jar" "$OUT_DIR/runner/mcj-kotlin-runner.jar"
 
 # 4. Install drop-in `javac` wrapper backed by native `mcj`
 cat > "$OUT_DIR/bin/javac" <<'SHIM_EOF'
@@ -285,7 +286,7 @@ fi
 SHIM_EOF
 chmod 755 "$OUT_DIR/bin/javac"
 
-# 5. Install `kotlinc` drop-in wrapper backed by native `mcj` (+ automatic mcjd K2 handoff)
+# 5. Install `kotlinc` drop-in wrapper backed by native `mcj` (+ automatic one-shot K2 handoff)
 cat > "$OUT_DIR/bin/kotlinc" <<'KT_EOF'
 #!/usr/bin/env bash
 set -euo pipefail

@@ -1,6 +1,6 @@
 # mcj (my crappy javac)
 
-An ultra-fast native C++20 Android-targeted Java & Kotlin compiler that emits both JVM `.class` files and Android `.dex` (`classes.dex`) directly — bypassing Gradle, `javac`, and `d8`.
+An ultra-fast native C++20 Android-targeted Java & Kotlin compiler that emits JVM `.class` files, Android `.dex` (`classes.dex`), and **ahead-of-time (AOT) native machine code** (Linux `x86_64` & Android `arm64` ELF / `.so`) — bypassing Gradle, `javac`, and `d8`.
 
 ## Quick Start
 
@@ -34,18 +34,26 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 
 ```bash
 # Build an Android Kotlin+Compose / Java project (e.g. memories, classicmaclauncher)
-./build/mcj daemon start
-./build/mcj build /path/to/memories --no-dex   # ~1.1s hot incremental edit-check
-./build/mcj build /path/to/memories            # ~1.8s hot incremental + classes.dex
+./build/mcj build /path/to/memories --no-dex                     # fast incremental edit-check
+./build/mcj build /path/to/memories                              # fast incremental + classes.dex
+./build/mcj build /path/to/memories --apk /path/to/memories.apk  # fast incremental + signed APK
 
-# Compile Java -> .class AND direct Android classes.dex natively in C++
+# Compile Java or plain Kotlin -> .class AND direct Android classes.dex natively in C++
 ./build/mcj --stats -d out --dex out/classes.dex MyActivity.java
 
 # Standalone native multi-threaded .class/.jar -> .dex (fast d8 replacement)
 ./build/mcj dex out/ -o classes.dex
+
+# Ahead-of-time (AOT) compile Java, Kotlin, .class, or .jar -> native machine code (like ART dex2oat!)
+./build/mcj aot MyApp.java -o ./myapp                              # standalone Linux x86_64 ELF (~29 KB)
+./build/mcj aot MyApp.kt -o ./myktapp                              # standalone Kotlin -> native ELF
+./build/mcj aot app.jar -o ./myapp                                 # bytecode .class/.jar -> native ELF
+./build/mcj aot MyApp.java --target android-arm64 -o ./myapp_arm64 # Android ARM64 PIE executable (NDK)
+./build/mcj aot MyApp.java --target android-arm64 --shared -o ./libmyapp.so  # Android ARM64 .so
+./build/mcj --no-android --native ./myapp MyApp.java               # single-command native build
 ```
 
-## Benchmarks (v0.2)
+## Benchmarks (v0.3)
 
 ### Pure Android Java (11 files, 5,702 LOC -> 53 classes -> verified `classes.dex`)
 
@@ -54,12 +62,20 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 | `javac` (17) + `d8` | 1,297 ms | 1,496 ms | **2,793 ms** |
 | **`mcj`** (warm `.mcjidx` cache) | 33.9 ms | 10.9 ms | **44.8 ms (62× faster)** |
 
-### `memories` (46k LOC Kotlin + Jetpack Compose + `kotlinx.serialization` -> 1,702 classes -> 3.02 MB `classes.dex`)
+### AOT Native Compilation (`mcj aot -O3` vs OpenJDK JVM)
+
+| Workload | OpenJDK JVM | `mcj aot` Native ELF | Speedup / Size |
+|---|---:|---:|---:|
+| Cold startup (`CoreTest`, 20-run avg) | 33.32 ms | **2.18 ms** | **15.3× faster** (29 KB ELF) |
+| Compute (`fib(40)` + 200M-iter loop) | 590 ms (0.62s wall) | **387 ms** (0.39s wall) | **1.52× faster** (zero JVM) |
+
+### `memories` (46k LOC Kotlin + Jetpack Compose + `kotlinx.serialization` -> 1,703 classes -> 3.0 MB `classes.dex`)
 
 | Mode | Wall Time |
 |---|---:|
-| No-op check (`UP-TO-DATE`) | **7.8 ms** |
-| Hot 1-file incremental edit (`--no-dex`) | **1.13 s** |
-| Hot 1-file incremental edit (+ full 1,702-class `classes.dex`) | **1.78 s** (native DEX: **310 ms**) |
+| No-op check (`UP-TO-DATE`) | **4.1 ms** |
+| Hot 1-file incremental edit (`--no-dex`) | **1.05 s** |
+| Hot 1-file incremental edit (+ full 1,703-class `classes.dex`) | **1.96 s** (native DEX: **464 ms**) |
+| Hot 1-file incremental edit -> signed `./memories.apk` (`--apk`) | **2.62 s** (vs Gradle 2m 01s — **46× faster**) |
 
-See [AGENTS.md](AGENTS.md) for architecture details, target repositories, and the next-phase roadmap (annotations in DEX, APK repack, standalone `aapt2`).
+See [AGENTS.md](AGENTS.md) for architecture details, target repositories, and the next-phase roadmap.

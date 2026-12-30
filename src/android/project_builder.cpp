@@ -6,7 +6,7 @@
 #include "java/codegen.h"
 #include "java/parser.h"
 #include "java/sema.h"
-#include "kotlin/daemon_client.h"
+#include "kotlin/kotlin_runner.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -629,8 +629,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
                   << ", serialization=" << (meta.has_serialization ? "yes" : "no") << ")\n"
                   << "Classpath:    " << cp_jars.size() << " JARs\n"
                   << "Sources:      " << kt_files.size() << " .kt, " << java_files.size() << " .java\n"
-                  << "Dirty files:  " << mod_kt.size() << " .kt, " << mod_java.size() << " .java\n"
-                  << "mcjd daemon:  " << (is_daemon_running() ? "running" : "stopped") << "\n";
+                  << "Dirty files:  " << mod_kt.size() << " .kt, " << mod_java.size() << " .java\n";
         return 0;
     }
 
@@ -668,7 +667,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
         any_compiled = true;
     }
 
-    // 4. Compile .kt files incrementally via hot mcjd K2 + Compose + Serialization daemon!
+    // 4. Compile .kt files incrementally via one-shot Kotlin K2 + Compose + Serialization runner
     double ms_kt = 0.0;
     bool need_kt = !kt_files.empty() && (!mod_kt.empty() || !rem_kt.empty() || !mod_java.empty() || prev_hashes.empty());
     if (need_kt) {
@@ -706,7 +705,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
         req.classpath_unchanged = cp_unchanged;
         req.clean_cache = opts.clean;
 
-        KotlinCompileResponse resp = daemon_compile_kotlin(tc, req);
+        KotlinCompileResponse resp = compile_kotlin_k2(tc, req);
         ms_kt = t_kt.elapsed_ms();
         if (!resp.output.empty()) std::cerr << resp.output;
         if (!resp.ok) {

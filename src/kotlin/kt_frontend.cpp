@@ -11,7 +11,7 @@ namespace fs = std::filesystem;
 
 namespace mcj {
 
-bool kt_needs_k2_daemon(const std::string& src) {
+bool kt_needs_k2(const std::string& src) {
     static const char* markers[] = {
         "@Composable", "@Serializable", "suspend fun", "suspend ", "reified ",
         "companion object", "sealed class", "sealed interface", " by ",

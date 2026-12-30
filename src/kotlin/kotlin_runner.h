@@ -27,7 +27,7 @@ struct KotlinCompileRequest {
 struct KotlinCompileResponse {
     bool ok = false;
     int exit_code = 1;
-    double daemon_ms = 0.0;
+    double compile_ms = 0.0;
     std::string output; // compiler stdout/stderr messages
 };
 
@@ -38,7 +38,6 @@ struct KotlinToolchain {
     std::string build_tools_impl;
     std::string stdlib;
     std::string reflect;
-    std::string daemon_embeddable;
     std::string compose_plugin;
     std::string serialization_plugin;
     std::vector<std::string> extra_jars;
@@ -50,11 +49,7 @@ struct KotlinToolchain {
 // Locate cached Kotlin 2.x compiler + plugin JARs from ~/.gradle/caches
 KotlinToolchain locate_kotlin_toolchain(const std::string& preferred_version = "2.0.21");
 
-// Daemon lifecycle & RPC over Unix domain socket
-std::string get_daemon_socket_path();
-bool is_daemon_running();
-bool ensure_daemon_started(const KotlinToolchain& tc, std::string& err_out);
-bool stop_daemon();
-KotlinCompileResponse daemon_compile_kotlin(const KotlinToolchain& tc, const KotlinCompileRequest& req);
+// Run one-shot incremental Kotlin K2 compilation (no persistent background daemon)
+KotlinCompileResponse compile_kotlin_k2(const KotlinToolchain& tc, const KotlinCompileRequest& req);
 
 } // namespace mcj

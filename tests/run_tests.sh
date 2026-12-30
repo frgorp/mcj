@@ -95,4 +95,44 @@ if [[ -n "$DEXDUMP" ]]; then
   echo "dexdump verified: $TMP_DIR/t7/classes.dex"
 fi
 
+echo "=== Test 8: AOT Native Compilation (Java, OOP/Lambdas, Kotlin -> Linux ELF & Android ARM64) ==="
+mkdir -p "$TMP_DIR/t8"
+"$MCJ" aot --stats "$ROOT_DIR/tests/fixtures/CoreTest.java" -o "$TMP_DIR/t8/core_native"
+OUT8A="$("$TMP_DIR/t8/core_native")"
+echo "Native CoreTest output: $OUT8A"
+[[ "$OUT8A" == "CORE_OK:15:55:42:11" ]] || { echo "FAIL: native CoreTest output: $OUT8A"; exit 1; }
+
+"$MCJ" aot --stats "$ROOT_DIR/tests/fixtures/OopAndLambdaTest.java" -o "$TMP_DIR/t8/oop_native"
+OUT8B="$("$TMP_DIR/t8/oop_native")"
+echo "Native OopAndLambdaTest output: $OUT8B"
+[[ "$OUT8B" == "OOP_OK:Hi Android!|Hi:DEX!|321|15" ]] || { echo "FAIL: native OopAndLambdaTest output: $OUT8B"; exit 1; }
+
+"$MCJ" aot --stats "$ROOT_DIR/tests/fixtures/KotlinCoreTest.kt" -o "$TMP_DIR/t8/kt_native"
+OUT8C="$("$TMP_DIR/t8/kt_native")"
+echo "Native KotlinCoreTest output: $OUT8C"
+[[ "$OUT8C" == "KT_OK:42:15:55:ok:two:3:Point(x=10, y=32)" ]] || { echo "FAIL: native KotlinCoreTest output: $OUT8C"; exit 1; }
+
+# Bytecode-only .class directory -> native binary (like ART dex2oat)
+"$MCJ" aot "$TMP_DIR/t1" -o "$TMP_DIR/t8/core_from_cls"
+OUT8D="$("$TMP_DIR/t8/core_from_cls")"
+[[ "$OUT8D" == "CORE_OK:15:55:42:11" ]] || { echo "FAIL: native from .class output: $OUT8D"; exit 1; }
+
+# Single-command --native CLI flag
+"$MCJ" --no-android --native "$TMP_DIR/t8/core_flag" "$ROOT_DIR/tests/fixtures/CoreTest.java"
+OUT8E="$("$TMP_DIR/t8/core_flag")"
+[[ "$OUT8E" == "CORE_OK:15:55:42:11" ]] || { echo "FAIL: --native flag output: $OUT8E"; exit 1; }
+
+# Cross-compile to Android ARM64 ELF & .so (when NDK is present)
+if [[ -n "${ANDROID_HOME:-}" && -d "$ANDROID_HOME/ndk" ]]; then
+  "$MCJ" aot --stats --target android-arm64 "$ROOT_DIR/tests/fixtures/CoreTest.java" -o "$TMP_DIR/t8/core_arm64"
+  FILE_ELF="$(file "$TMP_DIR/t8/core_arm64")"
+  [[ "$FILE_ELF" == *"ARM aarch64"* ]] || { echo "FAIL: expected ARM aarch64 ELF, got: $FILE_ELF"; exit 1; }
+  "$MCJ" aot --stats --target android-arm64 --shared "$ROOT_DIR/tests/fixtures/CoreTest.java" -o "$TMP_DIR/t8/libcore_arm64.so"
+  FILE_SO="$(file "$TMP_DIR/t8/libcore_arm64.so")"
+  [[ "$FILE_SO" == *"shared object, ARM aarch64"* ]] || { echo "FAIL: expected ARM aarch64 .so, got: $FILE_SO"; exit 1; }
+  SYMS_SO="$(readelf -Ws "$TMP_DIR/t8/libcore_arm64.so")"
+  [[ "$SYMS_SO" == *"mcj_aot_main"* ]] || { echo "FAIL: missing mcj_aot_main export"; exit 1; }
+  echo "Android ARM64 ELF & .so verified!"
+fi
+
 echo "=== ALL VALIDATION TESTS PASSED ==="

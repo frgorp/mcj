@@ -1,84 +1,31 @@
 import java.io.*;
-import java.lang.reflect.*;
-import java.net.*;
-import java.nio.channels.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.util.*;
-import java.util.concurrent.*;
 
 import org.jetbrains.kotlin.buildtools.api.*;
 import org.jetbrains.kotlin.buildtools.api.jvm.*;
 
 /**
- * mcjd — Persistent hot-JIT Kotlin K2 + Compose + Serialization incremental compiler daemon.
+ * McjKotlinRunner — One-shot Kotlin K2 + Compose + Serialization incremental compiler runner.
  *
- * Keeps Kotlin's CompilationService, classpath snapshots, and incremental compilation caches
- * warm in memory across edits so Android projects (like memories & classicmaclauncher) compile
- * in a fraction of Gradle's time with zero JVM startup or AGP task overhead.
+ * Invoked directly by `mcj` only when `.kt` sources requiring K2/Compose/Serialization plugins
+ * have changed. Uses disk-backed classpath snapshots and incremental compilation caches under
+ * `build_dir` and exits immediately upon completion (no persistent background daemon or sockets).
  */
-public final class McjKotlinDaemon {
-    private static final Map<String, ProjectId.ProjectUUID> PROJECT_IDS = new ConcurrentHashMap<>();
-    private static final Map<String, File> SNAPSHOT_CACHE = new ConcurrentHashMap<>();
-    private static CompilationService SERVICE;
-    private static volatile boolean RUNNING = true;
+public final class McjKotlinRunner {
+    public static void main(String[] args) {
+        try {
+            InputStream reqStream = (args.length >= 1)
+                ? new FileInputStream(args[0])
+                : System.in;
 
-    public static void main(String[] args) throws Exception {
-        if (args.length < 1) {
-            System.err.println("Usage: McjKotlinDaemon <unix-socket-path>");
-            System.exit(1);
-        }
-        String sockPathStr = args[0];
-        Path sockPath = Paths.get(sockPathStr);
-        Files.deleteIfExists(sockPath);
-
-        long t0 = System.nanoTime();
-        SERVICE = CompilationService.loadImplementation(McjKotlinDaemon.class.getClassLoader());
-        long initMs = (System.nanoTime() - t0) / 1_000_000L;
-        System.err.println("[mcjd] loaded Kotlin " + SERVICE.getCompilerVersion() + " in " + initMs + " ms, listening on " + sockPathStr);
-
-        UnixDomainSocketAddress addr = UnixDomainSocketAddress.of(sockPath);
-        try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
-            server.bind(addr);
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                try { Files.deleteIfExists(sockPath); } catch (IOException ignored) {}
-            }));
-            while (RUNNING) {
-                SocketChannel client;
-                try {
-                    client = server.accept();
-                } catch (IOException e) {
-                    if (!RUNNING) break;
-                    continue;
-                }
-                handleClient(client);
-            }
-        } finally {
-            Files.deleteIfExists(sockPath);
-        }
-    }
-
-    private static void handleClient(SocketChannel ch) {
-        try (SocketChannel c = ch;
-             BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(c), StandardCharsets.UTF_8));
-             PrintWriter out = new PrintWriter(new OutputStreamWriter(Channels.newOutputStream(c), StandardCharsets.UTF_8), true)) {
-
-            String cmd = in.readLine();
-            if (cmd == null) return;
-            if ("PING".equals(cmd)) {
-                out.println("PONG " + SERVICE.getCompilerVersion());
-                return;
-            }
-            if ("STOP".equals(cmd)) {
-                out.println("BYE");
-                RUNNING = false;
-                return;
-            }
-            if ("COMPILE".equals(cmd)) {
-                Map<String, List<String>> req = new HashMap<>();
+            Map<String, List<String>> req = new HashMap<>();
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(reqStream, StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = in.readLine()) != null) {
+                    if ("COMPILE".equals(line)) continue;
                     if ("END".equals(line)) break;
                     int eq = line.indexOf('=');
                     if (eq > 0) {
@@ -87,22 +34,28 @@ public final class McjKotlinDaemon {
                         req.computeIfAbsent(k, x -> new ArrayList<>()).add(v);
                     }
                 }
-                long t0 = System.nanoTime();
-                StringBuilder logBuf = new StringBuilder();
-                int exitCode = runCompile(req, logBuf);
-                double ms = (System.nanoTime() - t0) / 1_000_000.0;
-                out.println("EXIT=" + exitCode);
-                out.printf(Locale.US, "MS=%.2f%n", ms);
-                String logs = logBuf.toString();
-                if (!logs.isEmpty()) {
-                    for (String l : logs.split("\n")) {
-                        out.println("LOG=" + l);
-                    }
-                }
-                out.println("END");
             }
+
+            long t0 = System.nanoTime();
+            StringBuilder logBuf = new StringBuilder();
+            int exitCode = runCompile(req, logBuf);
+            double ms = (System.nanoTime() - t0) / 1_000_000.0;
+
+            PrintWriter out = new PrintWriter(new OutputStreamWriter(System.out, StandardCharsets.UTF_8), true);
+            out.println("EXIT=" + exitCode);
+            out.printf(Locale.US, "MS=%.2f%n", ms);
+            String logs = logBuf.toString();
+            if (!logs.isEmpty()) {
+                for (String l : logs.split("\n")) {
+                    out.println("LOG=" + l);
+                }
+            }
+            out.println("END");
+            out.flush();
+            System.exit(exitCode);
         } catch (Throwable t) {
             t.printStackTrace(System.err);
+            System.exit(2);
         }
     }
 
@@ -116,26 +69,24 @@ public final class McjKotlinDaemon {
         return l != null ? l : Collections.emptyList();
     }
 
-    private static File getOrCreateClasspathSnapshot(File cpEntry, File snapDir) throws Exception {
+    private static File getOrCreateClasspathSnapshot(CompilationService service, File cpEntry, File snapDir) throws Exception {
         String key = cpEntry.getAbsolutePath() + "|" + cpEntry.length() + "|" + cpEntry.lastModified();
-        File cached = SNAPSHOT_CACHE.get(key);
-        if (cached != null && cached.isFile()) return cached;
-
         MessageDigest md = MessageDigest.getInstance("SHA-1");
         byte[] digest = md.digest(key.getBytes(StandardCharsets.UTF_8));
         StringBuilder hex = new StringBuilder();
         for (int i = 0; i < 8; i++) hex.append(String.format("%02x", digest[i]));
         File snapFile = new File(snapDir, hex + ".snap");
         if (!snapFile.isFile()) {
-            ClasspathEntrySnapshot snap = SERVICE.calculateClasspathSnapshot(cpEntry, ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
+            ClasspathEntrySnapshot snap = service.calculateClasspathSnapshot(cpEntry, ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
             snap.saveSnapshot(snapFile);
         }
-        SNAPSHOT_CACHE.put(key, snapFile);
         return snapFile;
     }
 
     private static int runCompile(Map<String, List<String>> req, StringBuilder logBuf) {
         try {
+            CompilationService service = CompilationService.loadImplementation(McjKotlinRunner.class.getClassLoader());
+
             String projectIdStr = first(req, "project_id", "default");
             String projectRoot = first(req, "project_root", ".");
             String buildDir = first(req, "build_dir", "/tmp/mcj-ic");
@@ -163,22 +114,20 @@ public final class McjKotlinDaemon {
             File snapDir = new File(buildDir, "cp-snaps");
             snapDir.mkdirs();
 
-            ProjectId.ProjectUUID pid = PROJECT_IDS.computeIfAbsent(projectIdStr,
-                k -> new ProjectId.ProjectUUID(UUID.nameUUIDFromBytes(k.getBytes(StandardCharsets.UTF_8))));
+            ProjectId.ProjectUUID pid = new ProjectId.ProjectUUID(
+                UUID.nameUUIDFromBytes(projectIdStr.getBytes(StandardCharsets.UTF_8)));
 
             CompilerExecutionStrategyConfiguration strategy =
-                SERVICE.makeCompilerExecutionStrategyConfiguration().useInProcessStrategy();
+                service.makeCompilerExecutionStrategyConfiguration().useInProcessStrategy();
 
-            JvmCompilationConfiguration jvmCfg = SERVICE.makeJvmCompilationConfiguration();
+            JvmCompilationConfiguration jvmCfg = service.makeJvmCompilationConfiguration();
             jvmCfg.useLogger(new KotlinLogger() {
                 @Override public boolean isDebugEnabled() { return false; }
                 @Override public void error(String msg, Throwable t) {
                     logBuf.append("e: ").append(msg).append('\n');
                     if (t != null) logBuf.append(t).append('\n');
                 }
-                @Override public void warn(String msg) {
-                    // suppress noisy warnings during fast iteration unless needed
-                }
+                @Override public void warn(String msg) {}
                 @Override public void info(String msg) {}
                 @Override public void debug(String msg) {}
                 @Override public void lifecycle(String msg) {}
@@ -188,8 +137,6 @@ public final class McjKotlinDaemon {
             for (String s : sourcePaths) sources.add(new File(s));
 
             if (incremental) {
-                List<File> snapFiles = new ArrayList<>(cpList.size());
-                // Compute missing snapshots in parallel!
                 List<File> validCp = new ArrayList<>(cpList.size());
                 for (String c : cpList) {
                     File f = new File(c);
@@ -198,11 +145,12 @@ public final class McjKotlinDaemon {
                 File[] snapArr = new File[validCp.size()];
                 validCp.parallelStream().forEach(f -> {
                     try {
-                        File sf = getOrCreateClasspathSnapshot(f, snapDir);
+                        File sf = getOrCreateClasspathSnapshot(service, f, snapDir);
                         int idx = validCp.indexOf(f);
                         if (idx >= 0) snapArr[idx] = sf;
                     } catch (Throwable ignored) {}
                 });
+                List<File> snapFiles = new ArrayList<>(validCp.size());
                 for (File sf : snapArr) if (sf != null) snapFiles.add(sf);
 
                 File shrunkSnap = new File(workDir, "shrunk-classpath-snapshot.bin");
@@ -213,7 +161,7 @@ public final class McjKotlinDaemon {
                     jvmCfg.makeClasspathSnapshotBasedIncrementalCompilationConfiguration();
                 icCfg.setRootProjectDir(new File(projectRoot));
                 icCfg.setBuildDir(new File(buildDir));
-                icCfg.keepIncrementalCompilationCachesInMemory(true);
+                icCfg.keepIncrementalCompilationCachesInMemory(false);
                 icCfg.usePreciseJavaTracking(true);
                 icCfg.usePreciseCompilationResultsBackup(true);
                 icCfg.assureNoClasspathSnapshotsChanges(cpUnchanged && shrunkSnap.isFile());
@@ -232,14 +180,13 @@ public final class McjKotlinDaemon {
                 jvmCfg.useIncrementalCompilation(workDir, changes, icParams, icCfg);
             }
 
-            // Build kotlinc arguments
             List<String> kargs = new ArrayList<>();
             kargs.add("-d"); kargs.add(outputDir);
             kargs.add("-module-name"); kargs.add(moduleName);
             kargs.add("-jvm-target"); kargs.add(jvmTarget);
             kargs.add("-no-stdlib");
             kargs.add("-no-reflect");
-            // Emit pure StringBuilder & synthetic lambda classes so mcj's native DEX backend needs zero invokedynamic!
+            // Emit pure StringBuilder & synthetic lambda classes so mcj's native DEX backend needs zero invokedynamic
             kargs.add("-Xstring-concat=inline");
             kargs.add("-Xlambdas=class");
             kargs.add("-Xsam-conversions=class");
@@ -257,7 +204,7 @@ public final class McjKotlinDaemon {
                 kargs.add(po);
             }
 
-            CompilationResult result = SERVICE.compileJvm(pid, strategy, jvmCfg, sources, kargs);
+            CompilationResult result = service.compileJvm(pid, strategy, jvmCfg, sources, kargs);
             return result == CompilationResult.COMPILATION_SUCCESS ? 0 : 1;
         } catch (Throwable t) {
             StringWriter sw = new StringWriter();

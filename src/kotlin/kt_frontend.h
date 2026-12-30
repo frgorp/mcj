@@ -8,7 +8,7 @@
 namespace mcj {
 
 // Quick check: does this .kt file require full Kotlin K2 / Compose / Serialization / Coroutines plugins?
-bool kt_needs_k2_daemon(const std::string& source);
+bool kt_needs_k2(const std::string& source);
 
 // Native C++ Kotlin frontend: parses plain Kotlin (.kt) and lowers directly into mcj's
 // CompilationUnit AST (emitting <FileName>Kt facades, data classes, objects, enums,

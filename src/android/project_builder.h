@@ -14,7 +14,6 @@ struct AndroidBuildOptions {
     bool clean = false;
     bool stats = false;
     bool check_only = false;
-    bool no_daemon = false;        // force one-shot K2 invocation if true
 };
 
 // Build an Android Java/Kotlin/Compose project (such as memories or classicmaclauncher)
