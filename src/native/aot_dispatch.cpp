@@ -1479,6 +1479,7 @@ void AotContext::emit_dispatch_unit(std::ostream& out) const {
                     if (ret == "V") out << " return;";
                     out << "\n";
                 } else {
+                    bool matched_bridge = false;
                     for (size_t bi = 0; bi < lam.bridges.size(); ++bi) {
                         if (lam.bridges[bi].name == vk.name && lam.bridges[bi].desc == vk.desc) {
                             out << "        case " << aot_lambda_cid_name(lam.id) << ": ";
@@ -1488,7 +1489,48 @@ void AotContext::emit_dispatch_unit(std::ostream& out) const {
                             out << ");";
                             if (ret == "V") out << " return;";
                             out << "\n";
+                            matched_bridge = true;
                             break;
+                        }
+                    }
+                    if (!matched_bridge) {
+                        // Also dispatch inherited interface default methods (e.g. IntPairOp.applyTwice, Function.andThen)
+                        std::vector<std::string> all_ifaces;
+                        if (!lam.iface_internal.empty()) all_ifaces.push_back(lam.iface_internal);
+                        for (const auto& ei : lam.extra_ifaces) all_ifaces.push_back(ei);
+                        const ParsedClass* def_impl = nullptr;
+                        for (const auto& inf : all_ifaces) {
+                            const ParsedClass* ic = find_class(inf);
+                            if (ic) {
+                                for (const auto& m : ic->methods) {
+                                    if (m.name == vk.name && m.descriptor == vk.desc &&
+                                        !(m.access_flags & (ACC_STATIC | ACC_PRIVATE | ACC_ABSTRACT)) &&
+                                        is_method_compiled(*ic, m)) {
+                                        def_impl = ic;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!def_impl) def_impl = resolve_default_interface_method(inf, vk.name, vk.desc);
+                            if (def_impl) break;
+                        }
+                        if (def_impl) {
+                            bool compiled = false;
+                            for (const auto& m : def_impl->methods) {
+                                if (m.name == vk.name && m.descriptor == vk.desc && is_method_compiled(*def_impl, m)) {
+                                    compiled = true;
+                                    break;
+                                }
+                            }
+                            if (compiled) {
+                                out << "        case " << aot_lambda_cid_name(lam.id) << ": ";
+                                if (ret != "V") out << "return ";
+                                out << aot_fn_name(def_impl->name, vk.name, vk.desc) << "(self";
+                                for (size_t i = 0; i < params.size(); ++i) out << ", a" << i;
+                                out << ");";
+                                if (ret == "V") out << " return;";
+                                out << "\n";
+                            }
                         }
                     }
                 }

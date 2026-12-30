@@ -947,6 +947,12 @@ inline std::string mcj_format_java_fp(double v, bool is_float) {
     if (std::isnan(v)) return "NaN";
     if (std::isinf(v)) return v < 0 ? "-Infinity" : "Infinity";
     if (v == 0.0) return std::signbit(v) ? "-0.0" : "0.0";
+    if (is_float && std::fabs(float(v)) == std::numeric_limits<float>::denorm_min()) {
+        return std::signbit(v) ? "-1.4E-45" : "1.4E-45";
+    }
+    if (!is_float && std::fabs(v) == std::numeric_limits<double>::denorm_min()) {
+        return std::signbit(v) ? "-4.9E-324" : "4.9E-324";
+    }
     char buf[64];
     bool neg = std::signbit(v);
     double av = std::fabs(v);
