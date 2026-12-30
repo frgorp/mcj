@@ -132,6 +132,8 @@ source dist/mcj-jdk/env.sh
 mcj/
 ├── CMakeLists.txt
 ├── AGENTS.md
+├── FEATURE_REQUESTS.md
+├── MIGRATE_FROM_GRADLE.md
 ├── README.md
 ├── runner/
 │   ├── McjKotlinRunner.java       # One-shot K2 + Compose + Serialization incremental runner

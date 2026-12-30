@@ -88,4 +88,4 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 | Hot 1-file incremental edit (+ full 1,703-class `classes.dex`) | **1.96 s** (native DEX: **464 ms**) |
 | Hot 1-file incremental edit -> signed `./memories.apk` (`--apk`) | **2.62 s** (vs Gradle 2m 01s — **46× faster**) |
 
-See [AGENTS.md](AGENTS.md) for architecture details, target repositories, and the next-phase roadmap.
+See [AGENTS.md](AGENTS.md) for architecture details and [MIGRATE_FROM_GRADLE.md](MIGRATE_FROM_GRADLE.md) for migrating existing Gradle Android projects to `mcj.toml`.
