@@ -2,12 +2,22 @@
 #include "android/maven_resolver.h"
 #include "common/util.h"
 
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <iostream>
 #include <sstream>
 
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -99,6 +109,580 @@ std::string resolve_runner_cp_entry(const KotlinToolchain& tc, const std::string
     return runner_dir;
 }
 
+std::string build_compile_request_payload(const KotlinCompileRequest& req, bool absolutize_paths) {
+    auto norm = [&](const std::string& p) -> std::string {
+        if (!absolutize_paths || p.empty()) return p;
+        std::error_code ec;
+        fs::path ap = fs::absolute(p, ec);
+        return ec ? p : ap.lexically_normal().string();
+    };
+    std::ostringstream out;
+    out << "COMPILE\n";
+    out << "project_id=" << req.project_id << "\n";
+    out << "project_root=" << norm(req.project_root) << "\n";
+    out << "build_dir=" << norm(req.build_dir) << "\n";
+    out << "output_dir=" << norm(req.output_dir) << "\n";
+    out << "jvm_target=" << req.jvm_target << "\n";
+    out << "module_name=" << req.module_name << "\n";
+    out << "incremental=" << (req.incremental ? "1" : "0") << "\n";
+    out << "cp_unchanged=" << (req.classpath_unchanged ? "1" : "0") << "\n";
+    out << "clean_cache=" << (req.clean_cache ? "1" : "0") << "\n";
+    for (const auto& c : req.classpath) out << "cp=" << norm(c) << "\n";
+    for (const auto& f : req.friend_paths) out << "friend=" << norm(f) << "\n";
+    for (const auto& p : req.plugin_jars) out << "plugin=" << norm(p) << "\n";
+    for (const auto& po : req.plugin_options) out << "plugin_opt=" << po << "\n";
+    for (const auto& s : req.all_sources) out << "src=" << norm(s) << "\n";
+    for (const auto& m : req.modified_sources) out << "mod=" << norm(m) << "\n";
+    for (const auto& r : req.removed_sources) out << "rem=" << norm(r) << "\n";
+    out << "END\n";
+    return out.str();
+}
+
+void parse_runner_output(const std::string& raw, int status, KotlinCompileResponse& resp, bool& saw_exit) {
+    resp = KotlinCompileResponse{};
+    saw_exit = false;
+    std::istringstream iss(raw);
+    std::string line;
+    std::string non_protocol;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (starts_with(line, "EXIT=")) {
+            resp.exit_code = std::atoi(line.c_str() + 5);
+            resp.ok = (resp.exit_code == 0);
+            saw_exit = true;
+        } else if (starts_with(line, "MS=")) {
+            resp.compile_ms = std::atof(line.c_str() + 3);
+        } else if (starts_with(line, "LOG=")) {
+            resp.output += line.substr(4) + "\n";
+        } else if (line != "END") {
+            non_protocol += line + "\n";
+        }
+    }
+    if (!saw_exit) {
+        resp.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
+        resp.ok = false;
+        if (!non_protocol.empty()) resp.output += non_protocol;
+    }
+}
+
+bool write_file_mode(const std::string& path, const std::string& data, mode_t mode) {
+    int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, mode);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t w = ::write(fd, data.data() + off, data.size() - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        off += static_cast<size_t>(w);
+    }
+    return ::close(fd) == 0;
+}
+
+int waitpid_eintr(pid_t pid, int* status) {
+    int r;
+    do {
+        r = static_cast<int>(::waitpid(pid, status, 0));
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+
+constexpr const char* kNosJvmFlags = "-Xms64m -Xmx2g -XX:+UseParallelGC -XX:-UsePerfData -XX:+DisableAttachMechanism";
+
+std::string find_mcj_nos() {
+    std::string self = get_self_exe_path();
+    if (self.empty()) return "";
+    fs::path exe_dir = fs::path(self).parent_path();
+    std::error_code ec;
+    for (const fs::path& cand : {exe_dir / "mcj-nos", exe_dir / "../bin/mcj-nos"}) {
+        if (fs::is_regular_file(cand, ec) && ::access(cand.c_str(), X_OK) == 0) {
+            fs::path can = fs::canonical(cand, ec);
+            return ec ? cand.string() : can.string();
+        }
+    }
+    return "";
+}
+
+bool nos_enabled() {
+    const char* env = std::getenv("MCJ_NOS");
+    return !(env && std::string_view(env) == "0");
+}
+
+std::string file_stat_sig(const std::string& path, bool canonicalize = false) {
+    std::string p = path;
+    if (canonicalize) {
+        std::error_code ec;
+        fs::path can = fs::canonical(path, ec);
+        if (!ec) p = can.string();
+    }
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0) return p + "|missing";
+    std::ostringstream oss;
+    oss << p << "|" << st.st_size << "|" << st.st_mtim.tv_sec << "." << st.st_mtim.tv_nsec;
+    return oss.str();
+}
+
+std::string sha1_hex_short(const std::string& s) {
+    uint8_t digest[20];
+    sha1_compute(reinterpret_cast<const uint8_t*>(s.data()), s.size(), digest);
+    static const char* kHex = "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (int i = 0; i < 16; ++i) {
+        out.push_back(kHex[(digest[i] >> 4) & 0xF]);
+        out.push_back(kHex[digest[i] & 0xF]);
+    }
+    return out;
+}
+
+uint64_t dir_size_bytes(const fs::path& dir) {
+    uint64_t total = 0;
+    std::error_code ec;
+    for (const auto& e : fs::recursive_directory_iterator(dir, ec)) {
+        if (e.is_regular_file(ec)) total += e.file_size(ec);
+    }
+    return total;
+}
+
+std::string build_warmup_request_payload(const KotlinCompileRequest& req) {
+    std::ostringstream out;
+    out << "COMPILE\n";
+    out << "jvm_target=" << req.jvm_target << "\n";
+    for (const auto& c : req.classpath) {
+        std::error_code ec;
+        if (!c.empty() && fs::is_regular_file(c, ec) && ends_with(c, ".jar")) {
+            fs::path ap = fs::absolute(c, ec);
+            out << "cp=" << (ec ? c : ap.lexically_normal().string()) << "\n";
+        }
+    }
+    for (const auto& p : req.plugin_jars) {
+        std::error_code ec;
+        fs::path ap = fs::absolute(p, ec);
+        out << "plugin=" << (ec ? p : ap.lexically_normal().string()) << "\n";
+    }
+    for (const auto& po : req.plugin_options) out << "plugin_opt=" << po << "\n";
+    out << "END\n";
+    return out.str();
+}
+
+// Run mcj-nos checkpoint with a scrubbed environment (zero user secrets).
+bool run_nos_checkpoint(const std::string& nos_bin,
+                        const std::string& java_bin,
+                        const std::string& rcp,
+                        const std::string& kotlin_version,
+                        const std::string& nos_dir,
+                        const std::string& image_dir,
+                        const std::string& key_file,
+                        const std::string& hash,
+                        const KotlinCompileRequest& req,
+                        std::string& diag_out) {
+    std::error_code ec;
+    // Persistent empty 0700 HOME/TMPDIR under <cache>/nos/ so no user secrets leak into the
+    // checkpoint AND Java's cached user.home / java.io.tmpdir remain valid directories on restore.
+    fs::path env_home = fs::path(nos_dir) / "home";
+    fs::path env_tmp = fs::path(nos_dir) / "tmp";
+    fs::create_directories(env_home, ec);
+    fs::create_directories(env_tmp, ec);
+    ::chmod(env_home.c_str(), 0700);
+    ::chmod(env_tmp.c_str(), 0700);
+
+    std::string pid_tag = std::to_string(getpid()) + "-" + hash.substr(0, 8);
+    std::string ready_file = nos_dir + "/ready-" + pid_tag;
+    std::string warmup_req_file = nos_dir + "/warm-req-" + pid_tag + ".txt";
+    fs::remove(ready_file, ec);
+    fs::remove(ready_file + ".tmp", ec);
+
+    if (!write_file_mode(warmup_req_file, build_warmup_request_payload(req), 0600)) {
+        diag_out = "failed to write warmup request file";
+        return false;
+    }
+
+    // Build scrubbed environment before fork (async-signal-safe execve).
+    std::vector<std::string> env_store;
+    for (const char* k : {"PATH", "LANG", "LC_ALL", "JAVA_HOME", "_JAVA_OPTIONS"}) {
+        if (const char* v = std::getenv(k)) {
+            env_store.push_back(std::string(k) + "=" + v);
+        }
+    }
+    env_store.push_back("HOME=" + env_home.string());
+    env_store.push_back("TMPDIR=" + env_tmp.string());
+    std::vector<char*> envp;
+    envp.reserve(env_store.size() + 1);
+    for (auto& s : env_store) envp.push_back(s.data());
+    envp.push_back(nullptr);
+
+    std::vector<std::string> arg_store = {
+        nos_bin, "checkpoint", image_dir,
+        "--wait-stdin", ready_file,
+        "--key-file", key_file,
+        "--timeout-ms", "120000",
+        "--",
+        java_bin,
+        "-Xms64m",
+        "-Xmx2g",
+        "-XX:+UseParallelGC",
+        "-XX:-UsePerfData",
+        "-XX:+DisableAttachMechanism",
+        "-cp", rcp,
+        "McjKotlinRunner",
+        "--nos-warmup", ready_file, warmup_req_file,
+    };
+    std::vector<char*> argv;
+    argv.reserve(arg_store.size() + 1);
+    for (auto& s : arg_store) argv.push_back(s.data());
+    argv.push_back(nullptr);
+
+    std::cerr << "[mcj-nos] warming Kotlin " << kotlin_version << " zygote image...\n";
+    Timer t_warm;
+
+    int out_pipe[2];
+    if (::pipe(out_pipe) != 0) {
+        fs::remove(warmup_req_file, ec);
+        diag_out = "pipe() failed";
+        return false;
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        fs::remove(warmup_req_file, ec);
+        diag_out = "fork() failed";
+        return false;
+    }
+    if (pid == 0) {
+        ::close(out_pipe[0]);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::dup2(out_pipe[1], STDERR_FILENO);
+        ::close(out_pipe[1]);
+        // Keep warmup cwd on a stable, always-accessible directory (never a deleted scratch dir).
+        if (::chdir("/tmp") != 0) (void)::chdir("/");
+        ::execve(nos_bin.c_str(), argv.data(), envp.data());
+        _exit(127);
+    }
+
+    ::close(out_pipe[1]);
+    std::string raw;
+    char buf[4096];
+    ssize_t r;
+    while ((r = ::read(out_pipe[0], buf, sizeof(buf))) > 0 || (r < 0 && errno == EINTR)) {
+        if (r > 0) raw.append(buf, static_cast<size_t>(r));
+    }
+    ::close(out_pipe[0]);
+
+    int status = 0;
+    waitpid_eintr(pid, &status);
+
+    fs::remove(ready_file, ec);
+    fs::remove(ready_file + ".tmp", ec);
+    fs::remove(warmup_req_file, ec);
+
+    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 && fs::is_directory(image_dir, ec);
+    if (ok) {
+        double ms = t_warm.elapsed_ms();
+        double mb = static_cast<double>(dir_size_bytes(image_dir)) / (1024.0 * 1024.0);
+        std::ostringstream msg;
+        msg << "[mcj-nos] zygote ready in " << std::fixed << std::setprecision(1) << ms
+            << " ms (" << std::setprecision(1) << mb << " MB)\n";
+        std::cerr << msg.str();
+        return true;
+    }
+
+    fs::remove_all(image_dir, ec);
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
+    diag_out = "checkpoint exit=" + std::to_string(rc);
+    if (!raw.empty()) {
+        std::string trimmed = trim(raw);
+        if (trimmed.size() > 400) trimmed = trimmed.substr(trimmed.size() - 400);
+        diag_out += ": " + trimmed;
+    }
+    return false;
+}
+
+// Run mcj-nos restore, streaming payload on stdin and reading stdout concurrently via poll().
+bool run_nos_restore(const std::string& nos_bin,
+                     const std::string& image_dir,
+                     const std::string& key_file,
+                     const std::string& payload,
+                     KotlinCompileResponse& resp,
+                     bool& saw_exit,
+                     int& raw_exit_code) {
+    saw_exit = false;
+    raw_exit_code = 1;
+
+    int in_pipe[2];
+    int out_pipe[2];
+    if (::pipe(in_pipe) != 0) return false;
+    if (::pipe(out_pipe) != 0) {
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        return false;
+    }
+
+    std::vector<std::string> arg_store = {
+        nos_bin, "restore", image_dir, "--key-file", key_file,
+    };
+    std::vector<char*> argv;
+    argv.reserve(arg_store.size() + 1);
+    for (auto& s : arg_store) argv.push_back(s.data());
+    argv.push_back(nullptr);
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(in_pipe[0]); ::close(in_pipe[1]);
+        ::close(out_pipe[0]); ::close(out_pipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::dup2(in_pipe[0], STDIN_FILENO);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::dup2(out_pipe[1], STDERR_FILENO);
+        ::close(in_pipe[0]);
+        ::close(out_pipe[1]);
+        ::execv(nos_bin.c_str(), argv.data());
+        _exit(127);
+    }
+
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+
+    int in_fd = in_pipe[1];
+    int out_fd = out_pipe[0];
+    int in_flags = ::fcntl(in_fd, F_GETFL, 0);
+    int out_flags = ::fcntl(out_fd, F_GETFL, 0);
+    if (in_flags >= 0) ::fcntl(in_fd, F_SETFL, in_flags | O_NONBLOCK);
+    if (out_flags >= 0) ::fcntl(out_fd, F_SETFL, out_flags | O_NONBLOCK);
+
+    // Block SIGPIPE on this thread while writing to the restore pipe so an early child exit
+    // (e.g. exit 42 on stale image) returns EPIPE instead of killing mcj.
+    sigset_t pipe_set, old_set;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    bool blocked_sigpipe = (::pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set) == 0);
+    bool was_blocked = blocked_sigpipe && sigismember(&old_set, SIGPIPE);
+
+    size_t written = 0;
+    std::string raw;
+    char buf[8192];
+    if (payload.empty()) {
+        ::close(in_fd);
+        in_fd = -1;
+    }
+
+    while (in_fd >= 0 || out_fd >= 0) {
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+        int in_idx = -1, out_idx = -1;
+        if (in_fd >= 0) {
+            in_idx = static_cast<int>(nfds);
+            fds[nfds++] = {in_fd, POLLOUT, 0};
+        }
+        if (out_fd >= 0) {
+            out_idx = static_cast<int>(nfds);
+            fds[nfds++] = {out_fd, POLLIN, 0};
+        }
+        int pr = ::poll(fds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (in_idx >= 0 && fds[in_idx].revents != 0) {
+            while (written < payload.size()) {
+                ssize_t w = ::write(in_fd, payload.data() + written, payload.size() - written);
+                if (w > 0) {
+                    written += static_cast<size_t>(w);
+                } else if (w < 0 && errno == EINTR) {
+                    continue;
+                } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                } else {
+                    ::close(in_fd);
+                    in_fd = -1;
+                    break;
+                }
+            }
+            if (in_fd >= 0 && written >= payload.size()) {
+                ::close(in_fd);
+                in_fd = -1;
+            }
+        }
+        if (out_idx >= 0 && fds[out_idx].revents != 0) {
+            for (;;) {
+                ssize_t r = ::read(out_fd, buf, sizeof(buf));
+                if (r > 0) {
+                    raw.append(buf, static_cast<size_t>(r));
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                } else {
+                    ::close(out_fd);
+                    out_fd = -1;
+                    break;
+                }
+            }
+        }
+    }
+    if (in_fd >= 0) ::close(in_fd);
+    if (out_fd >= 0) ::close(out_fd);
+
+    if (blocked_sigpipe && !was_blocked) {
+        struct timespec zero_ts{0, 0};
+        sigset_t pending;
+        if (::sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) {
+            (void)::sigtimedwait(&pipe_set, nullptr, &zero_ts);
+        }
+        ::pthread_sigmask(SIG_UNBLOCK, &pipe_set, nullptr);
+    }
+
+    int status = 0;
+    waitpid_eintr(pid, &status);
+    raw_exit_code = WIFEXITED(status) ? WEXITSTATUS(status)
+                                      : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
+    parse_runner_output(raw, status, resp, saw_exit);
+    return true;
+}
+
+bool try_compile_via_nos(const std::string& nos_bin,
+                         const KotlinToolchain& tc,
+                         const KotlinCompileRequest& req,
+                         const std::string& java_bin,
+                         const std::string& rcp,
+                         const std::vector<std::string>& rcp_entries,
+                         const std::string& cache_dir,
+                         KotlinCompileResponse& resp) {
+    std::error_code ec;
+    std::string nos_dir = cache_dir + "/nos";
+    fs::create_directories(nos_dir, ec);
+    ::chmod(nos_dir.c_str(), 0700);
+
+    std::string nos_sig = file_stat_sig(nos_bin, true);
+    std::ostringstream key_oss;
+    key_oss << "mcj-nos-key-v1\n";
+    key_oss << "nos=" << nos_sig << "\n";
+    key_oss << "java=" << file_stat_sig(java_bin, true) << "\n";
+    key_oss << "jvm_target=" << req.jvm_target << "\n";
+    key_oss << "jvm_flags=" << kNosJvmFlags << "\n";
+    for (const auto& entry : rcp_entries) {
+        if (fs::is_directory(entry, ec)) {
+            // Unpacked runner directory (no prebuilt jar): skip mcj-nos so mtime drift can't go stale
+            return false;
+        }
+        key_oss << "rcp=" << file_stat_sig(entry, true) << "\n";
+    }
+    std::vector<std::string> sorted_plugins = req.plugin_jars;
+    std::sort(sorted_plugins.begin(), sorted_plugins.end());
+    for (const auto& pj : sorted_plugins) {
+        key_oss << "plugin=" << file_stat_sig(pj, true) << "\n";
+    }
+    std::string key_str = key_oss.str();
+    std::string hash = sha1_hex_short(key_str);
+
+    std::string image_dir = nos_dir + "/" + hash;
+    std::string key_file = nos_dir + "/" + hash + ".key";
+    std::string lock_file = nos_dir + "/" + hash + ".lock";
+    std::string fail_file = nos_dir + "/" + hash + ".fail";
+
+    auto fail_sidecar_active = [&]() -> bool {
+        std::string content;
+        if (!read_file_string(fail_file, content)) return false;
+        size_t nl = content.find('\n');
+        std::string first_line = (nl == std::string::npos) ? content : content.substr(0, nl);
+        if (first_line == nos_sig) return true;
+        fs::remove(fail_file, ec);
+        return false;
+    };
+
+    auto write_fail_sidecar = [&](const std::string& reason) {
+        write_file_mode(fail_file, nos_sig + "\n" + reason + "\n", 0600);
+    };
+
+    auto ensure_image_locked = [&](bool force_rewarm, std::string& err_reason) -> bool {
+        int lfd = ::open(lock_file.c_str(), O_CREAT | O_RDWR, 0600);
+        if (lfd < 0) {
+            err_reason = "failed to open lock file";
+            return false;
+        }
+        while (::flock(lfd, LOCK_EX) != 0 && errno == EINTR) {}
+
+        struct FlockGuard {
+            int fd;
+            ~FlockGuard() { if (fd >= 0) { ::flock(fd, LOCK_UN); ::close(fd); } }
+        } guard{lfd};
+
+        if (!force_rewarm) {
+            if (fail_sidecar_active()) {
+                err_reason = "cached .fail sidecar";
+                return false;
+            }
+            if (fs::is_directory(image_dir, ec) && fs::is_regular_file(key_file, ec)) {
+                return true;
+            }
+        } else {
+            fs::remove_all(image_dir, ec);
+        }
+
+        if (!write_file_mode(key_file, key_str, 0600)) {
+            err_reason = "failed to write key file";
+            return false;
+        }
+        return run_nos_checkpoint(nos_bin, java_bin, rcp, tc.version, nos_dir,
+                                  image_dir, key_file, hash, req, err_reason);
+    };
+
+    if (fail_sidecar_active()) return false;
+
+    if (!fs::is_directory(image_dir, ec) || !fs::is_regular_file(key_file, ec)) {
+        std::string warm_err;
+        if (!ensure_image_locked(false, warm_err)) {
+            if (warm_err != "cached .fail sidecar") {
+                write_fail_sidecar(warm_err);
+                std::cerr << "[mcj-nos] warm-up failed (" << warm_err << "), falling back to one-shot java\n";
+            }
+            return false;
+        }
+    }
+
+    std::string payload = build_compile_request_payload(req, /*absolutize_paths=*/true);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool saw_exit = false;
+        int raw_rc = 1;
+        if (!run_nos_restore(nos_bin, image_dir, key_file, payload, resp, saw_exit, raw_rc)) {
+            std::cerr << "[mcj-nos] restore spawn failed, falling back to one-shot java\n";
+            return false;
+        }
+        if (saw_exit) {
+            // Genuine Kotlin runner result (including exit 1 for compile errors): do NOT fall back.
+            return true;
+        }
+        if (raw_rc == 42 && attempt == 0) {
+            std::string warm_err;
+            if (!ensure_image_locked(/*force_rewarm=*/true, warm_err)) {
+                write_fail_sidecar(warm_err);
+                std::cerr << "[mcj-nos] re-warm after stale image failed (" << warm_err
+                          << "), falling back to one-shot java\n";
+                return false;
+            }
+            continue;
+        }
+        if (attempt == 1) {
+            write_fail_sidecar("restore failed after re-warm (exit=" + std::to_string(raw_rc) + ")");
+        }
+        std::cerr << "[mcj-nos] restore failed (exit=" << raw_rc << "), falling back to one-shot java\n";
+        return false;
+    }
+    return false;
+}
+
+#endif // __linux__ && __x86_64__
+
 } // namespace
 
 KotlinToolchain locate_kotlin_toolchain(const std::string& preferred_version) {
@@ -177,107 +761,84 @@ KotlinCompileResponse compile_kotlin_k2(const KotlinToolchain& tc, const KotlinC
         return resp;
     }
 
-    std::string rcp = runner_cp + ":" + tc.build_tools_api + ":" + tc.build_tools_impl + ":" +
-                      tc.compiler_embeddable + ":" + tc.stdlib;
-    if (!tc.reflect.empty()) rcp += ":" + tc.reflect;
-    for (const auto& ex : tc.extra_jars) rcp += ":" + ex;
+    std::vector<std::string> rcp_entries = {
+        runner_cp, tc.build_tools_api, tc.build_tools_impl, tc.compiler_embeddable, tc.stdlib,
+    };
+    if (!tc.reflect.empty()) rcp_entries.push_back(tc.reflect);
+    for (const auto& ex : tc.extra_jars) rcp_entries.push_back(ex);
 
-    // Write compile request to a temporary file (avoids pipe deadlocks on huge classpaths)
+    std::string rcp;
+    for (size_t i = 0; i < rcp_entries.size(); ++i) {
+        if (i) rcp.push_back(':');
+        rcp += rcp_entries[i];
+    }
+
     std::string cache_dir = get_cache_dir();
     std::error_code ec;
     fs::create_directories(cache_dir, ec);
-    std::string req_path = cache_dir + "/k2-req-" + std::to_string(getpid()) + ".txt";
-    {
-        std::ofstream out(req_path);
-        if (!out) {
-            resp.output = "Failed to write temporary Kotlin compile request: " + req_path;
+
+#if defined(__linux__) && defined(__x86_64__)
+    if (nos_enabled()) {
+        std::string nos_bin = find_mcj_nos();
+        if (!nos_bin.empty() &&
+            try_compile_via_nos(nos_bin, tc, req, java_bin, rcp, rcp_entries, cache_dir, resp)) {
             return resp;
         }
-        out << "COMPILE\n";
-        out << "project_id=" << req.project_id << "\n";
-        out << "project_root=" << req.project_root << "\n";
-        out << "build_dir=" << req.build_dir << "\n";
-        out << "output_dir=" << req.output_dir << "\n";
-        out << "jvm_target=" << req.jvm_target << "\n";
-        out << "module_name=" << req.module_name << "\n";
-        out << "incremental=" << (req.incremental ? "1" : "0") << "\n";
-        out << "cp_unchanged=" << (req.classpath_unchanged ? "1" : "0") << "\n";
-        out << "clean_cache=" << (req.clean_cache ? "1" : "0") << "\n";
-        for (const auto& c : req.classpath) out << "cp=" << c << "\n";
-        for (const auto& f : req.friend_paths) out << "friend=" << f << "\n";
-        for (const auto& p : req.plugin_jars) out << "plugin=" << p << "\n";
-        for (const auto& po : req.plugin_options) out << "plugin_opt=" << po << "\n";
-        for (const auto& s : req.all_sources) out << "src=" << s << "\n";
-        for (const auto& m : req.modified_sources) out << "mod=" << m << "\n";
-        for (const auto& r : req.removed_sources) out << "rem=" << r << "\n";
-        out << "END\n";
+    }
+#endif
+
+    // Plain one-shot fallback: write compile request to a temporary file
+    std::string req_path = cache_dir + "/k2-req-" + std::to_string(getpid()) + ".txt";
+    std::string payload = build_compile_request_payload(req, /*absolutize_paths=*/false);
+    if (!write_file_mode(req_path, payload, 0600)) {
+        resp.output = "Failed to write temporary Kotlin compile request: " + req_path;
+        return resp;
     }
 
     int out_pipe[2];
-    if (pipe(out_pipe) != 0) {
+    if (::pipe(out_pipe) != 0) {
         fs::remove(req_path, ec);
         resp.output = "Failed to create pipe for Kotlin K2 runner";
         return resp;
     }
 
-    pid_t pid = fork();
+    pid_t pid = ::fork();
     if (pid < 0) {
-        close(out_pipe[0]);
-        close(out_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
         fs::remove(req_path, ec);
         resp.output = "Failed to fork Kotlin K2 runner";
         return resp;
     }
     if (pid == 0) {
-        close(out_pipe[0]);
-        dup2(out_pipe[1], STDOUT_FILENO);
-        dup2(out_pipe[1], STDERR_FILENO);
-        close(out_pipe[1]);
-        execl(java_bin.c_str(), "java",
-              "-Xmx2g",
-              "-XX:+UseParallelGC",
-              "-cp", rcp.c_str(),
-              "McjKotlinRunner", req_path.c_str(),
-              static_cast<char*>(nullptr));
+        ::close(out_pipe[0]);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::dup2(out_pipe[1], STDERR_FILENO);
+        ::close(out_pipe[1]);
+        ::execl(java_bin.c_str(), "java",
+                "-Xmx2g",
+                "-XX:+UseParallelGC",
+                "-cp", rcp.c_str(),
+                "McjKotlinRunner", req_path.c_str(),
+                static_cast<char*>(nullptr));
         _exit(127);
     }
 
-    close(out_pipe[1]);
+    ::close(out_pipe[1]);
     std::string raw;
     char buf[8192];
     ssize_t r;
-    while ((r = read(out_pipe[0], buf, sizeof(buf))) > 0) {
-        raw.append(buf, size_t(r));
+    while ((r = ::read(out_pipe[0], buf, sizeof(buf))) > 0 || (r < 0 && errno == EINTR)) {
+        if (r > 0) raw.append(buf, static_cast<size_t>(r));
     }
-    close(out_pipe[0]);
+    ::close(out_pipe[0]);
 
     int status = 0;
-    waitpid(pid, &status, 0);
+    waitpid_eintr(pid, &status);
     fs::remove(req_path, ec);
 
     bool saw_exit = false;
-    std::istringstream iss(raw);
-    std::string line;
-    std::string non_protocol;
-    while (std::getline(iss, line)) {
-        if (starts_with(line, "EXIT=")) {
-            resp.exit_code = std::atoi(line.c_str() + 5);
-            resp.ok = (resp.exit_code == 0);
-            saw_exit = true;
-        } else if (starts_with(line, "MS=")) {
-            resp.compile_ms = std::atof(line.c_str() + 3);
-        } else if (starts_with(line, "LOG=")) {
-            resp.output += line.substr(4) + "\n";
-        } else if (line != "END") {
-            non_protocol += line + "\n";
-        }
-    }
-
-    if (!saw_exit) {
-        resp.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-        resp.ok = false;
-        if (!non_protocol.empty()) resp.output += non_protocol;
-    }
+    parse_runner_output(raw, status, resp, saw_exit);
     return resp;
 }
 

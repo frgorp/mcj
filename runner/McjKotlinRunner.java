@@ -17,46 +17,150 @@ import org.jetbrains.kotlin.buildtools.api.jvm.*;
 public final class McjKotlinRunner {
     public static void main(String[] args) {
         try {
-            InputStream reqStream = (args.length >= 1)
-                ? new FileInputStream(args[0])
-                : System.in;
-
-            Map<String, List<String>> req = new HashMap<>();
-            try (BufferedReader in = new BufferedReader(new InputStreamReader(reqStream, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = in.readLine()) != null) {
-                    if ("COMPILE".equals(line)) continue;
-                    if ("END".equals(line)) break;
-                    int eq = line.indexOf('=');
-                    if (eq > 0) {
-                        String k = line.substring(0, eq);
-                        String v = line.substring(eq + 1);
-                        req.computeIfAbsent(k, x -> new ArrayList<>()).add(v);
-                    }
-                }
+            if (args.length == 3 && "--nos-warmup".equals(args[0])) {
+                runNosWarmup(Paths.get(args[1]), Paths.get(args[2]));
+                runFromStream(System.in);
+                return;
             }
-
-            long t0 = System.nanoTime();
-            StringBuilder logBuf = new StringBuilder();
-            int exitCode = runCompile(req, logBuf);
-            double ms = (System.nanoTime() - t0) / 1_000_000.0;
-
-            PrintWriter out = new PrintWriter(new OutputStreamWriter(System.out, StandardCharsets.UTF_8), true);
-            out.println("EXIT=" + exitCode);
-            out.printf(Locale.US, "MS=%.2f%n", ms);
-            String logs = logBuf.toString();
-            if (!logs.isEmpty()) {
-                for (String l : logs.split("\n")) {
-                    out.println("LOG=" + l);
+            if (args.length >= 1) {
+                try (InputStream fis = new FileInputStream(args[0])) {
+                    runFromStream(fis);
                 }
+            } else {
+                runFromStream(System.in);
             }
-            out.println("END");
-            out.flush();
-            System.exit(exitCode);
         } catch (Throwable t) {
             t.printStackTrace(System.err);
             System.exit(2);
         }
+    }
+
+    private static Map<String, List<String>> readRequest(InputStream reqStream) throws IOException {
+        Map<String, List<String>> req = new HashMap<>();
+        BufferedReader in = new BufferedReader(new InputStreamReader(reqStream, StandardCharsets.UTF_8));
+        String line;
+        while ((line = in.readLine()) != null) {
+            if ("COMPILE".equals(line)) continue;
+            if ("END".equals(line)) break;
+            int eq = line.indexOf('=');
+            if (eq > 0) {
+                String k = line.substring(0, eq);
+                String v = line.substring(eq + 1);
+                req.computeIfAbsent(k, x -> new ArrayList<>()).add(v);
+            }
+        }
+        return req;
+    }
+
+    private static void runFromStream(InputStream reqStream) throws IOException {
+        Map<String, List<String>> req = readRequest(reqStream);
+        if (req.isEmpty()) {
+            System.exit(2);
+        }
+
+        long t0 = System.nanoTime();
+        StringBuilder logBuf = new StringBuilder();
+        int exitCode = runCompile(req, logBuf);
+        double ms = (System.nanoTime() - t0) / 1_000_000.0;
+
+        PrintWriter out = new PrintWriter(new OutputStreamWriter(System.out, StandardCharsets.UTF_8), true);
+        out.println("EXIT=" + exitCode);
+        out.printf(Locale.US, "MS=%.2f%n", ms);
+        String logs = logBuf.toString();
+        if (!logs.isEmpty()) {
+            for (String l : logs.split("\n")) {
+                out.println("LOG=" + l);
+            }
+        }
+        out.println("END");
+        out.flush();
+        System.exit(exitCode);
+    }
+
+    /**
+     * Warm up Kotlin K2 + plugins in an isolated temporary scratch directory without touching
+     * System.in or ProcessHandle.current(), delete the scratch dir, GC/settle, then atomically
+     * create readyFile before the caller blocks in runFromStream(System.in) for mcj-nos checkpoint.
+     */
+    private static void runNosWarmup(Path readyFile, Path warmupReqFile) throws Exception {
+        Map<String, List<String>> tpl;
+        try (InputStream fis = Files.newInputStream(warmupReqFile)) {
+            tpl = readRequest(fis);
+        }
+
+        Path scratchDir = Files.createTempDirectory("mcj-nos-warm-");
+        try {
+            Path srcDir = scratchDir.resolve("src");
+            Path buildDir = scratchDir.resolve("build");
+            Path outDir = scratchDir.resolve("out");
+            Files.createDirectories(srcDir);
+            Files.createDirectories(buildDir);
+            Files.createDirectories(outDir);
+            Path srcFile = srcDir.resolve("NosWarmup.kt");
+
+            Map<String, List<String>> wreq = new HashMap<>(tpl);
+            wreq.put("project_id", Collections.singletonList("mcj-nos-warmup"));
+            wreq.put("project_root", Collections.singletonList(scratchDir.toString()));
+            wreq.put("build_dir", Collections.singletonList(buildDir.toString()));
+            wreq.put("output_dir", Collections.singletonList(outDir.toString()));
+            wreq.put("module_name", Collections.singletonList("mcj_nos_warmup"));
+            wreq.put("incremental", Collections.singletonList("1"));
+            wreq.put("clean_cache", Collections.singletonList("0"));
+            wreq.put("src", Collections.singletonList(srcFile.toString()));
+            wreq.remove("mod");
+            wreq.remove("rem");
+            wreq.remove("friend");
+
+            final int minRuns = 3;
+            final int maxRuns = 12;
+            int stableCount = 0;
+            double prevMs = -1.0;
+            double lastMs = 0.0;
+            int runs = 0;
+            for (int iter = 1; iter <= maxRuns; iter++) {
+                String ktSrc = "package mcj.nos.warmup\n"
+                    + "class NosWarmup {\n"
+                    + "    fun value(): Int = " + iter + "\n"
+                    + "}\n";
+                Files.writeString(srcFile, ktSrc, StandardCharsets.UTF_8);
+                wreq.put("cp_unchanged", Collections.singletonList(iter == 1 ? "0" : "1"));
+                if (iter > 1) {
+                    wreq.put("mod", Collections.singletonList(srcFile.toString()));
+                }
+                long t0 = System.nanoTime();
+                StringBuilder wlog = new StringBuilder();
+                int rc = runCompile(wreq, wlog);
+                lastMs = (System.nanoTime() - t0) / 1_000_000.0;
+                runs = iter;
+                if (rc != 0) {
+                    System.err.println("NOS_WARMUP_ERR exit=" + rc);
+                    if (wlog.length() > 0) System.err.print(wlog);
+                    System.err.flush();
+                    System.exit(rc);
+                }
+                if (prevMs > 0.0 && Math.abs(lastMs - prevMs) <= prevMs * 0.05) {
+                    stableCount++;
+                } else {
+                    stableCount = 0;
+                }
+                prevMs = lastMs;
+                if (iter >= minRuns && stableCount >= 2) break;
+            }
+            System.err.printf(Locale.US, "NOS_WARMUP=%d %.2f%n", runs, lastMs);
+        } finally {
+            deleteRecursive(scratchDir.toFile());
+        }
+
+        System.gc();
+        Thread.sleep(50);
+        System.out.flush();
+        System.err.flush();
+
+        Path parent = readyFile.getParent();
+        if (parent != null) Files.createDirectories(parent);
+        Path readyTmp = readyFile.resolveSibling(readyFile.getFileName().toString() + ".tmp");
+        Files.writeString(readyTmp, "READY\n", StandardCharsets.UTF_8);
+        Files.move(readyTmp, readyFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     private static String first(Map<String, List<String>> req, String key, String def) {
