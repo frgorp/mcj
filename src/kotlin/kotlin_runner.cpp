@@ -135,9 +135,118 @@ std::string resolve_backend_threads() {
     return std::string(sv);
 }
 
+fs::path canonical_or_norm(const std::string& s) {
+    if (s.empty()) return {};
+    std::error_code ec;
+    fs::path p(s);
+    fs::path wc = fs::weakly_canonical(p, ec);
+    if (ec) {
+        wc = fs::absolute(p, ec);
+        if (ec) return p.lexically_normal();
+        wc = wc.lexically_normal();
+    }
+    while (wc.has_relative_path() && (wc.filename().empty() || wc.filename() == ".")) {
+        wc = wc.parent_path();
+    }
+    return wc;
+}
+
+bool is_path_under(const fs::path& p, const fs::path& root) {
+    if (p.empty() || root.empty()) return false;
+    auto pit = p.begin(), pend = p.end();
+    auto rit = root.begin(), rend = root.end();
+    for (; rit != rend; ++rit, ++pit) {
+        if (pit == pend || *pit != *rit) return false;
+    }
+    return true;
+}
+
+// Collect canonical/normalized roots whose classpath entries are project-mutable (e.g. R.jar,
+// java-classes/, main classes, friend paths). Entries under these roots (and all directories) are
+// excluded from the nos-proj/ cache key, staged out of app/build during project warmup so the
+// checkpoint holds zero FDs/VMAs into the project build dir, and kept out of global cp-snaps/.
+std::vector<fs::path> collect_mutable_roots(const KotlinCompileRequest& req,
+                                            const fs::path& cache_root) {
+    std::vector<fs::path> roots;
+    auto add = [&](const fs::path& r) {
+        if (r.empty()) return;
+        for (const auto& existing : roots) {
+            if (existing == r) return;
+        }
+        roots.push_back(r);
+    };
+    fs::path proj_root = canonical_or_norm(req.project_root);
+    fs::path build_dir = canonical_or_norm(req.build_dir);
+    fs::path out_dir = canonical_or_norm(req.output_dir);
+    fs::path home_root = canonical_or_norm(get_home_dir());
+    std::error_code ec;
+    fs::path tmp_root = canonical_or_norm(fs::temp_directory_path(ec).string());
+
+    auto is_broad_root = [&](const fs::path& r) -> bool {
+        if (r.empty() || r == r.root_path()) return true;
+        if (!home_root.empty() && r == home_root) return true;
+        if (!tmp_root.empty() && r == tmp_root) return true;
+        if (!cache_root.empty() && (r == cache_root || is_path_under(cache_root, r))) return true;
+        return false;
+    };
+
+    if (!proj_root.empty() && proj_root != proj_root.root_path() &&
+        proj_root != home_root && proj_root != tmp_root) {
+        add(proj_root);
+    }
+    if (!build_dir.empty() && !is_broad_root(build_dir)) {
+        add(build_dir);
+        // Widen to build_dir's parent for nested work/variant dirs (e.g. k2-work, debug, release,
+        // test) so sibling R.jar / java-classes / main-classes outside project_root are caught —
+        // without ever widening in CLI mode where build_dir is <cache_dir>/cli-k2.
+        std::string fn = build_dir.filename().string();
+        fs::path parent = build_dir.parent_path();
+        if ((fn == "k2-work" || fn == "debug" || fn == "release" || fn == "test") &&
+            parent != build_dir && !is_broad_root(parent)) {
+            add(parent);
+            if (fn == "k2-work") {
+                std::string pfn = parent.filename().string();
+                fs::path gp = parent.parent_path();
+                if ((pfn == "debug" || pfn == "release" || pfn == "test") &&
+                    gp != parent && !is_broad_root(gp)) {
+                    add(gp);
+                }
+            }
+        }
+    }
+    if (!out_dir.empty() && !is_broad_root(out_dir)) {
+        add(out_dir);
+    }
+    for (const auto& f : req.friend_paths) {
+        fs::path fp = canonical_or_norm(f);
+        if (!fp.empty() && !is_broad_root(fp)) add(fp);
+    }
+    return roots;
+}
+
+bool is_mutable_cp_entry(const std::string& entry,
+                         const std::vector<fs::path>& mutable_roots,
+                         const fs::path& cache_root) {
+    if (entry.empty()) return false;
+    std::error_code ec;
+    if (fs::is_directory(entry, ec)) return true;
+    fs::path canon = canonical_or_norm(entry);
+    if (canon.empty()) return false;
+    if (!cache_root.empty() &&
+        (is_path_under(canon, cache_root / "maven") ||
+         is_path_under(canon, cache_root / "aar-unpacked"))) {
+        return false;
+    }
+    for (const auto& r : mutable_roots) {
+        if (is_path_under(canon, r)) return true;
+    }
+    return false;
+}
+
 std::string build_compile_request_payload(const KotlinCompileRequest& req,
                                           const std::string& global_snap_dir,
                                           const std::string& backend_threads,
+                                          const std::vector<fs::path>& mutable_roots,
                                           bool absolutize_paths) {
     auto norm = [&](const std::string& p) -> std::string {
         if (!absolutize_paths || p.empty()) return p;
@@ -155,6 +264,7 @@ std::string build_compile_request_payload(const KotlinCompileRequest& req,
     out << "module_name=" << req.module_name << "\n";
     if (!global_snap_dir.empty()) out << "global_snap_dir=" << norm(global_snap_dir) << "\n";
     out << "backend_threads=" << backend_threads << "\n";
+    for (const auto& r : mutable_roots) out << "exclude_global_root=" << r.string() << "\n";
     out << "incremental=" << (req.incremental ? "1" : "0") << "\n";
     out << "cp_unchanged=" << (req.classpath_unchanged ? "1" : "0") << "\n";
     out << "clean_cache=" << (req.clean_cache ? "1" : "0") << "\n";
@@ -253,29 +363,6 @@ bool use_project_zygote(const std::string& project_id) {
     return !project_id.empty() && !starts_with(project_id, "cli:");
 }
 
-std::string dir_classes_sig(const std::string& dir) {
-    std::error_code ec;
-    fs::path root = fs::canonical(dir, ec);
-    if (ec) root = fs::path(dir);
-    std::vector<std::string> rels;
-    for (const auto& e : fs::recursive_directory_iterator(root, ec)) {
-        if (e.is_regular_file(ec) && ends_with(e.path().filename().string(), ".class")) {
-            rels.push_back(fs::relative(e.path(), root, ec).string());
-        }
-    }
-    std::sort(rels.begin(), rels.end());
-    std::ostringstream oss;
-    oss << "DIR|" << root.string() << "|";
-    for (const auto& rel : rels) {
-        struct stat st{};
-        std::string full = (root / rel).string();
-        if (::stat(full.c_str(), &st) == 0) {
-            oss << rel << ":" << st.st_size << ":" << st.st_mtim.tv_sec << "." << st.st_mtim.tv_nsec << ";";
-        }
-    }
-    return oss.str();
-}
-
 std::string file_stat_sig(const std::string& path, bool canonicalize = false) {
     std::string p = path;
     if (canonicalize) {
@@ -315,6 +402,8 @@ uint64_t dir_size_bytes(const fs::path& dir) {
 std::string build_warmup_request_payload(const KotlinCompileRequest& req,
                                          const std::string& global_snap_dir,
                                          const std::string& backend_threads,
+                                         const std::vector<fs::path>& mutable_roots,
+                                         const fs::path& cache_root,
                                          bool project_mode) {
     auto abs_p = [](const std::string& p) -> std::string {
         if (p.empty()) return "";
@@ -329,13 +418,18 @@ std::string build_warmup_request_payload(const KotlinCompileRequest& req,
     if (!req.module_name.empty()) out << "module_name=" << req.module_name << "\n";
     if (!global_snap_dir.empty()) out << "global_snap_dir=" << abs_p(global_snap_dir) << "\n";
     out << "backend_threads=" << backend_threads << "\n";
-    if (!req.project_root.empty()) out << "exclude_global_root=" << abs_p(req.project_root) << "\n";
-    if (!req.build_dir.empty()) out << "exclude_global_root=" << abs_p(req.build_dir) << "\n";
+    for (const auto& r : mutable_roots) out << "exclude_global_root=" << r.string() << "\n";
     for (const auto& c : req.classpath) {
         std::error_code ec;
         if (c.empty()) continue;
         if (project_mode) {
-            if (fs::exists(c, ec)) out << "cp=" << abs_p(c) << "\n";
+            if (fs::exists(c, ec)) {
+                std::string ap = abs_p(c);
+                out << "cp=" << ap << "\n";
+                if (is_mutable_cp_entry(c, mutable_roots, cache_root)) {
+                    out << "warmup_mutable_cp=" << ap << "\n";
+                }
+            }
         } else {
             if (fs::is_regular_file(c, ec) && ends_with(c, ".jar")) out << "cp=" << abs_p(c) << "\n";
         }
@@ -346,7 +440,15 @@ std::string build_warmup_request_payload(const KotlinCompileRequest& req,
     for (const auto& po : req.plugin_options) out << "plugin_opt=" << po << "\n";
     if (project_mode) {
         if (!req.project_root.empty()) out << "warmup_orig_root=" << abs_p(req.project_root) << "\n";
-        for (const auto& f : req.friend_paths) out << "friend=" << abs_p(f) << "\n";
+        for (const auto& f : req.friend_paths) {
+            std::error_code ec;
+            if (f.empty() || !fs::exists(f, ec)) continue;
+            std::string ap = abs_p(f);
+            out << "friend=" << ap << "\n";
+            if (is_mutable_cp_entry(f, mutable_roots, cache_root)) {
+                out << "warmup_mutable_cp=" << ap << "\n";
+            }
+        }
         for (const auto& s : req.all_sources) out << "warmup_src=" << abs_p(s) << "\n";
     }
     out << "END\n";
@@ -364,6 +466,8 @@ bool run_nos_checkpoint(const std::string& nos_bin,
                         const std::string& hash,
                         const std::string& global_snap_dir,
                         const std::string& backend_threads,
+                        const std::vector<fs::path>& mutable_roots,
+                        const fs::path& cache_root,
                         bool project_mode,
                         const KotlinCompileRequest& req,
                         std::string& diag_out,
@@ -386,7 +490,8 @@ bool run_nos_checkpoint(const std::string& nos_bin,
     fs::remove(ready_file + ".tmp", ec);
 
     if (!write_file_mode(warmup_req_file,
-                         build_warmup_request_payload(req, global_snap_dir, backend_threads, project_mode),
+                         build_warmup_request_payload(req, global_snap_dir, backend_threads,
+                                                      mutable_roots, cache_root, project_mode),
                          0600)) {
         diag_out = "failed to write warmup request file";
         return false;
@@ -658,6 +763,8 @@ bool try_compile_via_nos(const std::string& nos_bin,
                          const std::string& cache_dir,
                          const std::string& global_snap_dir,
                          const std::string& backend_threads,
+                         const std::vector<fs::path>& mutable_roots,
+                         const fs::path& cache_root,
                          KotlinCompileResponse& resp) {
     bool has_kt = false;
     for (const auto& s : req.all_sources) {
@@ -673,7 +780,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
 
     std::string nos_sig = file_stat_sig(nos_bin, true);
     std::ostringstream key_oss;
-    key_oss << (project_mode ? "mcj-nos-proj-key-v1\n" : "mcj-nos-key-v1\n");
+    key_oss << (project_mode ? "mcj-nos-proj-key-v2\n" : "mcj-nos-key-v1\n");
     key_oss << "nos=" << nos_sig << "\n";
     key_oss << "java=" << file_stat_sig(java_bin, true) << "\n";
     key_oss << "jvm_target=" << req.jvm_target << "\n";
@@ -695,13 +802,21 @@ bool try_compile_via_nos(const std::string& nos_bin,
         std::vector<std::string> sorted_opts = req.plugin_options;
         std::sort(sorted_opts.begin(), sorted_opts.end());
         for (const auto& po : sorted_opts) key_oss << "plugin_opt=" << po << "\n";
-        std::vector<std::string> sorted_cp = req.classpath;
-        std::sort(sorted_cp.begin(), sorted_cp.end());
-        sorted_cp.erase(std::unique(sorted_cp.begin(), sorted_cp.end()), sorted_cp.end());
-        for (const auto& c : sorted_cp) {
+        // FR-20: hash only immutable external JARs/files so --clean and R.jar/BuildConfig
+        // regeneration reuse the warm project zygote. Mutable entries are staged out of the
+        // project build dir during warmup so the checkpoint holds zero FDs/VMAs into them.
+        std::vector<std::string> ext_cp_sigs;
+        ext_cp_sigs.reserve(req.classpath.size());
+        for (const auto& c : req.classpath) {
             if (c.empty() || !fs::exists(c, ec)) continue;
-            if (fs::is_directory(c, ec)) key_oss << "cp=" << dir_classes_sig(c) << "\n";
-            else key_oss << "cp=" << file_stat_sig(c, true) << "\n";
+            if (is_mutable_cp_entry(c, mutable_roots, cache_root)) continue;
+            if (!fs::is_regular_file(c, ec)) continue;
+            ext_cp_sigs.push_back(file_stat_sig(c, true));
+        }
+        std::sort(ext_cp_sigs.begin(), ext_cp_sigs.end());
+        ext_cp_sigs.erase(std::unique(ext_cp_sigs.begin(), ext_cp_sigs.end()), ext_cp_sigs.end());
+        for (const auto& sig : ext_cp_sigs) {
+            key_oss << "cp=" << sig << "\n";
         }
     }
     std::string key_str = key_oss.str();
@@ -758,7 +873,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
         }
         return run_nos_checkpoint(nos_bin, java_bin, rcp, tc.version, nos_dir,
                                   image_dir, key_file, hash, global_snap_dir, backend_threads,
-                                  project_mode, req, err_reason, is_src_err);
+                                  mutable_roots, cache_root, project_mode, req, err_reason, is_src_err);
     };
 
     if (fail_sidecar_active()) return false;
@@ -776,7 +891,8 @@ bool try_compile_via_nos(const std::string& nos_bin,
         }
     }
 
-    std::string payload = build_compile_request_payload(req, global_snap_dir, backend_threads, /*absolutize_paths=*/true);
+    std::string payload = build_compile_request_payload(req, global_snap_dir, backend_threads,
+                                                        mutable_roots, /*absolutize_paths=*/true);
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool saw_exit = false;
@@ -910,13 +1026,16 @@ KotlinCompileResponse compile_kotlin_k2(const KotlinToolchain& tc, const KotlinC
     std::string backend_threads = resolve_backend_threads();
     std::error_code ec;
     fs::create_directories(cache_dir, ec);
+    fs::path cache_root = canonical_or_norm(cache_dir);
+    std::vector<fs::path> mutable_roots = collect_mutable_roots(req, cache_root);
 
 #if defined(__linux__) && defined(__x86_64__)
     if (nos_enabled()) {
         std::string nos_bin = find_mcj_nos();
         if (!nos_bin.empty() &&
             try_compile_via_nos(nos_bin, tc, req, java_bin, rcp, rcp_entries,
-                                cache_dir, global_snap_dir, backend_threads, resp)) {
+                                cache_dir, global_snap_dir, backend_threads,
+                                mutable_roots, cache_root, resp)) {
             return resp;
         }
     }
@@ -924,7 +1043,8 @@ KotlinCompileResponse compile_kotlin_k2(const KotlinToolchain& tc, const KotlinC
 
     // Plain one-shot fallback: write compile request to a temporary file
     std::string req_path = cache_dir + "/k2-req-" + std::to_string(getpid()) + ".txt";
-    std::string payload = build_compile_request_payload(req, global_snap_dir, backend_threads, /*absolutize_paths=*/false);
+    std::string payload = build_compile_request_payload(req, global_snap_dir, backend_threads,
+                                                        mutable_roots, /*absolutize_paths=*/false);
     if (!write_file_mode(req_path, payload, 0600)) {
         resp.output = "Failed to write temporary Kotlin compile request: " + req_path;
         return resp;

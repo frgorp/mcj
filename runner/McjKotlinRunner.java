@@ -1,6 +1,7 @@
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
@@ -124,6 +125,36 @@ public final class McjKotlinRunner {
             wreq.remove("warmup_src");
             wreq.remove("warmup_mode");
             wreq.remove("warmup_orig_root");
+            wreq.remove("warmup_mutable_cp");
+
+            // FR-20: stage mutable classpath & friend entries (e.g. R.jar, java-classes/,
+            // main classes) inside scratchDir/warm-cp/ so the checkpointed JVM holds zero
+            // open FDs or mmaps into the project build dir and never pollutes global cp-snaps/.
+            Set<String> mutableCp = new HashSet<>(all(tpl, "warmup_mutable_cp"));
+            if (!mutableCp.isEmpty()) {
+                Path warmCpDir = scratchDir.resolve("warm-cp");
+                Files.createDirectories(warmCpDir);
+                Map<String, String> stagedMap = new HashMap<>();
+                int[] stageIdx = {0};
+                List<String> origCp = all(tpl, "cp");
+                if (!origCp.isEmpty()) {
+                    List<String> rewritten = new ArrayList<>(origCp.size());
+                    for (String c : origCp) {
+                        rewritten.add(mutableCp.contains(c)
+                            ? stageWarmupEntry(c, warmCpDir, stagedMap, stageIdx) : c);
+                    }
+                    wreq.put("cp", rewritten);
+                }
+                List<String> origFriends = all(tpl, "friend");
+                if (!origFriends.isEmpty()) {
+                    List<String> rewritten = new ArrayList<>(origFriends.size());
+                    for (String f : origFriends) {
+                        rewritten.add(mutableCp.contains(f)
+                            ? stageWarmupEntry(f, warmCpDir, stagedMap, stageIdx) : f);
+                    }
+                    wreq.put("friend", rewritten);
+                }
+            }
 
             int runs = 0;
             double lastMs = 0.0;
@@ -239,7 +270,10 @@ public final class McjKotlinRunner {
             deleteRecursive(scratchDir.toFile());
         }
 
-        // Compact/reclaim transient warm-up heap before checkpointing.
+        // Compact/reclaim transient warm-up heap and give Cleaners a chance to close any
+        // ZipFile FDs/mmaps before mcj-nos checkpoints the process.
+        System.gc();
+        Thread.sleep(50);
         System.gc();
         Thread.sleep(50);
         System.out.flush();
@@ -517,6 +551,42 @@ public final class McjKotlinRunner {
             logBuf.append(sw.toString());
             return 2;
         }
+    }
+
+    private static String stageWarmupEntry(String origPath, Path warmCpDir,
+                                           Map<String, String> stagedMap, int[] stageIdx) throws IOException {
+        String existing = stagedMap.get(origPath);
+        if (existing != null) return existing;
+        Path src = Paths.get(origPath);
+        if (!Files.exists(src)) return origPath;
+        String base = src.getFileName() != null ? src.getFileName().toString() : "entry";
+        Path dst = warmCpDir.resolve((stageIdx[0]++) + "-" + base);
+        copyEntry(src, dst);
+        String dstStr = dst.toString();
+        stagedMap.put(origPath, dstStr);
+        return dstStr;
+    }
+
+    private static void copyEntry(Path src, Path dst) throws IOException {
+        if (!Files.isDirectory(src)) {
+            Path parent = dst.getParent();
+            if (parent != null) Files.createDirectories(parent);
+            Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
+            return;
+        }
+        Files.createDirectories(dst);
+        Files.walkFileTree(src, new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                Files.createDirectories(dst.resolve(src.relativize(dir)));
+                return FileVisitResult.CONTINUE;
+            }
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Files.copy(file, dst.resolve(src.relativize(file)), StandardCopyOption.REPLACE_EXISTING);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     private static void deleteRecursive(File f) {
