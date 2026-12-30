@@ -2198,28 +2198,25 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     } else if (e.tag == 4) {
                         store_slot(em, S(sp), "F", llvm_float_bits_const(static_cast<uint32_t>(e.raw_bits)));
                     } else if (e.tag == 8) {
-                        // Thread-safe lazy cached string literal (atomic load fast path + cmpxchg init)
+                        // Thread-safe lazy cached string literal (atomic load fast path + register-before-publish)
                         std::string s = cls.cp_utf8(e.idx1);
                         std::string cs = em.intern_cstr(s);
                         std::string gid = std::to_string(em.next_tu_id());
                         std::string gsym = "@.sc." + gid;
                         em.add_module_global(gsym + " = internal global ptr null, align 8");
                         std::string v0 = em.next_reg(), ok = em.next_reg();
-                        std::string bb_init = "sc_i_" + gid, bb_reg = "sc_r_" + gid, bb_done = "sc_d_" + gid;
+                        std::string bb_init = "sc_i_" + gid, bb_done = "sc_d_" + gid;
                         em.body() << "  " << v0 << " = load atomic ptr, ptr " << gsym << " acquire, align 8\n"
                                   << "  " << ok << " = icmp ne ptr " << v0 << ", null\n"
                                   << "  br i1 " << ok << ", label %" << bb_done << ", label %" << bb_init << "\n"
                                   << bb_init << ":\n";
                         em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
                         em.decl_fn("mcjc_register_static_root", "void", "ptr", false, false, true);
+                        em.body() << "  call void @mcjc_register_static_root(ptr " << gsym << ")\n";
                         std::string v1 = llvm_emit_call(em, "ptr", "mcjc_str_literal",
                                                         "ptr " + cs + ", i64 " + std::to_string(s.size()), lp);
-                        std::string cx = em.next_reg(), won = em.next_reg();
+                        std::string cx = em.next_reg();
                         em.body() << "  " << cx << " = cmpxchg ptr " << gsym << ", ptr null, ptr " << v1 << " acq_rel acquire\n"
-                                  << "  " << won << " = extractvalue { ptr, i1 } " << cx << ", 1\n"
-                                  << "  br i1 " << won << ", label %" << bb_reg << ", label %" << bb_done << "\n"
-                                  << bb_reg << ":\n"
-                                  << "  call void @mcjc_register_static_root(ptr " << gsym << ")\n"
                                   << "  br label %" << bb_done << "\n"
                                   << bb_done << ":\n";
                         std::string vf = em.next_reg();

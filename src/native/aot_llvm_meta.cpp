@@ -642,16 +642,16 @@ void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const Ll
         em.body() << "  " << gep << " = getelementptr inbounds ptr, ptr @" << ifaces_sym << ", i64 " << idx << "\n"
                   << "  store ptr " << ip << ", ptr " << gep << ", align 8\n";
     }
+    for (const auto& sf : ref_sfields) {
+        em.decl_fn("mcjc_register_static_root", "void", "ptr", false, false, true);
+        em.body() << "  call void @mcjc_register_static_root(ptr @" << sf << ")\n";
+    }
     for (const auto& [sf, sval] : str_sfield_inits) {
         std::string cs = em.intern_cstr(sval);
         em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
         std::string sr = llvm_emit_call(em, "ptr", "mcjc_str_literal",
                                         "ptr " + cs + ", i64 " + std::to_string(sval.size()), "");
         em.body() << "  store ptr " << sr << ", ptr @" << sf << ", align 8\n";
-    }
-    for (const auto& sf : ref_sfields) {
-        em.decl_fn("mcjc_register_static_root", "void", "ptr", false, false, true);
-        em.body() << "  call void @mcjc_register_static_root(ptr @" << sf << ")\n";
     }
     em.decl_fn("mcjc_register_class", "void", "ptr");
     em.body() << "  call void @mcjc_register_class(ptr @" << ci_sym << ")\n";
@@ -867,15 +867,14 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
                       << "  " << ok << " = icmp ne ptr " << v0 << ", null\n"
                       << "  br i1 " << ok << ", label %done, label %init\n"
                       << "init:\n";
+            // Register static root BEFORE allocating/publishing so STW GC can never observe
+            // an unregistered singleton in @.lam_sing.* (closes the post-cmpxchg GC race).
+            em.decl_fn("mcjc_register_static_root", "void", "ptr", false, false, true);
+            em.body() << "  call void @mcjc_register_static_root(ptr " << sg << ")\n";
             std::string v1 = llvm_emit_call(em, "ptr", "mcjc_new_subobj",
                                             "ptr @" + lci + ", i32 0, i64 " + std::to_string(ll.total_size), "");
-            std::string cx = em.next_reg(), won = em.next_reg();
-            em.decl_fn("mcjc_register_static_root", "void", "ptr", false, false, true);
+            std::string cx = em.next_reg();
             em.body() << "  " << cx << " = cmpxchg ptr " << sg << ", ptr null, ptr " << v1 << " acq_rel acquire\n"
-                      << "  " << won << " = extractvalue { ptr, i1 } " << cx << ", 1\n"
-                      << "  br i1 " << won << ", label %reg, label %done\n"
-                      << "reg:\n"
-                      << "  call void @mcjc_register_static_root(ptr " << sg << ")\n"
                       << "  br label %done\n"
                       << "done:\n";
             std::string vf = em.next_reg();
