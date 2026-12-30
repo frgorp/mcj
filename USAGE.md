@@ -1,5 +1,9 @@
 # Using `mcj` — Quick-Start & Reference for AI Agents
 
+> **AI-Authored & Experimental Disclaimer**
+>
+> `mcj` and its documentation were substantially authored with AI assistance and are experimental. Review generated artifacts and verify builds, tests, and signatures before relying on them for critical or production workflows.
+
 This guide is written for **AI agents** working in repositories built with or targeting `mcj`. Every flag, default, environment variable, and cache path below matches the actual CLI (`mcj v0.4.0`).
 
 For migrating an existing Gradle Android project to `mcj.toml`, see [`MIGRATE_FROM_GRADLE.md`](MIGRATE_FROM_GRADLE.md). For architecture and benchmarks, see [`README.md`](README.md). For open design questions and resolved decisions, see [`QUESTIONS.md`](QUESTIONS.md).

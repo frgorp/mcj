@@ -1,5 +1,9 @@
 # mcj (my crappy javac)
 
+> **AI-Authored & Experimental Disclaimer**
+>
+> This codebase and its documentation were substantially authored with AI assistance and are experimental. Review the implementation and verify outputs (tests, bytecode/DEX verification, APK signatures, and runtime behavior) before relying on `mcj` for critical or production builds.
+
 An ultra-fast native C++20 Android-targeted Java & Kotlin compiler that emits JVM `.class` files, Android `.dex` (`classes.dex`), and **ahead-of-time (AOT) native machine code via direct opaque-pointer Clang/LLVM IR (`.ll`)** (Linux `x86_64` & Android `arm64` ELF / `.so`) — bypassing Gradle, `javac`, and `d8`.
 
 > **Design Philosophy — Direct Third-Party Compilation & Speed Over Deduplication**

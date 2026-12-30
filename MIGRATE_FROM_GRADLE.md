@@ -1,5 +1,9 @@
 # Migrating an Android Project from Gradle to `mcj`
 
+> **AI-Authored & Experimental Disclaimer**
+>
+> `mcj` and this migration guide were substantially authored with AI assistance and are experimental. Verify debug/release APKs, test suites, and signatures side-by-side before removing Gradle or relying on `mcj` for critical or production builds.
+
 This guide is for AI agents and developers migrating an Android Java/Kotlin/Jetpack Compose project off Gradle (`gradlew`, `build.gradle.kts`, `settings.gradle.kts`) onto a standalone **`mcj.toml` + `Makefile`** build powered by `mcj`. For full CLI flags, environment variables, cache layout, and troubleshooting, see [`USAGE.md`](USAGE.md).
 
 Reference migration: [`frgorp/memories`](https://github.com/frgorp/memories) (46k LOC Kotlin + Jetpack Compose + `kotlinx.serialization` + Firebase + CameraX + MLKit + 245 Robolectric/Roborazzi tests — zero Gradle).
