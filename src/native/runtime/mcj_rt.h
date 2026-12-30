@@ -3,13 +3,24 @@
 // mcj AOT Native JVM Runtime (C++20)
 // Shared ABI between generated AOT C++ translation units and precompiled libmcj_rt.a.
 
+// GC mode ABI:
+//   MCJ_GC_MODE == 1 (default): stop-the-world conservative mark-sweep GC ("stw")
+//   MCJ_GC_MODE == 0          : no-GC lock-free TLAB + slab block allocator ("none")
+#ifndef MCJ_GC_MODE
+#define MCJ_GC_MODE 1
+#endif
+
 #include <atomic>
-#include <bit>
+#ifndef MCJ_RT_NO_CMATH
 #include <cmath>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
+#if MCJ_GC_MODE == 0
+#include <initializer_list>
+#include <new>
+#endif
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -496,6 +507,37 @@ size_t mcj_gc_total_allocated_bytes();
 void* mcj_alloc_bytes(size_t n);
 void mcj_free_bytes(void* p);
 
+#if MCJ_GC_MODE == 0
+// Lock-free thread-local allocation buffer (TLAB) backed by contiguous slab blocks.
+// Trivially constructible/destructible (zero-initialized TLS, no init guard on fast path).
+struct McjTlab {
+    uint8_t* cur;
+    uint8_t* end;
+    uint8_t* slab_start;
+    size_t next_block_size;
+};
+extern thread_local McjTlab g_mcj_tlab;
+void* mcj_tlab_alloc_slow(size_t size, size_t align);
+size_t mcj_arena_total_slab_bytes();
+size_t mcj_arena_block_count();
+
+inline void* mcj_tlab_alloc(size_t size, size_t align = 16) {
+    if (align < 16) align = 16;
+    if (size > SIZE_MAX - align) [[unlikely]] return mcj_tlab_alloc_slow(size, align);
+    size_t rounded = (size == 0) ? 16 : ((size + align - 1) & ~(align - 1));
+    McjTlab& t = g_mcj_tlab;
+    if (t.cur != nullptr) [[likely]] {
+        uintptr_t p = (reinterpret_cast<uintptr_t>(t.cur) + (align - 1)) & ~(align - 1);
+        uint8_t* next = reinterpret_cast<uint8_t*>(p) + rounded;
+        if (next >= t.cur && next <= t.end) [[likely]] {
+            t.cur = next;
+            return reinterpret_cast<void*>(p);
+        }
+    }
+    return mcj_tlab_alloc_slow(rounded, align);
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // 4. Base Java Object (McjObj) & Monitor RAII
 // ---------------------------------------------------------------------------
@@ -545,9 +587,15 @@ struct McjObj {
 template <typename T, typename... Args>
 inline T* mcj_alloc(Args&&... args) {
     static_assert(std::is_base_of_v<McjObj, T>, "mcj_alloc<T> requires McjObj subclass");
+#if MCJ_GC_MODE == 0
+    constexpr size_t kAlign = alignof(T) > 16 ? alignof(T) : 16;
+    void* mem = mcj_tlab_alloc(sizeof(T), kAlign);
+    return ::new (mem) T(std::forward<Args>(args)...);
+#else
     T* obj = new T(std::forward<Args>(args)...);
     mcj_gc_register_object(obj, sizeof(T));
     return obj;
+#endif
 }
 
 // Monitors & synchronization (JVMS §6.5 monitorenter/monitorexit)
@@ -698,90 +746,101 @@ inline T* mcj_check_null(T* p) {
 // ---------------------------------------------------------------------------
 inline int32_t mcj_idiv(int32_t a, int32_t b) {
     if (b == 0) [[unlikely]] mcj_throw_arith("/ by zero");
-    if (a == std::numeric_limits<int32_t>::min() && b == -1) [[unlikely]] return a;
+    if (a == INT32_MIN && b == -1) [[unlikely]] return a;
     return a / b;
 }
 
 inline int32_t mcj_irem(int32_t a, int32_t b) {
     if (b == 0) [[unlikely]] mcj_throw_arith("/ by zero");
-    if (a == std::numeric_limits<int32_t>::min() && b == -1) [[unlikely]] return 0;
+    if (a == INT32_MIN && b == -1) [[unlikely]] return 0;
     return a % b;
 }
 
 inline int64_t mcj_ldiv(int64_t a, int64_t b) {
     if (b == 0) [[unlikely]] mcj_throw_arith("/ by zero");
-    if (a == std::numeric_limits<int64_t>::min() && b == -1) [[unlikely]] return a;
+    if (a == INT64_MIN && b == -1) [[unlikely]] return a;
     return a / b;
 }
 
 inline int64_t mcj_lrem(int64_t a, int64_t b) {
     if (b == 0) [[unlikely]] mcj_throw_arith("/ by zero");
-    if (a == std::numeric_limits<int64_t>::min() && b == -1) [[unlikely]] return 0;
+    if (a == INT64_MIN && b == -1) [[unlikely]] return 0;
     return a % b;
 }
 
+float mcj_frem(float a, float b);
+double mcj_drem(double a, double b);
+
 inline int32_t mcj_f2i(float v) {
-    if (std::isnan(v)) return 0;
-    if (v >= 2147483648.0f) return std::numeric_limits<int32_t>::max();
-    if (v <= -2147483648.0f) return std::numeric_limits<int32_t>::min();
+    if (__builtin_isnan(v)) return 0;
+    if (v >= 2147483648.0f) return INT32_MAX;
+    if (v <= -2147483648.0f) return INT32_MIN;
     return static_cast<int32_t>(v);
 }
 
 inline int64_t mcj_f2l(float v) {
-    if (std::isnan(v)) return 0;
-    if (v >= 9223372036854775808.0f) return std::numeric_limits<int64_t>::max();
-    if (v <= -9223372036854775808.0f) return std::numeric_limits<int64_t>::min();
+    if (__builtin_isnan(v)) return 0;
+    if (v >= 9223372036854775808.0f) return INT64_MAX;
+    if (v <= -9223372036854775808.0f) return INT64_MIN;
     return static_cast<int64_t>(v);
 }
 
 inline int32_t mcj_d2i(double v) {
-    if (std::isnan(v)) return 0;
-    if (v >= 2147483647.0) return std::numeric_limits<int32_t>::max();
-    if (v <= -2147483648.0) return std::numeric_limits<int32_t>::min();
+    if (__builtin_isnan(v)) return 0;
+    if (v >= 2147483647.0) return INT32_MAX;
+    if (v <= -2147483648.0) return INT32_MIN;
     return static_cast<int32_t>(v);
 }
 
 inline int64_t mcj_d2l(double v) {
-    if (std::isnan(v)) return 0;
-    if (v >= 9223372036854775808.0) return std::numeric_limits<int64_t>::max();
-    if (v <= -9223372036854775808.0) return std::numeric_limits<int64_t>::min();
+    if (__builtin_isnan(v)) return 0;
+    if (v >= 9223372036854775808.0) return INT64_MAX;
+    if (v <= -9223372036854775808.0) return INT64_MIN;
     return static_cast<int64_t>(v);
 }
 
 inline int32_t mcj_fcmpl(float a, float b) {
-    if (std::isnan(a) || std::isnan(b)) return -1;
+    if (__builtin_isnan(a) || __builtin_isnan(b)) return -1;
     return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
 inline int32_t mcj_fcmpg(float a, float b) {
-    if (std::isnan(a) || std::isnan(b)) return 1;
+    if (__builtin_isnan(a) || __builtin_isnan(b)) return 1;
     return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
 inline int32_t mcj_dcmpl(double a, double b) {
-    if (std::isnan(a) || std::isnan(b)) return -1;
+    if (__builtin_isnan(a) || __builtin_isnan(b)) return -1;
     return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
 inline int32_t mcj_dcmpg(double a, double b) {
-    if (std::isnan(a) || std::isnan(b)) return 1;
+    if (__builtin_isnan(a) || __builtin_isnan(b)) return 1;
     return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
 inline float mcj_bits_to_float(uint32_t bits) {
-    return std::bit_cast<float>(bits);
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
 }
 
 inline double mcj_bits_to_double(uint64_t bits) {
-    return std::bit_cast<double>(bits);
+    double v = 0.0;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
 }
 
 inline uint32_t mcj_float_to_raw_bits(float v) {
-    return std::bit_cast<uint32_t>(v);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
 }
 
 inline uint64_t mcj_double_to_raw_bits(double v) {
-    return std::bit_cast<uint64_t>(v);
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,9 +1234,112 @@ struct McjArrayBase : McjObj {
     McjObj* j_clone() override;
 };
 
+#if MCJ_GC_MODE == 0
+// TLAB-backed zero-malloc fixed-size array buffer for McjPrimArray/McjObjArray in --gc=none mode.
+template <typename T>
+struct McjArrayStorage {
+    static_assert(std::is_trivially_copyable_v<T>, "McjArrayStorage requires trivially copyable element");
+    using value_type = T;
+    using size_type = size_t;
+    using iterator = T*;
+    using const_iterator = const T*;
+    T* ptr = nullptr;
+    size_t count = 0;
+
+    McjArrayStorage() = default;
+    explicit McjArrayStorage(size_t n) : ptr(nullptr), count(n) {
+        if (n > 0) {
+            if (n > SIZE_MAX / sizeof(T)) mcj_throw_oom("array size overflow");
+            size_t bytes = n * sizeof(T);
+            ptr = static_cast<T*>(mcj_tlab_alloc(bytes, 16));
+            std::memset(ptr, 0, bytes);
+        }
+    }
+    McjArrayStorage(size_t n, const T& val) : McjArrayStorage(n) {
+        if (val != T{}) {
+            for (size_t i = 0; i < n; ++i) ptr[i] = val;
+        }
+    }
+    McjArrayStorage(const McjArrayStorage& o) : ptr(nullptr), count(o.count) {
+        if (count > 0) {
+            size_t bytes = count * sizeof(T);
+            ptr = static_cast<T*>(mcj_tlab_alloc(bytes, 16));
+            std::memcpy(ptr, o.ptr, bytes);
+        }
+    }
+    McjArrayStorage(McjArrayStorage&& o) noexcept : ptr(o.ptr), count(o.count) {
+        o.ptr = nullptr;
+        o.count = 0;
+    }
+    McjArrayStorage& operator=(const McjArrayStorage& o) {
+        if (this == &o) return *this;
+        count = o.count;
+        if (count > 0) {
+            size_t bytes = count * sizeof(T);
+            ptr = static_cast<T*>(mcj_tlab_alloc(bytes, 16));
+            std::memcpy(ptr, o.ptr, bytes);
+        } else {
+            ptr = nullptr;
+        }
+        return *this;
+    }
+    McjArrayStorage& operator=(McjArrayStorage&& o) noexcept {
+        if (this == &o) return *this;
+        ptr = o.ptr;
+        count = o.count;
+        o.ptr = nullptr;
+        o.count = 0;
+        return *this;
+    }
+    McjArrayStorage& operator=(const std::vector<T>& v) {
+        count = v.size();
+        if (count > 0) {
+            size_t bytes = count * sizeof(T);
+            ptr = static_cast<T*>(mcj_tlab_alloc(bytes, 16));
+            std::memcpy(ptr, v.data(), bytes);
+        } else {
+            ptr = nullptr;
+        }
+        return *this;
+    }
+    McjArrayStorage& operator=(std::initializer_list<T> il) {
+        count = il.size();
+        if (count > 0) {
+            size_t bytes = count * sizeof(T);
+            ptr = static_cast<T*>(mcj_tlab_alloc(bytes, 16));
+            std::memcpy(ptr, il.begin(), bytes);
+        } else {
+            ptr = nullptr;
+        }
+        return *this;
+    }
+    operator std::vector<T>() const { return std::vector<T>(ptr, ptr + count); }
+    T* data() noexcept { return ptr; }
+    const T* data() const noexcept { return ptr; }
+    size_t size() const noexcept { return count; }
+    bool empty() const noexcept { return count == 0; }
+    T* begin() noexcept { return ptr; }
+    T* end() noexcept { return ptr + count; }
+    const T* begin() const noexcept { return ptr; }
+    const T* end() const noexcept { return ptr + count; }
+    T& operator[](size_t i) noexcept { return ptr[i]; }
+    const T& operator[](size_t i) const noexcept { return ptr[i]; }
+    bool operator==(const McjArrayStorage& o) const noexcept {
+        if (count != o.count) return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (!(ptr[i] == o.ptr[i])) return false;
+        }
+        return true;
+    }
+};
+#else
+template <typename T>
+using McjArrayStorage = std::vector<T>;
+#endif
+
 template <typename T>
 struct McjPrimArray : McjArrayBase {
-    std::vector<T> elems;
+    McjArrayStorage<T> elems;
     McjPrimArray(const McjClassInfo* k, int32_t len)
         : McjArrayBase(k, len), elems(len > 0 ? static_cast<size_t>(len) : 0) {}
 };
@@ -1192,7 +1354,7 @@ using McjFloatArray  = McjPrimArray<float>;
 using McjDoubleArray = McjPrimArray<double>;
 
 struct McjObjArray : McjArrayBase {
-    std::vector<McjObj*> elems;
+    McjArrayStorage<McjObj*> elems;
     McjObjArray(const McjClassInfo* arr_cls, int32_t len)
         : McjArrayBase(arr_cls, len), elems(len > 0 ? static_cast<size_t>(len) : 0, nullptr) {}
     void mcj_trace(McjGcVisitor& v) override;

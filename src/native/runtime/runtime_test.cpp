@@ -1,5 +1,6 @@
 #include "mcj_rt.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -883,6 +884,98 @@ void test_milestone3_fixes() {
     CHECK(mcj_instanceof(mcj_new_ConcurrentHashMap(), &MCJ_CLS_java_util_concurrent_ConcurrentMap));
     McjObj* rm2 = rt_Class_getDeclaredMethod(cls_base, S("run"), mcj_new_obj_array(&MCJ_CLS_java_lang_Class, 0));
     CHECK(rm->j_equals(rm2) && rm->j_hashCode() == rm2->j_hashCode());
+
+    // 13. Runtime memory stats & GC-mode allocator (stw vs none TLAB block allocator)
+    McjObj* rt = rt_Runtime_getRuntime();
+    int64_t tot_mem = rt_Runtime_totalMemory(rt);
+    int64_t free_mem = rt_Runtime_freeMemory(rt);
+    int64_t max_mem = rt_Runtime_maxMemory(rt);
+    CHECK(tot_mem > 0 && free_mem >= 0 && free_mem <= tot_mem && max_mem >= tot_mem);
+
+    // Alignment, zero-init of mcj_alloc_bytes, and TLAB-backed arrays
+    for (int i = 0; i < 64; ++i) {
+        McjObj* o = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+        CHECK((reinterpret_cast<uintptr_t>(o) & 15u) == 0u);
+    }
+    void* zbuf = mcj_alloc_bytes(137);
+    CHECK(zbuf != nullptr);
+    bool all_zero = true;
+    for (size_t i = 0; i < 137; ++i) {
+        if (static_cast<const uint8_t*>(zbuf)[i] != 0) { all_zero = false; break; }
+    }
+    CHECK(all_zero);
+    mcj_free_bytes(zbuf);
+
+    auto* ia = static_cast<McjIntArray*>(mcj_new_prim_array(10, 128));
+    CHECK(ia->length == 128 && ia->elems[0] == 0 && ia->elems[127] == 0);
+    ia->elems[42] = 999;
+    auto* ia_clone = static_cast<McjIntArray*>(mcj_array_clone(ia));
+    CHECK(ia_clone->length == 128 && ia_clone->elems[42] == 999);
+    ia_clone->elems[42] = 1;
+    CHECK(ia->elems[42] == 999);
+
+#if MCJ_GC_MODE == 0
+    // Verify 16-byte/32-byte alignment, slab growth across >256 KB, oversized direct block,
+    // System.gc() no-op, and multi-threaded TLAB isolation.
+    struct alignas(32) AlignedObj : McjObj {
+        uint64_t payload[4]{1, 2, 3, 4};
+        AlignedObj() : McjObj(&MCJ_CLS_java_lang_Object) {}
+    };
+    AlignedObj* ao = mcj_alloc<AlignedObj>();
+    CHECK((reinterpret_cast<uintptr_t>(ao) & 31u) == 0u);
+
+    size_t blocks_before = mcj_arena_block_count();
+    size_t slabs_before = mcj_arena_total_slab_bytes();
+    for (int i = 0; i < 10000; ++i) {
+        (void)mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+    }
+    CHECK(mcj_arena_block_count() > blocks_before);
+    CHECK(mcj_arena_total_slab_bytes() > slabs_before);
+
+    // Oversized allocation (> 4 MB / 2) goes to a direct block without clobbering active TLAB
+    size_t blocks_pre_big = mcj_arena_block_count();
+    uint8_t* tlab_cur_before = g_mcj_tlab.cur;
+    void* big = mcj_alloc_bytes(3u * 1024u * 1024u);
+    CHECK(big != nullptr && (reinterpret_cast<uintptr_t>(big) & 15u) == 0u);
+    CHECK(mcj_arena_block_count() == blocks_pre_big + 1);
+    CHECK(g_mcj_tlab.cur == tlab_cur_before);
+
+    // System.gc() is a no-op (slab bytes & live object unchanged)
+    size_t slabs_pre_gc = mcj_arena_total_slab_bytes();
+    rt_Runtime_gc(rt);
+    CHECK(mcj_arena_total_slab_bytes() == slabs_pre_gc);
+    CHECK(ao->payload[3] == 4);
+
+    // Multi-threaded TLAB isolation: 8 threads allocate disjoint objects concurrently
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 2000;
+    std::vector<std::vector<uintptr_t>> addrs(kThreads);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            addrs[t].reserve(kPerThread);
+            for (int i = 0; i < kPerThread; ++i) {
+                auto* o = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+                o->identity_hash = static_cast<uint32_t>((t << 20) | i);
+                addrs[t].push_back(reinterpret_cast<uintptr_t>(o));
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    std::vector<uintptr_t> all_addrs;
+    all_addrs.reserve(kThreads * kPerThread);
+    bool hashes_ok = true;
+    for (int t = 0; t < kThreads; ++t) {
+        for (int i = 0; i < kPerThread; ++i) {
+            auto* o = reinterpret_cast<McjObj*>(addrs[t][static_cast<size_t>(i)]);
+            if (o->identity_hash != static_cast<uint32_t>((t << 20) | i)) hashes_ok = false;
+            all_addrs.push_back(addrs[t][static_cast<size_t>(i)]);
+        }
+    }
+    std::sort(all_addrs.begin(), all_addrs.end());
+    CHECK(hashes_ok);
+    CHECK(std::unique(all_addrs.begin(), all_addrs.end()) == all_addrs.end());
+#endif
 }
 
 } // namespace

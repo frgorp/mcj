@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csetjmp>
 #include <cstdio>
@@ -16,7 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__ANDROID__)
 #include <unistd.h>
 #endif
 
@@ -121,6 +122,139 @@ void gc_sweep_intern_pool();
 // ===========================================================================
 // 1. Memory Allocator & Stop-the-World Mark-Sweep GC
 // ===========================================================================
+#if MCJ_GC_MODE == 0
+
+thread_local McjTlab g_mcj_tlab{nullptr, nullptr, nullptr, 0};
+
+namespace {
+
+struct ArenaBlock {
+    void* ptr;
+    size_t size;
+};
+
+struct ArenaState {
+    std::mutex mu;
+    std::vector<ArenaBlock> blocks;
+    std::vector<McjMonitor*> monitors;
+    std::atomic<size_t> total_slab_bytes{0};
+    std::atomic<size_t> total_used_bytes{0};
+};
+
+ArenaState& arena_state() {
+    static ArenaState s;
+    return s;
+}
+
+[[noreturn]] void mcj_throw_oom_safe() {
+    static McjThrowable oom(&MCJ_CLS_java_lang_OutOfMemoryError, nullptr, nullptr);
+    throw static_cast<McjObj*>(&oom);
+}
+
+void gc_init_stack_bounds() {}
+
+void arena_record_monitor(McjMonitor* m) {
+    auto& st = arena_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.monitors.push_back(m);
+}
+
+} // namespace
+
+void* mcj_tlab_alloc_slow(size_t size, size_t align) {
+    constexpr size_t kInitBlock = 64u * 1024u;
+    constexpr size_t kMaxBlock = 4u * 1024u * 1024u;
+
+    size_t a = 16u;
+    while (a < align) {
+        if (a > (SIZE_MAX >> 1)) mcj_throw_oom_safe();
+        a <<= 1;
+    }
+    align = a;
+    if (size == 0) size = 16u;
+    if (size > SIZE_MAX - align) mcj_throw_oom_safe();
+    size = (size + align - 1) & ~(align - 1);
+
+    auto& st = arena_state();
+    McjTlab& t = g_mcj_tlab;
+    if (t.next_block_size == 0) t.next_block_size = kInitBlock;
+
+    // Oversized allocation: direct aligned block so the active TLAB stays intact.
+    if (size > t.next_block_size / 2 || size > kMaxBlock / 2) {
+        void* p = nullptr;
+        if (::posix_memalign(&p, align, size) != 0 || !p) mcj_throw_oom_safe();
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.blocks.push_back(ArenaBlock{p, size});
+        }
+        st.total_slab_bytes.fetch_add(size, std::memory_order_relaxed);
+        st.total_used_bytes.fetch_add(size, std::memory_order_relaxed);
+        return p;
+    }
+
+    // Flush previously consumed bytes from the retiring slab.
+    if (t.slab_start && t.cur > t.slab_start) {
+        st.total_used_bytes.fetch_add(static_cast<size_t>(t.cur - t.slab_start), std::memory_order_relaxed);
+    }
+
+    size_t slab_align = (align > 64u) ? align : 64u;
+    size_t block_sz = t.next_block_size;
+    if (block_sz < size) block_sz = (size + 4095u) & ~size_t(4095u);
+
+    void* p = nullptr;
+    if (::posix_memalign(&p, slab_align, block_sz) != 0 || !p) mcj_throw_oom_safe();
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.blocks.push_back(ArenaBlock{p, block_sz});
+    }
+    st.total_slab_bytes.fetch_add(block_sz, std::memory_order_relaxed);
+
+    auto* base = static_cast<uint8_t*>(p);
+    t.slab_start = base;
+    t.cur = base + size;
+    t.end = base + block_sz;
+    t.next_block_size = (t.next_block_size < kMaxBlock)
+                            ? ((t.next_block_size * 2 <= kMaxBlock) ? t.next_block_size * 2 : kMaxBlock)
+                            : kMaxBlock;
+    return base;
+}
+
+size_t mcj_arena_total_slab_bytes() {
+    return arena_state().total_slab_bytes.load(std::memory_order_relaxed);
+}
+
+size_t mcj_arena_block_count() {
+    auto& st = arena_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return st.blocks.size();
+}
+
+void mcj_gc_register_object(McjObj* /*obj*/, size_t /*approx_bytes*/) {}
+void mcj_gc_pin_object(McjObj* obj) {
+    if (obj) obj->gc_bits |= MCJ_GC_PINNED;
+}
+void mcj_register_static_root(McjObj** /*root_ptr*/) {}
+void mcj_gc_collect() {}
+size_t mcj_gc_live_object_count() { return 0; }
+size_t mcj_gc_total_allocated_bytes() {
+    size_t used = arena_state().total_used_bytes.load(std::memory_order_relaxed);
+    if (g_mcj_tlab.slab_start && g_mcj_tlab.cur > g_mcj_tlab.slab_start) {
+        used += static_cast<size_t>(g_mcj_tlab.cur - g_mcj_tlab.slab_start);
+    }
+    return used;
+}
+
+void* mcj_alloc_bytes(size_t n) {
+    size_t sz = n > 0 ? n : 1u;
+    void* p = mcj_tlab_alloc(sz, 16u);
+    std::memset(p, 0, sz);
+    return p;
+}
+
+void mcj_free_bytes(void* /*p*/) {}
+
+#else // MCJ_GC_MODE != 0 (stw)
+
 namespace {
 
 struct GcState {
@@ -128,6 +262,7 @@ struct GcState {
     std::unordered_set<McjObj*> live_objects;
     std::vector<McjObj**> static_roots;
     size_t total_allocated = 0;
+    size_t live_bytes = 0;
     size_t bytes_since_gc = 0;
     size_t gc_threshold = 128ULL * 1024ULL * 1024ULL; // 128 MB default
     bool enabled = true;
@@ -220,6 +355,7 @@ void mcj_gc_register_object(McjObj* obj, size_t approx_bytes) {
         std::lock_guard<std::mutex> lk(st.mu);
         st.live_objects.insert(obj);
         st.total_allocated += approx_bytes;
+        st.live_bytes += approx_bytes;
         st.bytes_since_gc += approx_bytes;
         if (st.enabled && !st.collecting && st.bytes_since_gc >= st.gc_threshold &&
             g_active_threads.load(std::memory_order_acquire) <= 1 &&
@@ -327,6 +463,9 @@ void mcj_gc_collect() {
         for (auto it = st.live_objects.begin(); it != st.live_objects.end(); ) {
             McjObj* obj = *it;
             if ((obj->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) == 0) {
+                size_t sz = (obj->klass && obj->klass->instance_size > sizeof(McjObj))
+                                ? obj->klass->instance_size : sizeof(McjObj);
+                st.live_bytes = (st.live_bytes > sz) ? (st.live_bytes - sz) : 0;
                 to_delete.push_back(obj);
                 it = st.live_objects.erase(it);
             } else {
@@ -363,6 +502,11 @@ void mcj_free_bytes(void* p) {
     std::free(p);
 }
 
+#endif // MCJ_GC_MODE
+
+float mcj_frem(float a, float b) { return std::fmod(a, b); }
+double mcj_drem(double a, double b) { return std::fmod(a, b); }
+
 // ===========================================================================
 // 2. Monitors (JVMS monitorenter / monitorexit / Object.wait / notify)
 // ===========================================================================
@@ -379,6 +523,9 @@ static McjMonitor* get_or_create_monitor(McjObj* obj) {
     auto* fresh = new McjMonitor();
     McjMonitor* expected = nullptr;
     if (obj->monitor.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+#if MCJ_GC_MODE == 0
+        arena_record_monitor(fresh);
+#endif
         return fresh;
     }
     delete fresh;
@@ -2334,17 +2481,41 @@ int32_t rt_Runtime_availableProcessors(McjObj* self) {
     unsigned n = std::thread::hardware_concurrency();
     return n > 0 ? static_cast<int32_t>(n) : 1;
 }
-int64_t rt_Runtime_freeMemory(McjObj* self) {
-    mcj_check_null(self);
-    return 256LL * 1024LL * 1024LL;
-}
 int64_t rt_Runtime_totalMemory(McjObj* self) {
     mcj_check_null(self);
-    return 512LL * 1024LL * 1024LL;
+#if MCJ_GC_MODE == 0
+    size_t slab = mcj_arena_total_slab_bytes();
+    size_t used = mcj_gc_total_allocated_bytes();
+    size_t tot = (slab > used) ? slab : used;
+    return static_cast<int64_t>(tot > 0 ? tot : 64u * 1024u);
+#else
+    auto& st = gc_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    size_t base = st.gc_threshold;
+    size_t need = st.live_bytes + st.gc_threshold / 2;
+    return static_cast<int64_t>(need > base ? need : base);
+#endif
+}
+int64_t rt_Runtime_freeMemory(McjObj* self) {
+    mcj_check_null(self);
+#if MCJ_GC_MODE == 0
+    size_t slab = mcj_arena_total_slab_bytes();
+    size_t used = mcj_gc_total_allocated_bytes();
+    return (slab > used) ? static_cast<int64_t>(slab - used) : 0LL;
+#else
+    auto& st = gc_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    size_t base = st.gc_threshold;
+    size_t need = st.live_bytes + st.gc_threshold / 2;
+    size_t tot = (need > base) ? need : base;
+    return (tot > st.live_bytes) ? static_cast<int64_t>(tot - st.live_bytes) : 0LL;
+#endif
 }
 int64_t rt_Runtime_maxMemory(McjObj* self) {
     mcj_check_null(self);
-    return 2048LL * 1024LL * 1024LL;
+    int64_t tot = rt_Runtime_totalMemory(self);
+    int64_t cap = 2048LL * 1024LL * 1024LL;
+    return (tot > cap) ? tot : cap;
 }
 void rt_Runtime_gc(McjObj* self) { mcj_check_null(self); mcj_gc_collect(); }
 void rt_Runtime_exit(McjObj* self, int32_t status) { mcj_check_null(self); rt_System_exit(status); }
@@ -2400,6 +2571,29 @@ void mcj_rt_shutdown() {
     }
     std::fflush(stdout);
     std::fflush(stderr);
+#if MCJ_GC_MODE == 0
+    // Release arena slabs & monitors once no worker/daemon threads remain active.
+    if (g_active_threads.load(std::memory_order_acquire) <= 1) {
+        g_mcj_tlab = McjTlab{nullptr, nullptr, nullptr, 0};
+        auto& st = arena_state();
+        std::vector<McjMonitor*> mons;
+        std::vector<ArenaBlock> blks;
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            mons.swap(st.monitors);
+            blks.swap(st.blocks);
+            st.total_slab_bytes.store(0, std::memory_order_relaxed);
+            st.total_used_bytes.store(0, std::memory_order_relaxed);
+        }
+        for (McjMonitor* m : mons) {
+            wait_queue().erase(m);
+            delete m;
+        }
+        for (const ArenaBlock& b : blks) {
+            std::free(b.ptr);
+        }
+    }
+#endif
 }
 
 McjObjArray* mcj_make_main_args(int argc, char** argv) {
