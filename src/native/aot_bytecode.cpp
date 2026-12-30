@@ -203,6 +203,26 @@ void aot_emit_invoke_op(std::ostream& out,
             return;
         }
         if (const auto* bm = ctx.find_builtin_method(o, n, dc, false, n == "<init>")) {
+            // Non-virtual invokespecial on java/lang/Object hooks (e.g. super.hashCode() in snakeyaml Node,
+            // super.clone() in Cloneable subclasses) must bypass rt_Object_*'s virtual dispatch to McjObj::j_*.
+            if (bm->owner == "java/lang/Object") {
+                if (n == "hashCode" && dc == "()I") {
+                    out << "    S[" << base << "].i = mcj_check_null(S[" << base << "].r)->McjObj::j_hashCode();\n";
+                    return;
+                }
+                if (n == "equals" && dc == "(Ljava/lang/Object;)Z") {
+                    out << "    S[" << base << "].i = mcj_check_null(S[" << base << "].r)->McjObj::j_equals(S[" << (base + 1) << "].r) ? 1 : 0;\n";
+                    return;
+                }
+                if (n == "toString" && dc == "()Ljava/lang/String;") {
+                    out << "    S[" << base << "].r = mcj_check_null(S[" << base << "].r)->McjObj::j_toString();\n";
+                    return;
+                }
+                if (n == "clone" && dc == "()Ljava/lang/Object;") {
+                    out << "    S[" << base << "].r = mcj_check_null(S[" << base << "].r)->McjObj::j_clone();\n";
+                    return;
+                }
+            }
             out << "    ";
             if (ret != "V") out << "S[" << base << "]." << aot_slot_field(ret) << " = ";
             out << bm->cpp_fn << "(";

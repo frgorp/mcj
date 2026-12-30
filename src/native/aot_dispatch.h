@@ -100,6 +100,35 @@ struct IndyLambdaClass {
     std::string impl_desc;
 };
 
+// Synthetic concrete proxy metadata for @Retention(RUNTIME) annotations.
+struct AnnoAttrSpec {
+    std::string name;
+    std::string ret_desc;
+    const ParsedAnnoValue* default_val = nullptr;
+};
+
+struct AnnoTypeSpec {
+    int32_t id = 0;
+    int32_t cls_id = 0;
+    std::string internal_name;
+    std::vector<AnnoAttrSpec> attrs;
+    bool has_inherited = false;
+    std::string repeatable_container;
+};
+
+struct AnnoInstanceSpec {
+    int32_t id = 0;
+    int32_t type_id = 0;
+    const ParsedAnnotation* anno = nullptr;
+};
+
+struct AnnoBindingSpec {
+    std::string owner_class;
+    int32_t kind = 0; // 0 = class, 1 = field, 2 = method
+    size_t member_idx = 0;
+    int32_t inst_id = 0;
+};
+
 // Collision-free injective C++ identifier mangling and formatting helpers.
 std::string aot_mangle(std::string_view s);
 std::string aot_desc_hash(std::string_view desc);
@@ -250,6 +279,15 @@ private:
 
     std::vector<IndyLambdaClass> indy_lambdas_;
     std::unordered_map<std::string, int32_t> indy_site_map_;
+
+    bool uses_annotations_ = false;
+    std::vector<AnnoTypeSpec> anno_types_;
+    std::unordered_map<std::string, int32_t> anno_type_map_;
+    std::vector<AnnoInstanceSpec> anno_instances_;
+    std::unordered_map<const ParsedAnnotation*, int32_t> anno_inst_map_;
+    std::vector<AnnoBindingSpec> anno_bindings_;
+
+    void collect_annotations();
 
     // Populated by build_dispatch_tables()
     std::set<MethodSigKey> user_virtual_sigs_;

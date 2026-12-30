@@ -1178,6 +1178,14 @@ void AotContext::build_dispatch_tables() {
     auto rd_u2 = [](const std::vector<uint8_t>& bc, size_t p) -> uint16_t {
         return (uint16_t(bc[p]) << 8) | bc[p + 1];
     };
+    auto is_anno_reflect_name = [](std::string_view n) {
+        return n == "getAnnotation" || n == "getAnnotations" ||
+               n == "getDeclaredAnnotation" || n == "getDeclaredAnnotations" ||
+               n == "getAnnotationsByType" || n == "getDeclaredAnnotationsByType" ||
+               n == "isAnnotationPresent" || n == "annotationType";
+    };
+    uses_annotations_ = false;
+
     for (const auto* c : topo_order_) {
         for (const auto& m : c->methods) {
             if (!is_method_compiled(*c, m)) continue;
@@ -1186,10 +1194,11 @@ void AotContext::build_dispatch_tables() {
                 size_t len = aot_jvm_insn_len(bc, pc);
                 if (len == 0 || pc + len > bc.size()) break;
                 uint8_t op = bc[pc];
-                if ((op == 0xB6 || op == 0xB9) && pc + 3 <= bc.size()) {
+                if ((op == 0xB6 || op == 0xB7 || op == 0xB9) && pc + 3 <= bc.size()) {
                     std::string o, n, dc;
                     c->cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                    if (!n.empty() && !dc.empty()) {
+                    if (is_anno_reflect_name(n)) uses_annotations_ = true;
+                    if (op != 0xB7 && !n.empty() && !dc.empty()) {
                         MethodSigKey sig{n, dc};
                         if (pkg_private_sigs_.count(sig) && find_class(o) != nullptr) {
                             std::string pkg = aot_package_of(o);
@@ -1208,9 +1217,161 @@ void AotContext::build_dispatch_tables() {
 
     // Also include virtual targets invoked inside IndyLambda implMethods
     for (const auto& lam : indy_lambdas_) {
+        if (is_anno_reflect_name(lam.impl_name)) uses_annotations_ = true;
         if (lam.impl_ref_kind == 5 || lam.impl_ref_kind == 9) {
             if (user_virtual_sigs_.count({lam.impl_name, lam.impl_desc}) || find_class(lam.impl_owner)) {
                 vdisp_keys_.insert({"", lam.impl_name, lam.impl_desc});
+            }
+        }
+    }
+
+    if (uses_annotations_) {
+        collect_annotations();
+        if (!anno_types_.empty()) {
+            user_virtual_sigs_.insert({"annotationType", "()Ljava/lang/Class;"});
+            vdisp_keys_.insert({"", "annotationType", "()Ljava/lang/Class;"});
+            for (const auto& at : anno_types_) {
+                for (const auto& attr : at.attrs) {
+                    std::string ad = "()" + attr.ret_desc;
+                    user_virtual_sigs_.insert({attr.name, ad});
+                    vdisp_keys_.insert({"", attr.name, ad});
+                }
+            }
+        }
+    }
+}
+
+namespace {
+std::string anno_desc_to_internal(std::string_view d) {
+    if (d.size() >= 2 && d.front() == 'L' && d.back() == ';') {
+        return std::string(d.substr(1, d.size() - 2));
+    }
+    return std::string(d);
+}
+std::string infer_anno_val_desc(const ParsedAnnoValue& v) {
+    switch (v.kind) {
+        case ParsedAnnoValue::BOOLEAN: return "Z";
+        case ParsedAnnoValue::BYTE:    return "B";
+        case ParsedAnnoValue::CHAR:    return "C";
+        case ParsedAnnoValue::SHORT:   return "S";
+        case ParsedAnnoValue::INT:     return "I";
+        case ParsedAnnoValue::LONG:    return "J";
+        case ParsedAnnoValue::FLOAT:   return "F";
+        case ParsedAnnoValue::DOUBLE:  return "D";
+        case ParsedAnnoValue::STRING:  return "Ljava/lang/String;";
+        case ParsedAnnoValue::CLASS:   return "Ljava/lang/Class;";
+        case ParsedAnnoValue::ENUM:    return v.s1.empty() ? "Ljava/lang/Object;" : v.s1;
+        case ParsedAnnoValue::ANNOTATION:
+            return (!v.nested.empty() && !v.nested[0].type_desc.empty()) ? v.nested[0].type_desc : "Ljava/lang/annotation/Annotation;";
+        case ParsedAnnoValue::ARRAY:
+            return "[" + (v.array.empty() ? std::string("Ljava/lang/Object;") : infer_anno_val_desc(v.array[0]));
+    }
+    return "Ljava/lang/Object;";
+}
+} // namespace
+
+void AotContext::collect_annotations() {
+    anno_types_.clear();
+    anno_type_map_.clear();
+    anno_instances_.clear();
+    anno_inst_map_.clear();
+    anno_bindings_.clear();
+
+    std::function<int32_t(const std::string&)> ensure_type;
+    std::function<int32_t(const ParsedAnnotation*)> register_inst;
+    std::function<void(const ParsedAnnoValue&)> scan_val;
+
+    scan_val = [&](const ParsedAnnoValue& v) {
+        if (v.kind == ParsedAnnoValue::ANNOTATION && !v.nested.empty()) {
+            register_inst(&v.nested[0]);
+        } else if (v.kind == ParsedAnnoValue::ARRAY) {
+            for (const auto& el : v.array) scan_val(el);
+        }
+    };
+
+    ensure_type = [&](const std::string& iname) -> int32_t {
+        auto it = anno_type_map_.find(iname);
+        if (it != anno_type_map_.end()) return it->second;
+        int32_t id = static_cast<int32_t>(anno_types_.size());
+        anno_type_map_[iname] = id;
+        AnnoTypeSpec spec;
+        spec.id = id;
+        spec.cls_id = next_cid_++;
+        spec.internal_name = iname;
+        std::string rep_container;
+        std::vector<const ParsedAnnoValue*> defaults_to_scan;
+        if (const ParsedClass* ac = find_class(iname)) {
+            for (const auto& ma : ac->annotations) {
+                if (ma.type_desc == "Ljava/lang/annotation/Inherited;") spec.has_inherited = true;
+                if (ma.type_desc == "Ljava/lang/annotation/Repeatable;") {
+                    for (const auto& [en, ev] : ma.elements) {
+                        if (en == "value" && ev.kind == ParsedAnnoValue::CLASS && !ev.s1.empty()) {
+                            rep_container = anno_desc_to_internal(ev.s1);
+                        }
+                    }
+                }
+            }
+            spec.repeatable_container = rep_container;
+            for (const auto& m : ac->methods) {
+                if ((m.access_flags & ACC_STATIC) || m.name == "<init>" || m.name == "<clinit>") continue;
+                if (m.descriptor.rfind("()", 0) != 0) continue;
+                std::string rdesc = m.descriptor.substr(2);
+                if (rdesc.empty() || rdesc == "V") continue;
+                const ParsedAnnoValue* dv = m.has_annotation_default ? &m.annotation_default : nullptr;
+                spec.attrs.push_back({m.name, rdesc, dv});
+                if (dv) defaults_to_scan.push_back(dv);
+            }
+        }
+        anno_types_.push_back(std::move(spec));
+        if (!rep_container.empty()) ensure_type(rep_container);
+        for (const auto* dv : defaults_to_scan) scan_val(*dv);
+        return id;
+    };
+
+    register_inst = [&](const ParsedAnnotation* a) -> int32_t {
+        if (!a || a->type_desc.empty()) return -1;
+        auto it = anno_inst_map_.find(a);
+        if (it != anno_inst_map_.end()) return it->second;
+        std::string iname = anno_desc_to_internal(a->type_desc);
+        int32_t tid = ensure_type(iname);
+        int32_t iid = static_cast<int32_t>(anno_instances_.size());
+        anno_inst_map_[a] = iid;
+        anno_instances_.push_back({iid, tid, a});
+        // If annotation interface wasn't loaded, record attribute descriptors seen in elements
+        if (!find_class(iname)) {
+            for (const auto& [en, ev] : a->elements) {
+                bool exists = false;
+                for (const auto& at : anno_types_[tid].attrs) {
+                    if (at.name == en) { exists = true; break; }
+                }
+                if (!exists) anno_types_[tid].attrs.push_back({en, infer_anno_val_desc(ev), nullptr});
+            }
+        }
+        for (const auto& [en, ev] : a->elements) scan_val(ev);
+        return iid;
+    };
+
+    for (const auto* c : topo_order_) {
+        if (c->access_flags & ACC_ANNOTATION) {
+            ensure_type(c->name);
+        }
+        for (const auto& a : c->annotations) {
+            if (a.visibility != 1) continue;
+            int32_t iid = register_inst(&a);
+            if (iid >= 0) anno_bindings_.push_back({c->name, 0, 0, iid});
+        }
+        for (size_t fi = 0; fi < c->fields.size(); ++fi) {
+            for (const auto& a : c->fields[fi].annotations) {
+                if (a.visibility != 1) continue;
+                int32_t iid = register_inst(&a);
+                if (iid >= 0) anno_bindings_.push_back({c->name, 1, fi, iid});
+            }
+        }
+        for (size_t mi = 0; mi < c->methods.size(); ++mi) {
+            for (const auto& a : c->methods[mi].annotations) {
+                if (a.visibility != 1) continue;
+                int32_t iid = register_inst(&a);
+                if (iid >= 0) anno_bindings_.push_back({c->name, 2, mi, iid});
             }
         }
     }
@@ -1518,6 +1679,36 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
     // 3. Synthetic IndyLambda struct & factory declarations
     aot_emit_indy_lambda_decls(out, *this);
 
+    // 3b. Synthetic @Retention(RUNTIME) annotation proxy struct declarations
+    if (!anno_types_.empty()) {
+        for (const auto& at : anno_types_) {
+            out << "constexpr int32_t CID_anno_" << at.id << " = " << at.cls_id << ";\n"
+                << "extern McjClassInfo g_ci_anno_" << at.id << ";\n"
+                << "extern const McjClassInfo* g_anno_target_ci_" << at.id << ";\n"
+                << "extern const McjClassInfo* g_anno_ifaces_" << at.id << "[2];\n"
+                << "struct Anno_" << at.id << " : McjObj {\n"
+                << "    explicit Anno_" << at.id << "(const McjClassInfo* ci = &g_ci_anno_" << at.id << ") : McjObj(ci) {}\n";
+            bool has_ref = false;
+            for (const auto& attr : at.attrs) {
+                out << "    " << aot_cpp_type(attr.ret_desc) << " f_" << aot_mangle(attr.name) << " = {};\n";
+                if (is_ref_desc(attr.ret_desc)) has_ref = true;
+            }
+            out << "    McjString* j_toString() override;\n"
+                << "    bool j_equals(McjObj* other) override;\n";
+            if (has_ref) {
+                out << "    void mcj_trace(McjGcVisitor& v) override {\n";
+                for (const auto& attr : at.attrs) {
+                    if (is_ref_desc(attr.ret_desc)) {
+                        out << "        v.visit(f_" << aot_mangle(attr.name) << ");\n";
+                    }
+                }
+                out << "    }\n";
+            }
+            out << "};\n";
+        }
+        out << "\n";
+    }
+
     // 4. All user method prototypes
     for (const auto* c : topo_order_) {
         for (const auto& m : c->methods) {
@@ -1688,6 +1879,42 @@ void AotContext::emit_dispatch_unit(std::ostream& out) const {
     // 1. Synthetic IndyLambda implementations
     aot_emit_indy_lambda_defs(out, *this);
 
+    // 1b. Synthetic annotation proxy class descriptors & virtual hooks
+    for (const auto& at : anno_types_) {
+        std::string dot = slash_to_dot(at.internal_name);
+        std::string synth_name = at.internal_name + "$$McjAnno";
+        out << "const McjClassInfo* g_anno_target_ci_" << at.id << " = nullptr;\n"
+            << "const McjClassInfo* g_anno_ifaces_" << at.id << "[2] = {nullptr, nullptr};\n"
+            << "McjClassInfo g_ci_anno_" << at.id << " = {\n"
+            << "    CID_anno_" << at.id << ", "
+            << aot_octal_str_lit(synth_name) << ", "
+            << aot_octal_str_lit(slash_to_dot(synth_name)) << ", "
+            << (ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC) << "u,\n"
+            << "    &g_rt_cls_Object, g_anno_ifaces_" << at.id << ", 2u,\n"
+            << "    nullptr, nullptr, 0, 0,\n"
+            << "    sizeof(Anno_" << at.id << "), nullptr, nullptr,\n"
+            << "    nullptr, 0u, nullptr, 0u, nullptr\n"
+            << "};\n";
+        std::string ts = "@" + dot + "()";
+        out << "McjString* Anno_" << at.id << "::j_toString() { return mcj_str_literal("
+            << aot_octal_str_lit(ts) << ", " << ts.size() << "u); }\n"
+            << "bool Anno_" << at.id << "::j_equals(McjObj* other) {\n"
+            << "    if (this == other) return true;\n"
+            << "    if (!other || other->klass != this->klass) return false;\n";
+        if (!at.attrs.empty()) {
+            out << "    auto* o = static_cast<Anno_" << at.id << "*>(other);\n";
+            for (const auto& attr : at.attrs) {
+                std::string fn = "f_" + aot_mangle(attr.name);
+                if (is_ref_desc(attr.ret_desc)) {
+                    out << "    if (!mcj_Objects_equals(" << fn << ", o->" << fn << ")) return false;\n";
+                } else {
+                    out << "    if (" << fn << " != o->" << fn << ") return false;\n";
+                }
+            }
+        }
+        out << "    return true;\n}\n";
+    }
+
     // 2. Virtual dispatchers
     for (const auto& vk : vdisp_keys_) {
         std::string ret = parse_method_return_desc(vk.desc);
@@ -1790,6 +2017,30 @@ void AotContext::emit_dispatch_unit(std::ostream& out) const {
                                 out << ");";
                                 if (ret == "V") out << " return;";
                                 out << "\n";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dispatch synthetic annotation proxy attribute getters & Annotation.annotationType()
+        if (vk.scope_pkg.empty() && !anno_types_.empty()) {
+            for (const auto& at : anno_types_) {
+                if (vk.name == "annotationType" && vk.desc == "()Ljava/lang/Class;") {
+                    out << "        case CID_anno_" << at.id
+                        << ": return mcj_get_class_obj(g_anno_target_ci_" << at.id << " ? g_anno_target_ci_" << at.id
+                        << " : " << class_info_expr(at.internal_name) << ");\n";
+                } else {
+                    for (const auto& attr : at.attrs) {
+                        if (vk.name == attr.name && vk.desc == "()" + attr.ret_desc) {
+                            std::string fn = "f_" + aot_mangle(attr.name);
+                            if (!attr.ret_desc.empty() && attr.ret_desc[0] == '[') {
+                                out << "        case CID_anno_" << at.id << ": { McjObj* __v = static_cast<Anno_"
+                                    << at.id << "*>(self)->" << fn << "; return __v ? __v->j_clone() : nullptr; }\n";
+                            } else {
+                                out << "        case CID_anno_" << at.id << ": return static_cast<Anno_"
+                                    << at.id << "*>(self)->" << fn << ";\n";
                             }
                         }
                     }
@@ -2011,6 +2262,180 @@ void AotContext::emit_meta_unit(std::ostream& out,
     // Register synthetic IndyLambda classes as well
     for (const auto& lam : indy_lambdas_) {
         init_stmts.push_back("mcj_register_class(&" + aot_lambda_ci_name(lam.id) + ");");
+    }
+
+    // 1b. Synthetic @Retention(RUNTIME) annotation proxy factories & registrations
+    if (!anno_types_.empty()) {
+        for (const auto& at : anno_types_) {
+            init_stmts.push_back("g_anno_target_ci_" + std::to_string(at.id) + " = " +
+                                 class_info_expr(at.internal_name) + ";");
+            init_stmts.push_back("g_anno_ifaces_" + std::to_string(at.id) + "[0] = g_anno_target_ci_" +
+                                 std::to_string(at.id) + ";");
+            init_stmts.push_back("g_anno_ifaces_" + std::to_string(at.id) + "[1] = " +
+                                 class_info_expr("java/lang/annotation/Annotation") + ";");
+            init_stmts.push_back("mcj_register_class(&g_ci_anno_" + std::to_string(at.id) + ");");
+        }
+        for (const auto& inst : anno_instances_) {
+            out << "static McjObj* anno_inst_" << inst.id << "();\n";
+        }
+        size_t tmp_id = 0;
+        std::function<void(const ParsedAnnoValue&, const std::string&, const std::string&, const char*)> emit_val;
+        emit_val = [&](const ParsedAnnoValue& v, const std::string& exp_desc,
+                       const std::string& dst, const char* ind) {
+            switch (v.kind) {
+                case ParsedAnnoValue::BOOLEAN:
+                    out << ind << dst << " = " << (v.i ? 1 : 0) << ";\n";
+                    return;
+                case ParsedAnnoValue::BYTE:
+                case ParsedAnnoValue::SHORT:
+                case ParsedAnnoValue::CHAR:
+                case ParsedAnnoValue::INT:
+                    out << ind << dst << " = " << aot_int_lit(static_cast<int32_t>(v.i)) << ";\n";
+                    return;
+                case ParsedAnnoValue::LONG:
+                    out << ind << dst << " = " << aot_long_lit(v.i) << ";\n";
+                    return;
+                case ParsedAnnoValue::FLOAT:
+                    out << ind << dst << " = " << aot_float_bits_expr(static_cast<float>(v.d)) << ";\n";
+                    return;
+                case ParsedAnnoValue::DOUBLE:
+                    out << ind << dst << " = " << aot_double_bits_expr(v.d) << ";\n";
+                    return;
+                case ParsedAnnoValue::STRING:
+                    out << ind << dst << " = mcj_str_literal(" << aot_octal_str_lit(v.s1)
+                        << ", " << v.s1.size() << "u);\n";
+                    return;
+                case ParsedAnnoValue::CLASS: {
+                    std::string cn = anno_desc_to_internal(v.s1);
+                    out << ind << dst << " = mcj_get_class_obj(" << class_info_expr(cn) << ");\n";
+                    return;
+                }
+                case ParsedAnnoValue::ENUM: {
+                    std::string en = anno_desc_to_internal(v.s1);
+                    std::string fo;
+                    if (resolve_field(en, v.s2, v.s1, true, fo)) {
+                        out << ind << aot_clinit_name(fo) << "();\n"
+                            << ind << dst << " = " << aot_sfield_name(fo, v.s2, v.s1) << ";\n";
+                    } else if (const auto* bsf = find_builtin_sfield(en, v.s2, v.s1)) {
+                        out << ind << dst << " = " << bsf->cpp_expr << ";\n";
+                    } else {
+                        out << ind << dst << " = nullptr;\n";
+                    }
+                    return;
+                }
+                case ParsedAnnoValue::ANNOTATION: {
+                    if (!v.nested.empty()) {
+                        auto it = anno_inst_map_.find(&v.nested[0]);
+                        if (it != anno_inst_map_.end()) {
+                            out << ind << dst << " = anno_inst_" << it->second << "();\n";
+                            return;
+                        }
+                    }
+                    out << ind << dst << " = nullptr;\n";
+                    return;
+                }
+                case ParsedAnnoValue::ARRAY: {
+                    std::string ed = (!exp_desc.empty() && exp_desc[0] == '[')
+                        ? exp_desc.substr(1)
+                        : (v.array.empty() ? std::string("Ljava/lang/Object;") : infer_anno_val_desc(v.array[0]));
+                    std::string aname = "__arr_" + std::to_string(tmp_id++);
+                    int atype = 0;
+                    const char* aty = nullptr;
+                    const char* cast_ty = nullptr;
+                    if (ed == "Z") { atype = 4; aty = "McjBoolArray"; cast_ty = "int8_t"; }
+                    else if (ed == "C") { atype = 5; aty = "McjCharArray"; cast_ty = "uint16_t"; }
+                    else if (ed == "F") { atype = 6; aty = "McjFloatArray"; cast_ty = "float"; }
+                    else if (ed == "D") { atype = 7; aty = "McjDoubleArray"; cast_ty = "double"; }
+                    else if (ed == "B") { atype = 8; aty = "McjByteArray"; cast_ty = "int8_t"; }
+                    else if (ed == "S") { atype = 9; aty = "McjShortArray"; cast_ty = "int16_t"; }
+                    else if (ed == "I") { atype = 10; aty = "McjIntArray"; cast_ty = "int32_t"; }
+                    else if (ed == "J") { atype = 11; aty = "McjLongArray"; cast_ty = "int64_t"; }
+                    if (atype != 0) {
+                        out << ind << "auto* " << aname << " = static_cast<" << aty << "*>(mcj_new_prim_array("
+                            << atype << ", " << v.array.size() << "));\n";
+                        for (size_t i = 0; i < v.array.size(); ++i) {
+                            std::string ev = "__el_" + std::to_string(tmp_id++);
+                            out << ind << aot_cpp_type(ed) << " " << ev << " = {};\n";
+                            emit_val(v.array[i], ed, ev, ind);
+                            out << ind << aname << "->elems[" << i << "] = static_cast<" << cast_ty << ">(" << ev << ");\n";
+                        }
+                    } else {
+                        std::string eci = class_info_expr(anno_desc_to_internal(ed));
+                        out << ind << "auto* " << aname << " = mcj_new_obj_array(" << eci << ", " << v.array.size() << ");\n";
+                        for (size_t i = 0; i < v.array.size(); ++i) {
+                            emit_val(v.array[i], ed, aname + "->elems[" + std::to_string(i) + "]", ind);
+                        }
+                    }
+                    out << ind << dst << " = " << aname << ";\n";
+                    return;
+                }
+            }
+        };
+        for (const auto& inst : anno_instances_) {
+            const auto& at = anno_types_[inst.type_id];
+            out << "static McjObj* anno_inst_" << inst.id << "() {\n"
+                << "    auto* __a = mcj_alloc<Anno_" << at.id << ">(&g_ci_anno_" << at.id << ");\n";
+            for (const auto& attr : at.attrs) {
+                const ParsedAnnoValue* val = attr.default_val;
+                for (const auto& [en, ev] : inst.anno->elements) {
+                    if (en == attr.name) { val = &ev; break; }
+                }
+                if (val) {
+                    emit_val(*val, attr.ret_desc, "__a->f_" + aot_mangle(attr.name), "    ");
+                }
+            }
+            out << "    return __a;\n}\n";
+        }
+        out << "#ifdef MCJ_RT_HAS_ANNOTATION_REGISTRY\n";
+        for (const auto& at : anno_types_) {
+            if (!at.repeatable_container.empty()) {
+                auto cit = anno_type_map_.find(at.repeatable_container);
+                if (cit != anno_type_map_.end()) {
+                    const auto& cat = anno_types_[cit->second];
+                    bool has_val = false;
+                    for (const auto& a : cat.attrs) {
+                        if (a.name == "value" && !a.ret_desc.empty() && a.ret_desc[0] == '[') { has_val = true; break; }
+                    }
+                    if (has_val) {
+                        out << "static McjObj* anno_extract_" << at.id << "(McjObj* c) {\n"
+                            << "    return c ? static_cast<Anno_" << cat.id << "*>(c)->f_value : nullptr;\n}\n";
+                    }
+                }
+            }
+        }
+        out << "#endif\n";
+        init_stmts.push_back("#ifdef MCJ_RT_HAS_ANNOTATION_REGISTRY");
+        for (const auto& at : anno_types_) {
+            if (at.has_inherited) {
+                init_stmts.push_back("    mcj_register_inherited_annotation(g_anno_target_ci_" + std::to_string(at.id) + ");");
+            }
+            if (!at.repeatable_container.empty()) {
+                auto cit = anno_type_map_.find(at.repeatable_container);
+                if (cit != anno_type_map_.end()) {
+                    const auto& cat = anno_types_[cit->second];
+                    bool has_val = false;
+                    for (const auto& a : cat.attrs) {
+                        if (a.name == "value" && !a.ret_desc.empty() && a.ret_desc[0] == '[') { has_val = true; break; }
+                    }
+                    if (has_val) {
+                        init_stmts.push_back("    mcj_register_repeatable_annotation(g_anno_target_ci_" +
+                                             std::to_string(at.id) + ", g_anno_target_ci_" +
+                                             std::to_string(cat.id) + ", anno_extract_" + std::to_string(at.id) + ");");
+                    }
+                }
+            }
+        }
+        for (const auto& b : anno_bindings_) {
+            std::string cm = aot_mangle(b.owner_class);
+            std::string tkey;
+            if (b.kind == 0) tkey = "&" + aot_ci_name(b.owner_class);
+            else if (b.kind == 1) tkey = "&g_fields_" + cm + "[" + std::to_string(b.member_idx) + "]";
+            else tkey = "&g_methods_" + cm + "[" + std::to_string(b.member_idx) + "]";
+            int32_t tid = anno_instances_[b.inst_id].type_id;
+            init_stmts.push_back("    mcj_register_annotation(" + tkey + ", g_anno_target_ci_" +
+                                 std::to_string(tid) + ", anno_inst_" + std::to_string(b.inst_id) + ");");
+        }
+        init_stmts.push_back("#endif");
     }
 
     // 2. Embedded JAR resources
