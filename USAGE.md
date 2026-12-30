@@ -125,7 +125,7 @@ mcj dex dep1.jar dep2.jar -o out_dex_dir/ --stats
 ### `mcj aot <input.java|.kt|.class|.jar|dir ...>`
 - `-o`, `--output <path>` — output path (default: `a.out`, `libmcj_app.so` with `--shared`, or `a.out.ll` with `--emit-llvm`)
 - `-O0` | `-O1` | `-O2` | `-O3` — LLVM optimization level (**default: `-O3`**; use `-O1` or `-O0` for faster one-off compiles of huge JARs)
-- `--gc <stw|none>` / `--gc=<stw|none>` — **default: `stw`** (stop-the-world conservative mark-sweep); `none` selects lock-free TLAB bump-pointer block allocator (reclaims at process exit)
+- `--gc <stw|none>` / `--gc=<stw|none>` — **default: `stw`** (arena-backed multi-threaded stop-the-world conservative mark-sweep, 100 MiB default primary arena; AOT binaries accept runtime flag `--mcj-gc-arena=<size>` / `--mcj-gc-arena <size>` in `64K..64G`, stripped before Java `main`, stopping at `--`); `none` selects lock-free TLAB bump-pointer block allocator (reclaims at process exit)
 - `--target <host|android-arm64>` — **default: `host`** (native Linux `x86_64`); `android-arm64` cross-compiles via Android NDK
 - `--shared` — emit `.so` shared library exporting `mcj_aot_main` (implies `--all-classes`)
 - `--main <class>` — explicit entry point (`com.foo.Main` or `com/foo/Main`; overrides `MANIFEST.MF` `Main-Class`)
@@ -160,7 +160,8 @@ mcj dex dep1.jar dep2.jar -o out_dex_dir/ --stats
 | `MCJ_NATIVE_TOOLS_DIR` | Override directory for auto-compiled SDK tools & `.fail` sidecars (default: `<cache>/native-tools`). |
 | `MCJ_UNCOMPRESSED_DEX` | `1`: store DEX uncompressed (`zip -0`) in debug/release APKs instead of default DEFLATE (`zip -6`). |
 | `MCJ_RELEASE_STORE_FILE`, `MCJ_RELEASE_STORE_PASSWORD`, `MCJ_RELEASE_KEY_ALIAS`, `MCJ_RELEASE_KEY_PASSWORD` | Custom release APK keystore credentials (resolved from shell env or project `.env`; falls back to debug keystore if unset). |
-| `MCJ_GC_THRESHOLD_MB` | Runtime knob for `--gc=stw` AOT binaries: initial heap threshold (in MB) before triggering stop-the-world GC. |
+| `MCJ_GC_THRESHOLD_MB` | Runtime knob for `--gc=stw` AOT binaries: initial heap threshold (in MB) before triggering stop-the-world GC (or pass `--mcj-gc-arena=<size>` on the AOT binary's command line, e.g. `--mcj-gc-arena=2G`, range `64K..64G`, default `100M`). |
+| `MCJ_GC_STATS` | Runtime knob for `--gc=stw` AOT binaries: set `1` to print STW GC summary stats (`cycles`, `forced`, `aborts`, `pause_ms`/`stw`/`mark`/`sweep`, `dtor_ms`, `alloc_MB`/`live_MB`, `arenas`) to stderr on process exit. |
 | `MCJ_ENABLE_ASSERTIONS` | Runtime knob for AOT binaries: set `1` to enable Java `assert` checks (`desiredAssertionStatus() == true`; default `0` matches JVM `-da`). |
 | `MCJ_CLANG` | Explicit path to `clang` or `clang++` for `mcj aot`. |
 | `MCJ_RUNTIME_DIR` | Explicit path to `src/native/runtime/` for `mcj aot` (auto-detected relative to the `mcj` binary). |
