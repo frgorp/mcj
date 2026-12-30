@@ -670,7 +670,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
     size_t dex_size = 0;
     fs::path dex_path = out_base / "classes.dex";
     fs::path dex_sig_path = out_base / "dex.sig";
-    const std::string want_dex_sig = "mcj-dex-v2";
+    const std::string want_dex_sig = "mcj-dex-v3";
     std::string prev_dex_sig;
     bool dex_stale = !read_file_string(dex_sig_path.string(), prev_dex_sig) || prev_dex_sig != want_dex_sig;
     bool need_app_dex = opts.emit_dex && !(opts.variant == "release" && cfg.minify && !opts.apk_out.empty());

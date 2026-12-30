@@ -841,8 +841,21 @@ public:
                     }
                     break;
                 }
-                case 0xC2: emit_raw1(0x001D | ((sp - 1) << 8)); break;
-                case 0xC3: emit_raw1(0x001E | ((sp - 1) << 8)); break;
+                case 0xC2: case 0xC3: {
+                    uint8_t dop = (op == 0xC2) ? 0x1D : 0x1E;
+                    uint16_t r = sp - 1;
+                    if (r <= 255) {
+                        DexOp d; d.kind = DexOp::RAW; d.raw_len = 1;
+                        d.raw_u[0] = uint16_t(dop) | (r << 8);
+                        d.sp_after = r; push_op(std::move(d));
+                    } else {
+                        emit_mov(tmp0, r, SK_REF);
+                        DexOp d; d.kind = DexOp::RAW; d.raw_len = 1;
+                        d.raw_u[0] = uint16_t(dop) | (tmp0 << 8);
+                        d.sp_after = 0xFFFF; push_op(std::move(d));
+                    }
+                    break;
+                }
                 case 0xC4: {
                     uint8_t sub = bc_[pc + 1];
                     uint16_t lv = lreg(rd_u2(bc_, pc + 2));
@@ -941,6 +954,13 @@ public:
                 } else if (nxt.kind == DexOp::BINOP && (nxt.sp_after <= vs || nxt.dst == vs) && vsrc <= 255) {
                     if (nxt.a == vs && nxt.b != vs) { nxt.a = vsrc; kill_preserving_boundary(i, j); }
                     else if (nxt.b == vs && nxt.a != vs) { nxt.b = vsrc; kill_preserving_boundary(i, j); }
+                } else if (nxt.kind == DexOp::RAW && nxt.raw_len == 1 && ops[i].sk == SK_REF &&
+                           ((nxt.raw_u[0] & 0xFF) == 0x1D || (nxt.raw_u[0] & 0xFF) == 0x1E) &&
+                           ((nxt.raw_u[0] >> 8) == vs) && nxt.sp_after <= vs && vsrc <= 255) {
+                    // Forward local lock register into monitor-enter/monitor-exit so ART lock
+                    // verification tracks the real local instead of an immediately clobbered stack slot.
+                    nxt.raw_u[0] = uint16_t((nxt.raw_u[0] & 0x00FF) | (vsrc << 8));
+                    kill_preserving_boundary(i, j);
                 } else if (nxt.kind == DexOp::INVOKE && nxt.use_short_invoke && nxt.invoke_nargs == 1 &&
                            nxt.invoke_regs[0] == vs && vs >= nxt.invoke_first_reg && vsrc < 16) {
                     nxt.invoke_regs[0] = vsrc;
