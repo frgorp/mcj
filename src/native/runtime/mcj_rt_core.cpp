@@ -322,12 +322,14 @@ struct MarkVisitor : McjGcVisitor {
 
 #if !defined(__SANITIZE_ADDRESS__)
 __attribute__((noinline))
-void gc_scan_current_stack(MarkVisitor& visitor, uintptr_t stack_high) {
-    jmp_buf regs;
-    std::memset(&regs, 0, sizeof(regs));
-    (void)setjmp(regs);
-    volatile uintptr_t sp_marker = 0;
-    uintptr_t low = reinterpret_cast<uintptr_t>(&sp_marker);
+void gc_scrub_below_frame() {
+    alignas(16) volatile uint64_t buf[64];
+    for (size_t i = 0; i < 64; ++i) buf[i] = 0;
+    (void)buf[0];
+}
+
+__attribute__((noinline))
+void gc_scan_stack_range(MarkVisitor& visitor, uintptr_t low, uintptr_t stack_high) {
     if (low >= stack_high) return;
     low = (low + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1);
     uintptr_t high = stack_high & ~(sizeof(uintptr_t) - 1);
@@ -341,6 +343,21 @@ void gc_scan_current_stack(MarkVisitor& visitor, uintptr_t stack_high) {
             visitor.visit(cand);
         }
     }
+}
+
+__attribute__((noinline))
+void mcj_gc_collect_impl(uintptr_t scan_low);
+
+__attribute__((noinline))
+void mcj_gc_collect_trampoline() {
+    jmp_buf regs;
+    std::memset(&regs, 0, sizeof(regs));
+    (void)setjmp(regs);
+    volatile uintptr_t sp_probe = 0;
+    uintptr_t rlo = reinterpret_cast<uintptr_t>(&regs);
+    uintptr_t slo = reinterpret_cast<uintptr_t>(&sp_probe);
+    uintptr_t low = rlo < slo ? rlo : slo;
+    mcj_gc_collect_impl(low);
 }
 #endif
 
@@ -380,10 +397,22 @@ void mcj_register_static_root(McjObj** root_ptr) {
     st.static_roots.push_back(root_ptr);
 }
 
+__attribute__((noinline))
 void mcj_gc_collect() {
 #if defined(__SANITIZE_ADDRESS__)
     return;
 #else
+    volatile uint64_t pad = 0;
+    (void)pad;
+    gc_scrub_below_frame();
+    mcj_gc_collect_trampoline();
+#endif
+}
+
+#if !defined(__SANITIZE_ADDRESS__)
+namespace {
+__attribute__((noinline))
+void mcj_gc_collect_impl(uintptr_t scan_low) {
     auto& st = gc_state();
     if (!st.enabled || !st.main_stack_known) return;
     if (g_active_threads.load(std::memory_order_acquire) > 1) return;
@@ -420,8 +449,8 @@ void mcj_gc_collect() {
             std::lock_guard<std::mutex> hlk(mcj_rt_internal::shutdown_hooks_mu());
             for (McjObj* h : mcj_rt_internal::shutdown_hooks()) visitor.visit(h);
         }
-        // 4. Conservative stack scan of main thread
-        gc_scan_current_stack(visitor, st.main_stack_high);
+        // 4. Conservative stack scan of main thread (starting at trampoline frame, skipping impl locals)
+        gc_scan_stack_range(visitor, scan_low, st.main_stack_high);
 
         // 5. Mark closure: exact mcj_trace + conservative scan of user object body fields
         while (!visitor.worklist.empty()) {
@@ -492,8 +521,9 @@ void mcj_gc_collect() {
             delete dead;
         }
     }
-#endif
 }
+} // namespace
+#endif
 
 size_t mcj_gc_live_object_count() {
     auto& st = gc_state();
