@@ -109,7 +109,26 @@ std::string resolve_runner_cp_entry(const KotlinToolchain& tc, const std::string
     return runner_dir;
 }
 
-std::string build_compile_request_payload(const KotlinCompileRequest& req, bool absolutize_paths) {
+std::string resolve_backend_threads() {
+    const char* env = std::getenv("MCJ_K2_BACKEND_THREADS");
+    if (!env || !*env) return "0";
+    std::string_view sv(env);
+    bool valid = !sv.empty() && sv.size() <= 9;
+    for (char c : sv) {
+        if (c < '0' || c > '9') { valid = false; break; }
+    }
+    if (!valid) {
+        std::cerr << "[mcj] ignoring invalid MCJ_K2_BACKEND_THREADS='" << sv
+                  << "' (expected non-negative integer), using 0\n";
+        return "0";
+    }
+    return std::string(sv);
+}
+
+std::string build_compile_request_payload(const KotlinCompileRequest& req,
+                                          const std::string& global_snap_dir,
+                                          const std::string& backend_threads,
+                                          bool absolutize_paths) {
     auto norm = [&](const std::string& p) -> std::string {
         if (!absolutize_paths || p.empty()) return p;
         std::error_code ec;
@@ -124,6 +143,8 @@ std::string build_compile_request_payload(const KotlinCompileRequest& req, bool 
     out << "output_dir=" << norm(req.output_dir) << "\n";
     out << "jvm_target=" << req.jvm_target << "\n";
     out << "module_name=" << req.module_name << "\n";
+    if (!global_snap_dir.empty()) out << "global_snap_dir=" << norm(global_snap_dir) << "\n";
+    out << "backend_threads=" << backend_threads << "\n";
     out << "incremental=" << (req.incremental ? "1" : "0") << "\n";
     out << "cp_unchanged=" << (req.classpath_unchanged ? "1" : "0") << "\n";
     out << "clean_cache=" << (req.clean_cache ? "1" : "0") << "\n";
@@ -191,7 +212,8 @@ int waitpid_eintr(pid_t pid, int* status) {
 
 #if defined(__linux__) && defined(__x86_64__)
 
-constexpr const char* kNosJvmFlags = "-Xms64m -Xmx2g -XX:+UseParallelGC -XX:-UsePerfData -XX:+DisableAttachMechanism";
+constexpr const char* kNosJvmFlags =
+    "-Xms64m -Xmx2g -XX:+UseParallelGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20 -XX:-UsePerfData -XX:+DisableAttachMechanism";
 
 std::string find_mcj_nos() {
     std::string self = get_self_exe_path();
@@ -210,6 +232,34 @@ std::string find_mcj_nos() {
 bool nos_enabled() {
     const char* env = std::getenv("MCJ_NOS");
     return !(env && std::string_view(env) == "0");
+}
+
+bool nos_project_enabled() {
+    const char* env = std::getenv("MCJ_NOS_PROJECT");
+    return env && std::string_view(env) == "1";
+}
+
+std::string dir_classes_sig(const std::string& dir) {
+    std::error_code ec;
+    fs::path root = fs::canonical(dir, ec);
+    if (ec) root = fs::path(dir);
+    std::vector<std::string> rels;
+    for (const auto& e : fs::recursive_directory_iterator(root, ec)) {
+        if (e.is_regular_file(ec) && ends_with(e.path().filename().string(), ".class")) {
+            rels.push_back(fs::relative(e.path(), root, ec).string());
+        }
+    }
+    std::sort(rels.begin(), rels.end());
+    std::ostringstream oss;
+    oss << "DIR|" << root.string() << "|";
+    for (const auto& rel : rels) {
+        struct stat st{};
+        std::string full = (root / rel).string();
+        if (::stat(full.c_str(), &st) == 0) {
+            oss << rel << ":" << st.st_size << ":" << st.st_mtim.tv_sec << "." << st.st_mtim.tv_nsec << ";";
+        }
+    }
+    return oss.str();
 }
 
 std::string file_stat_sig(const std::string& path, bool canonicalize = false) {
@@ -248,23 +298,43 @@ uint64_t dir_size_bytes(const fs::path& dir) {
     return total;
 }
 
-std::string build_warmup_request_payload(const KotlinCompileRequest& req) {
+std::string build_warmup_request_payload(const KotlinCompileRequest& req,
+                                         const std::string& global_snap_dir,
+                                         const std::string& backend_threads,
+                                         bool project_mode) {
+    auto abs_p = [](const std::string& p) -> std::string {
+        if (p.empty()) return "";
+        std::error_code ec;
+        fs::path ap = fs::absolute(p, ec);
+        return ec ? p : ap.lexically_normal().string();
+    };
     std::ostringstream out;
     out << "COMPILE\n";
+    out << "warmup_mode=" << (project_mode ? "project" : "synthetic") << "\n";
     out << "jvm_target=" << req.jvm_target << "\n";
+    if (!req.module_name.empty()) out << "module_name=" << req.module_name << "\n";
+    if (!global_snap_dir.empty()) out << "global_snap_dir=" << abs_p(global_snap_dir) << "\n";
+    out << "backend_threads=" << backend_threads << "\n";
+    if (!req.project_root.empty()) out << "exclude_global_root=" << abs_p(req.project_root) << "\n";
+    if (!req.build_dir.empty()) out << "exclude_global_root=" << abs_p(req.build_dir) << "\n";
     for (const auto& c : req.classpath) {
         std::error_code ec;
-        if (!c.empty() && fs::is_regular_file(c, ec) && ends_with(c, ".jar")) {
-            fs::path ap = fs::absolute(c, ec);
-            out << "cp=" << (ec ? c : ap.lexically_normal().string()) << "\n";
+        if (c.empty()) continue;
+        if (project_mode) {
+            if (fs::exists(c, ec)) out << "cp=" << abs_p(c) << "\n";
+        } else {
+            if (fs::is_regular_file(c, ec) && ends_with(c, ".jar")) out << "cp=" << abs_p(c) << "\n";
         }
     }
     for (const auto& p : req.plugin_jars) {
-        std::error_code ec;
-        fs::path ap = fs::absolute(p, ec);
-        out << "plugin=" << (ec ? p : ap.lexically_normal().string()) << "\n";
+        out << "plugin=" << abs_p(p) << "\n";
     }
     for (const auto& po : req.plugin_options) out << "plugin_opt=" << po << "\n";
+    if (project_mode) {
+        if (!req.project_root.empty()) out << "warmup_orig_root=" << abs_p(req.project_root) << "\n";
+        for (const auto& f : req.friend_paths) out << "friend=" << abs_p(f) << "\n";
+        for (const auto& s : req.all_sources) out << "warmup_src=" << abs_p(s) << "\n";
+    }
     out << "END\n";
     return out.str();
 }
@@ -278,10 +348,15 @@ bool run_nos_checkpoint(const std::string& nos_bin,
                         const std::string& image_dir,
                         const std::string& key_file,
                         const std::string& hash,
+                        const std::string& global_snap_dir,
+                        const std::string& backend_threads,
+                        bool project_mode,
                         const KotlinCompileRequest& req,
-                        std::string& diag_out) {
+                        std::string& diag_out,
+                        bool& is_source_compile_err) {
+    is_source_compile_err = false;
     std::error_code ec;
-    // Persistent empty 0700 HOME/TMPDIR under <cache>/nos/ so no user secrets leak into the
+    // Persistent empty 0700 HOME/TMPDIR under <cache>/nos*/ so no user secrets leak into the
     // checkpoint AND Java's cached user.home / java.io.tmpdir remain valid directories on restore.
     fs::path env_home = fs::path(nos_dir) / "home";
     fs::path env_tmp = fs::path(nos_dir) / "tmp";
@@ -296,7 +371,9 @@ bool run_nos_checkpoint(const std::string& nos_bin,
     fs::remove(ready_file, ec);
     fs::remove(ready_file + ".tmp", ec);
 
-    if (!write_file_mode(warmup_req_file, build_warmup_request_payload(req), 0600)) {
+    if (!write_file_mode(warmup_req_file,
+                         build_warmup_request_payload(req, global_snap_dir, backend_threads, project_mode),
+                         0600)) {
         diag_out = "failed to write warmup request file";
         return false;
     }
@@ -315,16 +392,19 @@ bool run_nos_checkpoint(const std::string& nos_bin,
     for (auto& s : env_store) envp.push_back(s.data());
     envp.push_back(nullptr);
 
+    std::string timeout_ms = project_mode ? "240000" : "120000";
     std::vector<std::string> arg_store = {
         nos_bin, "checkpoint", image_dir,
         "--wait-stdin", ready_file,
         "--key-file", key_file,
-        "--timeout-ms", "120000",
+        "--timeout-ms", timeout_ms,
         "--",
         java_bin,
         "-Xms64m",
         "-Xmx2g",
         "-XX:+UseParallelGC",
+        "-XX:MinHeapFreeRatio=10",
+        "-XX:MaxHeapFreeRatio=20",
         "-XX:-UsePerfData",
         "-XX:+DisableAttachMechanism",
         "-cp", rcp,
@@ -336,7 +416,12 @@ bool run_nos_checkpoint(const std::string& nos_bin,
     for (auto& s : arg_store) argv.push_back(s.data());
     argv.push_back(nullptr);
 
-    std::cerr << "[mcj-nos] warming Kotlin " << kotlin_version << " zygote image...\n";
+    if (project_mode) {
+        std::cerr << "[mcj-nos] warming Kotlin " << kotlin_version
+                  << " project zygote (" << req.all_sources.size() << " sources)...\n";
+    } else {
+        std::cerr << "[mcj-nos] warming Kotlin " << kotlin_version << " zygote image...\n";
+    }
     Timer t_warm;
 
     int out_pipe[2];
@@ -393,6 +478,7 @@ bool run_nos_checkpoint(const std::string& nos_bin,
     }
 
     fs::remove_all(image_dir, ec);
+    is_source_compile_err = project_mode && (raw.find("NOS_WARMUP_ERR") != std::string::npos);
     int rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
     diag_out = "checkpoint exit=" + std::to_string(rc);
     if (!raw.empty()) {
@@ -556,15 +642,24 @@ bool try_compile_via_nos(const std::string& nos_bin,
                          const std::string& rcp,
                          const std::vector<std::string>& rcp_entries,
                          const std::string& cache_dir,
+                         const std::string& global_snap_dir,
+                         const std::string& backend_threads,
                          KotlinCompileResponse& resp) {
+    bool has_kt = false;
+    for (const auto& s : req.all_sources) {
+        if (ends_with(s, ".kt")) { has_kt = true; break; }
+    }
+    bool project_mode = nos_project_enabled() && has_kt;
+
     std::error_code ec;
-    std::string nos_dir = cache_dir + "/nos";
+    std::string nos_dir = cache_dir + (project_mode ? "/nos-proj" : "/nos");
     fs::create_directories(nos_dir, ec);
     ::chmod(nos_dir.c_str(), 0700);
+    if (!global_snap_dir.empty()) fs::create_directories(global_snap_dir, ec);
 
     std::string nos_sig = file_stat_sig(nos_bin, true);
     std::ostringstream key_oss;
-    key_oss << "mcj-nos-key-v1\n";
+    key_oss << (project_mode ? "mcj-nos-proj-key-v1\n" : "mcj-nos-key-v1\n");
     key_oss << "nos=" << nos_sig << "\n";
     key_oss << "java=" << file_stat_sig(java_bin, true) << "\n";
     key_oss << "jvm_target=" << req.jvm_target << "\n";
@@ -580,6 +675,20 @@ bool try_compile_via_nos(const std::string& nos_bin,
     std::sort(sorted_plugins.begin(), sorted_plugins.end());
     for (const auto& pj : sorted_plugins) {
         key_oss << "plugin=" << file_stat_sig(pj, true) << "\n";
+    }
+    if (project_mode) {
+        key_oss << "project_id=" << req.project_id << "\n";
+        std::vector<std::string> sorted_opts = req.plugin_options;
+        std::sort(sorted_opts.begin(), sorted_opts.end());
+        for (const auto& po : sorted_opts) key_oss << "plugin_opt=" << po << "\n";
+        std::vector<std::string> sorted_cp = req.classpath;
+        std::sort(sorted_cp.begin(), sorted_cp.end());
+        sorted_cp.erase(std::unique(sorted_cp.begin(), sorted_cp.end()), sorted_cp.end());
+        for (const auto& c : sorted_cp) {
+            if (c.empty() || !fs::exists(c, ec)) continue;
+            if (fs::is_directory(c, ec)) key_oss << "cp=" << dir_classes_sig(c) << "\n";
+            else key_oss << "cp=" << file_stat_sig(c, true) << "\n";
+        }
     }
     std::string key_str = key_oss.str();
     std::string hash = sha1_hex_short(key_str);
@@ -603,7 +712,8 @@ bool try_compile_via_nos(const std::string& nos_bin,
         write_file_mode(fail_file, nos_sig + "\n" + reason + "\n", 0600);
     };
 
-    auto ensure_image_locked = [&](bool force_rewarm, std::string& err_reason) -> bool {
+    auto ensure_image_locked = [&](bool force_rewarm, std::string& err_reason, bool& is_src_err) -> bool {
+        is_src_err = false;
         int lfd = ::open(lock_file.c_str(), O_CREAT | O_RDWR, 0600);
         if (lfd < 0) {
             err_reason = "failed to open lock file";
@@ -633,23 +743,26 @@ bool try_compile_via_nos(const std::string& nos_bin,
             return false;
         }
         return run_nos_checkpoint(nos_bin, java_bin, rcp, tc.version, nos_dir,
-                                  image_dir, key_file, hash, req, err_reason);
+                                  image_dir, key_file, hash, global_snap_dir, backend_threads,
+                                  project_mode, req, err_reason, is_src_err);
     };
 
     if (fail_sidecar_active()) return false;
 
     if (!fs::is_directory(image_dir, ec) || !fs::is_regular_file(key_file, ec)) {
         std::string warm_err;
-        if (!ensure_image_locked(false, warm_err)) {
+        bool is_src_err = false;
+        if (!ensure_image_locked(false, warm_err, is_src_err)) {
             if (warm_err != "cached .fail sidecar") {
-                write_fail_sidecar(warm_err);
+                // Do not poison .fail when a project warmup failed solely due to a user syntax/type error.
+                if (!is_src_err) write_fail_sidecar(warm_err);
                 std::cerr << "[mcj-nos] warm-up failed (" << warm_err << "), falling back to one-shot java\n";
             }
             return false;
         }
     }
 
-    std::string payload = build_compile_request_payload(req, /*absolutize_paths=*/true);
+    std::string payload = build_compile_request_payload(req, global_snap_dir, backend_threads, /*absolutize_paths=*/true);
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool saw_exit = false;
@@ -664,8 +777,9 @@ bool try_compile_via_nos(const std::string& nos_bin,
         }
         if (raw_rc == 42 && attempt == 0) {
             std::string warm_err;
-            if (!ensure_image_locked(/*force_rewarm=*/true, warm_err)) {
-                write_fail_sidecar(warm_err);
+            bool is_src_err = false;
+            if (!ensure_image_locked(/*force_rewarm=*/true, warm_err, is_src_err)) {
+                if (!is_src_err) write_fail_sidecar(warm_err);
                 std::cerr << "[mcj-nos] re-warm after stale image failed (" << warm_err
                           << "), falling back to one-shot java\n";
                 return false;
@@ -718,15 +832,19 @@ KotlinToolchain locate_kotlin_toolchain(const std::string& preferred_version) {
                 {"org.jetbrains.kotlin", "kotlin-util-io", ver.c_str()},
                 {"org.jetbrains.kotlin", "kotlin-util-klib", ver.c_str()},
                 {"org.jetbrains.intellij.deps", "trove4j", "1.0.20200330"},
-                {"org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.6.4"},
-                {"org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.9.0"},
-                {"org.jetbrains", "annotations", "23.0.0"},
-                {"org.jetbrains", "annotations", "13.0"},
             };
             for (const auto& ex : extras) {
                 std::string j = find_kotlin_artifact_jar(ex[0], ex[1], ex[2], allow_download);
                 if (!j.empty()) tc.extra_jars.push_back(j);
             }
+            auto add_first = [&](const char* group, const char* artifact, std::initializer_list<const char*> vers) {
+                for (const char* v : vers) {
+                    std::string j = find_kotlin_artifact_jar(group, artifact, v, allow_download);
+                    if (!j.empty()) { tc.extra_jars.push_back(j); return; }
+                }
+            };
+            add_first("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", {"1.6.4", "1.9.0"});
+            add_first("org.jetbrains", "annotations", {"23.0.0", "13.0"});
             return true;
         }
         return false;
@@ -774,6 +892,8 @@ KotlinCompileResponse compile_kotlin_k2(const KotlinToolchain& tc, const KotlinC
     }
 
     std::string cache_dir = get_cache_dir();
+    std::string global_snap_dir = cache_dir + "/cp-snaps";
+    std::string backend_threads = resolve_backend_threads();
     std::error_code ec;
     fs::create_directories(cache_dir, ec);
 
@@ -781,7 +901,8 @@ KotlinCompileResponse compile_kotlin_k2(const KotlinToolchain& tc, const KotlinC
     if (nos_enabled()) {
         std::string nos_bin = find_mcj_nos();
         if (!nos_bin.empty() &&
-            try_compile_via_nos(nos_bin, tc, req, java_bin, rcp, rcp_entries, cache_dir, resp)) {
+            try_compile_via_nos(nos_bin, tc, req, java_bin, rcp, rcp_entries,
+                                cache_dir, global_snap_dir, backend_threads, resp)) {
             return resp;
         }
     }
@@ -789,7 +910,7 @@ KotlinCompileResponse compile_kotlin_k2(const KotlinToolchain& tc, const KotlinC
 
     // Plain one-shot fallback: write compile request to a temporary file
     std::string req_path = cache_dir + "/k2-req-" + std::to_string(getpid()) + ".txt";
-    std::string payload = build_compile_request_payload(req, /*absolutize_paths=*/false);
+    std::string payload = build_compile_request_payload(req, global_snap_dir, backend_threads, /*absolutize_paths=*/false);
     if (!write_file_mode(req_path, payload, 0600)) {
         resp.output = "Failed to write temporary Kotlin compile request: " + req_path;
         return resp;
