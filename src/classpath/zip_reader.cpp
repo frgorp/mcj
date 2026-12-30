@@ -190,14 +190,56 @@ bool ZipArchive::extract_entry(const ZipEntry& e, std::vector<uint8_t>& out) con
         }
         return true;
     } else if (e.method == 8) {
+        if (e.uncompressed_size == 0) {
+            out.clear();
+            if (e.compressed_size == 0) return false;
+            z_stream zs{};
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+            constexpr uint64_t MAX_CHUNK = std::numeric_limits<uInt>::max();
+            uint8_t dummy = 0;
+            uint64_t in_rem = e.compressed_size;
+            const uint8_t* in_ptr = buf_.data() + data_off;
+            int ret = Z_OK;
+            while (ret == Z_OK) {
+                if (zs.avail_in == 0 && in_rem > 0) {
+                    uInt chunk = static_cast<uInt>(std::min(in_rem, MAX_CHUNK));
+                    zs.next_in = const_cast<Bytef*>(in_ptr);
+                    zs.avail_in = chunk;
+                    in_ptr += chunk;
+                    in_rem -= chunk;
+                }
+                zs.next_out = &dummy;
+                zs.avail_out = 1;
+                ret = inflate(&zs, in_rem == 0 ? Z_FINISH : Z_NO_FLUSH);
+                if (zs.avail_out == 0) {
+                    ret = Z_DATA_ERROR;
+                    break;
+                }
+            }
+            inflateEnd(&zs);
+            return ret == Z_STREAM_END;
+        }
+
+        // Guard against corrupt ZIPs claiming absurd uncompressed sizes (RFC 1951 max ratio ~1032:1)
+        constexpr uint64_t kMaxEntrySize = 1ULL << 30; // 1 GiB
+        constexpr uint64_t kMaxDeflateRatio = 1032ULL;
+        if (e.compressed_size == 0 || e.uncompressed_size > kMaxEntrySize) return false;
+        if (e.uncompressed_size > 1024ULL &&
+            (e.uncompressed_size - 1024ULL) / kMaxDeflateRatio > e.compressed_size) {
+            return false;
+        }
+
         out.resize(size_t(e.uncompressed_size));
-        if (e.uncompressed_size == 0) return true;
         z_stream zs{};
-        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+            out.clear();
+            return false;
+        }
 
         constexpr uint64_t MAX_CHUNK = std::numeric_limits<uInt>::max();
         uint64_t in_rem = e.compressed_size;
         uint64_t out_rem = e.uncompressed_size;
+        uint64_t total_out = 0;
         const uint8_t* in_ptr = buf_.data() + data_off;
         uint8_t* out_ptr = out.data();
         int ret = Z_OK;
@@ -217,17 +259,18 @@ bool ZipArchive::extract_entry(const ZipEntry& e, std::vector<uint8_t>& out) con
                 out_ptr += chunk;
                 out_rem -= chunk;
             }
+            uInt prev_out = zs.avail_out;
             int flush = (in_rem == 0 && out_rem == 0) ? Z_FINISH : Z_NO_FLUSH;
             ret = inflate(&zs, flush);
+            total_out += (prev_out - zs.avail_out);
             if (ret == Z_STREAM_END) break;
-            if (ret == Z_BUF_ERROR && in_rem == 0 && out_rem == 0) {
-                // Output filled cleanly
-                ret = Z_OK;
-                break;
-            }
         }
         inflateEnd(&zs);
-        return (ret == Z_STREAM_END || ret == Z_OK);
+        if (ret != Z_STREAM_END || total_out != e.uncompressed_size) {
+            out.clear();
+            return false;
+        }
+        return true;
     }
     return false;
 }

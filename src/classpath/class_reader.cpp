@@ -401,6 +401,7 @@ bool ParsedClass::cp_is_interface_member(uint16_t idx) const {
 std::vector<uint16_t> mutf8_to_utf16(std::string_view mutf8) {
     std::vector<uint16_t> out;
     out.reserve(mutf8.size());
+    auto is_cont = [](uint8_t b) { return (b & 0xC0U) == 0x80U; };
     size_t i = 0;
     const size_t n = mutf8.size();
     while (i < n) {
@@ -408,16 +409,22 @@ std::vector<uint16_t> mutf8_to_utf16(std::string_view mutf8) {
         if ((b0 & 0x80U) == 0) {
             out.push_back(b0);
             ++i;
-        } else if ((b0 & 0xE0U) == 0xC0U && i + 1 < n) {
+        } else if ((b0 & 0xE0U) == 0xC0U && i + 1 < n &&
+                   is_cont(static_cast<uint8_t>(mutf8[i + 1]))) {
             uint8_t b1 = static_cast<uint8_t>(mutf8[i + 1]);
             out.push_back(uint16_t(((b0 & 0x1FU) << 6) | (b1 & 0x3FU)));
             i += 2;
-        } else if ((b0 & 0xF0U) == 0xE0U && i + 2 < n) {
+        } else if ((b0 & 0xF0U) == 0xE0U && i + 2 < n &&
+                   is_cont(static_cast<uint8_t>(mutf8[i + 1])) &&
+                   is_cont(static_cast<uint8_t>(mutf8[i + 2]))) {
             uint8_t b1 = static_cast<uint8_t>(mutf8[i + 1]);
             uint8_t b2 = static_cast<uint8_t>(mutf8[i + 2]);
             out.push_back(uint16_t(((b0 & 0x0FU) << 12) | ((b1 & 0x3FU) << 6) | (b2 & 0x3FU)));
             i += 3;
-        } else if ((b0 & 0xF8U) == 0xF0U && i + 3 < n) {
+        } else if ((b0 & 0xF8U) == 0xF0U && i + 3 < n &&
+                   is_cont(static_cast<uint8_t>(mutf8[i + 1])) &&
+                   is_cont(static_cast<uint8_t>(mutf8[i + 2])) &&
+                   is_cont(static_cast<uint8_t>(mutf8[i + 3]))) {
             // Standard 4-byte UTF-8 fallback (emit UTF-16 surrogate pair)
             uint8_t b1 = static_cast<uint8_t>(mutf8[i + 1]);
             uint8_t b2 = static_cast<uint8_t>(mutf8[i + 2]);
@@ -433,7 +440,7 @@ std::vector<uint16_t> mutf8_to_utf16(std::string_view mutf8) {
             }
             i += 4;
         } else {
-            out.push_back(b0);
+            out.push_back(0xFFFDU);
             ++i;
         }
     }

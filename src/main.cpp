@@ -295,7 +295,7 @@ int run_aot_subcommand(int argc, char** argv) {
 #if __has_include("native/aot_types.h")
     opts.jobs = jobs;
     opts.max_classes_per_tu = max_classes_per_tu;
-    opts.all_classes = all_classes;
+    opts.all_classes = all_classes || opts.shared_lib;
     opts.embed_resources = embed_resources;
     opts.keep_patterns = keep_patterns;
     opts.classpath = cp_entries;
@@ -758,7 +758,7 @@ int main(int argc, char** argv) {
         }
         aot_opts.jobs = aot_jobs;
         aot_opts.max_classes_per_tu = aot_max_classes_per_tu;
-        aot_opts.all_classes = aot_all_classes;
+        aot_opts.all_classes = aot_all_classes || aot_opts.shared_lib;
         aot_opts.embed_resources = aot_embed_resources;
         aot_opts.keep_patterns = aot_keep_patterns;
         aot_opts.classpath = cp_entries;

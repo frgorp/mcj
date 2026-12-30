@@ -261,6 +261,7 @@ struct LoaderState {
     std::unordered_map<std::string, size_t> service_resource_idx; // "META-INF/services/X" -> index in out.resources
     std::unordered_map<std::string, std::unordered_set<std::string>> seen_service_providers;
     std::unordered_set<std::string> visited_paths;
+    std::queue<std::string> pending_manifest_cp;
     bool captured_primary_manifest = false;
 
     void add_class(ParsedClass&& pc, bool is_primary) {
@@ -600,9 +601,9 @@ struct LoaderState {
             }
             std::vector<std::string> manifest_cp;
             load_zip_archive(za, raw_path, is_primary, ends_with(low, ".jmod"), manifest_cp);
-            // Recursively follow manifest Class-Path entries (non-strict on missing jars, matching JVM)
-            for (const auto& dep : manifest_cp) {
-                load_source_path(dep, false, false);
+            // Defer manifest Class-Path entries so all explicit primary CLI inputs are loaded first
+            for (auto& dep : manifest_cp) {
+                pending_manifest_cp.push(std::move(dep));
             }
             return true;
         }
@@ -821,39 +822,104 @@ struct LoaderState {
             return nullptr;
         };
 
-        // Resolve a concrete (or static/special) method walking superclasses then interfaces
-        auto resolve_method = [&](const std::string& start_cls, const std::string& name,
-                                  const std::string& desc,
-                                  bool allow_abstract) -> std::pair<const ParsedClass*, const ParsedMethod*> {
-            std::string cur = start_cls;
-            std::unordered_set<std::string> vis_super;
-            while (!cur.empty() && vis_super.insert(cur).second) {
-                const ParsedClass* pc = find_cls(cur);
-                if (!pc) break;
-                const ParsedMethod* m = find_declared_method(pc, name, desc);
-                if (m && (allow_abstract || !(m->access_flags & ACC_ABSTRACT))) {
-                    return {pc, m};
+        // Resolve method(s) per JVMS §5.4.3.3 / §5.4.3.4 / §5.4.5:
+        // - Filters ACC_STATIC and ACC_PRIVATE according to invocation kind
+        // - Uses maximally-specific superinterface resolution for default methods
+        enum class ResolveKind : uint8_t { VIRTUAL, STATIC, SPECIAL };
+        using ResolvedMethod = std::pair<const ParsedClass*, const ParsedMethod*>;
+
+        auto resolve_methods = [&](const std::string& start_cls, const std::string& name,
+                                   const std::string& desc,
+                                   ResolveKind kind) -> std::vector<ResolvedMethod> {
+            std::vector<ResolvedMethod> result;
+            const ParsedClass* start_pc = find_cls(start_cls);
+            if (!start_pc) return result;
+
+            if (kind == ResolveKind::STATIC) {
+                // Interface static methods are never inherited (JVMS §5.4.3.4)
+                if (start_pc->access_flags & ACC_INTERFACE) {
+                    const ParsedMethod* m = find_declared_method(start_pc, name, desc);
+                    if (m && (m->access_flags & ACC_STATIC)) result.push_back({start_pc, m});
+                    return result;
                 }
-                cur = pc->super_name;
+                std::string cur = start_cls;
+                std::unordered_set<std::string> vis;
+                while (!cur.empty() && vis.insert(cur).second) {
+                    const ParsedClass* pc = find_cls(cur);
+                    if (!pc) break;
+                    const ParsedMethod* m = find_declared_method(pc, name, desc);
+                    if (m && (m->access_flags & ACC_STATIC)) {
+                        result.push_back({pc, m});
+                        return result;
+                    }
+                    cur = pc->super_name;
+                }
+                return result;
             }
-            // Search interfaces (default / static interface methods)
+
+            if (kind == ResolveKind::SPECIAL && (start_pc->access_flags & ACC_INTERFACE)) {
+                const ParsedMethod* m = find_declared_method(start_pc, name, desc);
+                if (m && !(m->access_flags & ACC_STATIC) && !(m->access_flags & ACC_ABSTRACT)) {
+                    result.push_back({start_pc, m});
+                    return result;
+                }
+            } else if (!(start_pc->access_flags & ACC_INTERFACE)) {
+                std::string cur = start_cls;
+                std::unordered_set<std::string> vis;
+                while (!cur.empty() && vis.insert(cur).second) {
+                    const ParsedClass* pc = find_cls(cur);
+                    if (!pc) break;
+                    const ParsedMethod* m = find_declared_method(pc, name, desc);
+                    if (m && !(m->access_flags & ACC_STATIC)) {
+                        bool is_priv = (m->access_flags & ACC_PRIVATE) != 0;
+                        // Private methods never participate in virtual dispatch or superclass lookup
+                        if (is_priv && (kind == ResolveKind::VIRTUAL || cur != start_cls)) {
+                            cur = pc->super_name;
+                            continue;
+                        }
+                        if (!(m->access_flags & ACC_ABSTRACT)) {
+                            result.push_back({pc, m});
+                        }
+                        return result;
+                    }
+                    cur = pc->super_name;
+                }
+            }
+
+            // Collect all non-abstract, non-private, non-static superinterface methods
             std::unordered_set<std::string> vis_ifc;
             std::queue<std::string> q;
             q.push(start_cls);
+            std::vector<ResolvedMethod> candidates;
             while (!q.empty()) {
                 std::string c = std::move(q.front());
                 q.pop();
                 if (!vis_ifc.insert(c).second) continue;
                 const ParsedClass* pc = find_cls(c);
                 if (!pc) continue;
-                const ParsedMethod* m = find_declared_method(pc, name, desc);
-                if (m && (allow_abstract || !(m->access_flags & ACC_ABSTRACT))) {
-                    return {pc, m};
+                if (pc->access_flags & ACC_INTERFACE) {
+                    const ParsedMethod* m = find_declared_method(pc, name, desc);
+                    if (m && !(m->access_flags & ACC_STATIC) && !(m->access_flags & ACC_PRIVATE) &&
+                        !(m->access_flags & ACC_ABSTRACT)) {
+                        candidates.push_back({pc, m});
+                    }
                 }
                 if (!pc->super_name.empty()) q.push(pc->super_name);
                 for (const auto& ifc : pc->interfaces) q.push(ifc);
             }
-            return {nullptr, nullptr};
+
+            // Keep only maximally-specific superinterfaces (not dominated by any strict subinterface)
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                bool dominated = false;
+                for (size_t j = 0; j < candidates.size(); ++j) {
+                    if (i != j && is_subtype(candidates[j].first->name, candidates[i].first->name)) {
+                        dominated = true;
+                        break;
+                    }
+                }
+                if (!dominated) result.push_back(candidates[i]);
+            }
+            return result;
         };
 
         auto resolve_field_owner = [&](const std::string& start_cls, const std::string& name) -> std::string {
@@ -995,29 +1061,43 @@ struct LoaderState {
                 {"finalize", "()V"},
             };
             for (const auto& hk : kRuntimeHooks) {
-                auto [impl_cls, impl_m] = resolve_method(cls_name, hk.first, hk.second, false);
-                if (impl_cls && impl_m) mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
+                for (const auto& [impl_cls, impl_m] :
+                     resolve_methods(cls_name, hk.first, hk.second, ResolveKind::VIRTUAL)) {
+                    mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
+                }
             }
 
             // Satisfy all previously recorded virtual/interface dispatches
             for (const auto& vd : dispatched_virtuals) {
                 if (is_subtype(cls_name, vd.owner)) {
-                    auto [impl_cls, impl_m] = resolve_method(cls_name, vd.name, vd.desc, false);
-                    if (impl_cls && impl_m) mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
+                    for (const auto& [impl_cls, impl_m] :
+                         resolve_methods(cls_name, vd.name, vd.desc, ResolveKind::VIRTUAL)) {
+                        mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
+                    }
                 }
             }
         };
 
         mark_virtual_dispatch = [&](const std::string& owner, const std::string& name, const std::string& desc) {
             mark_class(owner);
+            // Java 11+ nestmate private invocations use invokevirtual/invokeinterface directly
+            if (const ParsedClass* owner_pc = find_cls(owner)) {
+                const ParsedMethod* priv_m = find_declared_method(owner_pc, name, desc);
+                if (priv_m && (priv_m->access_flags & ACC_PRIVATE) && !(priv_m->access_flags & ACC_STATIC)) {
+                    mark_method(owner_pc->name, priv_m->name, priv_m->descriptor);
+                    return;
+                }
+            }
             std::string key = method_key(owner, name, desc);
             if (!dispatched_keys.insert(key).second) return;
             dispatched_virtuals.push_back({owner, name, desc});
 
             for (const auto& inst : instantiated_list) {
                 if (is_subtype(inst, owner)) {
-                    auto [impl_cls, impl_m] = resolve_method(inst, name, desc, false);
-                    if (impl_cls && impl_m) mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
+                    for (const auto& [impl_cls, impl_m] :
+                         resolve_methods(inst, name, desc, ResolveKind::VIRTUAL)) {
+                        mark_method(impl_cls->name, impl_m->name, impl_m->descriptor);
+                    }
                 }
             }
         };
@@ -1033,16 +1113,26 @@ struct LoaderState {
                 case REF_PUT_STATIC:
                     mark_class(resolve_field_owner(mh.owner, mh.name));
                     break;
-                case REF_INVOKE_STATIC:
+                case REF_INVOKE_STATIC: {
+                    for (const auto& [ic, im] :
+                         resolve_methods(mh.owner, mh.name, mh.desc, ResolveKind::STATIC)) {
+                        mark_method(ic->name, im->name, im->descriptor);
+                    }
+                    break;
+                }
                 case REF_INVOKE_SPECIAL: {
-                    auto [ic, im] = resolve_method(mh.owner, mh.name, mh.desc, false);
-                    if (ic && im) mark_method(ic->name, im->name, im->descriptor);
+                    for (const auto& [ic, im] :
+                         resolve_methods(mh.owner, mh.name, mh.desc, ResolveKind::SPECIAL)) {
+                        mark_method(ic->name, im->name, im->descriptor);
+                    }
                     break;
                 }
                 case REF_NEW_INVOKE_SPECIAL: {
                     mark_instantiated(mh.owner);
-                    auto [ic, im] = resolve_method(mh.owner, mh.name, mh.desc, false);
-                    if (ic && im) mark_method(ic->name, im->name, im->descriptor);
+                    for (const auto& [ic, im] :
+                         resolve_methods(mh.owner, mh.name, mh.desc, ResolveKind::SPECIAL)) {
+                        mark_method(ic->name, im->name, im->descriptor);
+                    }
                     break;
                 }
                 case REF_INVOKE_VIRTUAL:
@@ -1182,8 +1272,10 @@ struct LoaderState {
                                 (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass")) {
                                 calls_class_for_name = true;
                             }
-                            auto [ic, im] = resolve_method(ref.owner, ref.name, ref.desc, false);
-                            if (ic && im) mark_method(ic->name, im->name, im->descriptor);
+                            ResolveKind rkind = (op == 0xB8) ? ResolveKind::STATIC : ResolveKind::SPECIAL;
+                            for (const auto& [ic, im] : resolve_methods(ref.owner, ref.name, ref.desc, rkind)) {
+                                mark_method(ic->name, im->name, im->descriptor);
+                            }
                         }
                         break;
                     }
@@ -1332,10 +1424,20 @@ bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& 
         }
     }
 
-    // 2. Load primary inputs in exact CLI order (each JAR follows its manifest Class-Path)
+    auto drain_manifest_cp = [&]() {
+        while (!state.pending_manifest_cp.empty()) {
+            std::string dep = std::move(state.pending_manifest_cp.front());
+            state.pending_manifest_cp.pop();
+            state.load_source_path(dep, false, false);
+        }
+    };
+
+    // 2. Load ALL primary inputs in exact CLI order before traversing manifest Class-Path entries
     for (const auto& inp : opts.inputs) {
         if (!state.load_source_path(inp, true, true)) return false;
     }
+    // 2b. Follow transitive manifest Class-Path entries from primary JARs (before -cp)
+    drain_manifest_cp();
 
     // 3. Load explicit -cp / -classpath entries (expanding colons and "dir/*" wildcards)
     std::vector<std::string> cp_paths;
@@ -1344,6 +1446,7 @@ bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& 
     }
     for (const auto& cp_p : cp_paths) {
         if (!state.load_source_path(cp_p, false, false)) return false;
+        drain_manifest_cp();
     }
 
     if (state.loaded_classes.empty()) {
