@@ -400,22 +400,64 @@ struct McjByteBufferObj : McjBufferBase {
 
 struct McjCharBufferObj : McjBufferBase {
     McjCharArray* hb = nullptr;
+    McjByteBufferObj* byte_view = nullptr;
+    int32_t byte_offset = 0;
     McjCharBufferObj(McjCharArray* arr, int32_t off, int32_t c, bool ro)
         : McjBufferBase(&MCJ_CLS_java_nio_CharBuffer, c), hb(arr) {
         offset = off;
         read_only = ro;
     }
+    McjCharBufferObj(McjByteBufferObj* bb, int32_t boff, int32_t c, bool be)
+        : McjBufferBase(&MCJ_CLS_java_nio_CharBuffer, c), byte_view(bb), byte_offset(boff) {
+        big_endian = be;
+        is_direct = bb->is_direct;
+        read_only = bb->read_only;
+    }
+    uint16_t get_at(int32_t i) const {
+        if (hb) return hb->elems[static_cast<size_t>(offset + i)];
+        size_t p = static_cast<size_t>(byte_offset + i * 2);
+        uint16_t b0 = static_cast<uint8_t>(byte_view->hb->elems[p]);
+        uint16_t b1 = static_cast<uint8_t>(byte_view->hb->elems[p + 1]);
+        return big_endian ? static_cast<uint16_t>((b0 << 8) | b1) : static_cast<uint16_t>((b1 << 8) | b0);
+    }
+    void put_at(int32_t i, uint16_t v) {
+        if (hb) { hb->elems[static_cast<size_t>(offset + i)] = v; return; }
+        size_t p = static_cast<size_t>(byte_offset + i * 2);
+        if (big_endian) {
+            byte_view->hb->elems[p]     = static_cast<int8_t>((v >> 8) & 0xFF);
+            byte_view->hb->elems[p + 1] = static_cast<int8_t>(v & 0xFF);
+        } else {
+            byte_view->hb->elems[p]     = static_cast<int8_t>(v & 0xFF);
+            byte_view->hb->elems[p + 1] = static_cast<int8_t>((v >> 8) & 0xFF);
+        }
+    }
     int32_t j_charSequenceLength() override { return lim - pos; }
     uint16_t j_charSequenceCharAt(int32_t idx) override {
         if (idx < 0 || idx >= lim - pos) mcj_throw_ioobe();
-        return hb->elems[static_cast<size_t>(offset + pos + idx)];
+        return get_at(pos + idx);
     }
     McjString* j_toString() override {
         std::u16string s(static_cast<size_t>(lim - pos), u'\0');
-        for (int32_t i = 0; i < lim - pos; ++i) s[static_cast<size_t>(i)] = static_cast<char16_t>(hb->elems[static_cast<size_t>(offset + pos + i)]);
+        for (int32_t i = 0; i < lim - pos; ++i) s[static_cast<size_t>(i)] = static_cast<char16_t>(get_at(pos + i));
         return mcj_str_from_u16(std::move(s));
     }
-    void mcj_trace(McjGcVisitor& v) override { v.visit(hb); }
+    bool j_equals(McjObj* other) override {
+        if (this == other) return true;
+        auto* o = dynamic_cast<McjCharBufferObj*>(other);
+        if (!o) return false;
+        int32_t n = lim - pos;
+        if (n != o->lim - o->pos) return false;
+        for (int32_t i = 0; i < n; ++i) {
+            if (get_at(pos + i) != o->get_at(o->pos + i)) return false;
+        }
+        return true;
+    }
+    int32_t j_hashCode() override {
+        uint32_t h = 1;
+        for (int32_t i = lim - 1; i >= pos; --i) h = 31u * h + get_at(i);
+        return static_cast<int32_t>(h);
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(hb); v.visit(byte_view); }
 };
 
 struct McjIntBufferObj : McjBufferBase {
@@ -1317,6 +1359,14 @@ McjObj* rt_ByteBuffer_slice(McjObj* self) {
     s->read_only = b->read_only;
     return s;
 }
+McjObj* rt_ByteBuffer_slice_II(McjObj* self, int32_t index, int32_t length) {
+    auto* b = static_cast<McjByteBufferObj*>(mcj_check_null(self));
+    if (index < 0 || length < 0 || index > b->lim - length) mcj_throw_ioobe("slice out of bounds");
+    auto* s = mcj_alloc<McjByteBufferObj>(b->hb, b->offset + index, length, b->is_direct);
+    s->big_endian = b->big_endian;
+    s->read_only = b->read_only;
+    return s;
+}
 McjObj* rt_ByteBuffer_duplicate(McjObj* self) {
     auto* b = static_cast<McjByteBufferObj*>(mcj_check_null(self));
     auto* d = mcj_alloc<McjByteBufferObj>(b->hb, b->offset, b->cap, b->is_direct);
@@ -1453,43 +1503,120 @@ McjObj* rt_CharBuffer_wrap_CS(McjObj* cs) {
     auto* a = static_cast<McjCharArray*>(rt_String_toCharArray(s));
     return mcj_alloc<McjCharBufferObj>(a, 0, a->length, true);
 }
+McjObj* rt_CharBuffer_wrap_CSII(McjObj* cs, int32_t start, int32_t end) {
+    auto* s = mcj_val_str_r(mcj_check_null(cs));
+    int32_t n = s->length();
+    if (start < 0 || end < start || end > n) mcj_throw_ioobe();
+    auto* a = static_cast<McjCharArray*>(rt_String_toCharArray(s));
+    auto* b = mcj_alloc<McjCharBufferObj>(a, 0, n, true);
+    b->pos = start;
+    b->lim = end;
+    return b;
+}
+McjObj* rt_CharBuffer_wrap_CII(McjObj* arr, int32_t off, int32_t len) {
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(arr));
+    if (off < 0 || len < 0 || off > a->length - len) mcj_throw_ioobe();
+    auto* b = mcj_alloc<McjCharBufferObj>(a, 0, a->length, false);
+    b->pos = off;
+    b->lim = off + len;
+    return b;
+}
 int32_t rt_CharBuffer_get(McjObj* self) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
     if (b->pos >= b->lim) mcj_throw_buffer_underflow();
-    return b->hb->elems[static_cast<size_t>(b->offset + b->pos++)];
+    return b->get_at(b->pos++);
 }
 int32_t rt_CharBuffer_get_I(McjObj* self, int32_t idx) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
     if (idx < 0 || idx >= b->lim) mcj_throw_ioobe();
-    return b->hb->elems[static_cast<size_t>(b->offset + idx)];
+    return b->get_at(idx);
+}
+McjObj* rt_CharBuffer_get_arr_II(McjObj* self, McjObj* dst, int32_t off, int32_t len) {
+    auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(dst));
+    if (off < 0 || len < 0 || off > a->length - len) mcj_throw_ioobe();
+    if (len > b->lim - b->pos) mcj_throw_buffer_underflow();
+    for (int32_t i = 0; i < len; ++i) a->elems[static_cast<size_t>(off + i)] = b->get_at(b->pos++);
+    return b;
+}
+McjObj* rt_CharBuffer_get_arr(McjObj* self, McjObj* dst) {
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(dst));
+    return rt_CharBuffer_get_arr_II(self, dst, 0, a->length);
 }
 McjObj* rt_CharBuffer_put_C(McjObj* self, int32_t c) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
+    if (b->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException));
     if (b->pos >= b->lim) mcj_throw_buffer_overflow();
-    b->hb->elems[static_cast<size_t>(b->offset + b->pos++)] = static_cast<uint16_t>(c);
+    b->put_at(b->pos++, static_cast<uint16_t>(c));
     return b;
+}
+McjObj* rt_CharBuffer_put_IC(McjObj* self, int32_t idx, int32_t c) {
+    auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
+    if (b->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException));
+    if (idx < 0 || idx >= b->lim) mcj_throw_ioobe();
+    b->put_at(idx, static_cast<uint16_t>(c));
+    return b;
+}
+McjObj* rt_CharBuffer_put_arr_II(McjObj* self, McjObj* src, int32_t off, int32_t len) {
+    auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(src));
+    if (b->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException));
+    if (off < 0 || len < 0 || off > a->length - len) mcj_throw_ioobe();
+    if (len > b->lim - b->pos) mcj_throw_buffer_overflow();
+    for (int32_t i = 0; i < len; ++i) b->put_at(b->pos++, a->elems[static_cast<size_t>(off + i)]);
+    return b;
+}
+McjObj* rt_CharBuffer_put_arr(McjObj* self, McjObj* src) {
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(src));
+    return rt_CharBuffer_put_arr_II(self, src, 0, a->length);
 }
 McjObj* rt_CharBuffer_put_S(McjObj* self, McjObj* s) {
     auto* str = static_cast<McjString*>(mcj_check_null(s));
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
+    if (b->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException));
     if (b->lim - b->pos < str->length()) mcj_throw_buffer_overflow();
-    for (char16_t c : str->data) b->hb->elems[static_cast<size_t>(b->offset + b->pos++)] = static_cast<uint16_t>(c);
+    for (char16_t c : str->data) b->put_at(b->pos++, static_cast<uint16_t>(c));
     return b;
 }
 McjObj* rt_CharBuffer_array(McjObj* self) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
-    if (b->read_only) mcj_throw_uoe();
+    if (b->read_only || !b->hb) mcj_throw_uoe();
     return b->hb;
+}
+McjObj* rt_CharBuffer_order(McjObj* self) {
+    return static_cast<McjCharBufferObj*>(mcj_check_null(self))->big_endian ? mcj_byte_order_big() : mcj_byte_order_little();
 }
 McjObj* rt_CharBuffer_slice(McjObj* self) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
-    return mcj_alloc<McjCharBufferObj>(b->hb, b->offset + b->pos, b->lim - b->pos, b->read_only);
+    if (b->hb) return mcj_alloc<McjCharBufferObj>(b->hb, b->offset + b->pos, b->lim - b->pos, b->read_only);
+    return mcj_alloc<McjCharBufferObj>(b->byte_view, b->byte_offset + b->pos * 2, b->lim - b->pos, b->big_endian);
+}
+McjObj* rt_CharBuffer_slice_II(McjObj* self, int32_t index, int32_t length) {
+    auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
+    if (index < 0 || length < 0 || index > b->lim - length) mcj_throw_ioobe("slice out of bounds");
+    if (b->hb) return mcj_alloc<McjCharBufferObj>(b->hb, b->offset + index, length, b->read_only);
+    return mcj_alloc<McjCharBufferObj>(b->byte_view, b->byte_offset + index * 2, length, b->big_endian);
 }
 McjObj* rt_CharBuffer_duplicate(McjObj* self) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
-    auto* d = mcj_alloc<McjCharBufferObj>(b->hb, b->offset, b->cap, b->read_only);
+    McjCharBufferObj* d = b->hb ? mcj_alloc<McjCharBufferObj>(b->hb, b->offset, b->cap, b->read_only)
+                                : mcj_alloc<McjCharBufferObj>(b->byte_view, b->byte_offset, b->cap, b->big_endian);
     d->pos = b->pos; d->lim = b->lim; d->mark = b->mark;
     return d;
+}
+McjObj* rt_CharBuffer_subSequence(McjObj* self, int32_t start, int32_t end) {
+    auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
+    int32_t rem = b->lim - b->pos;
+    if (start < 0 || end < start || end > rem) mcj_throw_ioobe();
+    auto* d = static_cast<McjCharBufferObj*>(rt_CharBuffer_duplicate(self));
+    d->pos = b->pos + start;
+    d->lim = b->pos + end;
+    return d;
+}
+McjObj* rt_ByteBuffer_asCharBuffer(McjObj* self) {
+    auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(self));
+    int32_t sz = (bb->lim - bb->pos) >> 1;
+    return mcj_alloc<McjCharBufferObj>(bb, bb->offset + bb->pos, sz, bb->big_endian);
 }
 McjObj* rt_ByteBuffer_asIntBuffer(McjObj* self) {
     auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(self));
@@ -1688,4 +1815,451 @@ int64_t rt_Files_size(McjObj* path) {
     auto sz = fs::file_size(static_cast<McjPathObj*>(mcj_check_null(path))->path, ec);
     if (ec) mcj_throw_ioe(ec.message().c_str());
     return static_cast<int64_t>(sz);
+}
+
+// ===========================================================================
+// Milestone 3: Short/Long/Float/DoubleBuffer, CharsetDecoder/Encoder, URLDecoder
+// ===========================================================================
+int32_t rt_Buffer_isDirect(McjObj* self) {
+    return static_cast<McjBufferBase*>(mcj_check_null(self))->is_direct ? 1 : 0;
+}
+
+namespace {
+template <typename ElemT, typename ArrT, const McjClassInfo* Cls, size_t Bytes>
+struct McjPrimBufferObj : McjBufferBase {
+    ArrT* hb = nullptr;
+    McjByteBufferObj* byte_view = nullptr;
+    int32_t byte_offset = 0;
+    McjPrimBufferObj(ArrT* arr, int32_t off, int32_t c, bool ro)
+        : McjBufferBase(Cls, c), hb(arr) {
+        offset = off;
+        read_only = ro;
+    }
+    McjPrimBufferObj(McjByteBufferObj* bb, int32_t boff, int32_t c, bool be)
+        : McjBufferBase(Cls, c), byte_view(bb), byte_offset(boff) {
+        big_endian = be;
+        is_direct = bb->is_direct;
+        read_only = bb->read_only;
+    }
+    ElemT get_at(int32_t i) const {
+        if (hb) return hb->elems[static_cast<size_t>(offset + i)];
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(byte_view->hb->elems.data()) +
+                           static_cast<size_t>(byte_offset) + static_cast<size_t>(i) * Bytes;
+        uint8_t tmp[8]{};
+        if constexpr (Bytes == 2) {
+            uint16_t u = rd_u16(p, big_endian);
+            std::memcpy(tmp, &u, 2);
+        } else if constexpr (Bytes == 4) {
+            uint32_t u = rd_u32(p, big_endian);
+            std::memcpy(tmp, &u, 4);
+        } else {
+            uint64_t u = rd_u64(p, big_endian);
+            std::memcpy(tmp, &u, 8);
+        }
+        ElemT out{};
+        std::memcpy(&out, tmp, sizeof(ElemT));
+        return out;
+    }
+    void put_at(int32_t i, ElemT v) {
+        if (hb) { hb->elems[static_cast<size_t>(offset + i)] = v; return; }
+        uint8_t* p = reinterpret_cast<uint8_t*>(byte_view->hb->elems.data()) +
+                     static_cast<size_t>(byte_offset) + static_cast<size_t>(i) * Bytes;
+        if constexpr (Bytes == 2) {
+            uint16_t u = 0; std::memcpy(&u, &v, 2); wr_u16(p, u, big_endian);
+        } else if constexpr (Bytes == 4) {
+            uint32_t u = 0; std::memcpy(&u, &v, 4); wr_u32(p, u, big_endian);
+        } else {
+            uint64_t u = 0; std::memcpy(&u, &v, 8); wr_u64(p, u, big_endian);
+        }
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(hb); v.visit(byte_view); }
+};
+
+using McjShortBuf = McjPrimBufferObj<int16_t, McjShortArray, &MCJ_CLS_java_nio_ShortBuffer, 2>;
+using McjLongBuf = McjPrimBufferObj<int64_t, McjLongArray, &MCJ_CLS_java_nio_LongBuffer, 8>;
+using McjFloatBuf = McjPrimBufferObj<float, McjFloatArray, &MCJ_CLS_java_nio_FloatBuffer, 4>;
+using McjDoubleBuf = McjPrimBufferObj<double, McjDoubleArray, &MCJ_CLS_java_nio_DoubleBuffer, 8>;
+} // namespace
+
+#define MCJ_DEFINE_PRIM_BUF_API(Name, BufT, ArrT, ElemT, AbiT, AType, Shift, ArrCls) \
+    McjObj* rt_ByteBuffer_as##Name##Buffer(McjObj* self) { \
+        auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(self)); \
+        return mcj_alloc<BufT>(bb, bb->offset + bb->pos, (bb->lim - bb->pos) >> (Shift), bb->big_endian); \
+    } \
+    McjObj* rt_##Name##Buffer_allocate(int32_t cap) { \
+        if (cap < 0) mcj_throw_iae("capacity < 0"); \
+        return mcj_alloc<BufT>(mcj_alloc<ArrT>(&ArrCls, cap), 0, cap, false); \
+    } \
+    McjObj* rt_##Name##Buffer_wrap_II(McjObj* arr, int32_t off, int32_t len) { \
+        auto* a = static_cast<ArrT*>(mcj_check_null(arr)); \
+        if (off < 0 || len < 0 || off > a->length - len) mcj_throw_ioobe(); \
+        auto* b = mcj_alloc<BufT>(a, 0, a->length, false); \
+        b->pos = off; b->lim = off + len; return b; \
+    } \
+    McjObj* rt_##Name##Buffer_wrap(McjObj* arr) { \
+        auto* a = static_cast<ArrT*>(mcj_check_null(arr)); \
+        return mcj_alloc<BufT>(a, 0, a->length, false); \
+    } \
+    AbiT rt_##Name##Buffer_get(McjObj* self) { \
+        auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        if (b->pos >= b->lim) mcj_throw_buffer_underflow(); \
+        return static_cast<AbiT>(b->get_at(b->pos++)); \
+    } \
+    AbiT rt_##Name##Buffer_get_I(McjObj* self, int32_t idx) { \
+        auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        if (idx < 0 || idx >= b->lim) mcj_throw_ioobe(); \
+        return static_cast<AbiT>(b->get_at(idx)); \
+    } \
+    McjObj* rt_##Name##Buffer_get_arr_II(McjObj* self, McjObj* dst, int32_t off, int32_t len) { \
+        auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        auto* a = static_cast<ArrT*>(mcj_check_null(dst)); \
+        if (off < 0 || len < 0 || off > a->length - len) mcj_throw_ioobe(); \
+        if (len > b->lim - b->pos) mcj_throw_buffer_underflow(); \
+        for (int32_t i = 0; i < len; ++i) a->elems[static_cast<size_t>(off + i)] = b->get_at(b->pos++); \
+        return b; \
+    } \
+    McjObj* rt_##Name##Buffer_get_arr(McjObj* self, McjObj* dst) { \
+        auto* a = static_cast<ArrT*>(mcj_check_null(dst)); \
+        return rt_##Name##Buffer_get_arr_II(self, dst, 0, a->length); \
+    } \
+    McjObj* rt_##Name##Buffer_put(McjObj* self, AbiT v) { \
+        auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        if (b->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException)); \
+        if (b->pos >= b->lim) mcj_throw_buffer_overflow(); \
+        b->put_at(b->pos++, static_cast<ElemT>(v)); \
+        return b; \
+    } \
+    McjObj* rt_##Name##Buffer_put_I(McjObj* self, int32_t idx, AbiT v) { \
+        auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        if (b->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException)); \
+        if (idx < 0 || idx >= b->lim) mcj_throw_ioobe(); \
+        b->put_at(idx, static_cast<ElemT>(v)); \
+        return b; \
+    } \
+    McjObj* rt_##Name##Buffer_put_arr_II(McjObj* self, McjObj* src, int32_t off, int32_t len) { \
+        auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        auto* a = static_cast<ArrT*>(mcj_check_null(src)); \
+        if (b->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException)); \
+        if (off < 0 || len < 0 || off > a->length - len) mcj_throw_ioobe(); \
+        if (len > b->lim - b->pos) mcj_throw_buffer_overflow(); \
+        for (int32_t i = 0; i < len; ++i) b->put_at(b->pos++, a->elems[static_cast<size_t>(off + i)]); \
+        return b; \
+    } \
+    McjObj* rt_##Name##Buffer_put_arr(McjObj* self, McjObj* src) { \
+        auto* a = static_cast<ArrT*>(mcj_check_null(src)); \
+        return rt_##Name##Buffer_put_arr_II(self, src, 0, a->length); \
+    } \
+    McjObj* rt_##Name##Buffer_array(McjObj* self) { \
+        auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        if (b->read_only || !b->hb) mcj_throw_uoe(); \
+        return b->hb; \
+    } \
+    McjObj* rt_##Name##Buffer_order(McjObj* self) { \
+        return static_cast<BufT*>(mcj_check_null(self))->big_endian ? mcj_byte_order_big() : mcj_byte_order_little(); \
+    } \
+    McjObj* rt_##Name##Buffer_slice(McjObj* self) { \
+        auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        if (b->hb) return mcj_alloc<BufT>(b->hb, b->offset + b->pos, b->lim - b->pos, b->read_only); \
+        return mcj_alloc<BufT>(b->byte_view, b->byte_offset + (b->pos << (Shift)), b->lim - b->pos, b->big_endian); \
+    } \
+    McjObj* rt_##Name##Buffer_duplicate(McjObj* self) { \
+        auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        BufT* d = b->hb ? mcj_alloc<BufT>(b->hb, b->offset, b->cap, b->read_only) \
+                        : mcj_alloc<BufT>(b->byte_view, b->byte_offset, b->cap, b->big_endian); \
+        d->pos = b->pos; d->lim = b->lim; d->mark = b->mark; return d; \
+    }
+
+MCJ_DEFINE_PRIM_BUF_API(Short, McjShortBuf, McjShortArray, int16_t, int32_t, 9, 1, MCJ_CLS_ARR_S)
+MCJ_DEFINE_PRIM_BUF_API(Long, McjLongBuf, McjLongArray, int64_t, int64_t, 11, 3, MCJ_CLS_ARR_J)
+MCJ_DEFINE_PRIM_BUF_API(Float, McjFloatBuf, McjFloatArray, float, float, 6, 2, MCJ_CLS_ARR_F)
+MCJ_DEFINE_PRIM_BUF_API(Double, McjDoubleBuf, McjDoubleArray, double, double, 7, 3, MCJ_CLS_ARR_D)
+#undef MCJ_DEFINE_PRIM_BUF_API
+
+// CharsetDecoder / CharsetEncoder / CodingErrorAction / CoderResult
+namespace {
+struct McjCodingErrorActionObj : McjObj {
+    const char* name;
+    int kind; // 0=IGNORE, 1=REPLACE, 2=REPORT
+    McjCodingErrorActionObj(const char* n, int k)
+        : McjObj(&MCJ_CLS_java_nio_charset_CodingErrorAction), name(n), kind(k) {}
+    McjString* j_toString() override { return mcj_str_from_utf8(name); }
+};
+struct McjCoderResultObj : McjObj {
+    int kind; // 0=UNDERFLOW, 1=OVERFLOW, 2=MALFORMED, 3=UNMAPPABLE
+    int32_t len;
+    McjCoderResultObj(int k, int32_t l) : McjObj(&MCJ_CLS_java_nio_charset_CoderResult), kind(k), len(l) {}
+    McjString* j_toString() override {
+        if (kind == 0) return mcj_str_from_utf8("UNDERFLOW");
+        if (kind == 1) return mcj_str_from_utf8("OVERFLOW");
+        if (kind == 2) return mcj_str_from_utf8("MALFORMED[" + std::to_string(len) + "]");
+        return mcj_str_from_utf8("UNMAPPABLE[" + std::to_string(len) + "]");
+    }
+};
+struct McjInputLenEx : McjThrowable {
+    int32_t input_len = 0;
+    McjInputLenEx(const McjClassInfo* k, int32_t l = 0)
+        : McjThrowable(k, mcj_str_from_utf8("Input length = " + std::to_string(l)), nullptr), input_len(l) {}
+};
+struct McjCharsetDecoderObj : McjObj {
+    McjCharsetObj* cs = nullptr;
+    int malformed_action = 2; // REPORT
+    int unmappable_action = 2;
+    std::u16string replacement = u"\uFFFD";
+    explicit McjCharsetDecoderObj(McjCharsetObj* c) : McjObj(&MCJ_CLS_java_nio_charset_CharsetDecoder), cs(c) {}
+    void mcj_trace(McjGcVisitor& v) override { v.visit(cs); }
+};
+struct McjCharsetEncoderObj : McjObj {
+    McjCharsetObj* cs = nullptr;
+    int malformed_action = 2; // REPORT
+    int unmappable_action = 2;
+    std::vector<int8_t> replacement = { '?' };
+    explicit McjCharsetEncoderObj(McjCharsetObj* c) : McjObj(&MCJ_CLS_java_nio_charset_CharsetEncoder), cs(c) {}
+    void mcj_trace(McjGcVisitor& v) override { v.visit(cs); }
+};
+} // namespace
+
+McjObj* mcj_new_MalformedInputException() { return mcj_alloc<McjInputLenEx>(&MCJ_CLS_java_nio_charset_MalformedInputException, 0); }
+McjObj* mcj_new_UnmappableCharacterException() { return mcj_alloc<McjInputLenEx>(&MCJ_CLS_java_nio_charset_UnmappableCharacterException, 0); }
+void rt_MalformedInputException_init_I(McjObj* self, int32_t l) {
+    auto* e = static_cast<McjInputLenEx*>(mcj_check_null(self));
+    e->input_len = l;
+    e->detail_message = mcj_str_from_utf8("Input length = " + std::to_string(l));
+}
+int32_t rt_MalformedInputException_getInputLength(McjObj* self) {
+    return static_cast<McjInputLenEx*>(mcj_check_null(self))->input_len;
+}
+
+McjObj* mcj_coding_error_ignore() { static McjCodingErrorActionObj a("IGNORE", 0); return &a; }
+McjObj* mcj_coding_error_replace() { static McjCodingErrorActionObj a("REPLACE", 1); return &a; }
+McjObj* mcj_coding_error_report() { static McjCodingErrorActionObj a("REPORT", 2); return &a; }
+McjObj* mcj_coder_result_underflow() { static McjCoderResultObj r(0, 0); return &r; }
+McjObj* mcj_coder_result_overflow() { static McjCoderResultObj r(1, 0); return &r; }
+
+int32_t rt_CoderResult_isUnderflow(McjObj* s) { return static_cast<McjCoderResultObj*>(mcj_check_null(s))->kind == 0 ? 1 : 0; }
+int32_t rt_CoderResult_isOverflow(McjObj* s) { return static_cast<McjCoderResultObj*>(mcj_check_null(s))->kind == 1 ? 1 : 0; }
+int32_t rt_CoderResult_isError(McjObj* s) { return static_cast<McjCoderResultObj*>(mcj_check_null(s))->kind >= 2 ? 1 : 0; }
+int32_t rt_CoderResult_isMalformed(McjObj* s) { return static_cast<McjCoderResultObj*>(mcj_check_null(s))->kind == 2 ? 1 : 0; }
+int32_t rt_CoderResult_isUnmappable(McjObj* s) { return static_cast<McjCoderResultObj*>(mcj_check_null(s))->kind == 3 ? 1 : 0; }
+int32_t rt_CoderResult_length(McjObj* s) {
+    auto* r = static_cast<McjCoderResultObj*>(mcj_check_null(s));
+    if (r->kind < 2) mcj_throw_uoe();
+    return r->len;
+}
+void rt_CoderResult_throwException(McjObj* s) {
+    auto* r = static_cast<McjCoderResultObj*>(mcj_check_null(s));
+    if (r->kind == 0) mcj_throw_buffer_underflow();
+    if (r->kind == 1) mcj_throw_buffer_overflow();
+    if (r->kind == 2) mcj_throw(mcj_alloc<McjInputLenEx>(&MCJ_CLS_java_nio_charset_MalformedInputException, r->len));
+    mcj_throw(mcj_alloc<McjInputLenEx>(&MCJ_CLS_java_nio_charset_UnmappableCharacterException, r->len));
+}
+
+static bool decode_utf8_strict(const uint8_t* data, size_t len, int action, const std::u16string& repl, std::u16string& out, int32_t& bad_len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = data[i];
+        if (b0 < 0x80) {
+            out.push_back(static_cast<char16_t>(b0));
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0;
+        size_t seq = 1;
+        bool ok = false;
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 < len && (data[i + 1] & 0xC0) == 0x80) {
+                cp = ((uint32_t(b0 & 0x1F) << 6) | uint32_t(data[i + 1] & 0x3F));
+                seq = 2; ok = true;
+            }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 < len && (data[i + 1] & 0xC0) == 0x80 && (data[i + 2] & 0xC0) == 0x80) {
+                cp = (uint32_t(b0 & 0x0F) << 12) | (uint32_t(data[i + 1] & 0x3F) << 6) | uint32_t(data[i + 2] & 0x3F);
+                if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) { seq = 3; ok = true; }
+            } else if (i + 1 < len && (data[i + 1] & 0xC0) == 0x80) {
+                seq = 2;
+            }
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 < len && (data[i + 1] & 0xC0) == 0x80 && (data[i + 2] & 0xC0) == 0x80 && (data[i + 3] & 0xC0) == 0x80) {
+                cp = (uint32_t(b0 & 0x07) << 18) | (uint32_t(data[i + 1] & 0x3F) << 12) |
+                     (uint32_t(data[i + 2] & 0x3F) << 6) | uint32_t(data[i + 3] & 0x3F);
+                if (cp >= 0x10000 && cp <= 0x10FFFF) { seq = 4; ok = true; }
+            }
+        }
+        if (ok) {
+            if (cp <= 0xFFFF) {
+                out.push_back(static_cast<char16_t>(cp));
+            } else {
+                cp -= 0x10000;
+                out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+                out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+            }
+            i += seq;
+        } else {
+            if (action == 2) { bad_len = static_cast<int32_t>(seq); return false; }
+            if (action == 1) out += repl;
+            i += seq;
+        }
+    }
+    return true;
+}
+
+McjObj* rt_Charset_newDecoder(McjObj* self) {
+    return mcj_alloc<McjCharsetDecoderObj>(static_cast<McjCharsetObj*>(mcj_check_null(self)));
+}
+McjObj* rt_Charset_newEncoder(McjObj* self) {
+    return mcj_alloc<McjCharsetEncoderObj>(static_cast<McjCharsetObj*>(mcj_check_null(self)));
+}
+McjObj* rt_Charset_decode(McjObj* self, McjObj* bb) {
+    auto* dec = static_cast<McjCharsetDecoderObj*>(rt_Charset_newDecoder(self));
+    dec->malformed_action = 1;
+    dec->unmappable_action = 1;
+    return rt_CharsetDecoder_decode_BB(dec, bb);
+}
+McjObj* rt_Charset_encode_CB(McjObj* self, McjObj* cb) {
+    auto* enc = static_cast<McjCharsetEncoderObj*>(rt_Charset_newEncoder(self));
+    enc->malformed_action = 1;
+    enc->unmappable_action = 1;
+    return rt_CharsetEncoder_encode_CB(enc, cb);
+}
+McjObj* rt_Charset_encode_S(McjObj* self, McjObj* str) {
+    return rt_Charset_encode_CB(self, rt_CharBuffer_wrap_CS(str));
+}
+
+McjObj* rt_CharsetDecoder_charset(McjObj* s) { return static_cast<McjCharsetDecoderObj*>(mcj_check_null(s))->cs; }
+McjObj* rt_CharsetDecoder_onMalformedInput(McjObj* s, McjObj* act) {
+    auto* d = static_cast<McjCharsetDecoderObj*>(mcj_check_null(s));
+    d->malformed_action = static_cast<McjCodingErrorActionObj*>(mcj_check_null(act))->kind;
+    return d;
+}
+McjObj* rt_CharsetDecoder_onUnmappableCharacter(McjObj* s, McjObj* act) {
+    auto* d = static_cast<McjCharsetDecoderObj*>(mcj_check_null(s));
+    d->unmappable_action = static_cast<McjCodingErrorActionObj*>(mcj_check_null(act))->kind;
+    return d;
+}
+McjObj* rt_CharsetDecoder_replaceWith(McjObj* s, McjObj* r) {
+    auto* d = static_cast<McjCharsetDecoderObj*>(mcj_check_null(s));
+    d->replacement = static_cast<McjString*>(mcj_check_null(r))->data;
+    return d;
+}
+McjObj* rt_CharsetDecoder_reset(McjObj* s) { return mcj_check_null(s); }
+McjObj* rt_CharsetDecoder_flush(McjObj* s, McjObj* out) { mcj_check_null(s); mcj_check_null(out); return mcj_coder_result_underflow(); }
+McjObj* rt_CharsetDecoder_decode_BB(McjObj* s, McjObj* bb_obj) {
+    auto* d = static_cast<McjCharsetDecoderObj*>(mcj_check_null(s));
+    auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
+    int32_t rem = bb->lim - bb->pos;
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(bb->hb->elems.data()) + bb->offset + bb->pos;
+    std::u16string out;
+    const std::string& cn = d->cs->canonical;
+    if (cn == "UTF-8") {
+        int32_t bad_len = 1;
+        if (!decode_utf8_strict(ptr, static_cast<size_t>(rem), d->malformed_action, d->replacement, out, bad_len)) {
+            mcj_throw(mcj_alloc<McjInputLenEx>(&MCJ_CLS_java_nio_charset_MalformedInputException, bad_len));
+        }
+    } else if (cn == "US-ASCII") {
+        for (int32_t i = 0; i < rem; ++i) {
+            if (ptr[i] < 0x80) out.push_back(static_cast<char16_t>(ptr[i]));
+            else if (d->malformed_action == 2) mcj_throw(mcj_alloc<McjInputLenEx>(&MCJ_CLS_java_nio_charset_MalformedInputException, 1));
+            else if (d->malformed_action == 1) out += d->replacement;
+        }
+    } else {
+        auto* tmp = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, rem);
+        if (rem > 0) std::memcpy(tmp->elems.data(), ptr, static_cast<size_t>(rem));
+        auto* str = mcj_alloc<McjString>();
+        rt_String_init_BCs(str, tmp, d->cs);
+        out = std::move(str->data);
+    }
+    bb->pos = bb->lim;
+    auto* arr = mcj_alloc<McjCharArray>(&MCJ_CLS_ARR_C, static_cast<int32_t>(out.size()));
+    for (size_t i = 0; i < out.size(); ++i) arr->elems[i] = static_cast<uint16_t>(out[i]);
+    return mcj_alloc<McjCharBufferObj>(arr, 0, arr->length, false);
+}
+McjObj* rt_CharsetDecoder_decode_3(McjObj* s, McjObj* in_obj, McjObj* out_obj, int32_t /*end_of_input*/) {
+    auto* d = static_cast<McjCharsetDecoderObj*>(mcj_check_null(s));
+    auto* in = static_cast<McjByteBufferObj*>(mcj_check_null(in_obj));
+    auto* out = static_cast<McjCharBufferObj*>(mcj_check_null(out_obj));
+    int32_t rem = in->lim - in->pos;
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(in->hb->elems.data()) + in->offset + in->pos;
+    std::u16string dec;
+    int32_t bad_len = 1;
+    if (d->cs->canonical == "UTF-8") {
+        if (!decode_utf8_strict(ptr, static_cast<size_t>(rem), d->malformed_action, d->replacement, dec, bad_len)) {
+            return mcj_alloc<McjCoderResultObj>(2, bad_len);
+        }
+    } else {
+        for (int32_t i = 0; i < rem; ++i) dec.push_back(static_cast<char16_t>(ptr[i]));
+    }
+    int32_t avail = out->lim - out->pos;
+    if (static_cast<int32_t>(dec.size()) > avail) return mcj_coder_result_overflow();
+    for (char16_t c : dec) out->put_at(out->pos++, static_cast<uint16_t>(c));
+    in->pos = in->lim;
+    return mcj_coder_result_underflow();
+}
+
+McjObj* rt_CharsetEncoder_charset(McjObj* s) { return static_cast<McjCharsetEncoderObj*>(mcj_check_null(s))->cs; }
+McjObj* rt_CharsetEncoder_onMalformedInput(McjObj* s, McjObj* act) {
+    auto* e = static_cast<McjCharsetEncoderObj*>(mcj_check_null(s));
+    e->malformed_action = static_cast<McjCodingErrorActionObj*>(mcj_check_null(act))->kind;
+    return e;
+}
+McjObj* rt_CharsetEncoder_onUnmappableCharacter(McjObj* s, McjObj* act) {
+    auto* e = static_cast<McjCharsetEncoderObj*>(mcj_check_null(s));
+    e->unmappable_action = static_cast<McjCodingErrorActionObj*>(mcj_check_null(act))->kind;
+    return e;
+}
+McjObj* rt_CharsetEncoder_replaceWith(McjObj* s, McjObj* arr) {
+    auto* e = static_cast<McjCharsetEncoderObj*>(mcj_check_null(s));
+    auto* a = static_cast<McjByteArray*>(mcj_check_null(arr));
+    e->replacement = a->elems;
+    return e;
+}
+McjObj* rt_CharsetEncoder_reset(McjObj* s) { return mcj_check_null(s); }
+McjObj* rt_CharsetEncoder_flush(McjObj* s, McjObj* out) { mcj_check_null(s); mcj_check_null(out); return mcj_coder_result_underflow(); }
+int32_t rt_CharsetEncoder_canEncode_C(McjObj* s, int32_t c) {
+    auto* e = static_cast<McjCharsetEncoderObj*>(mcj_check_null(s));
+    uint16_t u = static_cast<uint16_t>(c);
+    if (e->cs->canonical == "US-ASCII") return u < 0x80 ? 1 : 0;
+    if (e->cs->canonical == "ISO-8859-1") return u <= 0xFF ? 1 : 0;
+    return (u < 0xD800 || u > 0xDFFF) ? 1 : 0;
+}
+McjObj* rt_CharsetEncoder_encode_CB(McjObj* s, McjObj* cb_obj) {
+    auto* e = static_cast<McjCharsetEncoderObj*>(mcj_check_null(s));
+    auto* cb = static_cast<McjCharBufferObj*>(mcj_check_null(cb_obj));
+    McjString* str = cb->j_toString();
+    cb->pos = cb->lim;
+    McjObj* bytes = rt_String_getBytes_Cs(str, e->cs);
+    return rt_ByteBuffer_wrap_B(bytes);
+}
+
+// URLDecoder.decode
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+McjObj* rt_URLDecoder_decode_CS(McjObj* s_obj, McjObj* cs_obj) {
+    std::string in = static_cast<McjString*>(mcj_check_null(s_obj))->to_utf8();
+    mcj_check_null(cs_obj);
+    std::string raw;
+    raw.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '+') {
+            raw.push_back(' ');
+        } else if (in[i] == '%') {
+            if (i + 2 >= in.size()) mcj_throw_iae("URLDecoder: Incomplete trailing escape (%) pattern");
+            int hi = hex_val(in[i + 1]), lo = hex_val(in[i + 2]);
+            if (hi < 0 || lo < 0) mcj_throw_iae("URLDecoder: Illegal hex characters in escape (%) pattern");
+            raw.push_back(static_cast<char>((hi << 4) | lo));
+            i += 2;
+        } else {
+            raw.push_back(in[i]);
+        }
+    }
+    auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, static_cast<int32_t>(raw.size()));
+    if (!raw.empty()) std::memcpy(arr->elems.data(), raw.data(), raw.size());
+    auto* out = mcj_alloc<McjString>();
+    rt_String_init_BCs(out, arr, cs_obj);
+    return out;
+}
+McjObj* rt_URLDecoder_decode_S(McjObj* s_obj, McjObj* enc_obj) {
+    return rt_URLDecoder_decode_CS(s_obj, rt_Charset_forName(enc_obj));
 }

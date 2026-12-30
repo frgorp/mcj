@@ -2799,6 +2799,317 @@ MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "put", "([III)Ljava/nio/IntBuffer;", "r
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "get", "([I)Ljava/nio/IntBuffer;", "rt_IntBuffer_get_arr", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "get", "([III)Ljava/nio/IntBuffer;", "rt_IntBuffer_get_arr_II", MCJ_BM_VIRTUAL)
 
+// ===========================================================================
+// Milestone 3 additions
+// ===========================================================================
+MCJ_BUILTIN_CLASS("java/nio/ShortBuffer", "McjObj", "MCJ_CLS_java_nio_ShortBuffer", "java/nio/Buffer", "")
+MCJ_BUILTIN_CLASS("java/nio/LongBuffer", "McjObj", "MCJ_CLS_java_nio_LongBuffer", "java/nio/Buffer", "")
+MCJ_BUILTIN_CLASS("java/nio/FloatBuffer", "McjObj", "MCJ_CLS_java_nio_FloatBuffer", "java/nio/Buffer", "")
+MCJ_BUILTIN_CLASS("java/nio/DoubleBuffer", "McjObj", "MCJ_CLS_java_nio_DoubleBuffer", "java/nio/Buffer", "")
+MCJ_BUILTIN_CLASS("java/nio/charset/CharsetDecoder", "McjObj", "MCJ_CLS_java_nio_charset_CharsetDecoder", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/nio/charset/CharsetEncoder", "McjObj", "MCJ_CLS_java_nio_charset_CharsetEncoder", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/nio/charset/CodingErrorAction", "McjObj", "MCJ_CLS_java_nio_charset_CodingErrorAction", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/nio/charset/CoderResult", "McjObj", "MCJ_CLS_java_nio_charset_CoderResult", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/nio/charset/CharacterCodingException", "McjThrowable", "MCJ_CLS_java_nio_charset_CharacterCodingException", "java/io/IOException", "mcj_new_CharacterCodingException")
+MCJ_BUILTIN_CLASS("java/nio/charset/MalformedInputException", "McjThrowable", "MCJ_CLS_java_nio_charset_MalformedInputException", "java/nio/charset/CharacterCodingException", "mcj_new_MalformedInputException")
+MCJ_BUILTIN_CLASS("java/nio/charset/UnmappableCharacterException", "McjThrowable", "MCJ_CLS_java_nio_charset_UnmappableCharacterException", "java/nio/charset/CharacterCodingException", "mcj_new_UnmappableCharacterException")
+MCJ_BUILTIN_CLASS("java/util/concurrent/locks/Lock", "McjObj", "MCJ_CLS_java_util_concurrent_locks_Lock", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/util/concurrent/locks/ReadWriteLock", "McjObj", "MCJ_CLS_java_util_concurrent_locks_ReadWriteLock", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/util/concurrent/locks/ReentrantReadWriteLock", "McjObj", "MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock", "java/lang/Object", "mcj_new_ReentrantReadWriteLock")
+MCJ_BUILTIN_CLASS("java/lang/Character$UnicodeBlock", "McjObj", "MCJ_CLS_java_lang_Character_UnicodeBlock", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/util/regex/MatchResult", "McjObj", "MCJ_CLS_java_util_regex_MatchResult", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/util/stream/Collector$Characteristics", "McjEnumBase", "MCJ_CLS_java_util_stream_Collector_Characteristics", "java/lang/Enum", "")
+MCJ_BUILTIN_CLASS("java/util/concurrent/ArrayBlockingQueue", "McjObj", "MCJ_CLS_java_util_concurrent_ArrayBlockingQueue", "java/lang/Object", "mcj_new_ArrayBlockingQueue")
+MCJ_BUILTIN_CLASS("java/util/concurrent/LinkedBlockingDeque", "McjObj", "MCJ_CLS_java_util_concurrent_LinkedBlockingDeque", "java/lang/Object", "mcj_new_LinkedBlockingDeque")
+MCJ_BUILTIN_CLASS("java/util/concurrent/LinkedTransferQueue", "McjObj", "MCJ_CLS_java_util_concurrent_LinkedTransferQueue", "java/lang/Object", "mcj_new_LinkedTransferQueue")
+MCJ_BUILTIN_CLASS("java/util/concurrent/SynchronousQueue", "McjObj", "MCJ_CLS_java_util_concurrent_SynchronousQueue", "java/lang/Object", "mcj_new_SynchronousQueue")
+MCJ_BUILTIN_CLASS("java/util/Enumeration", "McjObj", "MCJ_CLS_java_util_Enumeration", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/net/URLDecoder", "McjObj", "MCJ_CLS_java_net_URLDecoder", "java/lang/Object", "")
+
+MCJ_BUILTIN_IFACE("java/util/concurrent/locks/ReentrantLock", "java/util/concurrent/locks/Lock")
+MCJ_BUILTIN_IFACE("java/util/concurrent/locks/ReentrantReadWriteLock", "java/util/concurrent/locks/ReadWriteLock")
+MCJ_BUILTIN_IFACE("java/util/regex/Matcher", "java/util/regex/MatchResult")
+MCJ_BUILTIN_IFACE("java/util/concurrent/ArrayBlockingQueue", "java/util/Queue")
+MCJ_BUILTIN_IFACE("java/util/concurrent/ArrayBlockingQueue", "java/util/Collection")
+MCJ_BUILTIN_IFACE("java/util/concurrent/LinkedBlockingDeque", "java/util/Deque")
+MCJ_BUILTIN_IFACE("java/util/concurrent/LinkedBlockingDeque", "java/util/Queue")
+MCJ_BUILTIN_IFACE("java/util/concurrent/LinkedBlockingDeque", "java/util/Collection")
+MCJ_BUILTIN_IFACE("java/util/concurrent/LinkedTransferQueue", "java/util/Queue")
+MCJ_BUILTIN_IFACE("java/util/concurrent/LinkedTransferQueue", "java/util/Collection")
+MCJ_BUILTIN_IFACE("java/util/concurrent/SynchronousQueue", "java/util/Queue")
+MCJ_BUILTIN_IFACE("java/util/concurrent/SynchronousQueue", "java/util/Collection")
+
+// Static fields
+MCJ_BUILTIN_SFIELD("java/lang/Character", "UNASSIGNED", "B", "0")
+MCJ_BUILTIN_SFIELD("java/lang/Character", "DIRECTIONALITY_UNDEFINED", "B", "-1")
+MCJ_BUILTIN_SFIELD("java/lang/Character$UnicodeBlock", "BASIC_LATIN", "Ljava/lang/Character$UnicodeBlock;", "mcj_unicode_block_basic_latin()")
+MCJ_BUILTIN_SFIELD("java/lang/Character$UnicodeBlock", "LATIN_1_SUPPLEMENT", "Ljava/lang/Character$UnicodeBlock;", "mcj_unicode_block_latin_1_supplement()")
+MCJ_BUILTIN_SFIELD("java/lang/Character$UnicodeBlock", "GENERAL_PUNCTUATION", "Ljava/lang/Character$UnicodeBlock;", "mcj_unicode_block_general_punctuation()")
+MCJ_BUILTIN_SFIELD("java/lang/Character$UnicodeBlock", "CJK_UNIFIED_IDEOGRAPHS", "Ljava/lang/Character$UnicodeBlock;", "mcj_unicode_block_cjk()")
+MCJ_BUILTIN_SFIELD("java/lang/Character$UnicodeBlock", "HIGH_SURROGATES", "Ljava/lang/Character$UnicodeBlock;", "mcj_unicode_block_high_surrogates()")
+MCJ_BUILTIN_SFIELD("java/lang/Character$UnicodeBlock", "HIGH_PRIVATE_USE_SURROGATES", "Ljava/lang/Character$UnicodeBlock;", "mcj_unicode_block_high_pua_surrogates()")
+MCJ_BUILTIN_SFIELD("java/lang/Character$UnicodeBlock", "LOW_SURROGATES", "Ljava/lang/Character$UnicodeBlock;", "mcj_unicode_block_low_surrogates()")
+MCJ_BUILTIN_SFIELD("java/lang/Character$UnicodeBlock", "PRIVATE_USE_AREA", "Ljava/lang/Character$UnicodeBlock;", "mcj_unicode_block_pua()")
+MCJ_BUILTIN_SFIELD("java/lang/Character$UnicodeBlock", "SPECIALS", "Ljava/lang/Character$UnicodeBlock;", "mcj_unicode_block_specials()")
+MCJ_BUILTIN_SFIELD("java/nio/charset/CodingErrorAction", "IGNORE", "Ljava/nio/charset/CodingErrorAction;", "mcj_coding_error_ignore()")
+MCJ_BUILTIN_SFIELD("java/nio/charset/CodingErrorAction", "REPLACE", "Ljava/nio/charset/CodingErrorAction;", "mcj_coding_error_replace()")
+MCJ_BUILTIN_SFIELD("java/nio/charset/CodingErrorAction", "REPORT", "Ljava/nio/charset/CodingErrorAction;", "mcj_coding_error_report()")
+MCJ_BUILTIN_SFIELD("java/nio/charset/CoderResult", "UNDERFLOW", "Ljava/nio/charset/CoderResult;", "mcj_coder_result_underflow()")
+MCJ_BUILTIN_SFIELD("java/nio/charset/CoderResult", "OVERFLOW", "Ljava/nio/charset/CoderResult;", "mcj_coder_result_overflow()")
+MCJ_BUILTIN_SFIELD("java/util/stream/Collector$Characteristics", "CONCURRENT", "Ljava/util/stream/Collector$Characteristics;", "mcj_collector_char(0)")
+MCJ_BUILTIN_SFIELD("java/util/stream/Collector$Characteristics", "UNORDERED", "Ljava/util/stream/Collector$Characteristics;", "mcj_collector_char(1)")
+MCJ_BUILTIN_SFIELD("java/util/stream/Collector$Characteristics", "IDENTITY_FINISH", "Ljava/util/stream/Collector$Characteristics;", "mcj_collector_char(2)")
+
+// Character & Class & Locks
+MCJ_BUILTIN_METHOD("java/lang/Character", "isUnicodeIdentifierStart", "(C)Z", "rt_Character_isUnicodeIdentifierStart", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/Character", "isUnicodeIdentifierStart", "(I)Z", "rt_Character_isUnicodeIdentifierStart", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/Character", "isUnicodeIdentifierPart", "(C)Z", "rt_Character_isUnicodeIdentifierPart", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/Character", "isUnicodeIdentifierPart", "(I)Z", "rt_Character_isUnicodeIdentifierPart", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/Character$UnicodeBlock", "of", "(C)Ljava/lang/Character$UnicodeBlock;", "rt_Character_UnicodeBlock_of_C", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/Character$UnicodeBlock", "of", "(I)Ljava/lang/Character$UnicodeBlock;", "rt_Character_UnicodeBlock_of_I", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/Class", "getDeclaredAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", "rt_Class_getDeclaredAnnotation", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/Class", "getDeclaredAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", "rt_Class_getDeclaredAnnotationsByType", MCJ_BM_VIRTUAL)
+
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/Lock", "lock", "()V", "rt_ReentrantLock_lock", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/Lock", "lockInterruptibly", "()V", "rt_Lock_lockInterruptibly", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/Lock", "tryLock", "()Z", "rt_ReentrantLock_tryLock", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/Lock", "tryLock", "(JLjava/util/concurrent/TimeUnit;)Z", "rt_Lock_tryLock_JTU", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/Lock", "unlock", "()V", "rt_ReentrantLock_unlock", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/ReentrantLock", "lockInterruptibly", "()V", "rt_Lock_lockInterruptibly", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/ReentrantLock", "tryLock", "(JLjava/util/concurrent/TimeUnit;)Z", "rt_Lock_tryLock_JTU", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/ReadWriteLock", "readLock", "()Ljava/util/concurrent/locks/Lock;", "rt_RRWL_readLock", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/ReadWriteLock", "writeLock", "()Ljava/util/concurrent/locks/Lock;", "rt_RRWL_writeLock", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/ReentrantReadWriteLock", "<init>", "()V", "rt_RRWL_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/ReentrantReadWriteLock", "<init>", "(Z)V", "rt_RRWL_init_Z", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/ReentrantReadWriteLock", "readLock", "()Ljava/util/concurrent/locks/Lock;", "rt_RRWL_readLock", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/ReentrantReadWriteLock", "writeLock", "()Ljava/util/concurrent/locks/Lock;", "rt_RRWL_writeLock", MCJ_BM_VIRTUAL)
+
+// Blocking queues
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingQueue", "<init>", "(Ljava/util/Collection;)V", "rt_LBQ_init_Col", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingQueue", "add", "(Ljava/lang/Object;)Z", "rt_Collection_add", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingQueue", "addAll", "(Ljava/util/Collection;)Z", "rt_Collection_addAll", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingQueue", "contains", "(Ljava/lang/Object;)Z", "rt_Collection_contains", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingQueue", "remove", "(Ljava/lang/Object;)Z", "rt_Collection_remove_Obj", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingQueue", "clear", "()V", "rt_Collection_clear", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingQueue", "iterator", "()Ljava/util/Iterator;", "rt_Iterable_iterator", MCJ_BM_VIRTUAL)
+#define MCJ_BQ_METHODS(cls) \
+    MCJ_BUILTIN_METHOD(cls, "add", "(Ljava/lang/Object;)Z", "rt_Collection_add", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "addAll", "(Ljava/util/Collection;)Z", "rt_Collection_addAll", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "offer", "(Ljava/lang/Object;)Z", "rt_Deque_offer", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "poll", "()Ljava/lang/Object;", "rt_Deque_poll", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "peek", "()Ljava/lang/Object;", "rt_Deque_peek", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "remove", "()Ljava/lang/Object;", "rt_Deque_remove_noarg", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "element", "()Ljava/lang/Object;", "rt_Deque_element", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "put", "(Ljava/lang/Object;)V", "rt_LBQ_put", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "take", "()Ljava/lang/Object;", "rt_LBQ_take", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "contains", "(Ljava/lang/Object;)Z", "rt_Collection_contains", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "remove", "(Ljava/lang/Object;)Z", "rt_Collection_remove_Obj", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "size", "()I", "rt_Collection_size", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "isEmpty", "()Z", "rt_Collection_isEmpty", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "clear", "()V", "rt_Collection_clear", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "iterator", "()Ljava/util/Iterator;", "rt_Iterable_iterator", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "toArray", "()[Ljava/lang/Object;", "rt_Collection_toArray", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", "rt_Collection_toArray_T", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ArrayBlockingQueue", "<init>", "(I)V", "rt_LBQ_init_I", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ArrayBlockingQueue", "<init>", "(IZ)V", "rt_LBQ_init_IZ", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ArrayBlockingQueue", "<init>", "(IZLjava/util/Collection;)V", "rt_LBQ_init_IZCol", MCJ_BM_CTOR)
+MCJ_BQ_METHODS("java/util/concurrent/ArrayBlockingQueue")
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "<init>", "()V", "rt_LBQ_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "<init>", "(I)V", "rt_LBQ_init_I", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "<init>", "(Ljava/util/Collection;)V", "rt_LBQ_init_Col", MCJ_BM_CTOR)
+MCJ_BQ_METHODS("java/util/concurrent/LinkedBlockingDeque")
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "addFirst", "(Ljava/lang/Object;)V", "rt_Deque_addFirst", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "addLast", "(Ljava/lang/Object;)V", "rt_Deque_addLast", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "offerFirst", "(Ljava/lang/Object;)Z", "rt_Deque_offerFirst", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "offerLast", "(Ljava/lang/Object;)Z", "rt_Deque_offerLast", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "pollFirst", "()Ljava/lang/Object;", "rt_Deque_pollFirst", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "pollLast", "()Ljava/lang/Object;", "rt_Deque_pollLast", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "peekFirst", "()Ljava/lang/Object;", "rt_Deque_peekFirst", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingDeque", "peekLast", "()Ljava/lang/Object;", "rt_Deque_peekLast", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedTransferQueue", "<init>", "()V", "rt_LBQ_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedTransferQueue", "<init>", "(Ljava/util/Collection;)V", "rt_LBQ_init_Col", MCJ_BM_CTOR)
+MCJ_BQ_METHODS("java/util/concurrent/LinkedTransferQueue")
+MCJ_BUILTIN_METHOD("java/util/concurrent/SynchronousQueue", "<init>", "()V", "rt_LBQ_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/concurrent/SynchronousQueue", "<init>", "(Z)V", "rt_LBQ_init_Z", MCJ_BM_CTOR)
+MCJ_BQ_METHODS("java/util/concurrent/SynchronousQueue")
+#undef MCJ_BQ_METHODS
+
+// Collections / TreeMap / Enumeration / Base64 / MatchResult / Collector
+MCJ_BUILTIN_METHOD("java/util/TreeMap", "<init>", "(Ljava/util/SortedMap;)V", "rt_TreeMap_init_SortedMap", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/Collections", "emptyListIterator", "()Ljava/util/ListIterator;", "rt_Collections_emptyListIterator", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Collections", "emptyEnumeration", "()Ljava/util/Enumeration;", "rt_Collections_emptyEnumeration", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Enumeration", "hasMoreElements", "()Z", "rt_Enumeration_hasMoreElements", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Enumeration", "nextElement", "()Ljava/lang/Object;", "rt_Enumeration_nextElement", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Base64$Encoder", "wrap", "(Ljava/io/OutputStream;)Ljava/io/OutputStream;", "rt_Base64Encoder_wrap", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "hasMatch", "()Z", "rt_Matcher_hasMatch", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "namedGroups", "()Ljava/util/Map;", "rt_MatchResult_namedGroups", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "start", "(Ljava/lang/String;)I", "rt_MatchResult_start_S", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "end", "(Ljava/lang/String;)I", "rt_MatchResult_end_S", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "group", "(Ljava/lang/String;)Ljava/lang/String;", "rt_MatchResult_group_S", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "start", "()I", "rt_Matcher_start", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "start", "(I)I", "rt_Matcher_start_I", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "end", "()I", "rt_Matcher_end", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "end", "(I)I", "rt_Matcher_end_I", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "group", "()Ljava/lang/String;", "rt_Matcher_group", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "group", "(I)Ljava/lang/String;", "rt_Matcher_group_I", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/MatchResult", "groupCount", "()I", "rt_Matcher_groupCount", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/stream/Collector", "of", "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;", "rt_Collector_of_4", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Collector", "of", "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;Ljava/util/function/Function;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;", "rt_Collector_of_5", MCJ_BM_STATIC)
+
+// NIO Buffers & Charset codecs & URLDecoder
+MCJ_BUILTIN_METHOD("java/nio/ByteBuffer", "slice", "(II)Ljava/nio/ByteBuffer;", "rt_ByteBuffer_slice_II", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/ByteBuffer", "asCharBuffer", "()Ljava/nio/CharBuffer;", "rt_ByteBuffer_asCharBuffer", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "wrap", "(Ljava/lang/CharSequence;II)Ljava/nio/CharBuffer;", "rt_CharBuffer_wrap_CSII", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "wrap", "([CII)Ljava/nio/CharBuffer;", "rt_CharBuffer_wrap_CII", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "get", "([C)Ljava/nio/CharBuffer;", "rt_CharBuffer_get_arr", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "get", "([CII)Ljava/nio/CharBuffer;", "rt_CharBuffer_get_arr_II", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "put", "(IC)Ljava/nio/CharBuffer;", "rt_CharBuffer_put_IC", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "put", "([C)Ljava/nio/CharBuffer;", "rt_CharBuffer_put_arr", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "put", "([CII)Ljava/nio/CharBuffer;", "rt_CharBuffer_put_arr_II", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "order", "()Ljava/nio/ByteOrder;", "rt_CharBuffer_order", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "slice", "(II)Ljava/nio/CharBuffer;", "rt_CharBuffer_slice_II", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "subSequence", "(II)Ljava/nio/CharBuffer;", "rt_CharBuffer_subSequence", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "subSequence", "(II)Ljava/lang/CharSequence;", "rt_CharBuffer_subSequence", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "isDirect", "()Z", "rt_Buffer_isDirect", MCJ_BM_VIRTUAL)
+
+#define MCJ_PRIM_BUF_DEF(Name, Cls, P, PA) \
+    MCJ_BUILTIN_METHOD("java/nio/ByteBuffer", "as" #Name "Buffer", "()L" Cls ";", "rt_ByteBuffer_as" #Name "Buffer", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "allocate", "(I)L" Cls ";", "rt_" #Name "Buffer_allocate", MCJ_BM_STATIC) \
+    MCJ_BUILTIN_METHOD(Cls, "wrap", "(" PA ")L" Cls ";", "rt_" #Name "Buffer_wrap", MCJ_BM_STATIC) \
+    MCJ_BUILTIN_METHOD(Cls, "wrap", "(" PA "II)L" Cls ";", "rt_" #Name "Buffer_wrap_II", MCJ_BM_STATIC) \
+    MCJ_BUILTIN_METHOD(Cls, "capacity", "()I", "rt_Buffer_capacity", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "position", "()I", "rt_Buffer_position", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "position", "(I)L" Cls ";", "rt_Buffer_position_I", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "position", "(I)Ljava/nio/Buffer;", "rt_Buffer_position_I", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "limit", "()I", "rt_Buffer_limit", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "limit", "(I)L" Cls ";", "rt_Buffer_limit_I", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "limit", "(I)Ljava/nio/Buffer;", "rt_Buffer_limit_I", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "mark", "()L" Cls ";", "rt_Buffer_mark", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "reset", "()L" Cls ";", "rt_Buffer_reset", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "clear", "()L" Cls ";", "rt_Buffer_clear", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "clear", "()Ljava/nio/Buffer;", "rt_Buffer_clear", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "flip", "()L" Cls ";", "rt_Buffer_flip", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "flip", "()Ljava/nio/Buffer;", "rt_Buffer_flip", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "rewind", "()L" Cls ";", "rt_Buffer_rewind", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "rewind", "()Ljava/nio/Buffer;", "rt_Buffer_rewind", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "remaining", "()I", "rt_Buffer_remaining", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "hasRemaining", "()Z", "rt_Buffer_hasRemaining", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "hasArray", "()Z", "rt_Buffer_hasArray", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "arrayOffset", "()I", "rt_Buffer_arrayOffset", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "isReadOnly", "()Z", "rt_Buffer_isReadOnly", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "isDirect", "()Z", "rt_Buffer_isDirect", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "get", "()" P, "rt_" #Name "Buffer_get", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "get", "(I)" P, "rt_" #Name "Buffer_get_I", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "get", "(" PA ")L" Cls ";", "rt_" #Name "Buffer_get_arr", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "get", "(" PA "II)L" Cls ";", "rt_" #Name "Buffer_get_arr_II", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "put", "(" P ")L" Cls ";", "rt_" #Name "Buffer_put", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "put", "(I" P ")L" Cls ";", "rt_" #Name "Buffer_put_I", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "put", "(" PA ")L" Cls ";", "rt_" #Name "Buffer_put_arr", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "put", "(" PA "II)L" Cls ";", "rt_" #Name "Buffer_put_arr_II", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "array", "()" PA, "rt_" #Name "Buffer_array", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "order", "()Ljava/nio/ByteOrder;", "rt_" #Name "Buffer_order", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "slice", "()L" Cls ";", "rt_" #Name "Buffer_slice", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "duplicate", "()L" Cls ";", "rt_" #Name "Buffer_duplicate", MCJ_BM_VIRTUAL)
+MCJ_PRIM_BUF_DEF(Short, "java/nio/ShortBuffer", "S", "[S")
+MCJ_PRIM_BUF_DEF(Long, "java/nio/LongBuffer", "J", "[J")
+MCJ_PRIM_BUF_DEF(Float, "java/nio/FloatBuffer", "F", "[F")
+MCJ_PRIM_BUF_DEF(Double, "java/nio/DoubleBuffer", "D", "[D")
+#undef MCJ_PRIM_BUF_DEF
+
+MCJ_BUILTIN_METHOD("java/nio/charset/CharacterCodingException", "<init>", "()V", "rt_Throwable_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/nio/charset/MalformedInputException", "<init>", "(I)V", "rt_MalformedInputException_init_I", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/nio/charset/MalformedInputException", "getInputLength", "()I", "rt_MalformedInputException_getInputLength", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/UnmappableCharacterException", "<init>", "(I)V", "rt_MalformedInputException_init_I", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/nio/charset/UnmappableCharacterException", "getInputLength", "()I", "rt_MalformedInputException_getInputLength", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CoderResult", "isUnderflow", "()Z", "rt_CoderResult_isUnderflow", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CoderResult", "isOverflow", "()Z", "rt_CoderResult_isOverflow", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CoderResult", "isError", "()Z", "rt_CoderResult_isError", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CoderResult", "isMalformed", "()Z", "rt_CoderResult_isMalformed", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CoderResult", "isUnmappable", "()Z", "rt_CoderResult_isUnmappable", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CoderResult", "length", "()I", "rt_CoderResult_length", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CoderResult", "throwException", "()V", "rt_CoderResult_throwException", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/Charset", "newDecoder", "()Ljava/nio/charset/CharsetDecoder;", "rt_Charset_newDecoder", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/Charset", "newEncoder", "()Ljava/nio/charset/CharsetEncoder;", "rt_Charset_newEncoder", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/Charset", "decode", "(Ljava/nio/ByteBuffer;)Ljava/nio/CharBuffer;", "rt_Charset_decode", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/Charset", "encode", "(Ljava/nio/CharBuffer;)Ljava/nio/ByteBuffer;", "rt_Charset_encode_CB", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/Charset", "encode", "(Ljava/lang/String;)Ljava/nio/ByteBuffer;", "rt_Charset_encode_S", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetDecoder", "charset", "()Ljava/nio/charset/Charset;", "rt_CharsetDecoder_charset", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetDecoder", "onMalformedInput", "(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetDecoder;", "rt_CharsetDecoder_onMalformedInput", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetDecoder", "onUnmappableCharacter", "(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetDecoder;", "rt_CharsetDecoder_onUnmappableCharacter", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetDecoder", "replaceWith", "(Ljava/lang/String;)Ljava/nio/charset/CharsetDecoder;", "rt_CharsetDecoder_replaceWith", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetDecoder", "reset", "()Ljava/nio/charset/CharsetDecoder;", "rt_CharsetDecoder_reset", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetDecoder", "flush", "(Ljava/nio/CharBuffer;)Ljava/nio/charset/CoderResult;", "rt_CharsetDecoder_flush", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetDecoder", "decode", "(Ljava/nio/ByteBuffer;)Ljava/nio/CharBuffer;", "rt_CharsetDecoder_decode_BB", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetDecoder", "decode", "(Ljava/nio/ByteBuffer;Ljava/nio/CharBuffer;Z)Ljava/nio/charset/CoderResult;", "rt_CharsetDecoder_decode_3", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetEncoder", "charset", "()Ljava/nio/charset/Charset;", "rt_CharsetEncoder_charset", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetEncoder", "onMalformedInput", "(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetEncoder;", "rt_CharsetEncoder_onMalformedInput", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetEncoder", "onUnmappableCharacter", "(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetEncoder;", "rt_CharsetEncoder_onUnmappableCharacter", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetEncoder", "replaceWith", "([B)Ljava/nio/charset/CharsetEncoder;", "rt_CharsetEncoder_replaceWith", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetEncoder", "reset", "()Ljava/nio/charset/CharsetEncoder;", "rt_CharsetEncoder_reset", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetEncoder", "flush", "(Ljava/nio/ByteBuffer;)Ljava/nio/charset/CoderResult;", "rt_CharsetEncoder_flush", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetEncoder", "canEncode", "(C)Z", "rt_CharsetEncoder_canEncode_C", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/charset/CharsetEncoder", "encode", "(Ljava/nio/CharBuffer;)Ljava/nio/ByteBuffer;", "rt_CharsetEncoder_encode_CB", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/net/URLDecoder", "decode", "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/lang/String;", "rt_URLDecoder_decode_CS", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/net/URLDecoder", "decode", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", "rt_URLDecoder_decode_S", MCJ_BM_STATIC)
+
+// EnumMap, Hashtable enumerations, Method annotation overloads, Pattern/Matcher namedGroups
+MCJ_BUILTIN_CLASS("java/util/EnumMap", "McjMapBase", "MCJ_CLS_java_util_EnumMap", "java/lang/Object", "mcj_new_EnumMap")
+MCJ_BUILTIN_IFACE("java/util/EnumMap", "java/util/Map")
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "<init>", "(Ljava/lang/Class;)V", "rt_EnumMap_init_Cls", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "<init>", "(Ljava/util/EnumMap;)V", "rt_Map_init_Map", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "<init>", "(Ljava/util/Map;)V", "rt_Map_init_Map", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "size", "()I", "rt_Map_size", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "isEmpty", "()Z", "rt_Map_isEmpty", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "containsKey", "(Ljava/lang/Object;)Z", "rt_Map_containsKey", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "containsValue", "(Ljava/lang/Object;)Z", "rt_Map_containsValue", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", "rt_Map_get", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_Map_getOrDefault", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_Map_put", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "put", "(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;", "rt_Map_put", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "putAll", "(Ljava/util/Map;)V", "rt_Map_putAll", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", "rt_Map_remove", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "clear", "()V", "rt_Map_clear", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "keySet", "()Ljava/util/Set;", "rt_Map_keySet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "values", "()Ljava/util/Collection;", "rt_Map_values", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "entrySet", "()Ljava/util/Set;", "rt_Map_entrySet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/EnumMap", "forEach", "(Ljava/util/function/BiConsumer;)V", "rt_Map_forEach", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Hashtable", "keys", "()Ljava/util/Enumeration;", "rt_Hashtable_keys", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Hashtable", "elements", "()Ljava/util/Enumeration;", "rt_Hashtable_elements", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getDeclaredAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", "rt_Method_getDeclaredAnnotation", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", "rt_Method_getAnnotationsByType", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getDeclaredAnnotationsByType", "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", "rt_Method_getDeclaredAnnotationsByType", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Pattern", "namedGroups", "()Ljava/util/Map;", "rt_Pattern_namedGroups", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Matcher", "namedGroups", "()Ljava/util/Map;", "rt_MatchResult_namedGroups", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Matcher", "start", "(Ljava/lang/String;)I", "rt_MatchResult_start_S", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Matcher", "end", "(Ljava/lang/String;)I", "rt_MatchResult_end_S", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Matcher", "group", "(Ljava/lang/String;)Ljava/lang/String;", "rt_MatchResult_group_S", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Matcher", "toMatchResult", "()Ljava/util/regex/MatchResult;", "rt_Matcher_toMatchResult", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Matcher", "usePattern", "(Ljava/util/regex/Pattern;)Ljava/util/regex/Matcher;", "rt_Matcher_usePattern", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Matcher", "results", "()Ljava/util/stream/Stream;", "rt_Matcher_results", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "charAt", "(I)C", "rt_CharSequence_charAt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "length", "()I", "rt_CharSequence_length", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "toString", "()Ljava/lang/String;", "rt_CharSequence_toString", MCJ_BM_VIRTUAL)
+
+// Abstract* collection base classes (for interface dispatch & subclassing)
+MCJ_BUILTIN_CLASS("java/util/AbstractCollection", "McjObj", "MCJ_CLS_java_util_AbstractCollection", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/util/AbstractList", "McjListBase", "MCJ_CLS_java_util_AbstractList", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/util/AbstractSet", "McjObj", "MCJ_CLS_java_util_AbstractSet", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/util/AbstractQueue", "McjObj", "MCJ_CLS_java_util_AbstractQueue", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/util/AbstractMap", "McjObj", "MCJ_CLS_java_util_AbstractMap", "java/lang/Object", "")
+MCJ_BUILTIN_IFACE("java/util/AbstractCollection", "java/util/Collection")
+MCJ_BUILTIN_IFACE("java/util/AbstractList", "java/util/List")
+MCJ_BUILTIN_IFACE("java/util/AbstractList", "java/util/Collection")
+MCJ_BUILTIN_IFACE("java/util/AbstractSet", "java/util/Set")
+MCJ_BUILTIN_IFACE("java/util/AbstractSet", "java/util/Collection")
+MCJ_BUILTIN_IFACE("java/util/AbstractQueue", "java/util/Queue")
+MCJ_BUILTIN_IFACE("java/util/AbstractQueue", "java/util/Collection")
+MCJ_BUILTIN_IFACE("java/util/AbstractMap", "java/util/Map")
+MCJ_BUILTIN_METHOD("java/util/AbstractCollection", "<init>", "()V", "rt_Object_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/AbstractList", "<init>", "()V", "rt_List_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/AbstractSet", "<init>", "()V", "rt_Object_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/AbstractQueue", "<init>", "()V", "rt_Object_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/AbstractMap", "<init>", "()V", "rt_Object_init", MCJ_BM_CTOR)
+
 #ifdef MCJ_UNDEF_BUILTIN_FIELD
 #undef MCJ_BUILTIN_FIELD
 #undef MCJ_UNDEF_BUILTIN_FIELD

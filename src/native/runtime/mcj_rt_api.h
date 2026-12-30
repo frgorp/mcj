@@ -2147,3 +2147,141 @@ McjObj* rt_IntBuffer_put_arr(McjObj* self, McjObj* src);
 McjObj* rt_IntBuffer_put_arr_II(McjObj* self, McjObj* src, int32_t off, int32_t len);
 McjObj* rt_IntBuffer_get_arr(McjObj* self, McjObj* dst);
 McjObj* rt_IntBuffer_get_arr_II(McjObj* self, McjObj* dst, int32_t off, int32_t len);
+
+// Milestone 3 additions
+McjObj* mcj_new_CharacterCodingException();
+McjObj* mcj_new_MalformedInputException();
+McjObj* mcj_new_UnmappableCharacterException();
+McjObj* mcj_new_ReentrantReadWriteLock();
+McjObj* mcj_new_ArrayBlockingQueue();
+McjObj* mcj_new_LinkedBlockingDeque();
+McjObj* mcj_new_LinkedTransferQueue();
+McjObj* mcj_new_SynchronousQueue();
+McjObj* mcj_unicode_block_basic_latin();
+McjObj* mcj_unicode_block_latin_1_supplement();
+McjObj* mcj_unicode_block_general_punctuation();
+McjObj* mcj_unicode_block_cjk();
+McjObj* mcj_unicode_block_high_surrogates();
+McjObj* mcj_unicode_block_high_pua_surrogates();
+McjObj* mcj_unicode_block_low_surrogates();
+McjObj* mcj_unicode_block_pua();
+McjObj* mcj_unicode_block_specials();
+McjObj* mcj_coding_error_ignore();
+McjObj* mcj_coding_error_replace();
+McjObj* mcj_coding_error_report();
+McjObj* mcj_coder_result_underflow();
+McjObj* mcj_coder_result_overflow();
+McjObj* mcj_collector_char(int32_t ord);
+
+int32_t rt_Character_isUnicodeIdentifierStart(int32_t cp);
+int32_t rt_Character_isUnicodeIdentifierPart(int32_t cp);
+McjObj* rt_Character_UnicodeBlock_of_I(int32_t cp);
+McjObj* rt_Character_UnicodeBlock_of_C(int32_t c);
+
+McjObj* rt_Class_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Class_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls);
+
+void rt_Lock_lockInterruptibly(McjObj* self);
+int32_t rt_Lock_tryLock_JTU(McjObj* self, int64_t time, McjObj* unit);
+void rt_RRWL_init(McjObj* self);
+void rt_RRWL_init_Z(McjObj* self, int32_t fair);
+McjObj* rt_RRWL_readLock(McjObj* self);
+McjObj* rt_RRWL_writeLock(McjObj* self);
+void rt_LBQ_init_Z(McjObj* self, int32_t fair);
+void rt_LBQ_init_IZ(McjObj* self, int32_t cap, int32_t fair);
+void rt_LBQ_init_Col(McjObj* self, McjObj* col);
+void rt_LBQ_init_IZCol(McjObj* self, int32_t cap, int32_t fair, McjObj* col);
+
+void rt_TreeMap_init_SortedMap(McjObj* self, McjObj* sm);
+McjObj* rt_Collections_emptyListIterator();
+McjObj* rt_Collections_emptyEnumeration();
+int32_t rt_Enumeration_hasMoreElements(McjObj* self);
+McjObj* rt_Enumeration_nextElement(McjObj* self);
+McjObj* rt_Base64Encoder_wrap(McjObj* self, McjObj* os);
+McjObj* rt_MatchResult_namedGroups(McjObj* self);
+int32_t rt_MatchResult_start_S(McjObj* self, McjObj* name);
+int32_t rt_MatchResult_end_S(McjObj* self, McjObj* name);
+McjObj* rt_MatchResult_group_S(McjObj* self, McjObj* name);
+McjObj* rt_Collector_of_4(McjObj* sup, McjObj* acc, McjObj* comb, McjObj* chars);
+McjObj* rt_Collector_of_5(McjObj* sup, McjObj* acc, McjObj* comb, McjObj* fin, McjObj* chars);
+
+McjObj* rt_ByteBuffer_slice_II(McjObj* self, int32_t index, int32_t length);
+int32_t rt_Buffer_isDirect(McjObj* self);
+McjObj* rt_CharBuffer_wrap_CSII(McjObj* cs, int32_t start, int32_t end);
+McjObj* rt_CharBuffer_wrap_CII(McjObj* arr, int32_t off, int32_t len);
+McjObj* rt_CharBuffer_get_arr(McjObj* self, McjObj* dst);
+McjObj* rt_CharBuffer_get_arr_II(McjObj* self, McjObj* dst, int32_t off, int32_t len);
+McjObj* rt_CharBuffer_put_IC(McjObj* self, int32_t idx, int32_t c);
+McjObj* rt_CharBuffer_put_arr(McjObj* self, McjObj* src);
+McjObj* rt_CharBuffer_put_arr_II(McjObj* self, McjObj* src, int32_t off, int32_t len);
+McjObj* rt_CharBuffer_order(McjObj* self);
+McjObj* rt_CharBuffer_slice_II(McjObj* self, int32_t index, int32_t length);
+McjObj* rt_CharBuffer_subSequence(McjObj* self, int32_t start, int32_t end);
+McjObj* rt_ByteBuffer_asCharBuffer(McjObj* self);
+
+#define MCJ_DECL_PRIM_BUF_API(Name, AbiT) \
+    McjObj* rt_ByteBuffer_as##Name##Buffer(McjObj* self); \
+    McjObj* rt_##Name##Buffer_allocate(int32_t cap); \
+    McjObj* rt_##Name##Buffer_wrap(McjObj* arr); \
+    McjObj* rt_##Name##Buffer_wrap_II(McjObj* arr, int32_t off, int32_t len); \
+    AbiT rt_##Name##Buffer_get(McjObj* self); \
+    AbiT rt_##Name##Buffer_get_I(McjObj* self, int32_t idx); \
+    McjObj* rt_##Name##Buffer_get_arr(McjObj* self, McjObj* dst); \
+    McjObj* rt_##Name##Buffer_get_arr_II(McjObj* self, McjObj* dst, int32_t off, int32_t len); \
+    McjObj* rt_##Name##Buffer_put(McjObj* self, AbiT v); \
+    McjObj* rt_##Name##Buffer_put_I(McjObj* self, int32_t idx, AbiT v); \
+    McjObj* rt_##Name##Buffer_put_arr(McjObj* self, McjObj* src); \
+    McjObj* rt_##Name##Buffer_put_arr_II(McjObj* self, McjObj* src, int32_t off, int32_t len); \
+    McjObj* rt_##Name##Buffer_array(McjObj* self); \
+    McjObj* rt_##Name##Buffer_order(McjObj* self); \
+    McjObj* rt_##Name##Buffer_slice(McjObj* self); \
+    McjObj* rt_##Name##Buffer_duplicate(McjObj* self);
+MCJ_DECL_PRIM_BUF_API(Short, int32_t)
+MCJ_DECL_PRIM_BUF_API(Long, int64_t)
+MCJ_DECL_PRIM_BUF_API(Float, float)
+MCJ_DECL_PRIM_BUF_API(Double, double)
+#undef MCJ_DECL_PRIM_BUF_API
+
+void rt_MalformedInputException_init_I(McjObj* self, int32_t l);
+int32_t rt_MalformedInputException_getInputLength(McjObj* self);
+int32_t rt_CoderResult_isUnderflow(McjObj* s);
+int32_t rt_CoderResult_isOverflow(McjObj* s);
+int32_t rt_CoderResult_isError(McjObj* s);
+int32_t rt_CoderResult_isMalformed(McjObj* s);
+int32_t rt_CoderResult_isUnmappable(McjObj* s);
+int32_t rt_CoderResult_length(McjObj* s);
+void rt_CoderResult_throwException(McjObj* s);
+McjObj* rt_Charset_newDecoder(McjObj* self);
+McjObj* rt_Charset_newEncoder(McjObj* self);
+McjObj* rt_Charset_decode(McjObj* self, McjObj* bb);
+McjObj* rt_Charset_encode_CB(McjObj* self, McjObj* cb);
+McjObj* rt_Charset_encode_S(McjObj* self, McjObj* str);
+McjObj* rt_CharsetDecoder_charset(McjObj* s);
+McjObj* rt_CharsetDecoder_onMalformedInput(McjObj* s, McjObj* act);
+McjObj* rt_CharsetDecoder_onUnmappableCharacter(McjObj* s, McjObj* act);
+McjObj* rt_CharsetDecoder_replaceWith(McjObj* s, McjObj* r);
+McjObj* rt_CharsetDecoder_reset(McjObj* s);
+McjObj* rt_CharsetDecoder_flush(McjObj* s, McjObj* out);
+McjObj* rt_CharsetDecoder_decode_BB(McjObj* s, McjObj* bb);
+McjObj* rt_CharsetDecoder_decode_3(McjObj* s, McjObj* in, McjObj* out, int32_t end_of_input);
+McjObj* rt_CharsetEncoder_charset(McjObj* s);
+McjObj* rt_CharsetEncoder_onMalformedInput(McjObj* s, McjObj* act);
+McjObj* rt_CharsetEncoder_onUnmappableCharacter(McjObj* s, McjObj* act);
+McjObj* rt_CharsetEncoder_replaceWith(McjObj* s, McjObj* arr);
+McjObj* rt_CharsetEncoder_reset(McjObj* s);
+McjObj* rt_CharsetEncoder_flush(McjObj* s, McjObj* out);
+int32_t rt_CharsetEncoder_canEncode_C(McjObj* s, int32_t c);
+McjObj* rt_CharsetEncoder_encode_CB(McjObj* s, McjObj* cb);
+McjObj* rt_URLDecoder_decode_CS(McjObj* s, McjObj* cs);
+McjObj* rt_URLDecoder_decode_S(McjObj* s, McjObj* enc);
+McjObj* mcj_new_EnumMap();
+void rt_EnumMap_init_Cls(McjObj* self, McjObj* key_type);
+McjObj* rt_Hashtable_keys(McjObj* self);
+McjObj* rt_Hashtable_elements(McjObj* self);
+McjObj* rt_Method_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Method_getAnnotationsByType(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Method_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls);
+McjObj* rt_Pattern_namedGroups(McjObj* self);
+McjObj* rt_Matcher_toMatchResult(McjObj* self);
+McjObj* rt_Matcher_usePattern(McjObj* self, McjObj* new_pat);
+McjObj* rt_Matcher_results(McjObj* self);

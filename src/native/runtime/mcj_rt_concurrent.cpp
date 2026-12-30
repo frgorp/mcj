@@ -647,6 +647,30 @@ int32_t rt_ReentrantLock_getHoldCount(McjObj* self) {
     std::lock_guard<std::mutex> lk(rl->mu);
     return (rl->hold_count > 0 && rl->owner == std::this_thread::get_id()) ? rl->hold_count : 0;
 }
+void rt_Lock_lockInterruptibly(McjObj* self) {
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    rt_ReentrantLock_lock(self);
+}
+int32_t rt_Lock_tryLock_JTU(McjObj* self, int64_t /*time*/, McjObj* unit) {
+    mcj_check_null(unit);
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    return rt_ReentrantLock_tryLock(self);
+}
+
+struct McjRWLockObj : McjObj {
+    McjObj* rlock = nullptr;
+    McjObj* wlock = nullptr;
+    McjRWLockObj() : McjObj(&MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock) {
+        rlock = mcj_alloc<McjReentrantLockObj>();
+        wlock = mcj_alloc<McjReentrantLockObj>();
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(rlock); v.visit(wlock); }
+};
+McjObj* mcj_new_ReentrantReadWriteLock() { return mcj_alloc<McjRWLockObj>(); }
+void rt_RRWL_init(McjObj* self) { mcj_check_null(self); }
+void rt_RRWL_init_Z(McjObj* self, int32_t /*fair*/) { mcj_check_null(self); }
+McjObj* rt_RRWL_readLock(McjObj* self) { return static_cast<McjRWLockObj*>(mcj_check_null(self))->rlock; }
+McjObj* rt_RRWL_writeLock(McjObj* self) { return static_cast<McjRWLockObj*>(mcj_check_null(self))->wlock; }
 
 struct McjCountDownLatchObj : McjObj {
     std::mutex mu;
@@ -827,26 +851,80 @@ void rt_TimeUnit_sleep(McjObj* self, int64_t timeout) {
     rt_Thread_sleep_JI(ms, static_cast<int32_t>(ns));
 }
 
-// LinkedBlockingQueue
+// LinkedBlockingQueue (also backs ArrayBlockingQueue, LinkedBlockingDeque, LinkedTransferQueue, SynchronousQueue)
 struct McjLbqObj : McjObj {
     std::mutex mu;
     std::condition_variable not_empty;
     std::condition_variable not_full;
     std::deque<McjObj*> q;
     int32_t capacity = std::numeric_limits<int32_t>::max();
-    McjLbqObj() : McjObj(&MCJ_CLS_java_util_concurrent_LinkedBlockingQueue) {}
+    explicit McjLbqObj(const McjClassInfo* k = &MCJ_CLS_java_util_concurrent_LinkedBlockingQueue) : McjObj(k) {}
     void mcj_trace(McjGcVisitor& v) override {
         std::lock_guard<std::mutex> lk(mu);
         for (McjObj* e : q) v.visit(e);
     }
+    McjObj* j_iterator() override {
+        std::vector<McjObj*> snap;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            snap.assign(q.begin(), q.end());
+        }
+        if (klass && klass->cls_id == MCJ_CID_SYNCHRONOUS_QUEUE) {
+            return rt_Collections_emptyIterator();
+        }
+        auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+        l->items = std::move(snap);
+        return l->j_iterator();
+    }
+    McjString* j_toString() override {
+        std::lock_guard<std::mutex> lk(mu);
+        std::string out = "[";
+        for (size_t i = 0; i < q.size(); ++i) {
+            if (i) out += ", ";
+            out += mcj_obj_to_utf8(q[i]);
+        }
+        out += "]";
+        return mcj_str_from_utf8(out);
+    }
 };
 
-McjObj* mcj_new_LinkedBlockingQueue() { return mcj_alloc<McjLbqObj>(); }
+McjObj* mcj_new_LinkedBlockingQueue() { return mcj_alloc<McjLbqObj>(&MCJ_CLS_java_util_concurrent_LinkedBlockingQueue); }
+McjObj* mcj_new_ArrayBlockingQueue() { return mcj_alloc<McjLbqObj>(&MCJ_CLS_java_util_concurrent_ArrayBlockingQueue); }
+McjObj* mcj_new_LinkedBlockingDeque() { return mcj_alloc<McjLbqObj>(&MCJ_CLS_java_util_concurrent_LinkedBlockingDeque); }
+McjObj* mcj_new_LinkedTransferQueue() { return mcj_alloc<McjLbqObj>(&MCJ_CLS_java_util_concurrent_LinkedTransferQueue); }
+McjObj* mcj_new_SynchronousQueue() {
+    auto* sq = mcj_alloc<McjLbqObj>(&MCJ_CLS_java_util_concurrent_SynchronousQueue);
+    sq->capacity = 0;
+    return sq;
+}
 void rt_LBQ_init(McjObj* self) { mcj_check_null(self); }
+void rt_LBQ_init_Z(McjObj* self, int32_t /*fair*/) { mcj_check_null(self); }
 void rt_LBQ_init_I(McjObj* self, int32_t cap) {
     auto* lbq = static_cast<McjLbqObj*>(mcj_check_null(self));
     if (cap <= 0) mcj_throw_iae("capacity must be positive");
     lbq->capacity = cap;
+}
+void rt_LBQ_init_IZ(McjObj* self, int32_t cap, int32_t /*fair*/) { rt_LBQ_init_I(self, cap); }
+namespace mcj_rt_internal {
+bool lbq_offer(McjObj* o, McjObj* e);
+}
+void rt_LBQ_init_Col(McjObj* self, McjObj* col) {
+    mcj_check_null(self);
+    mcj_check_null(col);
+    McjObj* it = col->j_iterator();
+    while (it->j_hasNext()) {
+        McjObj* e = mcj_check_null(it->j_next());
+        if (!mcj_rt_internal::lbq_offer(self, e)) mcj_throw_ise("Queue full");
+    }
+}
+void rt_LBQ_init_IZCol(McjObj* self, int32_t cap, int32_t fair, McjObj* col) {
+    rt_LBQ_init_IZ(self, cap, fair);
+    mcj_check_null(col);
+    McjObj* it = col->j_iterator();
+    while (it->j_hasNext()) {
+        McjObj* e = mcj_check_null(it->j_next());
+        if (!mcj_rt_internal::lbq_offer(self, e)) mcj_throw_iae("Collection exceeds capacity");
+    }
 }
 void rt_LBQ_put(McjObj* self, McjObj* e) {
     auto* lbq = static_cast<McjLbqObj*>(mcj_check_null(self));
@@ -889,7 +967,11 @@ McjObj* rt_LBQ_take(McjObj* self) {
 
 namespace mcj_rt_internal {
 bool is_lbq(McjObj* o) {
-    return o && o->klass && o->klass->cls_id == MCJ_CID_LINKED_BLOCKING_QUEUE;
+    if (!o || !o->klass) return false;
+    int32_t id = o->klass->cls_id;
+    return id == MCJ_CID_LINKED_BLOCKING_QUEUE || id == MCJ_CID_ARRAY_BLOCKING_QUEUE ||
+           id == MCJ_CID_LINKED_BLOCKING_DEQUE || id == MCJ_CID_LINKED_TRANSFER_QUEUE ||
+           id == MCJ_CID_SYNCHRONOUS_QUEUE;
 }
 int32_t lbq_size(McjObj* o) {
     auto* lbq = static_cast<McjLbqObj*>(o);
@@ -907,6 +989,17 @@ bool lbq_offer(McjObj* o, McjObj* e) {
     lbq->not_empty.notify_one();
     return true;
 }
+bool lbq_offer_first(McjObj* o, McjObj* e) {
+    mcj_check_null(e);
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    {
+        std::lock_guard<std::mutex> lk(lbq->mu);
+        if (static_cast<int32_t>(lbq->q.size()) >= lbq->capacity) return false;
+        lbq->q.push_front(e);
+    }
+    lbq->not_empty.notify_one();
+    return true;
+}
 McjObj* lbq_poll(McjObj* o) {
     auto* lbq = static_cast<McjLbqObj*>(o);
     McjObj* e = nullptr;
@@ -919,10 +1012,53 @@ McjObj* lbq_poll(McjObj* o) {
     lbq->not_full.notify_one();
     return e;
 }
+McjObj* lbq_poll_last(McjObj* o) {
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    McjObj* e = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(lbq->mu);
+        if (lbq->q.empty()) return nullptr;
+        e = lbq->q.back();
+        lbq->q.pop_back();
+    }
+    lbq->not_full.notify_one();
+    return e;
+}
 McjObj* lbq_peek(McjObj* o) {
     auto* lbq = static_cast<McjLbqObj*>(o);
     std::lock_guard<std::mutex> lk(lbq->mu);
     return lbq->q.empty() ? nullptr : lbq->q.front();
+}
+McjObj* lbq_peek_last(McjObj* o) {
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    std::lock_guard<std::mutex> lk(lbq->mu);
+    return lbq->q.empty() ? nullptr : lbq->q.back();
+}
+bool lbq_contains(McjObj* o, McjObj* e) {
+    if (!e) return false;
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    std::lock_guard<std::mutex> lk(lbq->mu);
+    for (McjObj* x : lbq->q) {
+        if (x == e || (x && x->j_equals(e))) return true;
+    }
+    return false;
+}
+bool lbq_remove(McjObj* o, McjObj* e) {
+    if (!e) return false;
+    auto* lbq = static_cast<McjLbqObj*>(o);
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(lbq->mu);
+        for (auto it = lbq->q.begin(); it != lbq->q.end(); ++it) {
+            if (*it == e || (*it && (*it)->j_equals(e))) {
+                lbq->q.erase(it);
+                removed = true;
+                break;
+            }
+        }
+    }
+    if (removed) lbq->not_full.notify_one();
+    return removed;
 }
 void lbq_clear(McjObj* o) {
     auto* lbq = static_cast<McjLbqObj*>(o);

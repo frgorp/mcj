@@ -462,7 +462,7 @@ McjString* mcj_str_intern(McjString* s) {
     std::lock_guard<std::mutex> lk(ip.mu);
     auto it = ip.pool.find(s->data);
     if (it != ip.pool.end()) return it->second;
-    mcj_gc_pin_object(s);
+    // Dynamically interned strings are weakly held (Java 7+); literals pin separately.
     ip.pool.emplace(s->data, s);
     return s;
 }
@@ -470,14 +470,41 @@ McjString* mcj_str_intern(McjString* s) {
 McjString* mcj_str_literal(const char* mutf8, size_t len) {
     std::u16string u16 = (mutf8 && len > 0) ? decode_mutf8_to_u16(mutf8, len) : std::u16string{};
     auto& ip = intern_pool();
-    std::lock_guard<std::mutex> lk(ip.mu);
-    auto it = ip.pool.find(u16);
-    if (it != ip.pool.end()) return it->second;
+    {
+        std::lock_guard<std::mutex> lk(ip.mu);
+        auto it = ip.pool.find(u16);
+        if (it != ip.pool.end()) {
+            mcj_gc_pin_object(it->second);
+            return it->second;
+        }
+    }
+    // Allocate outside ip.mu so a GC triggered by mcj_alloc cannot deadlock in gc_sweep_intern_pool().
     auto* s = mcj_alloc<McjString>(u16);
     mcj_gc_pin_object(s);
-    ip.pool.emplace(std::move(u16), s);
+    std::lock_guard<std::mutex> lk(ip.mu);
+    auto [it, inserted] = ip.pool.emplace(std::move(u16), s);
+    if (!inserted) {
+        mcj_gc_pin_object(it->second);
+        return it->second;
+    }
     return s;
 }
+
+namespace mcj_rt_internal {
+void gc_sweep_intern_pool() {
+    auto& ip = intern_pool();
+    std::lock_guard<std::mutex> lk(ip.mu);
+    for (auto it = ip.pool.begin(); it != ip.pool.end(); ) {
+        McjString* s = it->second;
+        if (s && (s->gc_bits & MCJ_GC_MANAGED) &&
+            (s->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) == 0) {
+            it = ip.pool.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+} // namespace mcj_rt_internal
 
 McjString* mcj_str_concat(McjString* const* parts, int32_t n) {
     if (!parts || n <= 0) return mcj_alloc<McjString>();
@@ -2490,7 +2517,8 @@ McjObj* rt_Objects_requireNonNull_msg(McjObj* o, McjObj* msg) {
 }
 McjObj* rt_Objects_requireNonNullElse(McjObj* o, McjObj* def) {
     if (o) return o;
-    return mcj_check_null(def);
+    if (!def) mcj_throw_npe("defaultObj");
+    return def;
 }
 int32_t rt_Objects_isNull(McjObj* o) { return o == nullptr ? 1 : 0; }
 int32_t rt_Objects_nonNull(McjObj* o) { return o != nullptr ? 1 : 0; }
@@ -2533,7 +2561,11 @@ McjObj* rt_String_transform(McjObj* self, McjObj* fn) {
 McjObj* mcj_string_case_insensitive_order() {
     struct Cmp : McjObj {
         Cmp() : McjObj(&MCJ_CLS_java_util_Comparator) {}
-        int32_t j_compare(McjObj* a, McjObj* b) override { return rt_String_compareToIgnoreCase(a, b); }
+        int32_t j_compare(McjObj* a, McjObj* b) override {
+            mcj_checkcast(mcj_check_null(a), &MCJ_CLS_java_lang_String);
+            mcj_checkcast(mcj_check_null(b), &MCJ_CLS_java_lang_String);
+            return rt_String_compareToIgnoreCase(a, b);
+        }
     };
     static Cmp c;
     return &c;
@@ -2775,7 +2807,10 @@ McjObj* rt_Objects_requireNonNull_Sup(McjObj* o, McjObj* sup) {
 }
 McjObj* rt_Objects_requireNonNullElseGet(McjObj* o, McjObj* sup) {
     if (o) return o;
-    return mcj_check_null(mcj_check_null(sup)->j_get());
+    if (!sup) mcj_throw_npe("supplier");
+    McjObj* r = sup->j_get();
+    if (!r) mcj_throw_npe("supplier.get()");
+    return r;
 }
 
 // Pass 2E: Character CharSequence/char[] code point helpers & String.lines
@@ -2873,4 +2908,49 @@ McjObj* rt_String_lines(McjObj* self) {
         }
     }
     return rt_Collection_stream(list);
+}
+
+// Milestone 3: Character Unicode identifier & UnicodeBlock support
+int32_t rt_Character_isUnicodeIdentifierStart(int32_t cp) {
+    if (cp < 0 || cp > 0x10FFFF) return 0;
+    return rt_Character_isLetter(cp);
+}
+int32_t rt_Character_isUnicodeIdentifierPart(int32_t cp) {
+    if (cp < 0 || cp > 0x10FFFF) return 0;
+    return (rt_Character_isLetterOrDigit(cp) || cp == '_' || rt_Character_isIdentifierIgnorable(cp)) ? 1 : 0;
+}
+
+namespace {
+struct McjUnicodeBlockObj : McjObj {
+    const char* name;
+    explicit McjUnicodeBlockObj(const char* n) : McjObj(&MCJ_CLS_java_lang_Character_UnicodeBlock), name(n) {}
+    McjString* j_toString() override { return mcj_str_from_utf8(name); }
+};
+} // namespace
+
+McjObj* mcj_unicode_block_basic_latin() { static McjUnicodeBlockObj b("BASIC_LATIN"); return &b; }
+McjObj* mcj_unicode_block_latin_1_supplement() { static McjUnicodeBlockObj b("LATIN_1_SUPPLEMENT"); return &b; }
+McjObj* mcj_unicode_block_general_punctuation() { static McjUnicodeBlockObj b("GENERAL_PUNCTUATION"); return &b; }
+McjObj* mcj_unicode_block_cjk() { static McjUnicodeBlockObj b("CJK_UNIFIED_IDEOGRAPHS"); return &b; }
+McjObj* mcj_unicode_block_high_surrogates() { static McjUnicodeBlockObj b("HIGH_SURROGATES"); return &b; }
+McjObj* mcj_unicode_block_high_pua_surrogates() { static McjUnicodeBlockObj b("HIGH_PRIVATE_USE_SURROGATES"); return &b; }
+McjObj* mcj_unicode_block_low_surrogates() { static McjUnicodeBlockObj b("LOW_SURROGATES"); return &b; }
+McjObj* mcj_unicode_block_pua() { static McjUnicodeBlockObj b("PRIVATE_USE_AREA"); return &b; }
+McjObj* mcj_unicode_block_specials() { static McjUnicodeBlockObj b("SPECIALS"); return &b; }
+
+McjObj* rt_Character_UnicodeBlock_of_I(int32_t cp) {
+    if (cp < 0 || cp > 0x10FFFF) mcj_throw_iae("Not a valid Unicode code point");
+    if (cp <= 0x007F) return mcj_unicode_block_basic_latin();
+    if (cp <= 0x00FF) return mcj_unicode_block_latin_1_supplement();
+    if (cp >= 0x2000 && cp <= 0x206F) return mcj_unicode_block_general_punctuation();
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return mcj_unicode_block_cjk();
+    if (cp >= 0xD800 && cp <= 0xDB7F) return mcj_unicode_block_high_surrogates();
+    if (cp >= 0xDB80 && cp <= 0xDBFF) return mcj_unicode_block_high_pua_surrogates();
+    if (cp >= 0xDC00 && cp <= 0xDFFF) return mcj_unicode_block_low_surrogates();
+    if (cp >= 0xE000 && cp <= 0xF8FF) return mcj_unicode_block_pua();
+    if (cp >= 0xFFF0 && cp <= 0xFFFF) return mcj_unicode_block_specials();
+    return nullptr;
+}
+McjObj* rt_Character_UnicodeBlock_of_C(int32_t c) {
+    return rt_Character_UnicodeBlock_of_I(c & 0xFFFF);
 }

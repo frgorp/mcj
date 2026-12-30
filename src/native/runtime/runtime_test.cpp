@@ -696,6 +696,116 @@ void test_milestone2_fixes() {
     CHECK(rt_ByteBuffer_getInt_I(bb, 0) == 0x11223344);
 }
 
+void test_milestone3_fixes() {
+    // 1. Objects.requireNonNullElse / requireNonNullElseGet exact NPE messages
+    try { rt_Objects_requireNonNullElse(nullptr, nullptr); CHECK(false); }
+    catch (McjObj* ex) { CHECK(static_cast<McjThrowable*>(ex)->detail_message->to_utf8() == "defaultObj"); }
+    try { rt_Objects_requireNonNullElseGet(nullptr, nullptr); CHECK(false); }
+    catch (McjObj* ex) { CHECK(static_cast<McjThrowable*>(ex)->detail_message->to_utf8() == "supplier"); }
+
+    // 2. Character.UnicodeBlock & negative code points
+    CHECK(rt_Character_UnicodeBlock_of_C(0xFFFE) == mcj_unicode_block_specials());
+    CHECK(rt_Character_UnicodeBlock_of_C(0xFFFF) == mcj_unicode_block_specials());
+    CHECK(rt_Character_UnicodeBlock_of_I('A') == mcj_unicode_block_basic_latin());
+    CHECK(rt_Character_isUnicodeIdentifierStart(-1) == 0);
+    CHECK(rt_Character_isUnicodeIdentifierPart(0x110000) == 0);
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_Character_UnicodeBlock_of_I(-1));
+
+    // 3. Primitive ByteBuffer views & CharBuffer.slice(II) / equals
+    McjObj* bb = rt_ByteBuffer_allocate(16);
+    McjObj* sb = rt_ByteBuffer_asShortBuffer(bb);
+    rt_ShortBuffer_put_I(sb, 0, 0x1234);
+    CHECK(rt_ByteBuffer_getShort_I(bb, 0) == 0x1234);
+    McjObj* lb = rt_ByteBuffer_asLongBuffer(bb);
+    rt_LongBuffer_put_I(lb, 1, 0x0102030405060708LL);
+    CHECK(rt_LongBuffer_get_I(lb, 1) == 0x0102030405060708LL);
+    McjObj* cb = rt_CharBuffer_wrap_CS(S("0123test89"));
+    McjObj* sl = rt_CharBuffer_slice_II(cb, 4, 4);
+    CHECK(sl->j_toString()->to_utf8() == "test");
+    CHECK(sl->j_equals(rt_CharBuffer_wrap_CS(S("test"))));
+    CHECK_THROWS(MCJ_CID_INDEX_OUT_OF_BOUNDS_EXCEPTION, rt_CharBuffer_slice_II(cb, 8, 5));
+
+    // 4. CharsetDecoder / URLDecoder
+    McjObj* dec = rt_Charset_newDecoder(mcj_charset_utf8());
+    rt_CharsetDecoder_onMalformedInput(dec, mcj_coding_error_report());
+    McjObj* raw_b = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, 2);
+    static_cast<McjByteArray*>(raw_b)->elems = {'h', 'i'};
+    McjObj* dec_cb = rt_CharsetDecoder_decode_BB(dec, rt_ByteBuffer_wrap_B(raw_b));
+    CHECK(dec_cb->j_toString()->to_utf8() == "hi");
+    McjObj* bad_b = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, 1);
+    static_cast<McjByteArray*>(bad_b)->elems = {static_cast<int8_t>(0xFF)};
+    CHECK_THROWS(MCJ_CID_MALFORMED_INPUT_EXCEPTION, rt_CharsetDecoder_decode_BB(dec, rt_ByteBuffer_wrap_B(bad_b)));
+    CHECK(static_cast<McjString*>(rt_URLDecoder_decode_S(S("a+b%21"), S("UTF-8")))->to_utf8() == "a b!");
+
+    // 5. EnumMap, live Map.values(), entrySet().equals(), TreeMap CASE_INSENSITIVE_ORDER
+    McjObj* em = mcj_new_EnumMap();
+    rt_EnumMap_init_Cls(em, mcj_get_class_obj(&MCJ_CLS_java_math_RoundingMode));
+    rt_Map_put(em, mcj_rounding_mode(0), S("up"));
+    CHECK(rt_Map_size(em) == 1);
+    McjObj* hm1 = mcj_new_HashMap();
+    McjObj* hm2 = mcj_new_HashMap();
+    rt_Map_put(hm1, S("k"), S("v"));
+    rt_Map_put(hm2, S("k"), S("v"));
+    CHECK(rt_Map_entrySet(hm1)->j_equals(rt_Map_entrySet(hm2)));
+    McjObj* rm_list = mcj_new_ArrayList();
+    rt_Collection_add(rm_list, S("v"));
+    rt_Collection_removeAll(rt_Map_values(hm1), rm_list);
+    CHECK(rt_Map_isEmpty(hm1) == 1);
+    McjObj* tm = mcj_new_TreeMap();
+    rt_TreeMap_init_Cmp(tm, mcj_string_case_insensitive_order());
+    CHECK_THROWS(MCJ_CID_NULL_POINTER_EXCEPTION, rt_Map_put(tm, nullptr, S("x")));
+    CHECK_THROWS(MCJ_CID_CLASS_CAST_EXCEPTION, rt_Map_put(tm, mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object), S("x")));
+
+    // 6. Collections empty singletons, Hashtable.keys/elements, asLifoQueue, Base64.wrap
+    CHECK(rt_Collections_emptyIterator() == rt_Collections_emptyListIterator());
+    CHECK(rt_Collections_emptyIterator() == rt_Collections_emptyEnumeration());
+    McjObj* ht = mcj_new_Hashtable();
+    CHECK(rt_Hashtable_keys(ht) == rt_Collections_emptyEnumeration());
+    CHECK(rt_Hashtable_elements(ht) == rt_Collections_emptyEnumeration());
+    McjObj* lbd = mcj_new_LinkedBlockingDeque();
+    rt_LBQ_init_I(lbd, 2);
+    McjObj* lifo = rt_Collections_asLifoQueue(lbd);
+    CHECK(rt_Deque_offer(lifo, S("a")) == 1);
+    CHECK(rt_Deque_offer(lifo, S("b")) == 1);
+    CHECK(rt_Deque_offer(lifo, S("c")) == 0);
+    CHECK(static_cast<McjString*>(rt_Deque_poll(lifo))->to_utf8() == "b");
+    McjObj* sep = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, 3);
+    static_cast<McjByteArray*>(sep)->elems = {'$', '$', '$'};
+    McjObj* b64e = rt_Base64_getMimeEncoder_IB(2, sep); // rounds down to 0 -> no separator
+    McjObj* baos = mcj_new_ByteArrayOutputStream();
+    McjObj* wos = rt_Base64Encoder_wrap(b64e, baos);
+    static_cast<McjOutputStream*>(wos)->os_write_buf(static_cast<McjByteArray*>(raw_b), 0, 2);
+    static_cast<McjOutputStream*>(wos)->os_close();
+    CHECK(static_cast<McjString*>(rt_BAOS_toString(baos))->to_utf8() == "aGk=");
+
+    // 7. Pattern.namedGroups & Matcher.toMatchResult
+    McjObj* pat = rt_Pattern_compile(S("(?<first>[a-z]+)-(?<num>[0-9]+)"));
+    CHECK(rt_Map_size(rt_Pattern_namedGroups(pat)) == 2);
+    McjObj* mat = rt_Pattern_matcher(pat, S("abc-42"));
+    CHECK(rt_Matcher_matches(mat) == 1);
+    McjObj* mr = rt_Matcher_toMatchResult(mat);
+    CHECK(static_cast<McjString*>(rt_MatchResult_group_S(mr, S("first")))->to_utf8() == "abc");
+    CHECK(static_cast<McjString*>(rt_MatchResult_group_S(mr, S("num")))->to_utf8() == "42");
+
+    // 8. List.sort subList modCount (JDK-8340572) & ReentrantLock as Lock
+    McjObj* lst = mcj_new_ArrayList();
+    rt_Collection_add(lst, rt_Integer_valueOf_I(2));
+    rt_Collection_add(lst, rt_Integer_valueOf_I(1));
+    McjObj* sub = rt_List_subList(lst, 0, 2);
+    rt_List_sort(sub, nullptr); // does not throw or invalidate root
+    rt_List_sort(lst, nullptr); // increments root modCount
+    CHECK_THROWS(MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, rt_List_sort(sub, nullptr));
+    McjObj* rl = mcj_new_ReentrantLock();
+    CHECK(mcj_instanceof(rl, &MCJ_CLS_java_util_concurrent_locks_Lock));
+    McjObj* rrwl = mcj_new_ReentrantReadWriteLock();
+    CHECK(mcj_instanceof(rt_RRWL_readLock(rrwl), &MCJ_CLS_java_util_concurrent_locks_Lock));
+    CHECK(mcj_instanceof(rt_RRWL_writeLock(rrwl), &MCJ_CLS_java_util_concurrent_locks_Lock));
+
+    // 9. List.of/String.intern literal vs dynamic pinning
+    McjString* lit = mcj_str_literal("m3_pinned_lit", 13);
+    CHECK((lit->gc_bits & MCJ_GC_PINNED) != 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -712,6 +822,7 @@ int main(int argc, char** argv) {
         test_math_and_zip();
         test_reflection_and_resources();
         test_milestone2_fixes();
+        test_milestone3_fixes();
     } catch (McjObj* ex) {
         mcj_print_uncaught_exception(ex);
         return 2;

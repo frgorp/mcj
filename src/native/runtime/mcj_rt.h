@@ -397,6 +397,37 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_SYSTEM_LOGGER_LEVEL = 428,
     MCJ_CID_OBJECT_STREAM_FIELD = 429,
 
+    // Additional runtime classes (Milestone 3)
+    MCJ_CID_SHORT_BUFFER = 430,
+    MCJ_CID_LONG_BUFFER = 431,
+    MCJ_CID_FLOAT_BUFFER = 432,
+    MCJ_CID_DOUBLE_BUFFER = 433,
+    MCJ_CID_CHARSET_DECODER = 434,
+    MCJ_CID_CHARSET_ENCODER = 435,
+    MCJ_CID_CODING_ERROR_ACTION = 436,
+    MCJ_CID_CODER_RESULT = 437,
+    MCJ_CID_CHARACTER_CODING_EXCEPTION = 438,
+    MCJ_CID_MALFORMED_INPUT_EXCEPTION = 439,
+    MCJ_CID_UNMAPPABLE_CHARACTER_EXCEPTION = 440,
+    MCJ_CID_LOCK = 441,
+    MCJ_CID_READ_WRITE_LOCK = 442,
+    MCJ_CID_REENTRANT_READ_WRITE_LOCK = 443,
+    MCJ_CID_CHARACTER_UNICODE_BLOCK = 444,
+    MCJ_CID_MATCH_RESULT = 445,
+    MCJ_CID_COLLECTOR_CHARACTERISTICS = 446,
+    MCJ_CID_ARRAY_BLOCKING_QUEUE = 447,
+    MCJ_CID_LINKED_BLOCKING_DEQUE = 448,
+    MCJ_CID_LINKED_TRANSFER_QUEUE = 449,
+    MCJ_CID_SYNCHRONOUS_QUEUE = 450,
+    MCJ_CID_ENUMERATION = 451,
+    MCJ_CID_URL_DECODER = 452,
+    MCJ_CID_ENUM_MAP = 453,
+    MCJ_CID_ABSTRACT_COLLECTION = 454,
+    MCJ_CID_ABSTRACT_LIST = 455,
+    MCJ_CID_ABSTRACT_SET = 456,
+    MCJ_CID_ABSTRACT_QUEUE = 457,
+    MCJ_CID_ABSTRACT_MAP = 458,
+
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
 };
@@ -1042,6 +1073,35 @@ extern const McjClassInfo MCJ_CLS_java_nio_InvalidMarkException;
 extern const McjClassInfo MCJ_CLS_java_lang_System_Logger;
 extern const McjClassInfo MCJ_CLS_java_lang_System_Logger_Level;
 extern const McjClassInfo MCJ_CLS_java_io_ObjectStreamField;
+extern const McjClassInfo MCJ_CLS_java_nio_ShortBuffer;
+extern const McjClassInfo MCJ_CLS_java_nio_LongBuffer;
+extern const McjClassInfo MCJ_CLS_java_nio_FloatBuffer;
+extern const McjClassInfo MCJ_CLS_java_nio_DoubleBuffer;
+extern const McjClassInfo MCJ_CLS_java_nio_charset_CharsetDecoder;
+extern const McjClassInfo MCJ_CLS_java_nio_charset_CharsetEncoder;
+extern const McjClassInfo MCJ_CLS_java_nio_charset_CodingErrorAction;
+extern const McjClassInfo MCJ_CLS_java_nio_charset_CoderResult;
+extern const McjClassInfo MCJ_CLS_java_nio_charset_CharacterCodingException;
+extern const McjClassInfo MCJ_CLS_java_nio_charset_MalformedInputException;
+extern const McjClassInfo MCJ_CLS_java_nio_charset_UnmappableCharacterException;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_locks_Lock;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_locks_ReadWriteLock;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock;
+extern const McjClassInfo MCJ_CLS_java_lang_Character_UnicodeBlock;
+extern const McjClassInfo MCJ_CLS_java_util_regex_MatchResult;
+extern const McjClassInfo MCJ_CLS_java_util_stream_Collector_Characteristics;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_ArrayBlockingQueue;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_LinkedBlockingDeque;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_LinkedTransferQueue;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_SynchronousQueue;
+extern const McjClassInfo MCJ_CLS_java_util_Enumeration;
+extern const McjClassInfo MCJ_CLS_java_net_URLDecoder;
+extern const McjClassInfo MCJ_CLS_java_util_EnumMap;
+extern const McjClassInfo MCJ_CLS_java_util_AbstractCollection;
+extern const McjClassInfo MCJ_CLS_java_util_AbstractList;
+extern const McjClassInfo MCJ_CLS_java_util_AbstractSet;
+extern const McjClassInfo MCJ_CLS_java_util_AbstractQueue;
+extern const McjClassInfo MCJ_CLS_java_util_AbstractMap;
 
 // ---------------------------------------------------------------------------
 // 11. Core Inheritable Java Object Structs

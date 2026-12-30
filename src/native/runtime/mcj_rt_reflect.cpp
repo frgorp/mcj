@@ -1072,6 +1072,14 @@ McjObj* rt_Class_getEnumConstants(McjObj* self) {
         for (int32_t i = 0; i < 7; ++i) arr->elems[static_cast<size_t>(i)] = mcj_time_unit(i);
         return arr;
     }
+    // Ensure enum <clinit>()V has run before reading static enum constant fields
+    for (uint32_t i = 0; i < ci->method_count; ++i) {
+        const auto& m = ci->methods[i];
+        if (m.invoke && std::strcmp(m.name, "<clinit>") == 0 && std::strcmp(m.desc, "()V") == 0) {
+            m.invoke(nullptr, nullptr, 0);
+            break;
+        }
+    }
     std::string self_desc = ci_to_desc(ci);
     std::vector<McjObj*> vals;
     for (uint32_t i = 0; i < ci->field_count; ++i) {
@@ -1128,6 +1136,7 @@ McjObj* rt_Class_getConstructor(McjObj* self, McjObj* param_types) {
     throw_ex(&MCJ_CLS_java_lang_NoSuchMethodException, "<init>");
 }
 McjObj* rt_Class_getAnnotation(McjObj* self, McjObj* ann_cls) { mcj_check_null(self); mcj_check_null(ann_cls); return nullptr; }
+McjObj* rt_Class_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls) { return rt_Class_getAnnotation(self, ann_cls); }
 int32_t rt_Class_isAnnotationPresent(McjObj* self, McjObj* ann_cls) { return rt_Class_getAnnotation(self, ann_cls) != nullptr ? 1 : 0; }
 
 int32_t rt_Field_isSynthetic(McjObj* self) {
@@ -1261,6 +1270,18 @@ McjObj* rt_MethodHandles_lookup() {
 McjObj* rt_Class_getAnnotationsByType(McjObj* self, McjObj* ann_cls) {
     mcj_check_null(self);
     return mcj_new_obj_array(as_ci(ann_cls), 0);
+}
+McjObj* rt_Class_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls) {
+    return rt_Class_getAnnotationsByType(self, ann_cls);
+}
+McjObj* rt_Method_getDeclaredAnnotation(McjObj* self, McjObj* ann_cls) {
+    mcj_check_null(self); mcj_check_null(ann_cls); return nullptr;
+}
+McjObj* rt_Method_getAnnotationsByType(McjObj* self, McjObj* ann_cls) {
+    mcj_check_null(self); return mcj_new_obj_array(as_ci(ann_cls), 0);
+}
+McjObj* rt_Method_getDeclaredAnnotationsByType(McjObj* self, McjObj* ann_cls) {
+    mcj_check_null(self); return mcj_new_obj_array(as_ci(ann_cls), 0);
 }
 McjObj* rt_ObjectStreamClass_getFields(McjObj* self) {
     mcj_check_null(self);
