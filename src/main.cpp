@@ -13,9 +13,13 @@
 #include "native/aot_compiler.h"
 #include "native/aot_loader.h"
 
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -41,6 +45,7 @@ void print_usage() {
         "  --api <level>              Android API level for android.jar (default: latest)\n"
         "  --no-android               Do not auto-load android.jar (use JDK stdlib)\n"
         "  --k2                       Force Kotlin .kt files through one-shot Kotlin K2 compiler\n"
+        "  --no-java-fallback         Disable fallback to Kotlin K2/JVM when native compilation fails\n"
         "  --dex <out.dex>            Emit Android classes.dex directly (skips d8!)\n"
         "  --dex-only <out.dex>       Emit only classes.dex (do not write .class files)\n"
         "  --native <out>             AOT-compile to native ELF binary (or .so with --shared)\n"
@@ -150,6 +155,82 @@ bool compile_sources_in_memory(
         return false;
     }
     if (ms_emit_out) *ms_emit_out = t_emit.elapsed_ms();
+    return true;
+}
+
+bool run_k2_cli(
+    const std::vector<std::string>& k2_kt_files,
+    const std::vector<std::string>& java_files,
+    const std::vector<std::string>& cp_entries,
+    const std::vector<std::string>& extra_cp_dirs,
+    bool use_android,
+    const std::string& android_sdk,
+    int api_level,
+    const std::string& out_dir) {
+    auto tc = mcj::locate_kotlin_toolchain();
+    if (!tc.valid()) {
+        std::cerr << "mcj: .kt file uses advanced Kotlin/Compose features requiring Kotlin K2 jars in ~/.gradle/caches\n";
+        return false;
+    }
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+    mcj::KotlinCompileRequest req;
+    req.project_id = "cli:" + fs::current_path().string();
+    req.project_root = fs::current_path().string();
+    req.build_dir = mcj::get_cache_dir() + "/cli-k2";
+    req.output_dir = out_dir;
+    req.kotlin_version = tc.version;
+    req.incremental = false;
+    for (const auto& d : extra_cp_dirs) {
+        if (!d.empty()) req.classpath.push_back(d);
+    }
+    for (const auto& cpe : cp_entries) {
+        for (const auto& p : mcj::split_string(cpe, ':')) if (!p.empty()) req.classpath.push_back(p);
+    }
+    req.classpath.push_back(tc.stdlib);
+    if (use_android) {
+        std::string ajar = mcj::find_android_jar(android_sdk, api_level);
+        if (!ajar.empty()) req.classpath.push_back(ajar);
+    }
+    bool has_compose = false;
+    bool has_serialization = false;
+    for (const auto& cp_item : req.classpath) {
+        if (cp_item.find("compose-runtime") != std::string::npos ||
+            cp_item.find("compose/runtime") != std::string::npos) {
+            has_compose = true;
+        }
+        if (cp_item.find("kotlinx-serialization") != std::string::npos) {
+            has_serialization = true;
+        }
+    }
+    if (has_compose && !tc.compose_plugin.empty()) req.plugin_jars.push_back(tc.compose_plugin);
+    if (has_serialization && !tc.serialization_plugin.empty()) req.plugin_jars.push_back(tc.serialization_plugin);
+    req.all_sources = k2_kt_files;
+    req.all_sources.insert(req.all_sources.end(), java_files.begin(), java_files.end());
+
+    auto resp = mcj::compile_kotlin_k2(tc, req);
+    if (!resp.output.empty()) std::cerr << resp.output;
+    return resp.ok;
+}
+
+bool emit_dex_from_dir(
+    const std::string& out_dir,
+    const std::vector<mcj::EmittedClass>& extra_classes,
+    const std::string& dex_out) {
+    std::vector<std::vector<uint8_t>> bufs;
+    std::error_code ec;
+    for (const auto& entry : fs::recursive_directory_iterator(out_dir, ec)) {
+        if (entry.is_regular_file() && mcj::ends_with(entry.path().string(), ".class")) {
+            std::vector<uint8_t> b;
+            if (mcj::read_file_bytes(entry.path().string(), b)) bufs.push_back(std::move(b));
+        }
+    }
+    for (const auto& c : extra_classes) bufs.push_back(c.bytes);
+    std::vector<uint8_t> dex_bytes;
+    if (!mcj::compile_classes_to_dex(bufs, dex_bytes) || !mcj::write_file_bytes(dex_out, dex_bytes)) {
+        std::cerr << "mcj: failed to write DEX output: " << dex_out << "\n";
+        return false;
+    }
     return true;
 }
 
@@ -748,6 +829,8 @@ int main(int argc, char** argv) {
     bool use_android = true;
     bool show_stats = false;
     bool force_k2 = false;
+    const char* njf_env = std::getenv("MCJ_NO_JAVA_FALLBACK");
+    bool no_java_fallback = (njf_env && std::string(njf_env) == "1");
     int api_level = 0;
     std::string android_sdk = mcj::detect_android_sdk();
     std::vector<std::string> cp_entries;
@@ -774,6 +857,7 @@ int main(int argc, char** argv) {
         else if (a == "--api" && i + 1 < args.size()) { api_level = std::atoi(args[++i].c_str()); }
         else if (a == "--no-android") { use_android = false; }
         else if (a == "--k2") { force_k2 = true; }
+        else if (a == "--no-java-fallback") { no_java_fallback = true; }
         else if (a == "--dex" && i + 1 < args.size()) { dex_out = args[++i]; }
         else if (a == "--dex-only" && i + 1 < args.size()) { dex_out = args[++i]; write_classes = false; }
         else if (a == "--native" && i + 1 < args.size()) { native_out = args[++i]; }
@@ -827,67 +911,159 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Check if any .kt file requires full Kotlin K2 / Compose / Serialization / Coroutines plugins
-    bool need_k2 = force_k2 && !kt_files.empty();
+    // Partition .kt files into native C++ vs Kotlin K2 (unless --k2 forces full K2).
     std::vector<std::string> kt_sources(kt_files.size());
+    mcj::KtPartition kt_part;
     if (!kt_files.empty()) {
         mcj::parallel_for(kt_files.size(), [&](size_t i) {
             mcj::read_file_string(kt_files[i], kt_sources[i]);
         });
-        if (!need_k2) {
-            for (const auto& s : kt_sources) {
-                if (mcj::kt_needs_k2(s)) { need_k2 = true; break; }
-            }
+        if (force_k2) {
+            kt_part.k2_indices.reserve(kt_files.size());
+            kt_part.reasons.assign(kt_files.size(), "--k2");
+            for (size_t i = 0; i < kt_files.size(); ++i) kt_part.k2_indices.push_back(i);
+        } else {
+            kt_part = mcj::partition_kotlin_files(kt_files, kt_sources);
         }
     }
 
-    if (need_k2) {
-        auto tc = mcj::locate_kotlin_toolchain();
-        if (!tc.valid()) {
-            std::cerr << "mcj: .kt file uses advanced Kotlin/Compose features requiring Kotlin K2 jars in ~/.gradle/caches\n";
+    auto compile_java_after_k2 = [&](const std::vector<std::string>& extra_cp,
+                                     std::vector<mcj::EmittedClass>& java_emitted) -> bool {
+        if (java_files.empty()) return true;
+        std::vector<std::string> java_cp = cp_entries;
+        java_cp.push_back(out_dir);
+        for (const auto& d : extra_cp) {
+            if (!d.empty()) java_cp.push_back(d);
+        }
+        if (!compile_sources_in_memory(java_files, {}, java_cp, use_android, android_sdk, api_level, java_emitted)) {
+            return false;
+        }
+        if (write_classes) {
+            mcj::parallel_for(java_emitted.size(), [&](size_t i) {
+                std::string path = out_dir + "/" + java_emitted[i].internal_name + ".class";
+                mcj::write_file_bytes(path, java_emitted[i].bytes);
+            });
+        }
+        return true;
+    };
+
+    auto fallback_full_k2 = [&]() -> int {
+        if (!run_k2_cli(kt_files, java_files, cp_entries, {}, use_android, android_sdk, api_level, out_dir)) {
             return 1;
         }
-        mcj::KotlinCompileRequest req;
-        req.project_id = "cli:" + fs::current_path().string();
-        req.project_root = fs::current_path().string();
-        req.build_dir = mcj::get_cache_dir() + "/cli-k2";
-        req.output_dir = out_dir;
-        req.kotlin_version = tc.version;
-        req.incremental = false;
-        for (const auto& cpe : cp_entries) {
-            for (const auto& p : mcj::split_string(cpe, ':')) if (!p.empty()) req.classpath.push_back(p);
-        }
-        req.classpath.push_back(tc.stdlib);
-        if (use_android) {
-            std::string ajar = mcj::find_android_jar(android_sdk, api_level);
-            if (!ajar.empty()) req.classpath.push_back(ajar);
-        }
-        if (!tc.compose_plugin.empty()) req.plugin_jars.push_back(tc.compose_plugin);
-        if (!tc.serialization_plugin.empty()) req.plugin_jars.push_back(tc.serialization_plugin);
-        req.all_sources = kt_files;
-        req.all_sources.insert(req.all_sources.end(), java_files.begin(), java_files.end());
-
-        auto resp = mcj::compile_kotlin_k2(tc, req);
-        if (!resp.output.empty()) std::cerr << resp.output;
-        if (!resp.ok) return 1;
-
+        std::vector<mcj::EmittedClass> java_emitted;
+        if (!compile_java_after_k2({}, java_emitted)) return 1;
         if (!dex_out.empty()) {
-            std::vector<std::vector<uint8_t>> bufs;
-            std::error_code ec;
-            for (const auto& entry : fs::recursive_directory_iterator(out_dir, ec)) {
-                if (entry.is_regular_file() && mcj::ends_with(entry.path().string(), ".class")) {
-                    std::vector<uint8_t> b;
-                    if (mcj::read_file_bytes(entry.path().string(), b)) bufs.push_back(std::move(b));
-                }
-            }
-            std::vector<uint8_t> dex_bytes;
-            if (!mcj::compile_classes_to_dex(bufs, dex_bytes) || !mcj::write_file_bytes(dex_out, dex_bytes)) {
-                std::cerr << "mcj: failed to write DEX output: " << dex_out << "\n";
-                return 1;
-            }
+            std::vector<mcj::EmittedClass> extra;
+            if (!write_classes) extra = std::move(java_emitted);
+            if (!emit_dex_from_dir(out_dir, extra, dex_out)) return 1;
         }
         if (show_stats) {
             std::cerr << "[mcj/k2] compiled " << kt_files.size() << " .kt + " << java_files.size()
+                      << " .java in " << total_timer.elapsed_ms() << " ms\n";
+        }
+        return 0;
+    };
+
+    if (!kt_part.k2_indices.empty()) {
+        if (kt_part.native_indices.empty()) {
+            return fallback_full_k2();
+        }
+        // Mixed mode: compile native_indices in C++ into a temp dir, put it on K2's classpath
+        // for k2_indices + java_files, then merge into out_dir / DEX.
+        // If a native .kt candidate references a .java file passed in the same CLI batch,
+        // promote it to K2 so sema.cpp cannot silently emit unresolved references before K2 runs.
+        std::vector<std::string> java_stems;
+        java_stems.reserve(java_files.size());
+        for (const auto& jf : java_files) {
+            std::string st = fs::path(jf).stem().string();
+            if (!st.empty()) java_stems.push_back(std::move(st));
+        }
+        auto mentions_ident = [](const std::string& src, const std::string& id) -> bool {
+            auto is_id = [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '$'; };
+            size_t pos = 0;
+            while ((pos = src.find(id, pos)) != std::string::npos) {
+                bool left_ok = (pos == 0) || !is_id(static_cast<unsigned char>(src[pos - 1]));
+                size_t end = pos + id.size();
+                bool right_ok = (end == src.size()) || !is_id(static_cast<unsigned char>(src[end]));
+                if (left_ok && right_ok) return true;
+                pos = end;
+            }
+            return false;
+        };
+        std::vector<std::string> native_kt_files, k2_kt_files;
+        native_kt_files.reserve(kt_part.native_indices.size());
+        k2_kt_files.reserve(kt_part.k2_indices.size());
+        for (size_t idx : kt_part.k2_indices) k2_kt_files.push_back(kt_files[idx]);
+        for (size_t idx : kt_part.native_indices) {
+            bool refs_java = false;
+            for (const auto& st : java_stems) {
+                if (mentions_ident(kt_sources[idx], st)) { refs_java = true; break; }
+            }
+            if (refs_java) k2_kt_files.push_back(kt_files[idx]);
+            else native_kt_files.push_back(kt_files[idx]);
+        }
+        if (native_kt_files.empty()) {
+            return fallback_full_k2();
+        }
+
+        uint64_t nonce = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()) ^
+            (static_cast<uint64_t>(getpid()) << 20);
+        std::string native_kt_dir = mcj::get_cache_dir() + "/cli-native-kt-" + mcj::hex64(nonce);
+        struct TempDirGuard {
+            std::string path;
+            ~TempDirGuard() {
+                if (!path.empty()) {
+                    std::error_code ec;
+                    fs::remove_all(path, ec);
+                }
+            }
+        } dir_guard{native_kt_dir};
+
+        std::vector<mcj::EmittedClass> native_emitted;
+        bool native_ok = compile_sources_in_memory(
+            {}, native_kt_files, cp_entries, use_android, android_sdk, api_level, native_emitted);
+        bool k2_ok = false;
+        if (native_ok) {
+            std::error_code ec;
+            fs::create_directories(native_kt_dir, ec);
+            mcj::parallel_for(native_emitted.size(), [&](size_t i) {
+                std::string path = native_kt_dir + "/" + native_emitted[i].internal_name + ".class";
+                mcj::write_file_bytes(path, native_emitted[i].bytes);
+            });
+            k2_ok = run_k2_cli(k2_kt_files, java_files, cp_entries, {native_kt_dir},
+                               use_android, android_sdk, api_level, out_dir);
+        }
+
+        if (!native_ok || !k2_ok) {
+            if (no_java_fallback) return 1;
+            std::error_code ec;
+            fs::remove_all(native_kt_dir, ec);
+            std::cerr << "mcj: " << (native_ok ? "mixed Kotlin K2 compile failed" : "native Kotlin compile failed")
+                      << "; retrying all " << kt_files.size() << " .kt file(s) with Kotlin K2...\n";
+            return fallback_full_k2();
+        }
+
+        std::vector<mcj::EmittedClass> java_emitted;
+        if (!compile_java_after_k2({native_kt_dir}, java_emitted)) return 1;
+        if (write_classes) {
+            mcj::parallel_for(native_emitted.size(), [&](size_t i) {
+                std::string path = out_dir + "/" + native_emitted[i].internal_name + ".class";
+                mcj::write_file_bytes(path, native_emitted[i].bytes);
+            });
+        }
+        if (!dex_out.empty()) {
+            std::vector<mcj::EmittedClass> extra;
+            if (!write_classes) {
+                extra = std::move(native_emitted);
+                for (auto& je : java_emitted) extra.push_back(std::move(je));
+            }
+            if (!emit_dex_from_dir(out_dir, extra, dex_out)) return 1;
+        }
+        if (show_stats) {
+            std::cerr << "[mcj/mixed] compiled " << native_kt_files.size() << " native .kt + "
+                      << k2_kt_files.size() << " K2 .kt + " << java_files.size()
                       << " .java in " << total_timer.elapsed_ms() << " ms\n";
         }
         return 0;
@@ -930,6 +1106,10 @@ int main(int argc, char** argv) {
     }
     if (diag.has_errors()) {
         diag.print_all();
+        if (!kt_files.empty() && !no_java_fallback) {
+            std::cerr << "mcj: native Kotlin parse failed; falling back to Kotlin K2...\n";
+            return fallback_full_k2();
+        }
         return 1;
     }
     double ms_parse = t_parse.elapsed_ms();
@@ -940,6 +1120,10 @@ int main(int argc, char** argv) {
     std::vector<std::pair<std::string, mcj::ClassDecl*>> all_classes;
     if (!mcj::analyze_java(units, cp, extra_classes, all_classes, diag)) {
         diag.print_all();
+        if (!kt_files.empty() && !no_java_fallback) {
+            std::cerr << "mcj: native Kotlin sema failed; falling back to Kotlin K2...\n";
+            return fallback_full_k2();
+        }
         return 1;
     }
     double ms_sema = t_sema.elapsed_ms();
@@ -956,6 +1140,10 @@ int main(int argc, char** argv) {
     }
     if (diag.has_errors()) {
         diag.print_all();
+        if (!kt_files.empty() && !no_java_fallback) {
+            std::cerr << "mcj: native Kotlin codegen failed; falling back to Kotlin K2...\n";
+            return fallback_full_k2();
+        }
         return 1;
     }
 
