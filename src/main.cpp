@@ -31,7 +31,7 @@ void print_usage() {
         "  mcj build <project-dir> [--debug|--release] [--no-dex] [--apk <out.apk>] [--bump-version] [--clean] [--clean-global-cache] [--check] [--no-java-fallback]\n"
         "  mcj test <project-dir> [--filter <pattern>] [--compile-only] [--clean] [-Dkey=value ...]\n"
         "  mcj lint <project-dir> [--strict] [--sdk-lint]\n"
-        "  mcj dex <input.class|dir|jar ...> -o <classes.dex>\n"
+        "  mcj dex <input.class|dir|jar ...> -o <classes.dex|out_dir>\n"
         "  mcj aot <input.java|.kt|.class|.jar|dir ...> -o <out_bin> [aot options]\n"
         "\n"
         "Options:\n"
@@ -561,10 +561,11 @@ int run_dex_subcommand(int argc, char** argv) {
             mcj::ZipArchive z;
             if (z.open_file(inp)) {
                 for (const auto& e : z.entries()) {
-                    if (mcj::ends_with(e.name, ".class") && !mcj::ends_with(e.name, "module-info.class")) {
-                        std::vector<uint8_t> b;
-                        if (z.extract_entry(e, b)) class_bufs.push_back(std::move(b));
-                    }
+                    if (e.is_directory() || !mcj::ends_with(e.name, ".class")) continue;
+                    if (e.name == "module-info.class" || mcj::ends_with(e.name, "/module-info.class")) continue;
+                    if (mcj::starts_with(e.name, "META-INF/versions/")) continue;
+                    std::vector<uint8_t> b;
+                    if (z.extract_entry(e, b) && !b.empty()) class_bufs.push_back(std::move(b));
                 }
             }
         } else {
@@ -577,18 +578,48 @@ int run_dex_subcommand(int argc, char** argv) {
         }
     }
 
-    std::vector<uint8_t> dex_bytes;
-    if (!mcj::compile_classes_to_dex(class_bufs, dex_bytes)) {
-        std::cerr << "mcj dex: failed to compile classes to DEX\n";
+    std::vector<std::vector<uint8_t>> shards;
+    std::string err;
+    if (!mcj::compile_classes_to_multi_dex(class_bufs, shards, 65000, &err) || shards.empty()) {
+        std::cerr << "mcj dex: " << (err.empty() ? "failed to compile classes to DEX" : err) << "\n";
         return 1;
     }
-    if (!mcj::write_file_bytes(out_dex, dex_bytes)) {
-        std::cerr << "mcj dex: failed to write " << out_dex << "\n";
-        return 1;
+
+    std::error_code ec;
+    bool out_is_dir = (!out_dex.empty() && out_dex.back() == '/') || fs::is_directory(out_dex, ec);
+    std::string stem = mcj::ends_with(out_dex, ".dex") ? out_dex.substr(0, out_dex.size() - 4) : out_dex;
+    bool treat_as_dir = out_is_dir || (shards.size() > 1 && !mcj::ends_with(out_dex, ".dex"));
+    if (treat_as_dir) fs::create_directories(out_dex, ec);
+
+    size_t total_bytes = 0;
+    std::string first_path, last_path;
+    for (size_t k = 0; k < shards.size(); ++k) {
+        std::string shard_path;
+        if (treat_as_dir) {
+            std::string name = (k == 0) ? "classes.dex" : ("classes" + std::to_string(k + 1) + ".dex");
+            shard_path = (fs::path(out_dex) / name).string();
+        } else if (shards.size() == 1) {
+            shard_path = out_dex;
+        } else {
+            shard_path = (k == 0) ? out_dex : (stem + std::to_string(k + 1) + ".dex");
+        }
+        if (!mcj::write_file_bytes(shard_path, shards[k])) {
+            std::cerr << "mcj dex: failed to write " << shard_path << "\n";
+            return 1;
+        }
+        total_bytes += shards[k].size();
+        if (k == 0) first_path = shard_path;
+        last_path = shard_path;
     }
     if (stats) {
-        std::cerr << "[mcj dex] " << class_bufs.size() << " classes -> " << out_dex
-                  << " (" << dex_bytes.size() << " bytes) in " << total_t.elapsed_ms() << " ms\n";
+        if (shards.size() == 1) {
+            std::cerr << "[mcj dex] " << class_bufs.size() << " classes -> " << first_path
+                      << " (" << total_bytes << " bytes) in " << total_t.elapsed_ms() << " ms\n";
+        } else {
+            std::cerr << "[mcj dex] " << class_bufs.size() << " classes -> " << shards.size()
+                      << " shards (" << first_path << " .. " << last_path << ", "
+                      << total_bytes << " bytes) in " << total_t.elapsed_ms() << " ms\n";
+        }
     }
     return 0;
 }
