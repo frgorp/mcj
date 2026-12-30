@@ -513,6 +513,47 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_CALLER_RUNS_POLICY = 531,
     MCJ_CID_REJECTED_EXECUTION_HANDLER = 532,
 
+    // SDK-tool Phase B (d8/r8)
+    MCJ_CID_OBJECT_OUTPUT_STREAM = 533,
+    MCJ_CID_UNCHECKED_IO_EXCEPTION = 534,
+    MCJ_CID_INTERNAL_ERROR = 535,
+    MCJ_CID_TYPE_NOT_PRESENT_EXCEPTION = 536,
+    MCJ_CID_GENERIC_SIGNATURE_FORMAT_ERROR = 537,
+    MCJ_CID_RETENTION_POLICY = 538,
+    MCJ_CID_URI = 539,
+    MCJ_CID_MAPPED_BYTE_BUFFER = 540,
+    MCJ_CID_FILE_CHANNEL_MAP_MODE = 541,
+    MCJ_CID_FILE_SYSTEM = 542,
+    MCJ_CID_FILE_SYSTEMS = 543,
+    MCJ_CID_FILE_SYSTEM_EXCEPTION = 544,
+    MCJ_CID_OPEN_OPTION = 545,
+    MCJ_CID_STANDARD_OPEN_OPTION = 546,
+    MCJ_CID_FILE_VISIT_OPTION = 547,
+    MCJ_CID_FILE_VISIT_RESULT = 548,
+    MCJ_CID_PRIVILEGED_EXCEPTION_ACTION = 549,
+    MCJ_CID_SIMPLE_IMMUTABLE_ENTRY = 550,
+    MCJ_CID_ABSTRACT_SEQUENTIAL_LIST = 551,
+    MCJ_CID_SERVICE_LOADER = 552,
+    MCJ_CID_SPLITERATOR = 553,
+    MCJ_CID_SPLITERATOR_OF_INT = 554,
+    MCJ_CID_SPLITERATORS = 555,
+    MCJ_CID_ABSTRACT_SPLITERATOR = 556,
+    MCJ_CID_CHM_KEY_SET_VIEW = 557,
+    MCJ_CID_FORK_JOIN_POOL = 558,
+    MCJ_CID_ABSTRACT_EXECUTOR_SERVICE = 559,
+    MCJ_CID_CANCELLATION_EXCEPTION = 560,
+    MCJ_CID_REJECTED_EXECUTION_EXCEPTION = 561,
+    MCJ_CID_CONCURRENT_LINKED_DEQUE = 562,
+    MCJ_CID_CONCURRENT_SKIP_LIST_MAP = 563,
+    MCJ_CID_CONCURRENT_SKIP_LIST_SET = 564,
+    MCJ_CID_ABSTRACT_OWNABLE_SYNCHRONIZER = 565,
+    MCJ_CID_BASE_STREAM = 566,
+    MCJ_CID_STREAM_SUPPORT = 567,
+    MCJ_CID_ZIP_FILE = 568,
+    MCJ_CID_XML_INPUT_FACTORY = 569,
+    MCJ_CID_XML_STREAM_READER = 570,
+    MCJ_CID_UNSAFE = 571,
+
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
 };
@@ -1382,6 +1423,45 @@ extern const McjClassInfo MCJ_CLS_org_conscrypt_NativeCrypto;
 extern const McjClassInfo MCJ_CLS_java_util_concurrent_ThreadPoolExecutor;
 extern const McjClassInfo MCJ_CLS_java_util_concurrent_ThreadPoolExecutor_CallerRunsPolicy;
 extern const McjClassInfo MCJ_CLS_java_util_concurrent_RejectedExecutionHandler;
+extern const McjClassInfo MCJ_CLS_java_io_ObjectOutputStream;
+extern const McjClassInfo MCJ_CLS_java_io_UncheckedIOException;
+extern const McjClassInfo MCJ_CLS_java_lang_InternalError;
+extern const McjClassInfo MCJ_CLS_java_lang_TypeNotPresentException;
+extern const McjClassInfo MCJ_CLS_java_lang_reflect_GenericSignatureFormatError;
+extern const McjClassInfo MCJ_CLS_java_lang_annotation_RetentionPolicy;
+extern const McjClassInfo MCJ_CLS_java_net_URI;
+extern const McjClassInfo MCJ_CLS_java_nio_MappedByteBuffer;
+extern const McjClassInfo MCJ_CLS_java_nio_channels_FileChannel_MapMode;
+extern const McjClassInfo MCJ_CLS_java_nio_file_FileSystem;
+extern const McjClassInfo MCJ_CLS_java_nio_file_FileSystems;
+extern const McjClassInfo MCJ_CLS_java_nio_file_FileSystemException;
+extern const McjClassInfo MCJ_CLS_java_nio_file_OpenOption;
+extern const McjClassInfo MCJ_CLS_java_nio_file_StandardOpenOption;
+extern const McjClassInfo MCJ_CLS_java_nio_file_FileVisitOption;
+extern const McjClassInfo MCJ_CLS_java_nio_file_FileVisitResult;
+extern const McjClassInfo MCJ_CLS_java_security_PrivilegedExceptionAction;
+extern const McjClassInfo MCJ_CLS_java_util_AbstractMap_SimpleImmutableEntry;
+extern const McjClassInfo MCJ_CLS_java_util_AbstractSequentialList;
+extern const McjClassInfo MCJ_CLS_java_util_ServiceLoader;
+extern const McjClassInfo MCJ_CLS_java_util_Spliterator;
+extern const McjClassInfo MCJ_CLS_java_util_Spliterator_OfInt;
+extern const McjClassInfo MCJ_CLS_java_util_Spliterators;
+extern const McjClassInfo MCJ_CLS_java_util_Spliterators_AbstractSpliterator;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_ConcurrentHashMap_KeySetView;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_ForkJoinPool;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_AbstractExecutorService;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_CancellationException;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_RejectedExecutionException;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_ConcurrentLinkedDeque;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_ConcurrentSkipListMap;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_ConcurrentSkipListSet;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_locks_AbstractOwnableSynchronizer;
+extern const McjClassInfo MCJ_CLS_java_util_stream_BaseStream;
+extern const McjClassInfo MCJ_CLS_java_util_stream_StreamSupport;
+extern const McjClassInfo MCJ_CLS_java_util_zip_ZipFile;
+extern const McjClassInfo MCJ_CLS_javax_xml_stream_XMLInputFactory;
+extern const McjClassInfo MCJ_CLS_javax_xml_stream_XMLStreamReader;
+extern const McjClassInfo MCJ_CLS_sun_misc_Unsafe;
 
 // ---------------------------------------------------------------------------
 // 11. Core Inheritable Java Object Structs
@@ -1932,6 +2012,7 @@ struct McjSetBase : McjObj {
     bool unmodifiable = false;
     bool synchronized_ops = false;
     explicit McjSetBase(const McjClassInfo* k = &MCJ_CLS_java_util_HashSet);
+    McjSetBase(const McjClassInfo* k, McjMapBase* existing) : McjObj(k), backing(existing) {}
     McjString* j_toString() override;
     bool j_equals(McjObj* other) override;
     int32_t j_hashCode() override;

@@ -7,9 +7,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1836,6 +1840,7 @@ struct McjZipEntryObj : McjObj {
     int64_t size = -1;
     int64_t csize = -1;
     int64_t crc = -1;
+    int64_t time_ms = -1;
     int32_t method = 8; // DEFLATED
     McjZipEntryObj() : McjObj(&MCJ_CLS_java_util_zip_ZipEntry) {}
     McjString* j_toString() override { return name ? name : mcj_str_from_utf8(""); }
@@ -2221,3 +2226,219 @@ void rt_ZipIS_closeEntry(McjObj* self) {
     z->entry_data.clear();
     z->entry_pos = 0;
 }
+
+// SDK-tool Phase B: RoundingMode.values, ZipEntry.setCrc/setTime, thread-safe ZipFile
+McjObj* rt_RoundingMode_values() {
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_math_RoundingMode, 8);
+    for (int32_t i = 0; i < 8; ++i) arr->elems[static_cast<size_t>(i)] = mcj_rounding_mode(i);
+    return arr;
+}
+void rt_ZipEntry_setCrc(McjObj* self, int64_t crc) {
+    if (crc < 0 || crc > 0xFFFFFFFFLL) mcj_throw_iae("invalid entry crc-32");
+    static_cast<McjZipEntryObj*>(mcj_check_null(self))->crc = crc;
+}
+void rt_ZipEntry_setTime(McjObj* self, int64_t t) {
+    static_cast<McjZipEntryObj*>(mcj_check_null(self))->time_ms = t;
+}
+int64_t rt_ZipEntry_getTime(McjObj* self) {
+    return static_cast<McjZipEntryObj*>(mcj_check_null(self))->time_ms;
+}
+
+namespace {
+struct ZipCdRecord {
+    std::string name;
+    uint16_t method = 0;
+    uint32_t crc = 0;
+    uint64_t csize = 0;
+    uint64_t usize = 0;
+    uint64_t local_off = 0;
+};
+
+struct McjZipFileObj : McjObj {
+    std::string path;
+    int fd = -1;
+    std::vector<ZipCdRecord> records;
+    std::unordered_map<std::string, size_t> index;
+    McjZipFileObj() : McjObj(&MCJ_CLS_java_util_zip_ZipFile) {}
+    ~McjZipFileObj() override { if (fd >= 0) { ::close(fd); fd = -1; } }
+    void j_close() override { if (fd >= 0) { ::close(fd); fd = -1; } }
+};
+
+static bool pread_all(int fd, uint8_t* dst, size_t len, uint64_t off) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = ::pread(fd, dst + got, len - got, static_cast<off_t>(off + got));
+        if (r <= 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+static uint64_t read_u64_le_z(const uint8_t* p) {
+    return static_cast<uint64_t>(read_u32_le(p)) | (static_cast<uint64_t>(read_u32_le(p + 4)) << 32);
+}
+static McjZipEntryObj* record_to_entry(const ZipCdRecord& r) {
+    auto* e = mcj_alloc<McjZipEntryObj>();
+    e->name = mcj_str_from_utf8(r.name);
+    e->method = static_cast<int32_t>(r.method);
+    e->crc = static_cast<int64_t>(r.crc);
+    e->csize = static_cast<int64_t>(r.csize);
+    e->size = static_cast<int64_t>(r.usize);
+    return e;
+}
+} // namespace
+
+McjObj* mcj_new_ZipFile() { return mcj_alloc<McjZipFileObj>(); }
+void rt_ZipFile_init_S(McjObj* self, McjObj* path_obj) {
+    auto* zf = static_cast<McjZipFileObj*>(mcj_check_null(self));
+    zf->path = static_cast<McjString*>(mcj_check_null(path_obj))->to_utf8();
+    int fd = ::open(zf->path.c_str(), O_RDONLY);
+    if (fd < 0) mcj_throw_fnfe(zf->path.c_str());
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < 22) {
+        ::close(fd);
+        mcj_throw_zip(("zip file too small: " + zf->path).c_str());
+    }
+    uint64_t fsz = static_cast<uint64_t>(st.st_size);
+    size_t tail_len = static_cast<size_t>(std::min<uint64_t>(fsz, 65557));
+    uint64_t tail_off = fsz - tail_len;
+    std::vector<uint8_t> tail(tail_len);
+    if (!pread_all(fd, tail.data(), tail_len, tail_off)) {
+        ::close(fd);
+        mcj_throw_ioe("Failed to read ZIP EOCD");
+    }
+    int64_t eocd_pos = -1;
+    for (int64_t i = static_cast<int64_t>(tail_len) - 22; i >= 0; --i) {
+        if (read_u32_le(tail.data() + i) == 0x06054b50u) { eocd_pos = i; break; }
+    }
+    if (eocd_pos < 0) {
+        ::close(fd);
+        mcj_throw_zip(("zip END header not found: " + zf->path).c_str());
+    }
+    uint64_t cd_size = read_u32_le(tail.data() + eocd_pos + 12);
+    uint64_t cd_off = read_u32_le(tail.data() + eocd_pos + 16);
+    if (cd_off == 0xFFFFFFFFu || cd_size == 0xFFFFFFFFu) {
+        if (eocd_pos >= 20 && read_u32_le(tail.data() + eocd_pos - 20) == 0x07064b50u) {
+            uint64_t z64_off = read_u64_le_z(tail.data() + eocd_pos - 12);
+            uint8_t z64[56];
+            if (pread_all(fd, z64, 56, z64_off) && read_u32_le(z64) == 0x06064b50u) {
+                cd_size = read_u64_le_z(z64 + 40);
+                cd_off = read_u64_le_z(z64 + 48);
+            }
+        }
+    }
+    if (cd_off + cd_size > fsz) {
+        ::close(fd);
+        mcj_throw_zip("Invalid ZIP central directory bounds");
+    }
+    std::vector<uint8_t> cd(static_cast<size_t>(cd_size));
+    if (!pread_all(fd, cd.data(), cd.size(), cd_off)) {
+        ::close(fd);
+        mcj_throw_ioe("Failed to read ZIP central directory");
+    }
+    size_t pos = 0;
+    while (pos + 46 <= cd.size() && read_u32_le(cd.data() + pos) == 0x02014b50u) {
+        ZipCdRecord r;
+        r.method = read_u16_le(cd.data() + pos + 10);
+        r.crc = read_u32_le(cd.data() + pos + 16);
+        r.csize = read_u32_le(cd.data() + pos + 20);
+        r.usize = read_u32_le(cd.data() + pos + 24);
+        uint16_t nlen = read_u16_le(cd.data() + pos + 28);
+        uint16_t elen = read_u16_le(cd.data() + pos + 30);
+        uint16_t clen = read_u16_le(cd.data() + pos + 32);
+        r.local_off = read_u32_le(cd.data() + pos + 42);
+        if (pos + 46 + nlen + elen + clen > cd.size()) break;
+        r.name.assign(reinterpret_cast<const char*>(cd.data() + pos + 46), nlen);
+        // Handle ZIP64 extra field if needed
+        if (r.usize == 0xFFFFFFFFu || r.csize == 0xFFFFFFFFu || r.local_off == 0xFFFFFFFFu) {
+            size_t ep = pos + 46 + nlen, eend = ep + elen;
+            while (ep + 4 <= eend) {
+                uint16_t eid = read_u16_le(cd.data() + ep);
+                uint16_t esz = read_u16_le(cd.data() + ep + 2);
+                ep += 4;
+                if (eid == 0x0001u && ep + esz <= eend) {
+                    size_t zp = ep;
+                    if (r.usize == 0xFFFFFFFFu && zp + 8 <= ep + esz) { r.usize = read_u64_le_z(cd.data() + zp); zp += 8; }
+                    if (r.csize == 0xFFFFFFFFu && zp + 8 <= ep + esz) { r.csize = read_u64_le_z(cd.data() + zp); zp += 8; }
+                    if (r.local_off == 0xFFFFFFFFu && zp + 8 <= ep + esz) { r.local_off = read_u64_le_z(cd.data() + zp); }
+                }
+                ep += esz;
+            }
+        }
+        zf->index[r.name] = zf->records.size();
+        zf->records.push_back(std::move(r));
+        pos += 46 + nlen + elen + clen;
+    }
+    zf->fd = fd;
+}
+void rt_ZipFile_init_F(McjObj* self, McjObj* file_obj) { rt_ZipFile_init_S(self, rt_File_getPath(file_obj)); }
+void rt_ZipFile_init_FCs(McjObj* self, McjObj* file_obj, McjObj* /*cs*/) { rt_ZipFile_init_S(self, rt_File_getPath(file_obj)); }
+void rt_ZipFile_init_FI(McjObj* self, McjObj* file_obj, int32_t /*mode*/) { rt_ZipFile_init_S(self, rt_File_getPath(file_obj)); }
+McjObj* rt_ZipFile_entries(McjObj* self) {
+    auto* zf = static_cast<McjZipFileObj*>(mcj_check_null(self));
+    if (zf->fd < 0) mcj_throw_ise("zip file closed");
+    McjObj* list = mcj_new_ArrayList();
+    for (const auto& r : zf->records) rt_Collection_add(list, record_to_entry(r));
+    return list->j_iterator();
+}
+McjObj* rt_ZipFile_getEntry(McjObj* self, McjObj* name_obj) {
+    auto* zf = static_cast<McjZipFileObj*>(mcj_check_null(self));
+    if (zf->fd < 0) mcj_throw_ise("zip file closed");
+    if (!name_obj) return nullptr;
+    auto it = zf->index.find(static_cast<McjString*>(name_obj)->to_utf8());
+    if (it == zf->index.end()) return nullptr;
+    return record_to_entry(zf->records[it->second]);
+}
+McjObj* rt_ZipFile_getInputStream(McjObj* self, McjObj* entry_obj) {
+    auto* zf = static_cast<McjZipFileObj*>(mcj_check_null(self));
+    auto* ze = static_cast<McjZipEntryObj*>(mcj_check_null(entry_obj));
+    if (zf->fd < 0) mcj_throw_ise("zip file closed");
+    if (!ze->name) return nullptr;
+    auto it = zf->index.find(ze->name->to_utf8());
+    if (it == zf->index.end()) return nullptr;
+    const ZipCdRecord& r = zf->records[it->second];
+    uint8_t lhdr[30];
+    if (!pread_all(zf->fd, lhdr, 30, r.local_off) || read_u32_le(lhdr) != 0x04034b50u) {
+        mcj_throw_zip("Invalid ZIP local file header");
+    }
+    uint64_t data_off = r.local_off + 30 + read_u16_le(lhdr + 26) + read_u16_le(lhdr + 28);
+    McjObj* out_arr = nullptr;
+    if (r.method == 0) {
+        auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(r.usize)));
+        if (r.usize > 0 && !pread_all(zf->fd, reinterpret_cast<uint8_t*>(arr->elems.data()), static_cast<size_t>(r.usize), data_off)) {
+            mcj_throw_ioe("Failed to read stored ZIP entry");
+        }
+        out_arr = arr;
+    } else if (r.method == 8) {
+        std::vector<uint8_t> comp(static_cast<size_t>(r.csize));
+        if (r.csize > 0 && !pread_all(zf->fd, comp.data(), comp.size(), data_off)) {
+            mcj_throw_ioe("Failed to read deflated ZIP entry");
+        }
+        auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(r.usize)));
+        if (r.usize > 0) {
+            z_stream zs {};
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) mcj_throw_zip("inflateInit2 failed");
+            zs.next_in = comp.data();
+            zs.avail_in = static_cast<uInt>(comp.size());
+            zs.next_out = reinterpret_cast<Bytef*>(arr->elems.data());
+            zs.avail_out = static_cast<uInt>(r.usize);
+            int rc = inflate(&zs, Z_FINISH);
+            inflateEnd(&zs);
+            if (rc != Z_STREAM_END && rc != Z_OK && rc != Z_BUF_ERROR) mcj_throw_zip("inflate failed");
+        }
+        out_arr = arr;
+    } else {
+        mcj_throw_zip("Unsupported ZIP compression method");
+    }
+    McjObj* bais = mcj_new_ByteArrayInputStream();
+    rt_BAIS_init_B(bais, out_arr);
+    return bais;
+}
+int32_t rt_ZipFile_size(McjObj* self) {
+    auto* zf = static_cast<McjZipFileObj*>(mcj_check_null(self));
+    if (zf->fd < 0) mcj_throw_ise("zip file closed");
+    return static_cast<int32_t>(zf->records.size());
+}
+McjObj* rt_ZipFile_getName(McjObj* self) {
+    return mcj_str_from_utf8(static_cast<McjZipFileObj*>(mcj_check_null(self))->path);
+}
+void rt_ZipFile_close(McjObj* self) { mcj_check_null(self)->j_close(); }

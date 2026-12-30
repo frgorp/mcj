@@ -1147,10 +1147,45 @@ static McjObj* invoke_callable(McjObj* callable) {
     return callable->j_get();
 }
 
+static thread_local McjExecutorObj* tl_cur_executor = nullptr;
+
+static void run_executor_task(const McjExecutorTask& task) {
+    if (task.future) {
+        std::lock_guard<std::mutex> flk(task.future->mu);
+        if (task.future->cancelled) return;
+    }
+    McjObj* res = nullptr;
+    McjObj* err = nullptr;
+    try {
+        if (task.runnable) {
+            task.runnable->j_run();
+        } else if (task.callable) {
+            res = invoke_callable(task.callable);
+        }
+    } catch (McjObj* e) {
+        err = e;
+    } catch (...) {
+    }
+    if (task.future) {
+        {
+            std::lock_guard<std::mutex> flk(task.future->mu);
+            if (!task.future->done) {
+                task.future->result = res;
+                task.future->exception = err;
+                task.future->done = true;
+            }
+        }
+        task.future->cv.notify_all();
+    } else if (err) {
+        mcj_print_uncaught_exception(err);
+    }
+}
+
 static void spawn_executor_worker(McjExecutorObj* ex) {
     mcj_rt_internal::active_threads().fetch_add(1, std::memory_order_acq_rel);
     ++ex->active_workers;
     ex->workers.emplace_back([ex]() {
+        tl_cur_executor = ex;
         while (true) {
             McjExecutorTask task;
             {
@@ -1167,36 +1202,9 @@ static void spawn_executor_worker(McjExecutorObj* ex) {
                 task = ex->tasks.front();
                 ex->tasks.pop_front();
             }
-            if (task.future) {
-                std::lock_guard<std::mutex> flk(task.future->mu);
-                if (task.future->cancelled) continue;
-            }
-            McjObj* res = nullptr;
-            McjObj* err = nullptr;
-            try {
-                if (task.runnable) {
-                    task.runnable->j_run();
-                } else if (task.callable) {
-                    res = invoke_callable(task.callable);
-                }
-            } catch (McjObj* e) {
-                err = e;
-            } catch (...) {
-            }
-            if (task.future) {
-                {
-                    std::lock_guard<std::mutex> flk(task.future->mu);
-                    if (!task.future->done) {
-                        task.future->result = res;
-                        task.future->exception = err;
-                        task.future->done = true;
-                    }
-                }
-                task.future->cv.notify_all();
-            } else if (err) {
-                mcj_print_uncaught_exception(err);
-            }
+            run_executor_task(task);
         }
+        tl_cur_executor = nullptr;
         mcj_rt_internal::active_threads().fetch_sub(1, std::memory_order_acq_rel);
     });
 }
@@ -1281,6 +1289,38 @@ int32_t rt_ExecutorService_isTerminated(McjObj* self) {
 McjObj* rt_Future_get(McjObj* self) {
     auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
     if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    // If called on an executor worker (e.g. nested ForkJoinPool submit + awaitFutures),
+    // help execute queued tasks from the same pool to prevent thread-starvation deadlock.
+    if (McjExecutorObj* ex = tl_cur_executor) {
+        while (true) {
+            {
+                std::lock_guard<std::mutex> flk(f->mu);
+                if (f->done) break;
+            }
+            if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+            McjExecutorTask helped;
+            bool got = false;
+            {
+                std::lock_guard<std::mutex> elk(ex->mu);
+                if (!ex->tasks.empty()) {
+                    helped = ex->tasks.back();
+                    ex->tasks.pop_back();
+                    got = true;
+                }
+            }
+            if (got) {
+                run_executor_task(helped);
+                continue;
+            }
+            std::unique_lock<std::mutex> flk(f->mu);
+            mcj_rt_internal::thread_set_waiting_cv(&f->cv);
+            f->cv.wait_for(flk, std::chrono::milliseconds(1), [&]() {
+                return f->done || mcj_rt_internal::thread_is_interrupted();
+            });
+            mcj_rt_internal::thread_set_waiting_cv(nullptr);
+            if (f->done) break;
+        }
+    }
     std::unique_lock<std::mutex> lk(f->mu);
     mcj_rt_internal::thread_set_waiting_cv(&f->cv);
     f->cv.wait(lk, [&]() { return f->done || mcj_rt_internal::thread_is_interrupted(); });
@@ -1562,4 +1602,46 @@ int32_t rt_Phaser_getPhase(McjObj* self) {
     auto* p = static_cast<McjPhaserObj*>(mcj_check_null(self));
     std::lock_guard<std::mutex> lk(p->mu);
     return p->terminated ? -1 : p->phase;
+}
+
+// SDK-tool Phase B: Thread stack traces & ForkJoinPool
+McjObj* rt_Thread_getStackTrace(McjObj* self) {
+    mcj_check_null(self);
+    return mcj_new_obj_array(&MCJ_CLS_java_lang_StackTraceElement, 0);
+}
+McjObj* rt_Thread_getAllStackTraces() { return mcj_new_HashMap(); }
+McjObj* mcj_new_ForkJoinPool() {
+    auto* ex = mcj_alloc<McjExecutorObj>(std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
+    ex->klass = &MCJ_CLS_java_util_concurrent_ForkJoinPool;
+    return ex;
+}
+void rt_FJP_init(McjObj* self) { mcj_check_null(self); }
+void rt_FJP_init_I(McjObj* self, int32_t parallelism) {
+    if (parallelism <= 0) mcj_throw_iae("parallelism <= 0");
+    static_cast<McjExecutorObj*>(mcj_check_null(self))->max_workers = parallelism;
+}
+int32_t rt_FJP_getParallelism(McjObj* self) {
+    if (auto* ex = dynamic_cast<McjExecutorObj*>(mcj_check_null(self))) return ex->max_workers;
+    return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+}
+McjObj* rt_FJP_commonPool() {
+    static std::once_flag once;
+    static McjExecutorObj* inst = nullptr;
+    std::call_once(once, []() {
+        int n = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
+        inst = new McjExecutorObj(n);
+        inst->klass = &MCJ_CLS_java_util_concurrent_ForkJoinPool;
+        mcj_gc_pin_object(inst);
+    });
+    return inst;
+}
+McjObj* rt_Executors_newWorkStealingPool_I(int32_t parallelism) {
+    if (parallelism <= 0) mcj_throw_iae("parallelism <= 0");
+    auto* ex = mcj_alloc<McjExecutorObj>(parallelism);
+    ex->klass = &MCJ_CLS_java_util_concurrent_ForkJoinPool;
+    return ex;
+}
+McjObj* rt_Executors_newWorkStealingPool() {
+    int n = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    return rt_Executors_newWorkStealingPool_I(n);
 }

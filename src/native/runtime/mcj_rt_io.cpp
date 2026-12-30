@@ -887,6 +887,68 @@ void rt_FIS_init_S(McjObj* self, McjObj* path) {
 }
 void rt_FIS_init_File(McjObj* self, McjObj* file) { rt_FIS_init_S(self, rt_File_getPath(file)); }
 void rt_FilterIS_init(McjObj* self, McjObj* in) { static_cast<McjFilterInputStream*>(mcj_check_null(self))->in = static_cast<McjInputStream*>(in); }
+static bool is_direct_filter_is(McjObj* self) {
+    if (!self || !self->klass) return false;
+    for (const McjClassInfo* p = self->klass; p; p = p->super_class) {
+        if (p->cls_id == MCJ_CID_FILTER_INPUTSTREAM) return true;
+        if (p->cls_id < MCJ_CID_USER_BASE) return false;
+    }
+    return false;
+}
+static bool is_direct_filter_os(McjObj* self) {
+    if (!self || !self->klass) return false;
+    for (const McjClassInfo* p = self->klass; p; p = p->super_class) {
+        if (p->cls_id == MCJ_CID_FILTER_OUTPUTSTREAM) return true;
+        if (p->cls_id < MCJ_CID_USER_BASE) return false;
+    }
+    return false;
+}
+int32_t rt_FilterIS_read(McjObj* self) {
+    auto* f = static_cast<McjFilterInputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_is(self)) return f->is_read();
+    return f->in ? f->in->is_read() : -1;
+}
+int32_t rt_FilterIS_read_B(McjObj* self, McjObj* b) {
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
+    return rt_InputStream_read_BII(self, b, 0, arr->length);
+}
+int32_t rt_FilterIS_read_BII(McjObj* self, McjObj* b, int32_t off, int32_t len) {
+    auto* f = static_cast<McjFilterInputStream*>(mcj_check_null(self));
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
+    check_buf_range(arr->length, off, len);
+    if (!is_direct_filter_is(self)) return f->is_read_buf(arr, off, len);
+    return f->in ? f->in->is_read_buf(arr, off, len) : -1;
+}
+int64_t rt_FilterIS_skip(McjObj* self, int64_t n) {
+    auto* f = static_cast<McjFilterInputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_is(self)) return f->is_skip(n);
+    return f->in ? f->in->is_skip(n) : 0;
+}
+int32_t rt_FilterIS_available(McjObj* self) {
+    auto* f = static_cast<McjFilterInputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_is(self)) return f->is_available();
+    return f->in ? f->in->is_available() : 0;
+}
+void rt_FilterIS_close(McjObj* self) {
+    auto* f = static_cast<McjFilterInputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_is(self)) { f->is_close(); return; }
+    if (f->in) f->in->is_close();
+}
+void rt_FilterIS_mark(McjObj* self, int32_t rl) {
+    auto* f = static_cast<McjFilterInputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_is(self)) { f->is_mark(rl); return; }
+    if (f->in) f->in->is_mark(rl);
+}
+void rt_FilterIS_reset(McjObj* self) {
+    auto* f = static_cast<McjFilterInputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_is(self)) { f->is_reset(); return; }
+    if (f->in) f->in->is_reset();
+}
+int32_t rt_FilterIS_markSupported(McjObj* self) {
+    auto* f = static_cast<McjFilterInputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_is(self)) return f->is_mark_supported() ? 1 : 0;
+    return (f->in && f->in->is_mark_supported()) ? 1 : 0;
+}
 void rt_BIS_init(McjObj* self, McjObj* in) { rt_BIS_init_I(self, in, 8192); }
 void rt_BIS_init_I(McjObj* self, McjObj* in, int32_t sz) {
     if (sz <= 0) mcj_throw_iae("Buffer size <= 0");
@@ -1008,6 +1070,32 @@ void rt_FOS_init_SZ(McjObj* self, McjObj* path, int32_t append) {
 void rt_FOS_init_File(McjObj* self, McjObj* file) { rt_FOS_init_SZ(self, rt_File_getPath(file), 0); }
 void rt_FOS_init_FileZ(McjObj* self, McjObj* file, int32_t append) { rt_FOS_init_SZ(self, rt_File_getPath(file), append); }
 void rt_FilterOS_init(McjObj* self, McjObj* out) { static_cast<McjFilterOutputStream*>(mcj_check_null(self))->out = static_cast<McjOutputStream*>(out); }
+void rt_FilterOS_write_I(McjObj* self, int32_t b) {
+    auto* f = static_cast<McjFilterOutputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_os(self)) { f->os_write(b); return; }
+    if (f->out) f->out->os_write(b);
+}
+void rt_FilterOS_write_B(McjObj* self, McjObj* b) {
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
+    rt_OutputStream_write_BII(self, b, 0, arr->length);
+}
+void rt_FilterOS_write_BII(McjObj* self, McjObj* b, int32_t off, int32_t len) {
+    auto* f = static_cast<McjFilterOutputStream*>(mcj_check_null(self));
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
+    check_buf_range(arr->length, off, len);
+    if (!is_direct_filter_os(self)) { f->os_write_buf(arr, off, len); return; }
+    if (f->out) f->out->os_write_buf(arr, off, len);
+}
+void rt_FilterOS_flush(McjObj* self) {
+    auto* f = static_cast<McjFilterOutputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_os(self)) { f->os_flush(); return; }
+    if (f->out) f->out->os_flush();
+}
+void rt_FilterOS_close(McjObj* self) {
+    auto* f = static_cast<McjFilterOutputStream*>(mcj_check_null(self));
+    if (!is_direct_filter_os(self)) { f->os_close(); return; }
+    if (f->out) { f->out->os_flush(); f->out->os_close(); }
+}
 void rt_BOS_init(McjObj* self, McjObj* out) { rt_BOS_init_I(self, out, 8192); }
 void rt_BOS_init_I(McjObj* self, McjObj* out, int32_t sz) {
     if (sz <= 0) mcj_throw_iae("Buffer size <= 0");
@@ -1080,6 +1168,10 @@ void rt_PrintStream_init_S(McjObj* self, McjObj* path) {
     McjObj* fos = mcj_new_FileOutputStream();
     rt_FOS_init_S(fos, path);
     rt_PrintStream_init_OSZ(self, fos, 0);
+}
+void rt_PrintStream_init_SS(McjObj* self, McjObj* path, McjObj* csn) {
+    mcj_check_null(csn);
+    rt_PrintStream_init_S(self, path);
 }
 void rt_PrintStream_init_File(McjObj* self, McjObj* file) { rt_PrintStream_init_S(self, rt_File_getPath(file)); }
 void rt_PrintStream_print_Z(McjObj* self, int32_t v) { static_cast<McjPrintStream*>(mcj_check_null(self))->ps_print_utf8(v ? "true" : "false"); }
@@ -2696,6 +2788,7 @@ namespace mcj_rt_internal {
 McjObj* make_resource_url(const std::string& resource_path) {
     return mcj_alloc<McjUrlObj>("mcj-resource:/" + resource_path, resource_path);
 }
+McjObj* make_stream_from_list(McjObj* list);
 } // namespace mcj_rt_internal
 
 McjObj* rt_URL_openStream(McjObj* self) {
@@ -2703,5 +2796,434 @@ McjObj* rt_URL_openStream(McjObj* self) {
     if (!u->resource_path.empty()) {
         if (McjObj* is = rt_ClassLoader_getSystemResourceAsStream(mcj_str_from_utf8(u->resource_path))) return is;
     }
+    if (u->spec.rfind("file://", 0) == 0) {
+        McjObj* fis = mcj_new_FileInputStream();
+        rt_FIS_init_S(fis, mcj_str_from_utf8(u->spec.substr(7)));
+        return fis;
+    }
     mcj_throw_fnfe(u->spec.c_str());
+}
+
+// ===========================================================================
+// SDK-tool Phase B: ObjectOutputStream, URI, FileSystem(s), FileChannel.open/map,
+// Files.newInputStream/newOutputStream/newBufferedReader/Writer/list/walk,
+// Path.relativize/startsWith/toUri, StandardOpenOption/FileVisitResult/MapMode,
+// javax.xml.stream.XMLInputFactory/XMLStreamReader
+// ===========================================================================
+McjObj* mcj_new_ObjectOutputStream() {
+    return mcj_alloc<McjDataOutputStream>(&MCJ_CLS_java_io_ObjectOutputStream);
+}
+
+namespace {
+struct McjUriObj : McjObj {
+    std::string spec;
+    explicit McjUriObj(std::string s = "") : McjObj(&MCJ_CLS_java_net_URI), spec(std::move(s)) {}
+    McjString* j_toString() override { return mcj_str_from_utf8(spec); }
+    int32_t j_hashCode() override { return mcj_str_from_utf8(spec)->j_hashCode(); }
+    bool j_equals(McjObj* o) override {
+        auto* u = dynamic_cast<McjUriObj*>(o);
+        return u && u->spec == spec;
+    }
+    int32_t j_compareTo(McjObj* o) override {
+        return spec.compare(static_cast<McjUriObj*>(mcj_check_null(o))->spec);
+    }
+};
+
+struct McjFileSystemObj : McjObj {
+    std::string root;
+    explicit McjFileSystemObj(std::string r = "") : McjObj(&MCJ_CLS_java_nio_file_FileSystem), root(std::move(r)) {}
+    void j_close() override {}
+};
+
+struct XmlAttr {
+    std::string ns;
+    std::string local;
+    std::string val;
+};
+struct XmlEvent {
+    int32_t type = 8; // 1=START_ELEMENT, 2=END_ELEMENT, 4=CHARACTERS, 8=END_DOCUMENT
+    std::string name;
+    std::string text;
+    std::vector<XmlAttr> attrs;
+};
+
+struct McjXmlStreamReaderObj : McjObj {
+    std::vector<XmlEvent> events;
+    int32_t idx = -1; // before first event
+    McjXmlStreamReaderObj() : McjObj(&MCJ_CLS_javax_xml_stream_XMLStreamReader) {}
+    void parse(const std::string& src) {
+        std::vector<std::vector<std::pair<std::string, std::string>>> ns_stack;
+        auto lookup_ns = [&](const std::string& pfx) -> std::string {
+            if (pfx == "xml") return "http://www.w3.org/XML/1998/namespace";
+            for (auto it = ns_stack.rbegin(); it != ns_stack.rend(); ++it) {
+                for (const auto& kv : *it) if (kv.first == pfx) return kv.second;
+            }
+            return pfx;
+        };
+        size_t i = 0, n = src.size();
+        while (i < n) {
+            if (src[i] == '<') {
+                if (i + 4 <= n && src.compare(i, 4, "<!--") == 0) {
+                    size_t e = src.find("-->", i + 4);
+                    i = (e == std::string::npos) ? n : e + 3;
+                } else if (i + 2 <= n && (src[i + 1] == '?' || src[i + 1] == '!')) {
+                    size_t e = src.find('>', i + 2);
+                    i = (e == std::string::npos) ? n : e + 1;
+                } else if (i + 2 <= n && src[i + 1] == '/') {
+                    size_t s = i + 2;
+                    size_t e = src.find('>', s);
+                    std::string tag = (e == std::string::npos) ? src.substr(s) : src.substr(s, e - s);
+                    while (!tag.empty() && std::isspace(static_cast<unsigned char>(tag.back()))) tag.pop_back();
+                    size_t col = tag.rfind(':');
+                    if (col != std::string::npos) tag = tag.substr(col + 1);
+                    events.push_back(XmlEvent{2, tag, "", {}});
+                    if (!ns_stack.empty()) ns_stack.pop_back();
+                    i = (e == std::string::npos) ? n : e + 1;
+                } else {
+                    ++i;
+                    size_t ts = i;
+                    while (i < n && !std::isspace(static_cast<unsigned char>(src[i])) && src[i] != '>' && src[i] != '/') ++i;
+                    std::string tag = src.substr(ts, i - ts);
+                    size_t col = tag.rfind(':');
+                    if (col != std::string::npos) tag = tag.substr(col + 1);
+                    std::vector<std::pair<std::string, std::string>> raw_attrs;
+                    std::vector<std::pair<std::string, std::string>> frame_ns;
+                    bool self_close = false;
+                    while (i < n) {
+                        while (i < n && std::isspace(static_cast<unsigned char>(src[i]))) ++i;
+                        if (i >= n) break;
+                        if (src[i] == '>') { ++i; break; }
+                        if (src[i] == '/') {
+                            self_close = true; ++i;
+                            if (i < n && src[i] == '>') ++i;
+                            break;
+                        }
+                        size_t as = i;
+                        while (i < n && src[i] != '=' && !std::isspace(static_cast<unsigned char>(src[i])) && src[i] != '>') ++i;
+                        std::string aname = src.substr(as, i - as);
+                        while (i < n && std::isspace(static_cast<unsigned char>(src[i]))) ++i;
+                        std::string aval;
+                        if (i < n && src[i] == '=') {
+                            ++i;
+                            while (i < n && std::isspace(static_cast<unsigned char>(src[i]))) ++i;
+                            if (i < n && (src[i] == '"' || src[i] == '\'')) {
+                                char q = src[i++];
+                                size_t vs = i;
+                                while (i < n && src[i] != q) ++i;
+                                aval = src.substr(vs, i - vs);
+                                if (i < n) ++i;
+                            }
+                        }
+                        if (aname == "xmlns") {
+                            frame_ns.emplace_back("", std::move(aval));
+                        } else if (aname.rfind("xmlns:", 0) == 0) {
+                            frame_ns.emplace_back(aname.substr(6), std::move(aval));
+                        } else if (!aname.empty()) {
+                            raw_attrs.emplace_back(std::move(aname), std::move(aval));
+                        }
+                    }
+                    ns_stack.push_back(std::move(frame_ns));
+                    XmlEvent ev{1, tag, "", {}};
+                    for (auto& kv : raw_attrs) {
+                        size_t ac = kv.first.find(':');
+                        if (ac != std::string::npos) {
+                            ev.attrs.push_back(XmlAttr{lookup_ns(kv.first.substr(0, ac)), kv.first.substr(ac + 1), std::move(kv.second)});
+                        } else {
+                            ev.attrs.push_back(XmlAttr{"", std::move(kv.first), std::move(kv.second)});
+                        }
+                    }
+                    events.push_back(std::move(ev));
+                    if (self_close) {
+                        events.push_back(XmlEvent{2, tag, "", {}});
+                        ns_stack.pop_back();
+                    }
+                }
+            } else {
+                size_t s = i;
+                while (i < n && src[i] != '<') ++i;
+                events.push_back(XmlEvent{4, "", src.substr(s, i - s), {}});
+            }
+        }
+        events.push_back(XmlEvent{8, "", "", {}});
+    }
+    const XmlEvent& cur() const {
+        static const XmlEvent kEnd{8, "", "", {}};
+        if (idx < 0 || static_cast<size_t>(idx) >= events.size()) return kEnd;
+        return events[static_cast<size_t>(idx)];
+    }
+};
+} // namespace
+
+McjObj* rt_URI_create(McjObj* s) {
+    return mcj_alloc<McjUriObj>(static_cast<McjString*>(mcj_check_null(s))->to_utf8());
+}
+McjObj* rt_URI_toURL(McjObj* self) {
+    auto* u = static_cast<McjUriObj*>(mcj_check_null(self));
+    return mcj_alloc<McjUrlObj>(u->spec, "");
+}
+McjObj* rt_URI_getPath(McjObj* self) {
+    auto* u = static_cast<McjUriObj*>(mcj_check_null(self));
+    if (u->spec.rfind("file://", 0) == 0) return mcj_str_from_utf8(u->spec.substr(7));
+    return mcj_str_from_utf8(u->spec);
+}
+McjObj* rt_URI_getScheme(McjObj* self) {
+    auto* u = static_cast<McjUriObj*>(mcj_check_null(self));
+    size_t c = u->spec.find(':');
+    return c == std::string::npos ? nullptr : mcj_str_from_utf8(u->spec.substr(0, c));
+}
+
+McjObj* mcj_standard_open_option(int32_t ord) {
+    static std::once_flag once;
+    static McjEnumBase* vals[6] = {};
+    std::call_once(once, []() {
+        static const char* const kNames[6] = { "READ", "WRITE", "APPEND", "TRUNCATE_EXISTING", "CREATE", "CREATE_NEW" };
+        for (int i = 0; i < 6; ++i) {
+            vals[i] = new McjEnumBase(&MCJ_CLS_java_nio_file_StandardOpenOption);
+            vals[i]->enum_name = mcj_str_literal(kNames[i], std::strlen(kNames[i]));
+            vals[i]->enum_ordinal = i;
+            mcj_gc_pin_object(vals[i]);
+        }
+    });
+    if (ord < 0 || ord >= 6) ord = 0;
+    return vals[ord];
+}
+McjObj* mcj_file_visit_result(int32_t ord) {
+    static std::once_flag once;
+    static McjEnumBase* vals[4] = {};
+    std::call_once(once, []() {
+        static const char* const kNames[4] = { "CONTINUE", "TERMINATE", "SKIP_SUBTREE", "SKIP_SIBLINGS" };
+        for (int i = 0; i < 4; ++i) {
+            vals[i] = new McjEnumBase(&MCJ_CLS_java_nio_file_FileVisitResult);
+            vals[i]->enum_name = mcj_str_literal(kNames[i], std::strlen(kNames[i]));
+            vals[i]->enum_ordinal = i;
+            mcj_gc_pin_object(vals[i]);
+        }
+    });
+    if (ord < 0 || ord >= 4) ord = 0;
+    return vals[ord];
+}
+McjObj* mcj_map_mode(int32_t ord) {
+    static std::once_flag once;
+    static McjObj* vals[3] = {};
+    std::call_once(once, []() {
+        for (int i = 0; i < 3; ++i) {
+            vals[i] = new McjObj(&MCJ_CLS_java_nio_channels_FileChannel_MapMode);
+            mcj_gc_pin_object(vals[i]);
+        }
+    });
+    if (ord < 0 || ord >= 3) ord = 0;
+    return vals[ord];
+}
+
+McjObj* rt_FileSystems_newFileSystem_3(McjObj* uri_obj, McjObj* /*env*/, McjObj* /*cl*/) {
+    auto* u = static_cast<McjUriObj*>(mcj_check_null(uri_obj));
+    std::string r = u->spec;
+    if (r.rfind("file://", 0) == 0) r = r.substr(7);
+    return mcj_alloc<McjFileSystemObj>(r);
+}
+McjObj* rt_FileSystem_getPath(McjObj* self, McjObj* first, McjObj* more) {
+    auto* fs_obj = static_cast<McjFileSystemObj*>(mcj_check_null(self));
+    std::string p = static_cast<McjString*>(mcj_check_null(first))->to_utf8();
+    if (more) {
+        auto* arr = static_cast<McjObjArray*>(more);
+        for (size_t i = 0; i < arr->elems.size(); ++i) {
+            if (arr->elems[i]) {
+                std::string part = static_cast<McjString*>(arr->elems[i])->to_utf8();
+                if (!p.empty() && p.back() != '/' && !part.empty() && part[0] != '/') p.push_back('/');
+                p += part;
+            }
+        }
+    }
+    if (!fs_obj->root.empty() && !p.empty() && p[0] != '/') p = fs_obj->root + "/" + p;
+    return mcj_alloc<McjPathObj>(p);
+}
+void rt_FileSystem_close(McjObj* self) { mcj_check_null(self); }
+
+static void parse_open_options(McjObj* opts_obj, bool& read, bool& write, bool& append, bool& trunc, bool& create, bool& create_new) {
+    if (!opts_obj) return;
+    auto* arr = static_cast<McjObjArray*>(opts_obj);
+    for (size_t i = 0; i < arr->elems.size(); ++i) {
+        auto* e = dynamic_cast<McjEnumBase*>(arr->elems[i]);
+        if (!e || e->klass != &MCJ_CLS_java_nio_file_StandardOpenOption) continue;
+        switch (e->enum_ordinal) {
+            case 0: read = true; break;
+            case 1: write = true; break;
+            case 2: append = true; write = true; break;
+            case 3: trunc = true; break;
+            case 4: create = true; break;
+            case 5: create_new = true; break;
+            default: break;
+        }
+    }
+}
+
+McjObj* rt_FileChannel_open(McjObj* path_obj, McjObj* opts_obj) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    bool r = false, w = false, ap = false, tr = false, cr = false, cn = false;
+    parse_open_options(opts_obj, r, w, ap, tr, cr, cn);
+    if (!r && !w) r = true;
+    int flags = (r && w) ? O_RDWR : (w ? O_WRONLY : O_RDONLY);
+    if (ap) flags |= O_APPEND;
+    if (tr) flags |= O_TRUNC;
+    if (cr) flags |= O_CREAT;
+    if (cn) flags |= (O_CREAT | O_EXCL);
+    int fd = ::open(p->path.c_str(), flags, 0644);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            McjObj* ex = mcj_new_NoSuchFileException();
+            rt_Throwable_init_S(ex, mcj_str_from_utf8(p->path));
+            mcj_throw(ex);
+        }
+        mcj_throw_ioe(std::strerror(errno));
+    }
+    auto sfd = std::make_shared<McjSharedFd>();
+    sfd->fd = fd;
+    sfd->writable = w;
+    return mcj_alloc<McjFileChannelObj>(std::move(sfd));
+}
+
+McjObj* rt_FileChannel_map(McjObj* self, McjObj* mode, int64_t pos, int64_t size) {
+    auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    if (pos < 0 || size < 0 || size > INT32_MAX) mcj_throw_iae("Invalid map range");
+    if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(size)));
+    size_t got = 0;
+    while (got < static_cast<size_t>(size)) {
+        ssize_t r = ::pread(fc->sfd->fd, arr->elems.data() + got, static_cast<size_t>(size) - got,
+                            static_cast<off_t>(pos + static_cast<int64_t>(got)));
+        if (r < 0) mcj_throw_ioe(std::strerror(errno));
+        if (r == 0) break;
+        got += static_cast<size_t>(r);
+    }
+    auto* bb = mcj_alloc<McjByteBufferObj>(arr, 0, static_cast<int32_t>(size), true);
+    bb->klass = &MCJ_CLS_java_nio_MappedByteBuffer;
+    if (mode == mcj_map_mode(0)) bb->read_only = true;
+    return bb;
+}
+
+McjObj* rt_Files_newInputStream(McjObj* path_obj, McjObj* /*opts*/) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    McjObj* fis = mcj_new_FileInputStream();
+    rt_FIS_init_S(fis, mcj_str_from_utf8(p->path));
+    return fis;
+}
+McjObj* rt_Files_newOutputStream(McjObj* path_obj, McjObj* opts_obj) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    bool r = false, w = false, ap = false, tr = false, cr = false, cn = false;
+    parse_open_options(opts_obj, r, w, ap, tr, cr, cn);
+    McjObj* fos = mcj_new_FileOutputStream();
+    rt_FOS_init_SZ(fos, mcj_str_from_utf8(p->path), ap ? 1 : 0);
+    return fos;
+}
+McjObj* rt_Files_newBufferedReader_2(McjObj* path_obj, McjObj* cs_obj) {
+    McjObj* fis = rt_Files_newInputStream(path_obj, nullptr);
+    McjObj* isr = mcj_new_InputStreamReader();
+    rt_ISR_init_ISCs(isr, fis, cs_obj ? cs_obj : mcj_charset_utf8());
+    McjObj* br = mcj_new_BufferedReader();
+    rt_BR_init(br, isr);
+    return br;
+}
+McjObj* rt_Files_newBufferedReader_1(McjObj* path_obj) {
+    return rt_Files_newBufferedReader_2(path_obj, mcj_charset_utf8());
+}
+McjObj* rt_Files_newBufferedWriter(McjObj* path_obj, McjObj* cs_obj, McjObj* opts_obj) {
+    McjObj* fos = rt_Files_newOutputStream(path_obj, opts_obj);
+    McjObj* osw = mcj_new_OutputStreamWriter();
+    rt_OSW_init_OSCs(osw, fos, cs_obj ? cs_obj : mcj_charset_utf8());
+    McjObj* bw = mcj_new_BufferedWriter();
+    rt_BW_init(bw, osw);
+    return bw;
+}
+McjObj* rt_Files_list(McjObj* path_obj) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    std::error_code ec;
+    McjObj* list = mcj_new_ArrayList();
+    for (const auto& e : fs::directory_iterator(p->path, ec)) {
+        rt_Collection_add(list, mcj_alloc<McjPathObj>(e.path().string()));
+    }
+    if (ec) mcj_throw_ioe(ec.message().c_str());
+    return mcj_rt_internal::make_stream_from_list(list);
+}
+McjObj* rt_Files_walk(McjObj* path_obj, McjObj* /*opts*/) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    std::error_code ec;
+    McjObj* list = mcj_new_ArrayList();
+    rt_Collection_add(list, mcj_alloc<McjPathObj>(p->path));
+    if (fs::is_directory(p->path, ec)) {
+        for (const auto& e : fs::recursive_directory_iterator(p->path, ec)) {
+            rt_Collection_add(list, mcj_alloc<McjPathObj>(e.path().string()));
+        }
+    }
+    if (ec) mcj_throw_ioe(ec.message().c_str());
+    return mcj_rt_internal::make_stream_from_list(list);
+}
+McjObj* rt_Path_relativize(McjObj* self, McjObj* other) {
+    auto* a = static_cast<McjPathObj*>(mcj_check_null(self));
+    auto* b = static_cast<McjPathObj*>(mcj_check_null(other));
+    std::error_code ec;
+    fs::path rel = fs::relative(b->path, a->path, ec);
+    return mcj_alloc<McjPathObj>(ec ? b->path : rel.string());
+}
+int32_t rt_Path_startsWith_S(McjObj* self, McjObj* other_s) {
+    auto* a = static_cast<McjPathObj*>(mcj_check_null(self));
+    std::string b = static_cast<McjString*>(mcj_check_null(other_s))->to_utf8();
+    if (a->path == b) return 1;
+    if (b.empty() || a->path.size() <= b.size()) return 0;
+    if (a->path.compare(0, b.size(), b) != 0) return 0;
+    return (b.back() == '/' || a->path[b.size()] == '/') ? 1 : 0;
+}
+McjObj* rt_Path_toUri(McjObj* self) {
+    auto* a = static_cast<McjPathObj*>(mcj_check_null(self));
+    std::error_code ec;
+    fs::path ap = fs::absolute(a->path, ec);
+    return mcj_alloc<McjUriObj>("file://" + (ec ? a->path : ap.string()));
+}
+
+McjObj* rt_XMLInputFactory_newInstance() { return mcj_alloc<McjObj>(&MCJ_CLS_javax_xml_stream_XMLInputFactory); }
+McjObj* rt_XMLInputFactory_createXMLStreamReader_R(McjObj* self, McjObj* rdr_obj) {
+    mcj_check_null(self);
+    auto* rdr = static_cast<McjReader*>(mcj_check_null(rdr_obj));
+    std::string src;
+    int32_t c = 0;
+    while ((c = rdr->rdr_read()) >= 0) {
+        if (c < 0x80) src.push_back(static_cast<char>(c));
+        else if (c < 0x800) { src.push_back(static_cast<char>(0xC0 | (c >> 6))); src.push_back(static_cast<char>(0x80 | (c & 0x3F))); }
+        else { src.push_back(static_cast<char>(0xE0 | (c >> 12))); src.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F))); src.push_back(static_cast<char>(0x80 | (c & 0x3F))); }
+    }
+    auto* xr = mcj_alloc<McjXmlStreamReaderObj>();
+    xr->parse(src);
+    return xr;
+}
+int32_t rt_XMLSR_next(McjObj* self) {
+    auto* xr = static_cast<McjXmlStreamReaderObj*>(mcj_check_null(self));
+    if (xr->idx + 1 < static_cast<int32_t>(xr->events.size())) ++xr->idx;
+    return xr->cur().type;
+}
+int32_t rt_XMLSR_isStartElement(McjObj* self) {
+    return static_cast<McjXmlStreamReaderObj*>(mcj_check_null(self))->cur().type == 1 ? 1 : 0;
+}
+int32_t rt_XMLSR_getEventType(McjObj* self) {
+    return static_cast<McjXmlStreamReaderObj*>(mcj_check_null(self))->cur().type;
+}
+McjObj* rt_XMLSR_getLocalName(McjObj* self) {
+    return mcj_str_from_utf8(static_cast<McjXmlStreamReaderObj*>(mcj_check_null(self))->cur().name);
+}
+int32_t rt_XMLSR_getAttributeCount(McjObj* self) {
+    return static_cast<int32_t>(static_cast<McjXmlStreamReaderObj*>(mcj_check_null(self))->cur().attrs.size());
+}
+McjObj* rt_XMLSR_getAttributeLocalName(McjObj* self, int32_t i) {
+    const auto& attrs = static_cast<McjXmlStreamReaderObj*>(mcj_check_null(self))->cur().attrs;
+    if (i < 0 || static_cast<size_t>(i) >= attrs.size()) return mcj_str_from_utf8("");
+    return mcj_str_from_utf8(attrs[static_cast<size_t>(i)].local);
+}
+McjObj* rt_XMLSR_getAttributeNamespace(McjObj* self, int32_t i) {
+    const auto& attrs = static_cast<McjXmlStreamReaderObj*>(mcj_check_null(self))->cur().attrs;
+    if (i < 0 || static_cast<size_t>(i) >= attrs.size()) return nullptr;
+    const std::string& ns = attrs[static_cast<size_t>(i)].ns;
+    return ns.empty() ? nullptr : mcj_str_from_utf8(ns);
+}
+McjObj* rt_XMLSR_getAttributeValue_I(McjObj* self, int32_t i) {
+    const auto& attrs = static_cast<McjXmlStreamReaderObj*>(mcj_check_null(self))->cur().attrs;
+    if (i < 0 || static_cast<size_t>(i) >= attrs.size()) return nullptr;
+    return mcj_str_from_utf8(attrs[static_cast<size_t>(i)].val);
 }

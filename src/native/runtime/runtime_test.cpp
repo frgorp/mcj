@@ -9,6 +9,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -1269,6 +1270,320 @@ void test_llvm_cabi_and_hooks() {
     CHECK(mcjc_frem(7.5f, 2.0f) == 1.5f && mcjc_drem(7.5, 2.0) == 1.5);
 }
 
+static void test_phase_b_d8() {
+    auto S = [](const char* s) -> McjObj* { return mcj_str_from_utf8(s); };
+    auto U = [](McjObj* o) -> std::string { return o ? static_cast<McjString*>(o)->to_utf8() : std::string("<null>"); };
+
+    // RetentionPolicy & RoundingMode.values()
+    auto* rp_vals = static_cast<McjObjArray*>(rt_RetentionPolicy_values());
+    CHECK(rp_vals && rp_vals->length == 3);
+    CHECK(rt_RetentionPolicy_valueOf(S("RUNTIME")) == mcj_retention_policy(2));
+    auto* rm_vals = static_cast<McjObjArray*>(rt_RoundingMode_values());
+    CHECK(rm_vals && rm_vals->length == 8);
+
+    // Appendable
+    McjObj* sb = mcj_new_StringBuilder();
+    rt_SB_init(sb);
+    rt_Appendable_append_CS(sb, S("ab"));
+    rt_Appendable_append_C(sb, 'c');
+    CHECK(U(rt_SB_toString(sb)) == "abc");
+
+    // sun.misc.Unsafe array & field access
+    McjObj* unsafe_cls = mcj_get_class_obj(&MCJ_CLS_sun_misc_Unsafe);
+    McjObj* f_the = rt_Class_getDeclaredField(unsafe_cls, S("theUnsafe"));
+    McjObj* u = rt_Field_get(f_the, nullptr);
+    CHECK(u != nullptr && mcj_instanceof(u, &MCJ_CLS_sun_misc_Unsafe));
+    McjObj* barr = mcj_new_prim_array(8, 16);
+    int32_t base = rt_Unsafe_arrayBaseOffset(u, mcj_get_class_obj(&MCJ_CLS_ARR_B));
+    CHECK(rt_Unsafe_arrayIndexScale(u, mcj_get_class_obj(&MCJ_CLS_ARR_B)) == 1);
+    rt_Unsafe_putByte(u, barr, base + 0, 0x12);
+    rt_Unsafe_putInt(u, barr, base + 4, 0x12345678);
+    rt_Unsafe_putLong(u, barr, base + 8, 0x0102030405060708LL);
+    CHECK(rt_Unsafe_getByte(u, barr, base + 0) == 0x12);
+    CHECK(rt_Unsafe_getInt(u, barr, base + 4) == 0x12345678);
+    CHECK(rt_Unsafe_getLong(u, barr, base + 8) == 0x0102030405060708LL);
+
+    // ZipFile (STORED + DEFLATED) via ZipOutputStream
+    std::string zpath = "/tmp/mcj_rt_test_pb_" + std::to_string(static_cast<long>(getpid())) + ".zip";
+    {
+        McjObj* fos = mcj_new_FileOutputStream();
+        rt_FOS_init_S(fos, S(zpath.c_str()));
+        McjObj* zos = mcj_new_ZipOutputStream();
+        rt_ZipOS_init(zos, fos);
+        McjObj* e1 = mcj_new_ZipEntry();
+        rt_ZipEntry_init_S(e1, S("a.txt"));
+        rt_ZipEntry_setTime(e1, 1700000000000LL);
+        CHECK(rt_ZipEntry_getTime(e1) == 1700000000000LL);
+        rt_ZipOS_putNextEntry(zos, e1);
+        std::string payload1 = "hello phase b zip deflated payload! hello phase b zip!";
+        auto* b1 = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(payload1.size())));
+        std::memcpy(b1->elems.data(), payload1.data(), payload1.size());
+        rt_OutputStream_write_B(zos, b1);
+        rt_ZipOS_closeEntry(zos);
+        McjObj* e2 = mcj_new_ZipEntry();
+        rt_ZipEntry_init_S(e2, S("dir/b.txt"));
+        rt_ZipEntry_setMethod(e2, 0);
+        rt_ZipEntry_setSize(e2, 5);
+        rt_ZipEntry_setCrc(e2, 0x3610a686LL); // "hello" CRC-32
+        rt_ZipOS_putNextEntry(zos, e2);
+        auto* b2 = static_cast<McjByteArray*>(mcj_new_prim_array(8, 5));
+        std::memcpy(b2->elems.data(), "hello", 5);
+        rt_OutputStream_write_B(zos, b2);
+        rt_ZipOS_closeEntry(zos);
+        rt_OutputStream_close(zos);
+    }
+    {
+        McjObj* zf = mcj_new_ZipFile();
+        rt_ZipFile_init_S(zf, S(zpath.c_str()));
+        CHECK(rt_ZipFile_size(zf) == 2);
+        CHECK(U(rt_ZipFile_getName(zf)) == zpath);
+        McjObj* en = rt_ZipFile_entries(zf);
+        int cnt = 0;
+        while (rt_Enumeration_hasMoreElements(en)) { (void)rt_Enumeration_nextElement(en); ++cnt; }
+        CHECK(cnt == 2);
+        McjObj* ze1 = rt_ZipFile_getEntry(zf, S("a.txt"));
+        CHECK(ze1 != nullptr);
+        McjObj* is1 = rt_ZipFile_getInputStream(zf, ze1);
+        auto* rb1 = static_cast<McjByteArray*>(rt_InputStream_readAllBytes(is1));
+        CHECK(std::string(reinterpret_cast<const char*>(rb1->elems.data()), rb1->elems.size()) ==
+              "hello phase b zip deflated payload! hello phase b zip!");
+        McjObj* ze2 = rt_ZipFile_getEntry(zf, S("dir/b.txt"));
+        CHECK(ze2 != nullptr);
+        McjObj* is2 = rt_ZipFile_getInputStream(zf, ze2);
+        auto* rb2 = static_cast<McjByteArray*>(rt_InputStream_readAllBytes(is2));
+        CHECK(std::string(reinterpret_cast<const char*>(rb2->elems.data()), rb2->elems.size()) == "hello");
+        CHECK(rt_ZipFile_getEntry(zf, S("missing")) == nullptr);
+        rt_ZipFile_close(zf);
+    }
+    std::remove(zpath.c_str());
+
+    // URI, Path.relativize/startsWith/toUri, Files.newBufferedWriter/Reader/list/walk, FileChannel.open/map
+    std::string dpath = "/tmp/mcj_rt_dir_pb_" + std::to_string(static_cast<long>(getpid()));
+    std::string fpath = dpath + "/sub.txt";
+    {
+        auto* empty_str_arr = mcj_new_obj_array(&MCJ_CLS_java_lang_String, 0);
+        McjObj* dp = rt_Paths_get(S(dpath.c_str()), empty_str_arr);
+        McjObj* fp = rt_Paths_get(S(fpath.c_str()), empty_str_arr);
+        rt_Files_createDirectories(dp, mcj_new_obj_array(&MCJ_CLS_java_lang_Object, 0));
+        auto* opts = mcj_new_obj_array(&MCJ_CLS_java_nio_file_OpenOption, 2);
+        opts->elems[0] = mcj_standard_open_option(4); // CREATE
+        opts->elems[1] = mcj_standard_open_option(3); // TRUNCATE_EXISTING
+        McjObj* bw = rt_Files_newBufferedWriter(fp, mcj_charset_utf8(), opts);
+        rt_Writer_write_S(bw, S("line1\nline2\n"));
+        rt_Writer_close(bw);
+        McjObj* br = rt_Files_newBufferedReader_1(fp);
+        CHECK(U(rt_BR_readLine(br)) == "line1");
+        CHECK(U(rt_BR_readLine(br)) == "line2");
+        rt_Reader_close(br);
+
+        CHECK(rt_Path_startsWith_S(fp, S(dpath.c_str())) == 1);
+        CHECK(U(rt_Object_toString(rt_Path_relativize(dp, fp))) == "sub.txt");
+        McjObj* uri = rt_Path_toUri(fp);
+        CHECK(U(rt_URI_getScheme(uri)) == "file");
+        McjObj* u2 = rt_URI_create(S("file:///tmp/x"));
+        CHECK(U(rt_URI_getPath(u2)) == "/tmp/x");
+
+        auto* ropts = mcj_new_obj_array(&MCJ_CLS_java_nio_file_OpenOption, 1);
+        ropts->elems[0] = mcj_standard_open_option(0); // READ
+        McjObj* fc = rt_FileChannel_open(fp, ropts);
+        CHECK(rt_FileChannel_size(fc) == 12);
+        McjObj* mbb = rt_FileChannel_map(fc, mcj_map_mode(0), 0, 5);
+        CHECK(rt_ByteBuffer_get(mbb) == 'l');
+        rt_FileChannel_close(fc);
+
+        McjObj* ls = rt_Files_list(dp);
+        CHECK(rt_Stream_count(ls) == 1);
+        McjObj* ws = rt_Files_walk(dp, mcj_new_obj_array(&MCJ_CLS_java_nio_file_FileVisitOption, 0));
+        CHECK(rt_Stream_count(ws) == 2); // dir + file
+    }
+    std::remove(fpath.c_str());
+    rmdir(dpath.c_str());
+
+    // XMLInputFactory / XMLStreamReader
+    {
+        McjObj* fac = rt_XMLInputFactory_newInstance();
+        McjObj* sr = mcj_new_StringReader();
+        rt_StringReader_init(sr, S("<root xmlns:a=\"urn:a\" a:k=\"v1\" plain=\"v2\"><child/></root>"));
+        McjObj* xr = rt_XMLInputFactory_createXMLStreamReader_R(fac, sr);
+        CHECK(rt_XMLSR_next(xr) == 1 && rt_XMLSR_isStartElement(xr) == 1);
+        CHECK(U(rt_XMLSR_getLocalName(xr)) == "root");
+        CHECK(rt_XMLSR_getAttributeCount(xr) == 2);
+        CHECK(U(rt_XMLSR_getAttributeLocalName(xr, 0)) == "k");
+        CHECK(U(rt_XMLSR_getAttributeNamespace(xr, 0)) == "urn:a");
+        CHECK(U(rt_XMLSR_getAttributeValue_I(xr, 0)) == "v1");
+        CHECK(U(rt_XMLSR_getAttributeLocalName(xr, 1)) == "plain");
+        CHECK(U(rt_XMLSR_getAttributeValue_I(xr, 1)) == "v2");
+        CHECK(rt_XMLSR_next(xr) == 1 && U(rt_XMLSR_getLocalName(xr)) == "child");
+        CHECK(rt_XMLSR_next(xr) == 2 && U(rt_XMLSR_getLocalName(xr)) == "child");
+        CHECK(rt_XMLSR_next(xr) == 2 && U(rt_XMLSR_getLocalName(xr)) == "root");
+        CHECK(rt_XMLSR_next(xr) == 8);
+    }
+
+    // Functional combinators, Comparator, Stream, Collectors, Spliterators, StreamSupport
+    struct AddIntFn : McjObj {
+        int32_t d;
+        explicit AddIntFn(int32_t delta) : McjObj(&MCJ_CLS_java_util_function_Function), d(delta) {}
+        McjObj* j_apply(McjObj* x) override { return rt_Integer_valueOf_I(rt_Number_intValue(x) + d); }
+    };
+    struct GtPred : McjObj {
+        int32_t th;
+        explicit GtPred(int32_t t) : McjObj(&MCJ_CLS_java_util_function_Predicate), th(t) {}
+        bool j_test(McjObj* x) override { return rt_Number_intValue(x) > th; }
+    };
+    struct ModFn : McjObj {
+        ModFn() : McjObj(&MCJ_CLS_java_util_function_Function) {}
+        McjObj* j_apply(McjObj* x) override { return rt_Integer_valueOf_I(rt_Number_intValue(x) % 2); }
+    };
+    struct StrLenFn : McjObj {
+        StrLenFn() : McjObj(&MCJ_CLS_java_util_function_Function) {}
+        McjObj* j_apply(McjObj* x) override { return rt_Integer_valueOf_I(rt_String_length(x)); }
+    };
+    struct StrArrGen : McjObj {
+        StrArrGen() : McjObj(&MCJ_CLS_java_util_function_Function) {}
+        McjObj* j_apply(McjObj* n) override { return mcj_new_obj_array(&MCJ_CLS_java_lang_String, rt_Number_intValue(n)); }
+    };
+    struct SumBiOp : McjObj {
+        SumBiOp() : McjObj(&MCJ_CLS_java_util_function_BinaryOperator) {}
+        McjObj* j_biApply(McjObj* a, McjObj* b) override {
+            return rt_Integer_valueOf_I(rt_Number_intValue(a) + rt_Number_intValue(b));
+        }
+    };
+    struct FlagRun : McjObj {
+        int* flag;
+        explicit FlagRun(int* f) : McjObj(&MCJ_CLS_java_lang_Runnable), flag(f) {}
+        void j_run() override { ++(*flag); }
+    };
+
+    McjObj* id = rt_Function_identity();
+    CHECK(rt_Number_intValue(rt_Function_apply(id, rt_Integer_valueOf_I(7))) == 7);
+    auto* f1 = mcj_alloc<AddIntFn>(3);
+    auto* f2 = mcj_alloc<AddIntFn>(4);
+    CHECK(rt_Number_intValue(rt_Function_apply(rt_Function_andThen(f1, f2), rt_Integer_valueOf_I(10))) == 17);
+    auto* p1 = mcj_alloc<GtPred>(5);
+    auto* p2 = mcj_alloc<GtPred>(10);
+    CHECK(rt_Predicate_test(rt_Predicate_and(p1, rt_Predicate_not(p2)), rt_Integer_valueOf_I(7)) == 1);
+    CHECK(rt_Predicate_test(rt_Predicate_or(p1, p2), rt_Integer_valueOf_I(3)) == 0);
+
+    auto* sarr = mcj_new_obj_array(&MCJ_CLS_java_lang_String, 3);
+    sarr->elems[0] = S("bb"); sarr->elems[1] = S("a"); sarr->elems[2] = S("aa");
+    auto* len_fn = mcj_alloc<StrLenFn>();
+    McjObj* cmp = rt_Comparator_thenComparing_Fn(rt_Comparator_comparingInt(len_fn), id);
+    McjObj* st = rt_Stream_sorted_Cmp(rt_Stream_of_arr(sarr), cmp);
+    int closed = 0;
+    rt_Stream_onClose(st, mcj_alloc<FlagRun>(&closed));
+    auto* sorted_arr = static_cast<McjObjArray*>(rt_Stream_toArray_Fn(st, mcj_alloc<StrArrGen>()));
+    CHECK(sorted_arr->length == 3 && U(sorted_arr->elems[0]) == "a" && U(sorted_arr->elems[1]) == "aa" && U(sorted_arr->elems[2]) == "bb");
+    rt_Stream_close(st);
+    CHECK(closed == 1);
+
+    McjObj* ls = rt_LongStream_boxed(rt_LongStream_range(1, 5));
+    CHECK(rt_Number_intValue(rt_Stream_reduce_2(ls, rt_Integer_valueOf_I(0), mcj_alloc<SumBiOp>())) == 10);
+    McjObj* ls2 = rt_LongStream_boxed(rt_LongStream_range(1, 6));
+    McjObj* grp = rt_Stream_collect(ls2, rt_Collectors_groupingBy_2(mcj_alloc<ModFn>(), rt_Collectors_counting()));
+    CHECK(rt_Number_longValue(rt_Map_get(grp, rt_Integer_valueOf_I(1))) == 3);
+    CHECK(rt_Number_longValue(rt_Map_get(grp, rt_Integer_valueOf_I(0))) == 2);
+
+    McjObj* spl = rt_Spliterators_spliterator_ArrI(sarr, 0x10);
+    CHECK(rt_Spliterator_hasCharacteristics(spl, 0x10) == 1);
+    CHECK(rt_Stream_count(rt_StreamSupport_stream(spl, 0)) == 3);
+
+    // TreeMap floorEntry/descendingMap/navigableKeySet, CHM KeySetView, ForkJoinPool
+    McjObj* tm = mcj_new_TreeMap();
+    rt_Map_init(tm);
+    rt_Map_put(tm, rt_Integer_valueOf_I(10), S("ten"));
+    rt_Map_put(tm, rt_Integer_valueOf_I(20), S("twenty"));
+    CHECK(U(rt_MapEntry_getValue(rt_Map_floorEntry(tm, rt_Integer_valueOf_I(15)))) == "ten");
+    CHECK(rt_Number_intValue(rt_Map_firstKey(rt_Map_descendingMap(tm))) == 20);
+    CHECK(rt_Collection_size(rt_Map_navigableKeySet(tm)) == 2);
+
+    McjObj* ksv = rt_CHM_newKeySet();
+    rt_Collection_add(ksv, S("x"));
+    CHECK(rt_Collection_contains(ksv, S("x")) == 1 && mcj_instanceof(ksv, &MCJ_CLS_java_util_Set));
+    McjObj* fjp = rt_FJP_commonPool();
+    CHECK(rt_FJP_getParallelism(fjp) >= 1);
+    McjObj* wsp = rt_Executors_newWorkStealingPool_I(2);
+    CHECK(mcj_instanceof(wsp, &MCJ_CLS_java_util_concurrent_ForkJoinPool));
+    CHECK(rt_FJP_getParallelism(wsp) == 2);
+    rt_ExecutorService_shutdown(wsp);
+
+    // LongStream.mapToObj
+    McjObj* lmo = rt_LongStream_mapToObj(rt_LongStream_range(1, 4), id);
+    CHECK(rt_Stream_count(lmo) == 3);
+
+    // Enum.compareTo must stay final and never recurse into hooks->j_compareTo
+    static int enum_hook_calls = 0;
+    static McjObjHooks bad_enum_hooks = []() {
+        McjObjHooks h{};
+        h.j_compareTo = [](McjObj*, McjObj*) -> int32_t { ++enum_hook_calls; return 999; };
+        return h;
+    }();
+    static const McjClassInfo enum_ci = {
+        MCJ_CID_USER_BASE + 9901, "TestFinalEnum", "TestFinalEnum", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM,
+        &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase),
+        nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, &bad_enum_hooks
+    };
+    auto* ea = mcj_alloc<McjEnumBase>(&enum_ci); ea->enum_ordinal = 1; ea->enum_name = mcj_str_from_utf8("A");
+    auto* eb = mcj_alloc<McjEnumBase>(&enum_ci); eb->enum_ordinal = 3; eb->enum_name = mcj_str_from_utf8("B");
+    CHECK(rt_Enum_compareTo(ea, eb) == -2 && enum_hook_calls == 0);
+
+    // Collections.empty* type checks & OpenJDK no-op clear()/remove() vs List/Set/Map.of() UOE
+    McjObj* el = rt_Collections_emptyList();
+    McjObj* es = rt_Collections_emptySet();
+    McjObj* em = rt_Collections_emptyMap();
+    CHECK(!mcj_instanceof(el, &MCJ_CLS_java_util_ArrayList) && mcj_instanceof(el, &MCJ_CLS_java_util_List));
+    CHECK(!mcj_instanceof(es, &MCJ_CLS_java_util_HashSet) && mcj_instanceof(es, &MCJ_CLS_java_util_Set));
+    CHECK(!mcj_instanceof(em, &MCJ_CLS_java_util_HashMap) && mcj_instanceof(em, &MCJ_CLS_java_util_Map));
+    rt_Collection_clear(el); rt_Collection_clear(es); rt_Map_clear(em);
+    CHECK(rt_Collection_remove_Obj(el, S("x")) == 0 && rt_Collection_remove_Obj(es, S("x")) == 0);
+    CHECK_THROWS(MCJ_CID_UNSUPPORTED_OPERATION_EXCEPTION, rt_Collection_clear(rt_List_of_0()));
+    CHECK_THROWS(MCJ_CID_UNSUPPORTED_OPERATION_EXCEPTION, rt_Collection_clear(rt_Set_of_0()));
+    CHECK_THROWS(MCJ_CID_UNSUPPORTED_OPERATION_EXCEPTION, rt_Map_clear(rt_Map_of_0()));
+
+    // O(1) live unmodifiableList & unmodifiableSet views + entrySet.containsAll + TreeSet(SortedSet)
+    McjObj* backing_l = mcj_new_ArrayList(); rt_List_init(backing_l);
+    rt_Collection_add(backing_l, S("a"));
+    McjObj* ul = rt_Collections_unmodifiableList(backing_l);
+    CHECK(!mcj_instanceof(ul, &MCJ_CLS_java_util_ArrayList) && rt_Collection_size(ul) == 1);
+    rt_Collection_add(backing_l, S("b"));
+    CHECK(rt_Collection_size(ul) == 2 && mcj_obj_to_utf8(ul) == "[a, b]");
+    CHECK_THROWS(MCJ_CID_UNSUPPORTED_OPERATION_EXCEPTION, rt_Collection_add(ul, S("c")));
+
+    McjObj* backing_s = mcj_new_HashSet(); rt_Set_init(backing_s);
+    McjObj* us = rt_Collections_unmodifiableSet(backing_s);
+    rt_Collection_add(backing_s, S("k1"));
+    CHECK(rt_Collection_size(us) == 1 && rt_Collection_contains(us, S("k1")) == 1);
+    CHECK_THROWS(MCJ_CID_UNSUPPORTED_OPERATION_EXCEPTION, rt_Collection_add(us, S("k2")));
+
+    McjObj* m1 = mcj_new_HashMap(); rt_Map_init(m1); rt_Map_put(m1, S("k"), S("v"));
+    McjObj* m2 = mcj_new_HashMap(); rt_Map_init(m2); rt_Map_put(m2, S("k"), S("v"));
+    CHECK(rt_Collection_containsAll(rt_Map_entrySet(m1), rt_Map_entrySet(m2)) == 1);
+
+    McjObj* ts1 = mcj_new_TreeSet(); rt_TreeSet_init_Cmp(ts1, rt_Comparator_reverseOrder());
+    rt_Collection_add(ts1, S("a")); rt_Collection_add(ts1, S("c")); rt_Collection_add(ts1, S("b"));
+    McjObj* ts2 = mcj_new_TreeSet(); rt_TreeSet_init_SortedSet(ts2, ts1);
+    CHECK_EQ_STR(rt_SortedSet_first(ts2), "c");
+    CHECK(rt_Collection_size(ts2) == 3);
+
+    // FilterInputStream super-dispatch does not recurse into user hooks
+    static int fis_hook_calls = 0;
+    static McjObjHooks bad_fis_hooks = []() {
+        McjObjHooks h{};
+        h.is_read = [](McjObj*) -> int32_t { ++fis_hook_calls; return -99; };
+        return h;
+    }();
+    static const McjClassInfo fis_ci = {
+        MCJ_CID_USER_BASE + 9902, "TestFilterIS", "TestFilterIS", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_io_FilterInputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream),
+        nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, &bad_fis_hooks
+    };
+    auto* raw_b = static_cast<McjByteArray*>(mcj_new_prim_array(8, 2));
+    raw_b->elems[0] = 0x41; raw_b->elems[1] = 0x42;
+    McjObj* bais = mcj_new_ByteArrayInputStream(); rt_BAIS_init_B(bais, raw_b);
+    auto* ufis = mcj_alloc<McjFilterInputStream>(&fis_ci);
+    rt_FilterIS_init(ufis, bais);
+    CHECK(rt_FilterIS_read(ufis) == 0x41 && fis_hook_calls == 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1288,6 +1603,7 @@ int main(int argc, char** argv) {
         test_milestone3_fixes();
         test_phase_a_apksigner();
         test_llvm_cabi_and_hooks();
+        test_phase_b_d8();
     } catch (McjObj* ex) {
         mcj_print_uncaught_exception(ex);
         return 2;

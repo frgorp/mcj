@@ -1,6 +1,7 @@
 #include "mcj_rt.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -577,7 +578,13 @@ McjObj* rt_Class_getDeclaredMethod(McjObj* self, McjObj* name_obj, McjObj* param
     throw_ex(&MCJ_CLS_java_lang_NoSuchMethodException, nm.c_str());
 }
 
-int32_t rt_Class_desiredAssertionStatus(McjObj* /*self*/) { return 1; }
+int32_t rt_Class_desiredAssertionStatus(McjObj* /*self*/) {
+    static const int32_t enabled = []() -> int32_t {
+        const char* e = std::getenv("MCJ_ENABLE_ASSERTIONS");
+        return (e && e[0] == '1') ? 1 : 0;
+    }();
+    return enabled;
+}
 
 McjObj* rt_Class_getPackageName(McjObj* self) {
     const McjClassInfo* ci = as_ci(self);
@@ -868,6 +875,12 @@ McjObj* rt_Field_getType(McjObj* self) {
 McjObj* rt_Field_getDeclaringClass(McjObj* self) {
     return mcj_get_class_obj(static_cast<McjReflectFieldObj*>(mcj_check_null(self))->owner);
 }
+namespace mcj_rt_internal {
+size_t reflect_field_offset(McjObj* f) {
+    auto* rf = static_cast<McjReflectFieldObj*>(mcj_check_null(f));
+    return rf->info ? rf->info->offset : 0;
+}
+} // namespace mcj_rt_internal
 void rt_Field_setAccessible(McjObj* self, int32_t flag) {
     static_cast<McjReflectFieldObj*>(mcj_check_null(self))->accessible = (flag != 0);
 }

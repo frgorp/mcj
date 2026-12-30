@@ -96,7 +96,12 @@ struct McjVecIterator : McjObj {
     std::vector<McjObj*> snapshot;
     std::vector<McjObj*> value_keys;
     McjListBase* live_list = nullptr;
+    McjObj* dyn_list = nullptr;
+    McjTrampolineFn dyn_size = nullptr;
+    McjTrampolineFn dyn_get = nullptr;
     McjMapBase* live_map = nullptr;
+    std::list<std::pair<McjObj*, McjObj*>>::iterator map_it{};
+    McjObj* last_map_key = nullptr;
     McjPriorityQueueObj* live_pq = nullptr;
     size_t cursor = 0;
     int32_t last_ret = -1;
@@ -104,6 +109,8 @@ struct McjVecIterator : McjObj {
     bool is_map_keys = false;
     bool is_map_entries = false;
     bool is_map_values = false;
+    bool use_map_it = false;
+    bool map_unmod = false;
     bool check_map_mod = false;
     bool is_empty_singleton = false;
 
@@ -114,7 +121,9 @@ struct McjVecIterator : McjObj {
     McjObj* j_next() override;
     void mcj_trace(McjGcVisitor& v) override {
         v.visit(live_list);
+        v.visit(dyn_list);
         v.visit(live_map);
+        v.visit(last_map_key);
         v.visit(live_pq);
         for (McjObj* e : snapshot) v.visit(e);
         for (McjObj* e : value_keys) v.visit(e);
@@ -147,6 +156,58 @@ static bool is_pq(McjObj* o) {
     return o && (o->klass->cls_id == MCJ_CID_PRIORITYQUEUE ||
                  o->klass->cls_id == MCJ_CID_PRIORITY_BLOCKING_QUEUE);
 }
+
+static McjTrampolineFn find_user_method_rec(const McjClassInfo* ci, const char* name, const char* desc, int depth = 0) {
+    if (!ci || depth > 16) return nullptr;
+    for (const McjClassInfo* c = ci; c; c = c->super_class) {
+        for (uint32_t i = 0; i < c->method_count; ++i) {
+            const auto& m = c->methods[i];
+            if (m.invoke && std::strcmp(m.name, name) == 0 && std::strcmp(m.desc, desc) == 0) return m.invoke;
+        }
+    }
+    for (const McjClassInfo* c = ci; c; c = c->super_class) {
+        for (uint32_t i = 0; i < c->interface_count; ++i) {
+            if (auto fn = find_user_method_rec(c->interfaces[i], name, desc, depth + 1)) return fn;
+        }
+    }
+    return nullptr;
+}
+
+static bool is_abstract_list_user(McjObj* o) {
+    if (!o || !o->klass || o->klass->cls_id < MCJ_CID_USER_BASE) return false;
+    for (const McjClassInfo* p = o->klass->super_class; p; p = p->super_class) {
+        if (p->cls_id == MCJ_CID_ARRAYLIST || p->cls_id == MCJ_CID_LINKEDLIST ||
+            p->cls_id == MCJ_CID_VECTOR || p->cls_id == MCJ_CID_STACK ||
+            p->cls_id == MCJ_CID_ARRAYDEQUE || p->cls_id == MCJ_CID_COPY_ON_WRITE_ARRAYLIST ||
+            p->cls_id == MCJ_CID_CONCURRENT_LINKED_QUEUE || p->cls_id == MCJ_CID_CONCURRENT_LINKED_DEQUE) {
+            return false;
+        }
+        if (p->cls_id == MCJ_CID_ABSTRACT_LIST || p->cls_id == MCJ_CID_ABSTRACT_SEQUENTIAL_LIST) {
+            return true;
+        }
+    }
+    return false;
+}
+inline McjListBase* as_concrete_list(McjObj* o) {
+    if (!o || is_abstract_list_user(o)) return nullptr;
+    return dynamic_cast<McjListBase*>(o);
+}
+
+struct ListLockGuard {
+    McjObj* obj = nullptr;
+    explicit ListLockGuard(McjListBase* l) {
+        McjListBase* r = l && l->sub_root ? l->sub_root : l;
+        if (r && r->synchronized_ops) {
+            obj = r;
+            mcj_monitorenter(obj);
+        }
+    }
+    ~ListLockGuard() {
+        if (obj) mcj_monitorexit(obj);
+    }
+    ListLockGuard(const ListLockGuard&) = delete;
+    ListLockGuard& operator=(const ListLockGuard&) = delete;
+};
 
 // Forward-declare LBQ internal hook from mcj_rt_concurrent.cpp
 } // namespace
@@ -204,7 +265,7 @@ struct McjMapImpl {
     std::unordered_map<McjObj*, Iter, JavaKeyHash, JavaKeyEq> index;
 
     explicit McjMapImpl(MapMode m)
-        : mode(m), index(8, JavaKeyHash{m == MapMode::IDENTITY}, JavaKeyEq{m == MapMode::IDENTITY}) {}
+        : mode(m), index(0, JavaKeyHash{m == MapMode::IDENTITY}, JavaKeyEq{m == MapMode::IDENTITY}) {}
 
     Iter find_tree_lower(McjObj* k) {
         auto it = entries.begin();
@@ -291,17 +352,51 @@ struct McjMapImpl {
 };
 
 namespace {
+inline int32_t list_off_raw(McjListBase* l) {
+    while (l && l->sub_root && l->sub_size < 0) l = l->sub_parent ? l->sub_parent : l->sub_root;
+    return (l && l->sub_root) ? l->sub_offset : 0;
+}
+inline int32_t list_len_raw(McjListBase* l) {
+    while (l && l->sub_root && l->sub_size < 0) l = l->sub_parent ? l->sub_parent : l->sub_root;
+    if (!l) return 0;
+    return l->sub_root ? l->sub_size : static_cast<int32_t>(l->items.size());
+}
 bool McjVecIterator_hasNext_impl(McjVecIterator* it) {
-    if (it->live_list) return it->cursor < static_cast<size_t>(it->live_list->sub_root ? it->live_list->sub_size : static_cast<int32_t>(it->live_list->items.size()));
+    if (it->use_map_it) return it->map_it != it->live_map->impl->entries.end();
+    if (it->dyn_list) {
+        int32_t sz = it->dyn_size(it->dyn_list, nullptr, 0).i;
+        return sz > 0 && it->cursor < static_cast<size_t>(sz);
+    }
+    if (it->live_list) return it->cursor < static_cast<size_t>(list_len_raw(it->live_list));
     return it->cursor < it->snapshot.size();
 }
 McjObj* McjVecIterator_next_impl(McjVecIterator* it) {
+    if (it->use_map_it) {
+        if (it->check_map_mod && it->live_map->impl->mod_count != it->expected_mod) mcj_throw_cme();
+        if (it->map_it == it->live_map->impl->entries.end()) mcj_throw_nsee();
+        McjObj* k = it->map_it->first;
+        McjObj* v = it->map_it->second;
+        ++it->map_it;
+        it->last_map_key = k;
+        it->last_ret = 1;
+        if (it->is_map_keys) return k;
+        if (it->is_map_values) return v;
+        return mcj_alloc<McjMapEntryObj>(k, v, it->live_map);
+    }
+    if (it->dyn_list) {
+        int32_t sz = it->dyn_size(it->dyn_list, nullptr, 0).i;
+        if (sz <= 0 || it->cursor >= static_cast<size_t>(sz)) mcj_throw_nsee();
+        McjSlot a{}; a.i = static_cast<int32_t>(it->cursor);
+        McjObj* v = it->dyn_get(it->dyn_list, &a, 1).r;
+        it->last_ret = static_cast<int32_t>(it->cursor++);
+        return v;
+    }
     if (it->live_list) {
         McjListBase* root = it->live_list->sub_root ? it->live_list->sub_root : it->live_list;
         if (root->mod_count != it->expected_mod) mcj_throw_cme();
-        size_t sz = it->live_list->sub_root ? static_cast<size_t>(it->live_list->sub_size) : it->live_list->items.size();
+        size_t sz = static_cast<size_t>(list_len_raw(it->live_list));
         if (it->cursor >= sz) mcj_throw_nsee();
-        size_t off = it->live_list->sub_root ? static_cast<size_t>(it->live_list->sub_offset) : 0;
+        size_t off = static_cast<size_t>(list_off_raw(it->live_list));
         it->last_ret = static_cast<int32_t>(it->cursor);
         return root->items[off + it->cursor++];
     }
@@ -319,41 +414,71 @@ bool McjVecIterator::j_hasNext() { return McjVecIterator_hasNext_impl(this); }
 McjObj* McjVecIterator::j_next() { return McjVecIterator_next_impl(this); }
 
 struct McjMapKeySetObj : McjSetBase {
-    explicit McjMapKeySetObj(McjMapBase* m) : McjSetBase(&MCJ_CLS_java_util_Set) { backing = m; }
+    explicit McjMapKeySetObj(McjMapBase* m, const McjClassInfo* k = &MCJ_CLS_java_util_Set) : McjSetBase(k, m) {}
     McjObj* j_iterator() override {
         if (backing == mcj_collections_empty_map() ||
             (backing->klass->cls_id == MCJ_CID_HASHTABLE && backing->impl->entries.empty())) {
             return make_empty_iterator();
         }
+        if (!synchronized_ops && !backing->impl->synchronized_ops) {
+            auto* it = mcj_alloc<McjVecIterator>();
+            it->live_map = backing;
+            it->map_it = backing->impl->entries.begin();
+            it->use_map_it = true;
+            it->is_map_keys = true;
+            it->check_map_mod = true;
+            it->expected_mod = backing->impl->mod_count;
+            return it;
+        }
         std::vector<McjObj*> keys;
-        keys.reserve(backing->impl->entries.size());
-        for (const auto& kv : backing->impl->entries) keys.push_back(kv.first);
+        uint32_t mod = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lk(backing->impl->mu);
+            keys.reserve(backing->impl->entries.size());
+            for (const auto& kv : backing->impl->entries) keys.push_back(kv.first);
+            mod = backing->impl->mod_count;
+        }
         auto* it = mcj_alloc<McjVecIterator>(std::move(keys));
         it->live_map = backing;
         it->is_map_keys = true;
-        it->check_map_mod = true;
-        it->expected_mod = backing->impl->mod_count;
+        it->check_map_mod = false;
+        it->expected_mod = mod;
         return it;
     }
 };
 
 struct McjMapEntrySetObj : McjSetBase {
-    explicit McjMapEntrySetObj(McjMapBase* m) : McjSetBase(&MCJ_CLS_java_util_Set) { backing = m; }
+    explicit McjMapEntrySetObj(McjMapBase* m) : McjSetBase(&MCJ_CLS_java_util_Set, m) {}
     McjObj* j_iterator() override {
         if (backing == mcj_collections_empty_map() ||
             (backing->klass->cls_id == MCJ_CID_HASHTABLE && backing->impl->entries.empty())) {
             return make_empty_iterator();
         }
-        std::vector<McjObj*> ents;
-        ents.reserve(backing->impl->entries.size());
-        for (const auto& kv : backing->impl->entries) {
-            ents.push_back(mcj_alloc<McjMapEntryObj>(kv.first, kv.second, backing));
+        if (!synchronized_ops && !backing->impl->synchronized_ops) {
+            auto* it = mcj_alloc<McjVecIterator>();
+            it->live_map = backing;
+            it->map_it = backing->impl->entries.begin();
+            it->use_map_it = true;
+            it->is_map_entries = true;
+            it->check_map_mod = true;
+            it->expected_mod = backing->impl->mod_count;
+            return it;
         }
+        std::vector<std::pair<McjObj*, McjObj*>> snap;
+        uint32_t mod = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lk(backing->impl->mu);
+            snap.assign(backing->impl->entries.begin(), backing->impl->entries.end());
+            mod = backing->impl->mod_count;
+        }
+        std::vector<McjObj*> ents;
+        ents.reserve(snap.size());
+        for (const auto& kv : snap) ents.push_back(mcj_alloc<McjMapEntryObj>(kv.first, kv.second, backing));
         auto* it = mcj_alloc<McjVecIterator>(std::move(ents));
         it->live_map = backing;
         it->is_map_entries = true;
-        it->check_map_mod = true;
-        it->expected_mod = backing->impl->mod_count;
+        it->check_map_mod = false;
+        it->expected_mod = mod;
         return it;
     }
     McjString* j_toString() override {
@@ -379,20 +504,35 @@ struct McjMapValuesObj : McjObj {
             (backing->klass->cls_id == MCJ_CID_HASHTABLE && backing->impl->entries.empty())) {
             return make_empty_iterator();
         }
+        if (!backing->impl->synchronized_ops) {
+            auto* it = mcj_alloc<McjVecIterator>();
+            it->live_map = backing;
+            it->map_it = backing->impl->entries.begin();
+            it->use_map_it = true;
+            it->is_map_values = true;
+            it->check_map_mod = true;
+            it->expected_mod = backing->impl->mod_count;
+            return it;
+        }
         std::vector<McjObj*> vals;
         std::vector<McjObj*> keys;
-        vals.reserve(backing->impl->entries.size());
-        keys.reserve(backing->impl->entries.size());
-        for (const auto& kv : backing->impl->entries) {
-            vals.push_back(kv.second);
-            keys.push_back(kv.first);
+        uint32_t mod = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lk(backing->impl->mu);
+            vals.reserve(backing->impl->entries.size());
+            keys.reserve(backing->impl->entries.size());
+            for (const auto& kv : backing->impl->entries) {
+                vals.push_back(kv.second);
+                keys.push_back(kv.first);
+            }
+            mod = backing->impl->mod_count;
         }
         auto* it = mcj_alloc<McjVecIterator>(std::move(vals));
         it->value_keys = std::move(keys);
         it->live_map = backing;
         it->is_map_values = true;
-        it->check_map_mod = true;
-        it->expected_mod = backing->impl->mod_count;
+        it->check_map_mod = false;
+        it->expected_mod = mod;
         return it;
     }
     McjString* j_toString() override {
@@ -418,14 +558,15 @@ struct McjLifoQueueObj : McjObj {
 };
 
 inline void check_sublist_comod(McjListBase* l) {
-    if (l->sub_root && l->sub_root->mod_count != l->sub_expected_mod) {
+    while (l && l->sub_root && l->sub_size < 0) l = l->sub_parent ? l->sub_parent : l->sub_root;
+    if (l && l->sub_root && l->sub_root->mod_count != l->sub_expected_mod) {
         mcj_throw_cme();
     }
 }
 inline McjListBase* list_root(McjListBase* l) { return l->sub_root ? l->sub_root : l; }
-inline int32_t list_off(McjListBase* l) { return l->sub_root ? l->sub_offset : 0; }
+inline int32_t list_off(McjListBase* l) { return list_off_raw(l); }
 inline int32_t list_len(McjListBase* l) {
-    if (l->sub_root) { check_sublist_comod(l); return l->sub_size; }
+    if (l->sub_root) { check_sublist_comod(l); return list_len_raw(l); }
     return static_cast<int32_t>(l->items.size());
 }
 inline void list_bump_mod(McjListBase* l, int32_t size_delta) {
@@ -459,9 +600,13 @@ inline bool find_abstract_list_ops(McjObj* o, McjTrampolineFn& sz_fn, McjTrampol
 McjString* McjListBase::j_toString() {
     if (klass && klass->hooks && klass->hooks->j_toString) return static_cast<McjString*>(klass->hooks->j_toString(this));
     std::string out = "[";
-    for (size_t i = 0; i < items.size(); ++i) {
+    int32_t n = list_len(this);
+    int32_t off = list_off(this);
+    McjListBase* r = list_root(this);
+    for (int32_t i = 0; i < n; ++i) {
         if (i) out += ", ";
-        out += (items[i] == this) ? "(this Collection)" : mcj_obj_to_utf8(items[i]);
+        McjObj* e = r->items[static_cast<size_t>(off + i)];
+        out += (e == this) ? "(this Collection)" : mcj_obj_to_utf8(e);
     }
     out += "]";
     return mcj_str_from_utf8(out);
@@ -510,24 +655,24 @@ McjObj* McjListBase::j_iterator() {
     if (this == mcj_collections_empty_list()) return make_empty_iterator();
     McjTrampolineFn sz_fn = nullptr, get_fn = nullptr;
     if (find_abstract_list_ops(this, sz_fn, get_fn)) {
-        int32_t n = sz_fn(this, nullptr, 0).i;
-        std::vector<McjObj*> snap;
-        snap.reserve(n > 0 ? static_cast<size_t>(n) : 0);
-        for (int32_t i = 0; i < n; ++i) {
-            McjSlot arg{}; arg.i = i;
-            snap.push_back(get_fn(this, &arg, 1).r);
-        }
-        return mcj_alloc<McjVecIterator>(std::move(snap));
+        auto* it = mcj_alloc<McjVecIterator>();
+        it->dyn_list = this;
+        it->dyn_size = sz_fn;
+        it->dyn_get = get_fn;
+        return it;
     }
-    int32_t n = list_len(this);
-    McjListBase* r = list_root(this);
-    int32_t off = list_off(this);
     auto* it = mcj_alloc<McjVecIterator>();
-    if (!sub_root && (synchronized_ops || klass->cls_id == MCJ_CID_COPY_ON_WRITE_ARRAYLIST)) {
-        it->snapshot.assign(r->items.begin() + off, r->items.begin() + off + n);
-    } else {
-        it->live_list = this;
-        it->expected_mod = r->mod_count;
+    {
+        ListLockGuard lg(this);
+        int32_t n = list_len(this);
+        McjListBase* r = list_root(this);
+        int32_t off = list_off(this);
+        if (!sub_root && (synchronized_ops || klass->cls_id == MCJ_CID_COPY_ON_WRITE_ARRAYLIST)) {
+            it->snapshot.assign(r->items.begin() + off, r->items.begin() + off + n);
+        } else {
+            it->live_list = this;
+            it->expected_mod = r->mod_count;
+        }
     }
     return it;
 }
@@ -568,6 +713,9 @@ McjMapBase::McjMapBase(const McjClassInfo* k) : McjObj(k) {
     MapMode m = MapMode::HASH;
     bool no_null_k = false, no_null_v = false, sync = false;
     for (const McjClassInfo* p = k; p; p = p->super_class) {
+        if (p->cls_id == MCJ_CID_CONCURRENT_SKIP_LIST_MAP) {
+            m = MapMode::TREE; no_null_k = true; no_null_v = true; sync = true; break;
+        }
         if (p->cls_id == MCJ_CID_LINKEDHASHMAP) { m = MapMode::LINKED; break; }
         if (p->cls_id == MCJ_CID_TREEMAP) { m = MapMode::TREE; break; }
         if (p->cls_id == MCJ_CID_IDENTITYHASHMAP) { m = MapMode::IDENTITY; break; }
@@ -689,22 +837,37 @@ int32_t McjSetBase::j_hashCode() {
 McjObj* McjSetBase::j_iterator() {
     if (klass && klass->hooks && klass->hooks->j_iterator) return klass->hooks->j_iterator(this);
     if (this == mcj_collections_empty_set()) return make_empty_iterator();
+    if (!synchronized_ops && !backing->impl->synchronized_ops) {
+        auto* it = mcj_alloc<McjVecIterator>();
+        it->live_map = backing;
+        it->map_it = backing->impl->entries.begin();
+        it->use_map_it = true;
+        it->is_map_keys = true;
+        it->map_unmod = unmodifiable;
+        it->check_map_mod = true;
+        it->expected_mod = backing->impl->mod_count;
+        return it;
+    }
     std::vector<McjObj*> keys;
-    keys.reserve(backing->impl->entries.size());
-    for (const auto& kv : backing->impl->entries) keys.push_back(kv.first);
+    uint32_t mod = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(backing->impl->mu);
+        keys.reserve(backing->impl->entries.size());
+        for (const auto& kv : backing->impl->entries) keys.push_back(kv.first);
+        mod = backing->impl->mod_count;
+    }
     auto* it = mcj_alloc<McjVecIterator>(std::move(keys));
     if (!unmodifiable) {
         it->live_map = backing;
         it->is_map_keys = true;
-        it->check_map_mod = true;
-        it->expected_mod = backing->impl->mod_count;
+        it->check_map_mod = false;
+        it->expected_mod = mod;
     }
     return it;
 }
 McjObj* McjSetBase::j_clone() {
     if (klass && klass->hooks && klass->hooks->j_clone) return klass->hooks->j_clone(this);
-    auto* c = mcj_alloc<McjSetBase>(klass);
-    c->backing = static_cast<McjMapBase*>(backing->j_clone());
+    auto* c = mcj_alloc<McjSetBase>(klass, static_cast<McjMapBase*>(backing->j_clone()));
     return c;
 }
 void McjSetBase::mcj_trace(McjGcVisitor& v) { v.visit(backing); }
@@ -713,7 +876,7 @@ void McjSetBase::mcj_trace(McjGcVisitor& v) { v.visit(backing); }
 McjObj* mcj_collections_empty_list() {
     static McjListBase* inst = nullptr;
     if (!inst) {
-        inst = new McjListBase(&MCJ_CLS_java_util_ArrayList);
+        inst = new McjListBase(&MCJ_CLS_java_util_AbstractList);
         inst->unmodifiable = true;
         mcj_gc_pin_object(inst);
     }
@@ -722,7 +885,7 @@ McjObj* mcj_collections_empty_list() {
 McjObj* mcj_collections_empty_set() {
     static McjSetBase* inst = nullptr;
     if (!inst) {
-        inst = new McjSetBase(&MCJ_CLS_java_util_HashSet);
+        inst = new McjSetBase(&MCJ_CLS_java_util_AbstractSet);
         inst->unmodifiable = true;
         mcj_gc_pin_object(inst);
     }
@@ -731,7 +894,7 @@ McjObj* mcj_collections_empty_set() {
 McjObj* mcj_collections_empty_map() {
     static McjMapBase* inst = nullptr;
     if (!inst) {
-        inst = new McjMapBase(&MCJ_CLS_java_util_HashMap);
+        inst = new McjMapBase(&MCJ_CLS_java_util_AbstractMap);
         inst->impl->unmodifiable = true;
         mcj_gc_pin_object(inst);
     }
@@ -818,9 +981,25 @@ void rt_Iterable_forEach(McjObj* self, McjObj* consumer) {
 int32_t rt_Iterator_hasNext(McjObj* self) { return mcj_check_null(self)->j_hasNext() ? 1 : 0; }
 McjObj* rt_Iterator_next(McjObj* self) { return mcj_check_null(self)->j_next(); }
 void rt_Iterator_remove(McjObj* self) {
-    auto* it = dynamic_cast<McjVecIterator*>(mcj_check_null(self));
-    if (!it) mcj_throw_uoe();
+    mcj_check_null(self);
+    auto* it = dynamic_cast<McjVecIterator*>(self);
+    if (!it) {
+        if (auto fn = find_user_method_rec(self->klass, "remove", "()V")) {
+            fn(self, nullptr, 0);
+            return;
+        }
+        mcj_throw_uoe();
+    }
     if (it->last_ret < 0) mcj_throw_ise();
+    if (it->dyn_list) {
+        auto rem_fn = find_user_method_rec(it->dyn_list->klass, "remove", "(I)Ljava/lang/Object;");
+        if (!rem_fn) mcj_throw_uoe();
+        McjSlot a{}; a.i = it->last_ret;
+        rem_fn(it->dyn_list, &a, 1);
+        if (static_cast<size_t>(it->last_ret) < it->cursor) --it->cursor;
+        it->last_ret = -1;
+        return;
+    }
     if (it->live_list) {
         if (it->live_list->unmodifiable) mcj_throw_uoe();
         McjListBase* r = list_root(it->live_list);
@@ -851,43 +1030,112 @@ void rt_Iterator_remove(McjObj* self) {
         return;
     }
     if (it->live_map && (it->is_map_keys || it->is_map_entries || it->is_map_values)) {
+        if (it->map_unmod || it->live_map->impl->unmodifiable) mcj_throw_uoe();
         if (it->check_map_mod && it->live_map->impl->mod_count != it->expected_mod) mcj_throw_cme();
-        if (it->live_map->impl->unmodifiable) mcj_throw_uoe();
         McjObj* k = nullptr;
-        if (it->is_map_values) {
+        if (it->use_map_it) {
+            k = it->last_map_key;
+        } else if (it->is_map_values) {
             k = it->value_keys[static_cast<size_t>(it->last_ret)];
         } else {
             McjObj* item = it->snapshot[static_cast<size_t>(it->last_ret)];
             k = it->is_map_entries ? static_cast<McjMapEntryObj*>(item)->key : item;
         }
+        std::unique_lock<std::recursive_mutex> lk(it->live_map->impl->mu, std::defer_lock);
+        if (it->live_map->impl->synchronized_ops) lk.lock();
         it->live_map->impl->remove_key(k);
         it->expected_mod = it->live_map->impl->mod_count;
+        it->last_map_key = nullptr;
         it->last_ret = -1;
         return;
     }
     mcj_throw_uoe();
 }
 int32_t rt_ListIterator_hasPrevious(McjObj* self) {
-    auto* it = static_cast<McjVecIterator*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* it = dynamic_cast<McjVecIterator*>(self);
+    if (!it) {
+        if (auto fn = find_user_method_rec(self->klass, "hasPrevious", "()Z")) return fn(self, nullptr, 0).i != 0 ? 1 : 0;
+        mcj_throw_uoe("ListIterator.hasPrevious");
+    }
     return it->cursor > 0 ? 1 : 0;
 }
 McjObj* rt_ListIterator_previous(McjObj* self) {
-    auto* it = static_cast<McjVecIterator*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* it = dynamic_cast<McjVecIterator*>(self);
+    if (!it) {
+        if (auto fn = find_user_method_rec(self->klass, "previous", "()Ljava/lang/Object;")) return fn(self, nullptr, 0).r;
+        mcj_throw_uoe("ListIterator.previous");
+    }
     if (it->cursor == 0) mcj_throw_nsee();
     --it->cursor;
     it->last_ret = static_cast<int32_t>(it->cursor);
-    return it->live_list ? it->live_list->items[it->cursor] : it->snapshot[it->cursor];
+    if (it->dyn_list) {
+        McjSlot a{}; a.i = static_cast<int32_t>(it->cursor);
+        return it->dyn_get(it->dyn_list, &a, 1).r;
+    }
+    if (it->live_list) {
+        return list_root(it->live_list)->items[static_cast<size_t>(list_off(it->live_list)) + it->cursor];
+    }
+    return it->snapshot[it->cursor];
 }
-int32_t rt_ListIterator_nextIndex(McjObj* self) { return static_cast<int32_t>(static_cast<McjVecIterator*>(mcj_check_null(self))->cursor); }
-int32_t rt_ListIterator_previousIndex(McjObj* self) { return static_cast<int32_t>(static_cast<McjVecIterator*>(mcj_check_null(self))->cursor) - 1; }
+int32_t rt_ListIterator_nextIndex(McjObj* self) {
+    mcj_check_null(self);
+    auto* it = dynamic_cast<McjVecIterator*>(self);
+    if (!it) {
+        if (auto fn = find_user_method_rec(self->klass, "nextIndex", "()I")) return fn(self, nullptr, 0).i;
+        mcj_throw_uoe("ListIterator.nextIndex");
+    }
+    return static_cast<int32_t>(it->cursor);
+}
+int32_t rt_ListIterator_previousIndex(McjObj* self) {
+    mcj_check_null(self);
+    auto* it = dynamic_cast<McjVecIterator*>(self);
+    if (!it) {
+        if (auto fn = find_user_method_rec(self->klass, "previousIndex", "()I")) return fn(self, nullptr, 0).i;
+        mcj_throw_uoe("ListIterator.previousIndex");
+    }
+    return static_cast<int32_t>(it->cursor) - 1;
+}
 void rt_ListIterator_set(McjObj* self, McjObj* e) {
-    auto* it = static_cast<McjVecIterator*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* it = dynamic_cast<McjVecIterator*>(self);
+    if (!it) {
+        if (auto fn = find_user_method_rec(self->klass, "set", "(Ljava/lang/Object;)V")) {
+            McjSlot a[1]; a[0].r = e; fn(self, a, 1); return;
+        }
+        mcj_throw_uoe("ListIterator.set");
+    }
+    if (it->dyn_list) {
+        if (it->last_ret < 0) mcj_throw_ise();
+        auto set_fn = find_user_method_rec(it->dyn_list->klass, "set", "(ILjava/lang/Object;)Ljava/lang/Object;");
+        if (!set_fn) mcj_throw_uoe();
+        McjSlot a[2]{}; a[0].i = it->last_ret; a[1].r = e;
+        set_fn(it->dyn_list, a, 2);
+        return;
+    }
     if (!it->live_list || it->live_list->unmodifiable) mcj_throw_uoe();
     if (it->last_ret < 0) mcj_throw_ise();
-    it->live_list->items[static_cast<size_t>(it->last_ret)] = e;
+    list_root(it->live_list)->items[static_cast<size_t>(list_off(it->live_list) + it->last_ret)] = e;
 }
 void rt_ListIterator_add(McjObj* self, McjObj* e) {
-    auto* it = static_cast<McjVecIterator*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* it = dynamic_cast<McjVecIterator*>(self);
+    if (!it) {
+        if (auto fn = find_user_method_rec(self->klass, "add", "(Ljava/lang/Object;)V")) {
+            McjSlot a[1]; a[0].r = e; fn(self, a, 1); return;
+        }
+        mcj_throw_uoe("ListIterator.add");
+    }
+    if (it->dyn_list) {
+        auto add_fn = find_user_method_rec(it->dyn_list->klass, "add", "(ILjava/lang/Object;)V");
+        if (!add_fn) mcj_throw_uoe();
+        McjSlot a[2]{}; a[0].i = static_cast<int32_t>(it->cursor); a[1].r = e;
+        add_fn(it->dyn_list, a, 2);
+        ++it->cursor;
+        it->last_ret = -1;
+        return;
+    }
     if (!it->live_list || it->live_list->unmodifiable) mcj_throw_uoe();
     McjListBase* l = it->live_list;
     if (l->klass && l->klass->cls_id >= MCJ_CID_USER_BASE) {
@@ -914,10 +1162,11 @@ void rt_ListIterator_add(McjObj* self, McjObj* e) {
             return;
         }
     }
-    l->items.insert(l->items.begin() + static_cast<ptrdiff_t>(it->cursor), e);
+    McjListBase* r = list_root(l);
+    r->items.insert(r->items.begin() + static_cast<ptrdiff_t>(list_off(l)) + static_cast<ptrdiff_t>(it->cursor), e);
     ++it->cursor;
-    ++l->mod_count;
-    it->expected_mod = l->mod_count;
+    list_bump_mod(l, 1);
+    it->expected_mod = r->mod_count;
     it->last_ret = -1;
 }
 
@@ -957,16 +1206,39 @@ void rt_PriorityQueue_init_ICmp(McjObj* self, int32_t cap, McjObj* cmp) {
 int32_t rt_Collection_size(McjObj* self) {
     mcj_check_null(self);
     if (auto* lq = dynamic_cast<McjLifoQueueObj*>(self)) return rt_Collection_size(lq->deque);
-    if (auto* mv = dynamic_cast<McjMapValuesObj*>(self)) return static_cast<int32_t>(mv->backing->impl->entries.size());
-    McjTrampolineFn sz_fn = nullptr, get_fn = nullptr;
-    if (find_abstract_list_ops(self, sz_fn, get_fn)) return sz_fn(self, nullptr, 0).i;
-    if (is_list_like(self)) return list_len(static_cast<McjListBase*>(self));
-    if (is_set_like(self)) return static_cast<int32_t>(static_cast<McjSetBase*>(self)->backing->impl->entries.size());
+    if (auto* mv = dynamic_cast<McjMapValuesObj*>(self)) {
+        std::unique_lock<std::recursive_mutex> lk(mv->backing->impl->mu, std::defer_lock);
+        if (mv->backing->impl->synchronized_ops) lk.lock();
+        return static_cast<int32_t>(mv->backing->impl->entries.size());
+    }
+    if (self->klass && self->klass->cls_id >= MCJ_CID_USER_BASE) {
+        if (auto fn = find_user_method_rec(self->klass, "size", "()I")) return fn(self, nullptr, 0).i;
+    }
+    if (is_list_like(self)) {
+        auto* l = static_cast<McjListBase*>(self);
+        ListLockGuard lg(l);
+        return list_len(l);
+    }
+    if (is_set_like(self)) {
+        auto* s = static_cast<McjSetBase*>(self);
+        std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
+        if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
+        return static_cast<int32_t>(s->backing->impl->entries.size());
+    }
     if (is_pq(self)) return static_cast<int32_t>(static_cast<McjPriorityQueueObj*>(self)->heap.size());
     if (mcj_rt_internal::is_lbq(self)) return mcj_rt_internal::lbq_size(self);
-    return 0;
+    int32_t cnt = 0;
+    McjObj* it = self->j_iterator();
+    while (it->j_hasNext()) { (void)it->j_next(); ++cnt; }
+    return cnt;
 }
-int32_t rt_Collection_isEmpty(McjObj* self) { return rt_Collection_size(self) == 0 ? 1 : 0; }
+int32_t rt_Collection_isEmpty(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass && self->klass->cls_id >= MCJ_CID_USER_BASE) {
+        if (auto fn = find_user_method_rec(self->klass, "isEmpty", "()Z")) return fn(self, nullptr, 0).i != 0 ? 1 : 0;
+    }
+    return rt_Collection_size(self) == 0 ? 1 : 0;
+}
 int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
     mcj_check_null(self);
     if (auto* lq = dynamic_cast<McjLifoQueueObj*>(self)) return rt_Collection_contains(lq->deque, o);
@@ -974,15 +1246,24 @@ int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
     if (auto* mes = dynamic_cast<McjMapEntrySetObj*>(self)) {
         auto* e = dynamic_cast<McjMapEntryObj*>(o);
         if (!e) return 0;
+        std::unique_lock<std::recursive_mutex> lk(mes->backing->impl->mu, std::defer_lock);
+        if (mes->backing->impl->synchronized_ops) lk.lock();
         auto it = mes->backing->impl->find_key(e->key);
         return (it != mes->backing->impl->entries.end() && java_eq(it->second, e->value)) ? 1 : 0;
     }
     if (is_set_like(self)) {
         auto* s = static_cast<McjSetBase*>(self);
+        std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
+        if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
         return s->backing->impl->find_key(o) != s->backing->impl->entries.end() ? 1 : 0;
     }
-    if (is_list_like(self)) {
-        auto* l = static_cast<McjListBase*>(self);
+    if (auto* l = as_concrete_list(self)) {
+        if (self->klass && self->klass->cls_id >= MCJ_CID_USER_BASE) {
+            if (auto fn = find_user_method_rec(self->klass, "contains", "(Ljava/lang/Object;)Z")) {
+                McjSlot a[1]; a[0].r = o; return fn(self, a, 1).i != 0 ? 1 : 0;
+            }
+        }
+        ListLockGuard lg(l);
         int32_t n = list_len(l);
         int32_t off = list_off(l);
         McjListBase* r = list_root(l);
@@ -995,11 +1276,37 @@ int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
         return 0;
     }
     if (mcj_rt_internal::is_lbq(self)) return mcj_rt_internal::lbq_contains(self, o) ? 1 : 0;
+    if (self->klass && self->klass->cls_id >= MCJ_CID_USER_BASE) {
+        if (auto fn = find_user_method_rec(self->klass, "contains", "(Ljava/lang/Object;)Z")) {
+            McjSlot a[1]; a[0].r = o; return fn(self, a, 1).i != 0 ? 1 : 0;
+        }
+    }
+    McjObj* it = self->j_iterator();
+    while (it->j_hasNext()) if (java_eq(it->j_next(), o)) return 1;
     return 0;
 }
 int32_t rt_Collection_containsAll(McjObj* self, McjObj* col) {
     mcj_check_null(self);
     mcj_check_null(col);
+    if (auto* l = as_concrete_list(col)) {
+        ListLockGuard lg(l);
+        int32_t off = list_off(l);
+        int32_t n = list_len(l);
+        McjListBase* r = list_root(l);
+        for (int32_t i = 0; i < n; ++i) {
+            if (!rt_Collection_contains(self, r->items[static_cast<size_t>(off + i)])) return 0;
+        }
+        return 1;
+    }
+    if (auto* s = dynamic_cast<McjSetBase*>(col)) {
+        if (!dynamic_cast<McjMapEntrySetObj*>(col) && s->backing && s->backing->impl &&
+            !s->synchronized_ops && !s->backing->impl->synchronized_ops) {
+            for (const auto& kv : s->backing->impl->entries) {
+                if (!rt_Collection_contains(self, kv.first)) return 0;
+            }
+            return 1;
+        }
+    }
     McjObj* it = col->j_iterator();
     while (it->j_hasNext()) {
         if (!rt_Collection_contains(self, it->j_next())) return 0;
@@ -1018,6 +1325,8 @@ int32_t rt_Collection_add(McjObj* self, McjObj* e) {
     if (is_set_like(self)) {
         auto* s = static_cast<McjSetBase*>(self);
         if (s->unmodifiable) mcj_throw_uoe();
+        std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
+        if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
         if (s->backing->impl->find_key(e) != s->backing->impl->entries.end()) return 0;
         s->backing->impl->put(e, mcj_bool_true());
         return 1;
@@ -1034,10 +1343,16 @@ int32_t rt_Collection_add(McjObj* self, McjObj* e) {
         if (!mcj_rt_internal::lbq_offer(self, e)) mcj_throw_ise("Queue full");
         return 1;
     }
-    auto* l = dynamic_cast<McjListBase*>(self);
-    if (!l) mcj_throw_uoe("Collection.add not implemented");
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "add", "(Ljava/lang/Object;)Z")) {
+            McjSlot a[1]; a[0].r = e; return fn(self, a, 1).i != 0 ? 1 : 0;
+        }
+        mcj_throw_uoe("Collection.add not implemented");
+    }
     if (l->unmodifiable) mcj_throw_uoe();
     if (l->klass->cls_id == MCJ_CID_ARRAYDEQUE && !e) mcj_throw_npe();
+    ListLockGuard lg(l);
     int32_t n = list_len(l);
     McjListBase* r = list_root(l);
     int32_t off = list_off(l);
@@ -1060,9 +1375,12 @@ int32_t rt_Collection_addAll(McjObj* self, McjObj* col) {
 }
 int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
     mcj_check_null(self);
+    if (self == mcj_collections_empty_list() || self == mcj_collections_empty_set()) return 0;
     if (auto* lq = dynamic_cast<McjLifoQueueObj*>(self)) return rt_Collection_remove_Obj(lq->deque, o);
     if (auto* mv = dynamic_cast<McjMapValuesObj*>(self)) {
         if (mv->backing->impl->unmodifiable) mcj_throw_uoe();
+        std::unique_lock<std::recursive_mutex> lk(mv->backing->impl->mu, std::defer_lock);
+        if (mv->backing->impl->synchronized_ops) lk.lock();
         for (auto it = mv->backing->impl->entries.begin(); it != mv->backing->impl->entries.end(); ++it) {
             if (java_eq(it->second, o)) {
                 mv->backing->impl->remove_key(it->first);
@@ -1075,6 +1393,8 @@ int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
         if (mes->backing->impl->unmodifiable) mcj_throw_uoe();
         auto* e = dynamic_cast<McjMapEntryObj*>(o);
         if (!e) return 0;
+        std::unique_lock<std::recursive_mutex> lk(mes->backing->impl->mu, std::defer_lock);
+        if (mes->backing->impl->synchronized_ops) lk.lock();
         auto it = mes->backing->impl->find_key(e->key);
         if (it == mes->backing->impl->entries.end() || !java_eq(it->second, e->value)) return 0;
         mes->backing->impl->remove_key(e->key);
@@ -1083,6 +1403,8 @@ int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
     if (is_set_like(self)) {
         auto* s = static_cast<McjSetBase*>(self);
         if (s->unmodifiable) mcj_throw_uoe();
+        std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
+        if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
         auto eit = s->backing->impl->find_key(o);
         if (eit == s->backing->impl->entries.end()) return 0;
         s->backing->impl->remove_key(o);
@@ -1101,9 +1423,19 @@ int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
         return 0;
     }
     if (mcj_rt_internal::is_lbq(self)) return mcj_rt_internal::lbq_remove(self, o) ? 1 : 0;
-    auto* l = dynamic_cast<McjListBase*>(self);
-    if (!l) mcj_throw_uoe("Collection.remove not implemented");
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "remove", "(Ljava/lang/Object;)Z")) {
+            McjSlot a[1]; a[0].r = o; return fn(self, a, 1).i != 0 ? 1 : 0;
+        }
+        McjObj* it = self->j_iterator();
+        while (it->j_hasNext()) {
+            if (java_eq(it->j_next(), o)) { rt_Iterator_remove(it); return 1; }
+        }
+        return 0;
+    }
     if (l->unmodifiable) mcj_throw_uoe();
+    ListLockGuard lg(l);
     for (size_t i = 0; i < l->items.size(); ++i) {
         if (java_eq(l->items[i], o)) {
             l->items.erase(l->items.begin() + static_cast<ptrdiff_t>(i));
@@ -1154,19 +1486,33 @@ int32_t rt_Collection_removeIf(McjObj* self, McjObj* pred) {
 }
 void rt_Collection_clear(McjObj* self) {
     mcj_check_null(self);
+    if (self == mcj_collections_empty_list() || self == mcj_collections_empty_set()) return;
     if (auto* lq = dynamic_cast<McjLifoQueueObj*>(self)) { rt_Collection_clear(lq->deque); return; }
-    if (auto* mv = dynamic_cast<McjMapValuesObj*>(self)) { mv->backing->impl->clear(); return; }
+    if (auto* mv = dynamic_cast<McjMapValuesObj*>(self)) {
+        std::unique_lock<std::recursive_mutex> lk(mv->backing->impl->mu, std::defer_lock);
+        if (mv->backing->impl->synchronized_ops) lk.lock();
+        mv->backing->impl->clear();
+        return;
+    }
     if (is_set_like(self)) {
         auto* s = static_cast<McjSetBase*>(self);
         if (s->unmodifiable) mcj_throw_uoe();
+        std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
+        if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
         s->backing->impl->clear();
         return;
     }
     if (is_pq(self)) { static_cast<McjPriorityQueueObj*>(self)->heap.clear(); return; }
     if (mcj_rt_internal::is_lbq(self)) { mcj_rt_internal::lbq_clear(self); return; }
-    auto* l = dynamic_cast<McjListBase*>(self);
-    if (!l) mcj_throw_uoe("Collection.clear not implemented");
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "clear", "()V")) { fn(self, nullptr, 0); return; }
+        McjObj* it = self->j_iterator();
+        while (it->j_hasNext()) { (void)it->j_next(); rt_Iterator_remove(it); }
+        return;
+    }
     if (l->unmodifiable) mcj_throw_uoe();
+    ListLockGuard lg(l);
     l->items.clear();
     ++l->mod_count;
 }
@@ -1197,14 +1543,30 @@ McjObj* rt_Collection_toArray_T(McjObj* self, McjObj* arr_obj) {
 }
 
 McjObj* rt_List_get(McjObj* self, int32_t idx) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "get", "(I)Ljava/lang/Object;")) {
+            McjSlot a[1]; a[0].i = idx; return fn(self, a, 1).r;
+        }
+        mcj_throw_uoe("List.get");
+    }
+    ListLockGuard lg(l);
     int32_t n = list_len(l);
     if (idx < 0 || idx >= n) mcj_throw_ioobe("Index out of bounds");
     return list_root(l)->items[static_cast<size_t>(list_off(l) + idx)];
 }
 McjObj* rt_List_set(McjObj* self, int32_t idx, McjObj* e) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "set", "(ILjava/lang/Object;)Ljava/lang/Object;")) {
+            McjSlot a[2]; a[0].i = idx; a[1].r = e; return fn(self, a, 2).r;
+        }
+        mcj_throw_uoe("List.set");
+    }
     if (l->unmodifiable) mcj_throw_uoe();
+    ListLockGuard lg(l);
     int32_t n = list_len(l);
     if (idx < 0 || idx >= n) mcj_throw_ioobe("Index out of bounds");
     McjListBase* r = list_root(l);
@@ -1214,8 +1576,16 @@ McjObj* rt_List_set(McjObj* self, int32_t idx, McjObj* e) {
     return old;
 }
 void rt_List_add_I(McjObj* self, int32_t idx, McjObj* e) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "add", "(ILjava/lang/Object;)V")) {
+            McjSlot a[2]; a[0].i = idx; a[1].r = e; fn(self, a, 2); return;
+        }
+        mcj_throw_uoe("List.add(int, Object)");
+    }
     if (l->unmodifiable) mcj_throw_uoe();
+    ListLockGuard lg(l);
     int32_t n = list_len(l);
     if (idx < 0 || idx > n) mcj_throw_ioobe("Index out of bounds");
     McjListBase* r = list_root(l);
@@ -1223,14 +1593,25 @@ void rt_List_add_I(McjObj* self, int32_t idx, McjObj* e) {
     list_bump_mod(l, 1);
 }
 int32_t rt_List_addAll_I(McjObj* self, int32_t idx, McjObj* col) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    mcj_check_null(self);
     mcj_check_null(col);
-    if (l->unmodifiable) mcj_throw_uoe();
-    int32_t n = list_len(l);
-    if (idx < 0 || idx > n) mcj_throw_ioobe("Index out of bounds");
     std::vector<McjObj*> snap;
     McjObj* it = col->j_iterator();
     while (it->j_hasNext()) snap.push_back(it->j_next());
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "addAll", "(ILjava/util/Collection;)Z")) {
+            McjSlot a[2]; a[0].i = idx; a[1].r = col; return fn(self, a, 2).i != 0 ? 1 : 0;
+        }
+        if (snap.empty()) return 0;
+        int32_t pos = idx;
+        for (McjObj* e : snap) rt_List_add_I(self, pos++, e);
+        return 1;
+    }
+    if (l->unmodifiable) mcj_throw_uoe();
+    ListLockGuard lg(l);
+    int32_t n = list_len(l);
+    if (idx < 0 || idx > n) mcj_throw_ioobe("Index out of bounds");
     if (snap.empty()) return 0;
     McjListBase* r = list_root(l);
     r->items.insert(r->items.begin() + list_off(l) + idx, snap.begin(), snap.end());
@@ -1238,8 +1619,16 @@ int32_t rt_List_addAll_I(McjObj* self, int32_t idx, McjObj* col) {
     return 1;
 }
 McjObj* rt_List_remove_I(McjObj* self, int32_t idx) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "remove", "(I)Ljava/lang/Object;")) {
+            McjSlot a[1]; a[0].i = idx; return fn(self, a, 1).r;
+        }
+        mcj_throw_uoe("List.remove(int)");
+    }
     if (l->unmodifiable) mcj_throw_uoe();
+    ListLockGuard lg(l);
     int32_t n = list_len(l);
     if (idx < 0 || idx >= n) mcj_throw_ioobe("Index out of bounds");
     McjListBase* r = list_root(l);
@@ -1250,7 +1639,18 @@ McjObj* rt_List_remove_I(McjObj* self, int32_t idx) {
     return old;
 }
 int32_t rt_List_indexOf(McjObj* self, McjObj* o) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "indexOf", "(Ljava/lang/Object;)I")) {
+            McjSlot a[1]; a[0].r = o; return fn(self, a, 1).i;
+        }
+        int32_t i = 0;
+        McjObj* it = self->j_iterator();
+        while (it->j_hasNext()) { if (java_eq(it->j_next(), o)) return i; ++i; }
+        return -1;
+    }
+    ListLockGuard lg(l);
     int32_t n = list_len(l);
     McjListBase* r = list_root(l);
     int32_t off = list_off(l);
@@ -1258,7 +1658,18 @@ int32_t rt_List_indexOf(McjObj* self, McjObj* o) {
     return -1;
 }
 int32_t rt_List_lastIndexOf(McjObj* self, McjObj* o) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "lastIndexOf", "(Ljava/lang/Object;)I")) {
+            McjSlot a[1]; a[0].r = o; return fn(self, a, 1).i;
+        }
+        int32_t i = 0, last = -1;
+        McjObj* it = self->j_iterator();
+        while (it->j_hasNext()) { if (java_eq(it->j_next(), o)) last = i; ++i; }
+        return last;
+    }
+    ListLockGuard lg(l);
     int32_t n = list_len(l);
     McjListBase* r = list_root(l);
     int32_t off = list_off(l);
@@ -1268,32 +1679,83 @@ int32_t rt_List_lastIndexOf(McjObj* self, McjObj* o) {
     return -1;
 }
 McjObj* rt_List_subList(McjObj* self, int32_t from, int32_t to) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
-    int32_t n = l->sub_root ? l->sub_size : static_cast<int32_t>(l->items.size());
+    mcj_check_null(self);
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "subList", "(II)Ljava/util/List;")) {
+            McjSlot a[2]; a[0].i = from; a[1].i = to; return fn(self, a, 2).r;
+        }
+        mcj_throw_uoe("List.subList");
+    }
+    ListLockGuard lg(l);
+    int32_t n = list_len_raw(l);
     if (from < 0 || to > n || from > to) mcj_throw_ioobe("subList range out of bounds");
-    auto* sub = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    auto* sub = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_AbstractList);
     sub->unmodifiable = l->unmodifiable;
     sub->sub_root = list_root(l);
     sub->sub_parent = l;
-    sub->sub_offset = list_off(l) + from;
+    sub->sub_offset = list_off_raw(l) + from;
     sub->sub_size = to - from;
-    sub->sub_expected_mod = l->sub_root ? l->sub_expected_mod : l->mod_count;
+    sub->sub_expected_mod = (l->sub_root && l->sub_size >= 0) ? l->sub_expected_mod : list_root(l)->mod_count;
     return sub;
 }
 McjObj* rt_List_listIterator(McjObj* self) { return rt_List_listIterator_I(self, 0); }
 McjObj* rt_List_listIterator_I(McjObj* self, int32_t idx) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "listIterator", "(I)Ljava/util/ListIterator;")) {
+            McjSlot a[1]; a[0].i = idx; return fn(self, a, 1).r;
+        }
+        McjTrampolineFn sz_fn = find_user_method_rec(self->klass, "size", "()I");
+        McjTrampolineFn get_fn = find_user_method_rec(self->klass, "get", "(I)Ljava/lang/Object;");
+        if (sz_fn && get_fn) {
+            int32_t n = sz_fn(self, nullptr, 0).i;
+            if (idx < 0 || idx > n) mcj_throw_ioobe("Index out of bounds");
+            auto* it = mcj_alloc<McjVecIterator>();
+            it->dyn_list = self;
+            it->dyn_size = sz_fn;
+            it->dyn_get = get_fn;
+            it->cursor = static_cast<size_t>(idx);
+            return it;
+        }
+        std::vector<McjObj*> snap;
+        McjObj* it0 = self->j_iterator();
+        while (it0->j_hasNext()) snap.push_back(it0->j_next());
+        if (idx < 0 || idx > static_cast<int32_t>(snap.size())) mcj_throw_ioobe("Index out of bounds");
+        auto* it = mcj_alloc<McjVecIterator>(std::move(snap));
+        it->cursor = static_cast<size_t>(idx);
+        return it;
+    }
     if (self == mcj_collections_empty_list() && idx == 0) return make_empty_iterator();
+    ListLockGuard lg(l);
     if (idx < 0 || idx > list_len(l)) mcj_throw_ioobe("Index out of bounds");
     auto* it = mcj_alloc<McjVecIterator>();
-    it->live_list = l;
+    if (!l->sub_root && l->synchronized_ops) {
+        it->snapshot = l->items;
+    } else {
+        it->live_list = l;
+        it->expected_mod = list_root(l)->mod_count;
+    }
     it->cursor = static_cast<size_t>(idx);
-    it->expected_mod = list_root(l)->mod_count;
     return it;
 }
 void rt_List_sort(McjObj* self, McjObj* cmp) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* l = as_concrete_list(self);
+    if (!l) {
+        if (auto fn = find_user_method_rec(self->klass, "sort", "(Ljava/util/Comparator;)V")) {
+            McjSlot a[1]; a[0].r = cmp; fn(self, a, 1); return;
+        }
+        std::vector<McjObj*> snap;
+        McjObj* it = self->j_iterator();
+        while (it->j_hasNext()) snap.push_back(it->j_next());
+        std::stable_sort(snap.begin(), snap.end(), [cmp](McjObj* a, McjObj* b) { return cmp_objs(a, b, cmp) < 0; });
+        for (size_t i = 0; i < snap.size(); ++i) rt_List_set(self, static_cast<int32_t>(i), snap[i]);
+        return;
+    }
     if (l->unmodifiable) mcj_throw_uoe();
+    ListLockGuard lg(l);
     int32_t n = list_len(l);
     int32_t off = list_off(l);
     McjListBase* r = list_root(l);
@@ -1308,32 +1770,40 @@ void rt_List_ensureCapacity(McjObj* self, int32_t cap) {
 void rt_List_trimToSize(McjObj* self) { static_cast<McjListBase*>(mcj_check_null(self))->items.shrink_to_fit(); }
 
 static McjObj* make_unmod_list(std::initializer_list<McjObj*> init) {
-    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_AbstractList);
     for (McjObj* e : init) { mcj_check_null(e); l->items.push_back(e); }
     l->unmodifiable = true;
     return l;
 }
-McjObj* rt_List_of_0() { return mcj_collections_empty_list(); }
+McjObj* rt_List_of_0() {
+    static McjListBase* inst = nullptr;
+    if (!inst) {
+        inst = new McjListBase(&MCJ_CLS_java_util_AbstractList);
+        inst->unmodifiable = true;
+        mcj_gc_pin_object(inst);
+    }
+    return inst;
+}
 McjObj* rt_List_of_1(McjObj* a) { return make_unmod_list({a}); }
 McjObj* rt_List_of_2(McjObj* a, McjObj* b) { return make_unmod_list({a, b}); }
 McjObj* rt_List_of_3(McjObj* a, McjObj* b, McjObj* c) { return make_unmod_list({a, b, c}); }
 McjObj* rt_List_of_arr(McjObj* arr_obj) {
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(arr_obj));
-    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_AbstractList);
     for (McjObj* e : arr->elems) { mcj_check_null(e); l->items.push_back(e); }
     l->unmodifiable = true;
     return l;
 }
 McjObj* rt_List_copyOf(McjObj* col) {
     mcj_check_null(col);
-    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_AbstractList);
     McjObj* it = col->j_iterator();
     while (it->j_hasNext()) { McjObj* e = it->j_next(); mcj_check_null(e); l->items.push_back(e); }
     l->unmodifiable = true;
     return l;
 }
 static McjObj* make_unmod_set(std::initializer_list<McjObj*> init) {
-    auto* s = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_HashSet);
+    auto* s = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_AbstractSet);
     for (McjObj* e : init) {
         mcj_check_null(e);
         if (s->backing->impl->find_key(e) != s->backing->impl->entries.end()) mcj_throw_iae("duplicate element");
@@ -1342,7 +1812,15 @@ static McjObj* make_unmod_set(std::initializer_list<McjObj*> init) {
     s->unmodifiable = true;
     return s;
 }
-McjObj* rt_Set_of_0() { return mcj_collections_empty_set(); }
+McjObj* rt_Set_of_0() {
+    static McjSetBase* inst = nullptr;
+    if (!inst) {
+        inst = new McjSetBase(&MCJ_CLS_java_util_AbstractSet);
+        inst->unmodifiable = true;
+        mcj_gc_pin_object(inst);
+    }
+    return inst;
+}
 McjObj* rt_Set_of_1(McjObj* a) { return make_unmod_set({a}); }
 McjObj* rt_Set_of_2(McjObj* a, McjObj* b) { return make_unmod_set({a, b}); }
 McjObj* rt_Set_of_3(McjObj* a, McjObj* b, McjObj* c) { return make_unmod_set({a, b, c}); }
@@ -1376,6 +1854,7 @@ void rt_Deque_addFirst(McjObj* self, McjObj* e) {
     auto* l = dynamic_cast<McjListBase*>(self);
     if (!l) mcj_throw_uoe("Deque.addFirst not implemented");
     if (l->klass->cls_id == MCJ_CID_ARRAYDEQUE && !e) mcj_throw_npe();
+    ListLockGuard lg(l);
     l->items.insert(l->items.begin(), e);
     ++l->mod_count;
 }
@@ -1408,6 +1887,7 @@ McjObj* rt_Deque_pollFirst(McjObj* self) {
     if (mcj_rt_internal::is_lbq(self)) return mcj_rt_internal::lbq_poll(self);
     auto* l = dynamic_cast<McjListBase*>(self);
     if (!l) mcj_throw_abstract_method("poll()Ljava/lang/Object;");
+    ListLockGuard lg(l);
     if (l->items.empty()) return nullptr;
     McjObj* v = l->items.front();
     l->items.erase(l->items.begin());
@@ -1419,6 +1899,7 @@ McjObj* rt_Deque_pollLast(McjObj* self) {
     mcj_check_null(self);
     if (mcj_rt_internal::is_lbq(self)) return mcj_rt_internal::lbq_poll_last(self);
     auto* l = static_cast<McjListBase*>(self);
+    ListLockGuard lg(l);
     if (l->items.empty()) return nullptr;
     McjObj* v = l->items.back();
     l->items.pop_back();
@@ -1439,6 +1920,7 @@ McjObj* rt_Deque_getFirst(McjObj* self) {
 }
 McjObj* rt_Deque_getLast(McjObj* self) {
     auto* l = static_cast<McjListBase*>(mcj_check_null(self));
+    ListLockGuard lg(l);
     if (l->items.empty()) mcj_throw_nsee();
     return l->items.back();
 }
@@ -1452,6 +1934,7 @@ McjObj* rt_Deque_peekFirst(McjObj* self) {
     if (mcj_rt_internal::is_lbq(self)) return mcj_rt_internal::lbq_peek(self);
     auto* l = dynamic_cast<McjListBase*>(self);
     if (!l) mcj_throw_abstract_method("peek()Ljava/lang/Object;");
+    ListLockGuard lg(l);
     return l->items.empty() ? nullptr : l->items.front();
 }
 McjObj* rt_Deque_peek(McjObj* self) { return rt_Deque_peekFirst(self); }
@@ -1459,6 +1942,7 @@ McjObj* rt_Deque_peekLast(McjObj* self) {
     mcj_check_null(self);
     if (mcj_rt_internal::is_lbq(self)) return mcj_rt_internal::lbq_peek_last(self);
     auto* l = static_cast<McjListBase*>(self);
+    ListLockGuard lg(l);
     return l->items.empty() ? nullptr : l->items.back();
 }
 McjObj* rt_Deque_element(McjObj* self) { return rt_Deque_getFirst(self); }
@@ -1523,28 +2007,78 @@ void rt_TreeMap_init_SortedMap(McjObj* self, McjObj* sm) {
     rt_Map_putAll(self, sm);
 }
 
+namespace {
+inline McjMapBase* as_map_base(McjObj* o) {
+    if (!o) return nullptr;
+    if (o->klass && o->klass->cls_id < MCJ_CID_USER_BASE) return static_cast<McjMapBase*>(o);
+    return dynamic_cast<McjMapBase*>(o);
+}
+inline McjSlot dyn_map_call0(McjObj* o, const char* name, const char* desc) {
+    auto fn = find_user_method_rec(o->klass, name, desc);
+    if (!fn) mcj_throw_uoe((std::string(o->klass ? o->klass->name : "?") + "." + name + desc + " not retained").c_str());
+    return fn(o, nullptr, 0);
+}
+inline McjSlot dyn_map_call1(McjObj* o, const char* name, const char* desc, McjObj* a0) {
+    auto fn = find_user_method_rec(o->klass, name, desc);
+    if (!fn) mcj_throw_uoe((std::string(o->klass ? o->klass->name : "?") + "." + name + desc + " not retained").c_str());
+    McjSlot args[1]; args[0].r = a0;
+    return fn(o, args, 1);
+}
+inline McjSlot dyn_map_call2(McjObj* o, const char* name, const char* desc, McjObj* a0, McjObj* a1) {
+    auto fn = find_user_method_rec(o->klass, name, desc);
+    if (!fn) mcj_throw_uoe((std::string(o->klass ? o->klass->name : "?") + "." + name + desc + " not retained").c_str());
+    McjSlot args[2]; args[0].r = a0; args[1].r = a1;
+    return fn(o, args, 2);
+}
+} // namespace
+
 #define MCJ_MAP_LOCK(m) std::unique_lock<std::recursive_mutex> __lk((m)->impl->mu, std::defer_lock); if ((m)->impl->synchronized_ops) __lk.lock()
 
 int32_t rt_Map_size(McjObj* self) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) return dyn_map_call0(self, "size", "()I").i;
     MCJ_MAP_LOCK(m);
     return static_cast<int32_t>(m->impl->entries.size());
 }
-int32_t rt_Map_isEmpty(McjObj* self) { return rt_Map_size(self) == 0 ? 1 : 0; }
+int32_t rt_Map_isEmpty(McjObj* self) {
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "isEmpty", "()Z")) return fn(self, nullptr, 0).i != 0 ? 1 : 0;
+        return rt_Map_size(self) == 0 ? 1 : 0;
+    }
+    return rt_Map_size(self) == 0 ? 1 : 0;
+}
 int32_t rt_Map_containsKey(McjObj* self, McjObj* k) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) return dyn_map_call1(self, "containsKey", "(Ljava/lang/Object;)Z", k).i != 0 ? 1 : 0;
     MCJ_MAP_LOCK(m);
     return m->impl->find_key(k) != m->impl->entries.end() ? 1 : 0;
 }
 int32_t rt_Map_containsValue(McjObj* self, McjObj* v) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "containsValue", "(Ljava/lang/Object;)Z")) {
+            McjSlot a[1]; a[0].r = v; return fn(self, a, 1).i != 0 ? 1 : 0;
+        }
+        McjObj* it = rt_Map_entrySet(self)->j_iterator();
+        while (it->j_hasNext()) {
+            if (java_eq(rt_MapEntry_getValue(it->j_next()), v)) return 1;
+        }
+        return 0;
+    }
     MCJ_MAP_LOCK(m);
     if (!m->impl->allow_null_val && !v) mcj_throw_npe();
     for (const auto& kv : m->impl->entries) if (java_eq(kv.second, v)) return 1;
     return 0;
 }
 McjObj* rt_Map_get(McjObj* self, McjObj* k) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) return dyn_map_call1(self, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", k).r;
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     if (it == m->impl->entries.end()) return nullptr;
@@ -1554,13 +2088,23 @@ McjObj* rt_Map_get(McjObj* self, McjObj* k) {
     return it->second;
 }
 McjObj* rt_Map_getOrDefault(McjObj* self, McjObj* k, McjObj* def) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")) {
+            McjSlot a[2]; a[0].r = k; a[1].r = def; return fn(self, a, 2).r;
+        }
+        McjObj* v = rt_Map_get(self, k);
+        return (v != nullptr || rt_Map_containsKey(self, k)) ? v : def;
+    }
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     return it == m->impl->entries.end() ? def : it->second;
 }
 McjObj* rt_Map_put(McjObj* self, McjObj* k, McjObj* v) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) return dyn_map_call2(self, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", k, v).r;
     MCJ_MAP_LOCK(m);
     size_t before = m->impl->entries.size();
     McjObj* old = m->impl->put(k, v);
@@ -1574,7 +2118,16 @@ McjObj* rt_Map_put(McjObj* self, McjObj* k, McjObj* v) {
     return old;
 }
 McjObj* rt_Map_putIfAbsent(McjObj* self, McjObj* k, McjObj* v) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")) {
+            McjSlot a[2]; a[0].r = k; a[1].r = v; return fn(self, a, 2).r;
+        }
+        McjObj* cur = rt_Map_get(self, k);
+        if (cur == nullptr) cur = rt_Map_put(self, k, v);
+        return cur;
+    }
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     if (it != m->impl->entries.end() && it->second != nullptr) return it->second;
@@ -1582,19 +2135,46 @@ McjObj* rt_Map_putIfAbsent(McjObj* self, McjObj* k, McjObj* v) {
     return nullptr;
 }
 void rt_Map_putAll(McjObj* self, McjObj* other) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
-    auto* om = static_cast<McjMapBase*>(mcj_check_null(other));
-    MCJ_MAP_LOCK(m);
-    std::vector<std::pair<McjObj*, McjObj*>> snap(om->impl->entries.begin(), om->impl->entries.end());
-    for (const auto& kv : snap) m->impl->put(kv.first, kv.second);
+    mcj_check_null(self);
+    mcj_check_null(other);
+    auto* m = as_map_base(self);
+    auto* om = as_map_base(other);
+    if (m && om) {
+        MCJ_MAP_LOCK(m);
+        std::vector<std::pair<McjObj*, McjObj*>> snap(om->impl->entries.begin(), om->impl->entries.end());
+        for (const auto& kv : snap) m->impl->put(kv.first, kv.second);
+        return;
+    }
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "putAll", "(Ljava/util/Map;)V")) {
+            McjSlot a[1]; a[0].r = other; fn(self, a, 1); return;
+        }
+    }
+    McjObj* it = rt_Map_entrySet(other)->j_iterator();
+    while (it->j_hasNext()) {
+        McjObj* e = it->j_next();
+        rt_Map_put(self, rt_MapEntry_getKey(e), rt_MapEntry_getValue(e));
+    }
 }
 McjObj* rt_Map_remove(McjObj* self, McjObj* k) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) return dyn_map_call1(self, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", k).r;
     MCJ_MAP_LOCK(m);
     return m->impl->remove_key(k);
 }
 int32_t rt_Map_remove_KV(McjObj* self, McjObj* k, McjObj* v) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "remove", "(Ljava/lang/Object;Ljava/lang/Object;)Z")) {
+            McjSlot a[2]; a[0].r = k; a[1].r = v; return fn(self, a, 2).i != 0 ? 1 : 0;
+        }
+        McjObj* cur = rt_Map_get(self, k);
+        if (!java_eq(cur, v) || (cur == nullptr && !rt_Map_containsKey(self, k))) return 0;
+        rt_Map_remove(self, k);
+        return 1;
+    }
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     if (it != m->impl->entries.end() && java_eq(it->second, v)) {
@@ -1604,7 +2184,16 @@ int32_t rt_Map_remove_KV(McjObj* self, McjObj* k, McjObj* v) {
     return 0;
 }
 McjObj* rt_Map_replace_KV(McjObj* self, McjObj* k, McjObj* v) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "replace", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")) {
+            McjSlot a[2]; a[0].r = k; a[1].r = v; return fn(self, a, 2).r;
+        }
+        McjObj* cur = rt_Map_get(self, k);
+        if (cur != nullptr || rt_Map_containsKey(self, k)) cur = rt_Map_put(self, k, v);
+        return cur;
+    }
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     if (it == m->impl->entries.end()) return nullptr;
@@ -1614,7 +2203,17 @@ McjObj* rt_Map_replace_KV(McjObj* self, McjObj* k, McjObj* v) {
     return old;
 }
 int32_t rt_Map_replace_KVV(McjObj* self, McjObj* k, McjObj* old_v, McjObj* new_v) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "replace", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z")) {
+            McjSlot a[3]; a[0].r = k; a[1].r = old_v; a[2].r = new_v; return fn(self, a, 3).i != 0 ? 1 : 0;
+        }
+        McjObj* cur = rt_Map_get(self, k);
+        if (!java_eq(cur, old_v) || (cur == nullptr && !rt_Map_containsKey(self, k))) return 0;
+        rt_Map_put(self, k, new_v);
+        return 1;
+    }
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     if (it == m->impl->entries.end() || !java_eq(it->second, old_v)) return 0;
@@ -1623,8 +2222,19 @@ int32_t rt_Map_replace_KVV(McjObj* self, McjObj* k, McjObj* old_v, McjObj* new_v
     return 1;
 }
 McjObj* rt_Map_computeIfAbsent(McjObj* self, McjObj* k, McjObj* fn) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
     mcj_check_null(fn);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto ufn = find_user_method_rec(self->klass, "computeIfAbsent", "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;")) {
+            McjSlot a[2]; a[0].r = k; a[1].r = fn; return ufn(self, a, 2).r;
+        }
+        McjObj* v = rt_Map_get(self, k);
+        if (v != nullptr) return v;
+        McjObj* nv = fn->j_apply(k);
+        if (nv != nullptr) rt_Map_put(self, k, nv);
+        return nv;
+    }
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     if (it != m->impl->entries.end() && it->second != nullptr) return it->second;
@@ -1633,9 +2243,20 @@ McjObj* rt_Map_computeIfAbsent(McjObj* self, McjObj* k, McjObj* fn) {
     return nv;
 }
 McjObj* rt_Map_merge(McjObj* self, McjObj* k, McjObj* v, McjObj* fn) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
     mcj_check_null(v);
     mcj_check_null(fn);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto ufn = find_user_method_rec(self->klass, "merge", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;")) {
+            McjSlot a[3]; a[0].r = k; a[1].r = v; a[2].r = fn; return ufn(self, a, 3).r;
+        }
+        McjObj* old = rt_Map_get(self, k);
+        McjObj* nv = old ? fn->j_biApply(old, v) : v;
+        if (!nv) rt_Map_remove(self, k);
+        else rt_Map_put(self, k, nv);
+        return nv;
+    }
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     McjObj* old = (it != m->impl->entries.end()) ? it->second : nullptr;
@@ -1645,26 +2266,47 @@ McjObj* rt_Map_merge(McjObj* self, McjObj* k, McjObj* v, McjObj* fn) {
     return nv;
 }
 void rt_Map_forEach(McjObj* self, McjObj* bi_consumer) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
     mcj_check_null(bi_consumer);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto ufn = find_user_method_rec(self->klass, "forEach", "(Ljava/util/function/BiConsumer;)V")) {
+            McjSlot a[1]; a[0].r = bi_consumer; ufn(self, a, 1); return;
+        }
+        McjObj* it = rt_Map_entrySet(self)->j_iterator();
+        while (it->j_hasNext()) {
+            McjObj* e = it->j_next();
+            bi_consumer->j_biAccept(rt_MapEntry_getKey(e), rt_MapEntry_getValue(e));
+        }
+        return;
+    }
     MCJ_MAP_LOCK(m);
     for (const auto& kv : m->impl->entries) bi_consumer->j_biAccept(kv.first, kv.second);
 }
 void rt_Map_clear(McjObj* self) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    if (self == mcj_collections_empty_map()) return;
+    auto* m = as_map_base(self);
+    if (!m) { dyn_map_call0(self, "clear", "()V"); return; }
     MCJ_MAP_LOCK(m);
     m->impl->clear();
 }
 McjObj* rt_Map_keySet(McjObj* self) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) return dyn_map_call0(self, "keySet", "()Ljava/util/Set;").r;
     return mcj_alloc<McjMapKeySetObj>(m);
 }
 McjObj* rt_Map_values(McjObj* self) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) return dyn_map_call0(self, "values", "()Ljava/util/Collection;").r;
     return mcj_alloc<McjMapValuesObj>(m);
 }
 McjObj* rt_Map_entrySet(McjObj* self) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) return dyn_map_call0(self, "entrySet", "()Ljava/util/Set;").r;
     return mcj_alloc<McjMapEntrySetObj>(m);
 }
 McjObj* rt_Map_firstKey(McjObj* self) {
@@ -1733,9 +2375,41 @@ McjObj* rt_Map_pollLastEntry(McjObj* self) {
     m->impl->remove_key(kv.first);
     return mcj_alloc<McjMapEntryObj>(kv.first, kv.second, nullptr);
 }
+McjObj* rt_Map_floorEntry(McjObj* self, McjObj* k) {
+    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
+    const std::pair<McjObj*, McjObj*>* best = nullptr;
+    for (const auto& kv : m->impl->entries) {
+        if (cmp_objs(kv.first, k, m->impl->comparator) <= 0) best = &kv;
+        else break;
+    }
+    return best ? mcj_alloc<McjMapEntryObj>(best->first, best->second, m) : nullptr;
+}
+McjObj* rt_Map_descendingMap(McjObj* self) {
+    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
+    auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
+    out->impl->comparator = m->impl->comparator
+        ? rt_Comparator_reversed(m->impl->comparator)
+        : rt_Comparator_reverseOrder();
+    for (const auto& kv : m->impl->entries) out->impl->put(kv.first, kv.second);
+    return out;
+}
+McjObj* rt_Map_navigableKeySet(McjObj* self) {
+    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    return mcj_alloc<McjMapKeySetObj>(m, &MCJ_CLS_java_util_TreeSet);
+}
 #undef MCJ_MAP_LOCK
 
-McjObj* rt_Map_of_0() { return mcj_collections_empty_map(); }
+McjObj* rt_Map_of_0() {
+    static McjMapBase* inst = nullptr;
+    if (!inst) {
+        inst = new McjMapBase(&MCJ_CLS_java_util_AbstractMap);
+        inst->impl->unmodifiable = true;
+        mcj_gc_pin_object(inst);
+    }
+    return inst;
+}
 McjObj* rt_Map_of_1(McjObj* k1, McjObj* v1) {
     mcj_check_null(k1); mcj_check_null(v1);
     auto* m = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_HashMap);
@@ -1760,14 +2434,25 @@ void rt_SimpleEntry_init(McjObj* self, McjObj* k, McjObj* v) {
     auto* e = static_cast<McjMapEntryObj*>(mcj_check_null(self));
     e->key = k; e->value = v;
 }
-McjObj* rt_MapEntry_getKey(McjObj* self) { return static_cast<McjMapEntryObj*>(mcj_check_null(self))->key; }
-McjObj* rt_MapEntry_getValue(McjObj* self) { return static_cast<McjMapEntryObj*>(mcj_check_null(self))->value; }
+McjObj* rt_MapEntry_getKey(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* e = dynamic_cast<McjMapEntryObj*>(self)) return e->key;
+    return dyn_map_call0(self, "getKey", "()Ljava/lang/Object;").r;
+}
+McjObj* rt_MapEntry_getValue(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* e = dynamic_cast<McjMapEntryObj*>(self)) return e->value;
+    return dyn_map_call0(self, "getValue", "()Ljava/lang/Object;").r;
+}
 McjObj* rt_MapEntry_setValue(McjObj* self, McjObj* v) {
-    auto* e = static_cast<McjMapEntryObj*>(mcj_check_null(self));
-    McjObj* old = e->value;
-    e->value = v;
-    if (e->owner) rt_Map_put(e->owner, e->key, v);
-    return old;
+    mcj_check_null(self);
+    if (auto* e = dynamic_cast<McjMapEntryObj*>(self)) {
+        McjObj* old = e->value;
+        e->value = v;
+        if (e->owner) rt_Map_put(e->owner, e->key, v);
+        return old;
+    }
+    return dyn_map_call1(self, "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", v).r;
 }
 
 // Properties
@@ -1849,6 +2534,16 @@ void rt_Set_init(McjObj* self) { mcj_check_null(self); }
 void rt_Set_init_I(McjObj* self, int32_t cap) { mcj_check_null(self); if (cap < 0) mcj_throw_iae("Illegal capacity"); }
 void rt_Set_init_Col(McjObj* self, McjObj* col) { mcj_check_null(self); mcj_check_null(col); rt_Collection_addAll(self, col); }
 void rt_TreeSet_init_Cmp(McjObj* self, McjObj* cmp) { static_cast<McjSetBase*>(mcj_check_null(self))->backing->impl->comparator = cmp; }
+void rt_TreeSet_init_SortedSet(McjObj* self, McjObj* ss) {
+    auto* dst = static_cast<McjSetBase*>(mcj_check_null(self));
+    mcj_check_null(ss);
+    if (auto* src = dynamic_cast<McjSetBase*>(ss)) {
+        dst->backing->impl->comparator = src->backing->impl->comparator;
+    } else if (auto fn = find_user_method_rec(ss->klass, "comparator", "()Ljava/util/Comparator;")) {
+        dst->backing->impl->comparator = fn(ss, nullptr, 0).r;
+    }
+    rt_Collection_addAll(self, ss);
+}
 McjObj* rt_SortedSet_first(McjObj* self) { return rt_Map_firstKey(static_cast<McjSetBase*>(mcj_check_null(self))->backing); }
 McjObj* rt_SortedSet_last(McjObj* self) { return rt_Map_lastKey(static_cast<McjSetBase*>(mcj_check_null(self))->backing); }
 McjObj* rt_NavSet_floor(McjObj* self, McjObj* e) { return rt_Map_floorKey(static_cast<McjSetBase*>(mcj_check_null(self))->backing, e); }
@@ -1892,7 +2587,7 @@ McjObj* rt_Collection_descendingIterator(McjObj* self) {
 // 4. Comparator & Collections
 // ===========================================================================
 struct McjFnComparator : McjObj {
-    enum class Kind { NATURAL, REVERSE_NATURAL, REVERSED, THEN_CMP, KEY_FN };
+    enum class Kind { NATURAL, REVERSE_NATURAL, REVERSED, THEN_CMP, KEY_FN, KEY_FN_CMP, INT_KEY_FN, ENTRY_BY_KEY };
     Kind kind;
     McjObj* a = nullptr;
     McjObj* b = nullptr;
@@ -1905,6 +2600,18 @@ struct McjFnComparator : McjObj {
             case Kind::REVERSED: return a->j_compare(y, x);
             case Kind::THEN_CMP: { int32_t r = a->j_compare(x, y); return r != 0 ? r : b->j_compare(x, y); }
             case Kind::KEY_FN: { McjObj* kx = a->j_apply(x); McjObj* ky = a->j_apply(y); mcj_check_null(kx); return kx->j_compareTo(ky); }
+            case Kind::KEY_FN_CMP: { return b->j_compare(a->j_apply(x), a->j_apply(y)); }
+            case Kind::INT_KEY_FN: {
+                int32_t kx = rt_Number_intValue(mcj_check_null(a->j_apply(x)));
+                int32_t ky = rt_Number_intValue(mcj_check_null(a->j_apply(y)));
+                return (kx < ky) ? -1 : ((kx > ky) ? 1 : 0);
+            }
+            case Kind::ENTRY_BY_KEY: {
+                McjObj* kx = rt_MapEntry_getKey(mcj_check_null(x));
+                McjObj* ky = rt_MapEntry_getKey(mcj_check_null(y));
+                mcj_check_null(kx);
+                return kx->j_compareTo(ky);
+            }
         }
         return 0;
     }
@@ -1923,6 +2630,25 @@ McjObj* rt_Comparator_reverseOrder() {
     return &rev;
 }
 McjObj* rt_Comparator_comparing(McjObj* key_fn) { return mcj_alloc<McjFnComparator>(McjFnComparator::Kind::KEY_FN, mcj_check_null(key_fn)); }
+McjObj* rt_Comparator_comparing_Cmp(McjObj* key_fn, McjObj* key_cmp) {
+    return mcj_alloc<McjFnComparator>(McjFnComparator::Kind::KEY_FN_CMP, mcj_check_null(key_fn), mcj_check_null(key_cmp));
+}
+McjObj* rt_Comparator_comparingInt(McjObj* key_fn) {
+    return mcj_alloc<McjFnComparator>(McjFnComparator::Kind::INT_KEY_FN, mcj_check_null(key_fn));
+}
+McjObj* rt_Comparator_thenComparing_Fn(McjObj* self, McjObj* key_fn) {
+    return rt_Comparator_thenComparing(self, rt_Comparator_comparing(key_fn));
+}
+McjObj* rt_Comparator_thenComparing_FnCmp(McjObj* self, McjObj* key_fn, McjObj* key_cmp) {
+    return rt_Comparator_thenComparing(self, rt_Comparator_comparing_Cmp(key_fn, key_cmp));
+}
+McjObj* rt_Comparator_thenComparingInt(McjObj* self, McjObj* key_fn) {
+    return rt_Comparator_thenComparing(self, rt_Comparator_comparingInt(key_fn));
+}
+McjObj* rt_MapEntry_comparingByKey() {
+    static McjFnComparator cmp(McjFnComparator::Kind::ENTRY_BY_KEY);
+    return &cmp;
+}
 
 void rt_Collections_sort(McjObj* list) { rt_List_sort(list, nullptr); }
 void rt_Collections_sort_Cmp(McjObj* list, McjObj* cmp) { rt_List_sort(list, cmp); }
@@ -2000,11 +2726,25 @@ McjObj* rt_Collections_max_Cmp(McjObj* col, McjObj* cmp) {
 }
 McjObj* rt_Collections_max(McjObj* col) { return rt_Collections_max_Cmp(col, nullptr); }
 int32_t rt_Collections_binarySearch_Cmp(McjObj* list, McjObj* key, McjObj* cmp) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(list));
-    int32_t lo = 0, hi = static_cast<int32_t>(l->items.size()) - 1;
+    mcj_check_null(list);
+    if (auto* l = as_concrete_list(list)) {
+        ListLockGuard lg(l);
+        McjListBase* r = list_root(l);
+        int32_t off = list_off(l);
+        int32_t lo = 0, hi = list_len(l) - 1;
+        while (lo <= hi) {
+            int32_t mid = static_cast<int32_t>(static_cast<uint32_t>(lo + hi) >> 1);
+            int32_t c = cmp_objs(r->items[static_cast<size_t>(off + mid)], key, cmp);
+            if (c < 0) lo = mid + 1;
+            else if (c > 0) hi = mid - 1;
+            else return mid;
+        }
+        return -(lo + 1);
+    }
+    int32_t lo = 0, hi = rt_Collection_size(list) - 1;
     while (lo <= hi) {
         int32_t mid = static_cast<int32_t>(static_cast<uint32_t>(lo + hi) >> 1);
-        int32_t c = cmp_objs(l->items[static_cast<size_t>(mid)], key, cmp);
+        int32_t c = cmp_objs(rt_List_get(list, mid), key, cmp);
         if (c < 0) lo = mid + 1;
         else if (c > 0) hi = mid - 1;
         else return mid;
@@ -2034,7 +2774,7 @@ int32_t rt_Collections_addAll(McjObj* col, McjObj* elems) {
 }
 McjObj* rt_Collections_nCopies(int32_t n, McjObj* o) {
     if (n < 0) mcj_throw_iae("List length < 0");
-    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_AbstractList);
     l->items.assign(static_cast<size_t>(n), o);
     l->unmodifiable = true;
     return l;
@@ -2048,46 +2788,71 @@ McjObj* rt_Collections_emptyEnumeration() { return make_empty_iterator(); }
 int32_t rt_Enumeration_hasMoreElements(McjObj* self) { return rt_Iterator_hasNext(self); }
 McjObj* rt_Enumeration_nextElement(McjObj* self) { return rt_Iterator_next(self); }
 McjObj* rt_Collections_singleton(McjObj* o) {
-    auto* s = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_HashSet);
+    auto* s = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_AbstractSet);
     s->backing->impl->put(o, mcj_bool_true());
     s->unmodifiable = true;
     return s;
 }
 McjObj* rt_Collections_singletonList(McjObj* o) {
-    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_AbstractList);
     l->items.push_back(o);
     l->unmodifiable = true;
     return l;
 }
 McjObj* rt_Collections_singletonMap(McjObj* k, McjObj* v) {
-    auto* m = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_HashMap);
+    auto* m = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_AbstractMap);
     m->impl->put(k, v);
     m->impl->unmodifiable = true;
     return m;
 }
 McjObj* rt_Collections_unmodifiableList(McjObj* list) {
-    auto* l = static_cast<McjListBase*>(mcj_check_null(list));
-    auto* c = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
-    c->items = l->items;
+    mcj_check_null(list);
+    if (auto* l = as_concrete_list(list)) {
+        auto* c = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_AbstractList);
+        c->unmodifiable = true;
+        c->sub_root = list_root(l);
+        c->sub_parent = l;
+        c->sub_offset = 0;
+        c->sub_size = -1; // live full view over sub_parent/sub_root (O(1), zero-copy)
+        return c;
+    }
+    auto* c = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_AbstractList);
+    McjObj* it = list->j_iterator();
+    while (it->j_hasNext()) c->items.push_back(it->j_next());
     c->unmodifiable = true;
     return c;
 }
 McjObj* rt_Collections_unmodifiableSet(McjObj* set) {
-    auto* s = static_cast<McjSetBase*>(mcj_check_null(set));
-    auto* c = static_cast<McjSetBase*>(s->j_clone());
+    mcj_check_null(set);
+    if (auto* s = dynamic_cast<McjSetBase*>(set)) {
+        auto* c = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_AbstractSet, s->backing);
+        c->unmodifiable = true;
+        return c;
+    }
+    auto* c = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_AbstractSet);
+    McjObj* it = set->j_iterator();
+    while (it->j_hasNext()) c->backing->impl->put(it->j_next(), mcj_bool_true());
     c->unmodifiable = true;
     return c;
 }
 McjObj* rt_Collections_unmodifiableMap(McjObj* map) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(map));
-    auto* c = static_cast<McjMapBase*>(m->j_clone());
+    mcj_check_null(map);
+    if (auto* m = as_map_base(map)) {
+        auto* c = static_cast<McjMapBase*>(m->j_clone());
+        c->klass = &MCJ_CLS_java_util_AbstractMap;
+        c->impl->unmodifiable = true;
+        return c;
+    }
+    auto* c = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_AbstractMap);
+    rt_Map_putAll(c, map);
     c->impl->unmodifiable = true;
     return c;
 }
 McjObj* rt_Collections_unmodifiableCollection(McjObj* col) {
     mcj_check_null(col);
     if (is_set_like(col)) return rt_Collections_unmodifiableSet(col);
-    auto* c = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    if (as_concrete_list(col)) return rt_Collections_unmodifiableList(col);
+    auto* c = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_AbstractList);
     McjObj* it = col->j_iterator();
     while (it->j_hasNext()) c->items.push_back(it->j_next());
     c->unmodifiable = true;
@@ -2104,7 +2869,8 @@ McjObj* rt_Collections_synchronizedSet(McjObj* set) {
     return s;
 }
 McjObj* rt_Collections_synchronizedMap(McjObj* map) {
-    static_cast<McjMapBase*>(mcj_check_null(map))->impl->synchronized_ops = true;
+    mcj_check_null(map);
+    if (auto* m = as_map_base(map)) m->impl->synchronized_ops = true;
     return map;
 }
 McjObj* rt_Collections_synchronizedCollection(McjObj* col) {
@@ -2850,6 +3616,35 @@ void rt_Scanner_init_File(McjObj* self, McjObj* file) {
     rt_Scanner_init_IS(self, fis);
     rt_InputStream_close(fis);
 }
+void rt_Scanner_init_Readable(McjObj* self, McjObj* r) {
+    auto* sc = static_cast<McjScannerObj*>(mcj_check_null(self));
+    mcj_check_null(r);
+    sc->data.clear();
+    if (mcj_instanceof(r, &MCJ_CLS_java_io_Reader)) {
+        auto* buf = static_cast<McjCharArray*>(mcj_new_prim_array(5, 4096));
+        for (;;) {
+            int32_t n = rt_Reader_read_CII(r, buf, 0, 4096);
+            if (n < 0) break;
+            if (n > 0) sc->data += mcj_str_from_utf16(buf->elems.data(), static_cast<size_t>(n))->to_utf8();
+        }
+    } else {
+        auto* cb = rt_CharBuffer_allocate(4096);
+        auto fn = find_user_method_rec(r->klass, "read", "(Ljava/nio/CharBuffer;)I");
+        if (fn) {
+            for (;;) {
+                rt_Buffer_clear(cb);
+                McjSlot a[1]; a[0].r = cb;
+                int32_t n = fn(r, a, 1).i;
+                if (n < 0) break;
+                if (n > 0) {
+                    rt_Buffer_flip(cb);
+                    sc->data += mcj_obj_to_utf8(cb);
+                }
+            }
+        }
+    }
+    sc->pos = 0;
+}
 int32_t rt_Scanner_hasNext(McjObj* self) {
     auto* sc = static_cast<McjScannerObj*>(mcj_check_null(self));
     size_t p = sc->pos;
@@ -3327,8 +4122,20 @@ McjObj* rt_Map_of_4(McjObj* k1, McjObj* v1, McjObj* k2, McjObj* v2, McjObj* k3, 
 }
 
 McjObj* rt_Map_computeIfPresent(McjObj* self, McjObj* k, McjObj* fn) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
     mcj_check_null(fn);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto ufn = find_user_method_rec(self->klass, "computeIfPresent", "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;")) {
+            McjSlot a[2]; a[0].r = k; a[1].r = fn; return ufn(self, a, 2).r;
+        }
+        McjObj* old = rt_Map_get(self, k);
+        if (old == nullptr) return nullptr;
+        McjObj* nv = fn->j_biApply(k, old);
+        if (nv != nullptr) { rt_Map_put(self, k, nv); return nv; }
+        rt_Map_remove(self, k);
+        return nullptr;
+    }
     std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
     if (m->impl->synchronized_ops) lk.lock();
     auto it = m->impl->find_key(k);
@@ -3342,8 +4149,22 @@ McjObj* rt_Map_computeIfPresent(McjObj* self, McjObj* k, McjObj* fn) {
     return nullptr;
 }
 McjObj* rt_Map_compute(McjObj* self, McjObj* k, McjObj* fn) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
     mcj_check_null(fn);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto ufn = find_user_method_rec(self->klass, "compute", "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;")) {
+            McjSlot a[2]; a[0].r = k; a[1].r = fn; return ufn(self, a, 2).r;
+        }
+        McjObj* old = rt_Map_get(self, k);
+        McjObj* nv = fn->j_biApply(k, old);
+        if (nv == nullptr) {
+            if (old != nullptr || rt_Map_containsKey(self, k)) rt_Map_remove(self, k);
+            return nullptr;
+        }
+        rt_Map_put(self, k, nv);
+        return nv;
+    }
     std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
     if (m->impl->synchronized_ops) lk.lock();
     auto it = m->impl->find_key(k);
@@ -3357,8 +4178,20 @@ McjObj* rt_Map_compute(McjObj* self, McjObj* k, McjObj* fn) {
     return nv;
 }
 void rt_Map_replaceAll(McjObj* self, McjObj* fn) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    mcj_check_null(self);
     mcj_check_null(fn);
+    auto* m = as_map_base(self);
+    if (!m) {
+        if (auto ufn = find_user_method_rec(self->klass, "replaceAll", "(Ljava/util/function/BiFunction;)V")) {
+            McjSlot a[1]; a[0].r = fn; ufn(self, a, 1); return;
+        }
+        McjObj* it = rt_Map_entrySet(self)->j_iterator();
+        while (it->j_hasNext()) {
+            McjObj* e = it->j_next();
+            rt_MapEntry_setValue(e, fn->j_biApply(rt_MapEntry_getKey(e), rt_MapEntry_getValue(e)));
+        }
+        return;
+    }
     std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
     if (m->impl->synchronized_ops) lk.lock();
     for (auto& kv : m->impl->entries) {
@@ -3489,9 +4322,7 @@ McjObj* rt_Collections_asLifoQueue(McjObj* deque) {
 McjObj* rt_Collections_newSetFromMap(McjObj* map) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(map));
     if (!m->impl->entries.empty()) mcj_throw_iae("Map is non-empty");
-    auto* s = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_Set);
-    s->backing = m;
-    return s;
+    return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_Set, m);
 }
 
 McjObj* rt_Base64_getMimeEncoder_IB(int32_t line_len, McjObj* line_sep) {
@@ -3647,17 +4478,34 @@ McjObj* rt_EnumSet_range(McjObj* from, McjObj* to) {
 namespace {
 struct McjStreamObj : McjObj {
     std::vector<McjObj*> data;
+    std::vector<McjObj*> close_handlers;
     McjStreamObj() : McjObj(&MCJ_CLS_java_util_stream_Stream) {}
     explicit McjStreamObj(std::vector<McjObj*> d) : McjObj(&MCJ_CLS_java_util_stream_Stream), data(std::move(d)) {}
-    void mcj_trace(McjGcVisitor& v) override { for (McjObj* e : data) v.visit(e); }
+    McjObj* j_iterator() override { return mcj_alloc<McjVecIterator>(data); }
+    void j_close() override {
+        auto handlers = std::move(close_handlers);
+        close_handlers.clear();
+        for (McjObj* h : handlers) {
+            if (h) h->j_run();
+        }
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        for (McjObj* e : data) v.visit(e);
+        for (McjObj* h : close_handlers) v.visit(h);
+    }
 };
+inline McjObj* make_derived_stream(std::vector<McjObj*> d, const McjStreamObj* parent) {
+    auto* ns = mcj_alloc<McjStreamObj>(std::move(d));
+    if (parent && !parent->close_handlers.empty()) ns->close_handlers = parent->close_handlers;
+    return ns;
+}
 struct McjIntStreamObj : McjObj {
     std::vector<int32_t> data;
     McjIntStreamObj() : McjObj(&MCJ_CLS_java_util_stream_IntStream) {}
     explicit McjIntStreamObj(std::vector<int32_t> d) : McjObj(&MCJ_CLS_java_util_stream_IntStream), data(std::move(d)) {}
 };
 struct McjCollectorObj : McjObj {
-    int kind = 0; // 0=toList, 1=toSet, 2=joining, 3=custom
+    int kind = 0; // 0=toList, 1=toSet, 2=joining, 3=custom, 4=counting, 5=toCollection, 6=toMap, 7=groupingBy
     std::string delim;
     std::string prefix;
     std::string suffix;
@@ -3782,6 +4630,45 @@ McjObj* rt_Stream_collect(McjObj* self, McjObj* collector) {
             McjObj* acc = c->supplier->j_get();
             for (McjObj* e : s->data) c->accumulator->j_biAccept(acc, e);
             return c->finisher ? c->finisher->j_apply(acc) : acc;
+        }
+        if (c->kind == 4) {
+            return rt_Long_valueOf_J(static_cast<int64_t>(s->data.size()));
+        }
+        if (c->kind == 5) {
+            McjObj* col = mcj_check_null(c->supplier->j_get());
+            for (McjObj* e : s->data) rt_Collection_add(col, e);
+            return col;
+        }
+        if (c->kind == 6) {
+            McjObj* map = mcj_new_HashMap();
+            for (McjObj* e : s->data) {
+                McjObj* k = c->supplier->j_apply(e);
+                McjObj* v = c->accumulator->j_apply(e);
+                mcj_check_null(v);
+                if (rt_Map_containsKey(map, k)) mcj_throw_ise("Duplicate key");
+                rt_Map_put(map, k, v);
+            }
+            return map;
+        }
+        if (c->kind == 7) {
+            auto* map = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_LinkedHashMap);
+            for (McjObj* e : s->data) {
+                McjObj* k = mcj_check_null(c->supplier->j_apply(e));
+                auto* bucket = static_cast<McjListBase*>(rt_Map_get(map, k));
+                if (!bucket) {
+                    bucket = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+                    rt_Map_put(map, k, bucket);
+                }
+                bucket->items.push_back(e);
+            }
+            if (c->combiner) {
+                for (auto& kv : map->impl->entries) {
+                    auto* bucket = static_cast<McjListBase*>(kv.second);
+                    auto* bs = mcj_alloc<McjStreamObj>(bucket->items);
+                    kv.second = rt_Stream_collect(bs, c->combiner);
+                }
+            }
+            return map;
         }
         std::string out = c->prefix;
         for (size_t i = 0; i < s->data.size(); ++i) {
@@ -4545,4 +5432,556 @@ McjObj* rt_LongStream_toArray(McjObj* self) {
     auto* arr = static_cast<McjLongArray*>(mcj_new_prim_array(11, static_cast<int32_t>(s->data.size())));
     arr->elems = s->data;
     return arr;
+}
+McjObj* rt_LongStream_boxed(McjObj* self) {
+    auto* s = static_cast<McjLongStreamObj*>(mcj_check_null(self));
+    std::vector<McjObj*> out;
+    out.reserve(s->data.size());
+    for (int64_t v : s->data) out.push_back(rt_Long_valueOf_J(v));
+    return mcj_alloc<McjStreamObj>(std::move(out));
+}
+McjObj* rt_LongStream_mapToObj(McjObj* self, McjObj* fn) {
+    auto* s = static_cast<McjLongStreamObj*>(mcj_check_null(self));
+    mcj_check_null(fn);
+    std::vector<McjObj*> out;
+    out.reserve(s->data.size());
+    for (int64_t v : s->data) out.push_back(fn->j_apply(rt_Long_valueOf_J(v)));
+    return mcj_alloc<McjStreamObj>(std::move(out));
+}
+
+// ===========================================================================
+// SDK-tool Phase B (d8/r8): Composed functional interfaces, Stream/Collectors,
+// Spliterator/Spliterators/StreamSupport, ServiceLoader, CHM KeySetView,
+// ConcurrentLinkedDeque, ConcurrentSkipListMap/Set, Logger.info/warning
+// ===========================================================================
+namespace {
+
+struct McjComposedFnObj : McjObj {
+    enum class Kind {
+        FN_IDENTITY,
+        FN_AND_THEN,
+        FN_COMPOSE,
+        PRED_AND,
+        PRED_OR,
+        PRED_NEGATE,
+        CONS_AND_THEN,
+        BICONS_AND_THEN,
+    };
+    Kind kind;
+    McjObj* a = nullptr;
+    McjObj* b = nullptr;
+    McjComposedFnObj(const McjClassInfo* k, Kind kd, McjObj* x = nullptr, McjObj* y = nullptr)
+        : McjObj(k), kind(kd), a(x), b(y) {}
+    McjObj* j_apply(McjObj* x) override {
+        switch (kind) {
+            case Kind::FN_IDENTITY: return x;
+            case Kind::FN_AND_THEN: return b->j_apply(a->j_apply(x));
+            case Kind::FN_COMPOSE:  return a->j_apply(b->j_apply(x));
+            default: mcj_throw_uoe("Not a Function");
+        }
+    }
+    bool j_test(McjObj* x) override {
+        switch (kind) {
+            case Kind::PRED_AND:    return a->j_test(x) && b->j_test(x);
+            case Kind::PRED_OR:     return a->j_test(x) || b->j_test(x);
+            case Kind::PRED_NEGATE: return !a->j_test(x);
+            default: mcj_throw_uoe("Not a Predicate");
+        }
+    }
+    void j_accept(McjObj* x) override {
+        if (kind == Kind::CONS_AND_THEN) { a->j_accept(x); b->j_accept(x); return; }
+        mcj_throw_uoe("Not a Consumer");
+    }
+    void j_biAccept(McjObj* x, McjObj* y) override {
+        if (kind == Kind::BICONS_AND_THEN) { a->j_biAccept(x, y); b->j_biAccept(x, y); return; }
+        mcj_throw_uoe("Not a BiConsumer");
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(a); v.visit(b); }
+};
+
+struct McjSpliteratorObj : McjObj {
+    std::vector<McjObj*> items;
+    size_t cursor = 0;
+    McjObj* iter = nullptr; // optional lazy iterator
+    int64_t est_size = 0;
+    int32_t chars = 0;
+    McjSpliteratorObj(const McjClassInfo* k = &MCJ_CLS_java_util_Spliterator) : McjObj(k) {}
+    bool advance_one(McjObj*& out) {
+        if (iter) {
+            if (!iter->j_hasNext()) return false;
+            out = iter->j_next();
+            if (est_size > 0 && est_size != INT64_MAX) --est_size;
+            return true;
+        }
+        if (cursor >= items.size()) return false;
+        out = items[cursor++];
+        if (est_size > 0 && est_size != INT64_MAX) --est_size;
+        return true;
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        for (McjObj* e : items) v.visit(e);
+        v.visit(iter);
+    }
+};
+
+struct McjSlotConsumerObj : McjObj {
+    McjObj* value = nullptr;
+    McjSlotConsumerObj() : McjObj(&MCJ_CLS_java_util_function_Consumer) {}
+    void j_accept(McjObj* x) override { value = x; }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(value); }
+};
+
+static McjTrampolineFn find_method_trampoline(McjObj* obj, const char* name, const char* desc) {
+    return (obj && obj->klass) ? find_user_method_rec(obj->klass, name, desc) : nullptr;
+}
+
+struct McjSpliteratorIteratorObj : McjObj {
+    McjObj* spl = nullptr;
+    McjSlotConsumerObj* holder = nullptr;
+    McjTrampolineFn try_adv = nullptr;
+    bool has_buffered = false;
+    bool exhausted = false;
+    explicit McjSpliteratorIteratorObj(McjObj* s) : McjObj(&MCJ_CLS_java_util_Iterator), spl(s) {
+        if (!dynamic_cast<McjSpliteratorObj*>(s)) {
+            holder = mcj_alloc<McjSlotConsumerObj>();
+            try_adv = find_method_trampoline(s, "tryAdvance", "(Ljava/util/function/Consumer;)Z");
+        }
+    }
+    void fill() {
+        if (has_buffered || exhausted) return;
+        if (auto* ms = dynamic_cast<McjSpliteratorObj*>(spl)) {
+            McjObj* v = nullptr;
+            if (ms->advance_one(v)) {
+                if (!holder) holder = mcj_alloc<McjSlotConsumerObj>();
+                holder->value = v;
+                has_buffered = true;
+            } else {
+                exhausted = true;
+            }
+            return;
+        }
+        if (try_adv) {
+            McjSlot arg{};
+            arg.r = holder;
+            if (try_adv(spl, &arg, 1).i != 0) {
+                has_buffered = true;
+                return;
+            }
+        }
+        exhausted = true;
+    }
+    bool j_hasNext() override { fill(); return has_buffered; }
+    McjObj* j_next() override {
+        fill();
+        if (!has_buffered) mcj_throw_nsee();
+        has_buffered = false;
+        McjObj* v = holder->value;
+        holder->value = nullptr;
+        return v;
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(spl); v.visit(holder); }
+};
+
+} // namespace
+
+namespace mcj_rt_internal {
+McjObj* make_stream_from_list(McjObj* list) {
+    if (!list) return mcj_alloc<McjStreamObj>();
+    auto* l = static_cast<McjListBase*>(list);
+    return mcj_alloc<McjStreamObj>(l->items);
+}
+} // namespace mcj_rt_internal
+
+// Functional interface dispatch + combinators
+McjObj* rt_Function_apply(McjObj* self, McjObj* x) { return mcj_check_null(self)->j_apply(x); }
+McjObj* rt_Function_identity() {
+    static McjComposedFnObj id(&MCJ_CLS_java_util_function_UnaryOperator, McjComposedFnObj::Kind::FN_IDENTITY);
+    return &id;
+}
+McjObj* rt_Function_andThen(McjObj* self, McjObj* after) {
+    return mcj_alloc<McjComposedFnObj>(&MCJ_CLS_java_util_function_Function, McjComposedFnObj::Kind::FN_AND_THEN,
+                                       mcj_check_null(self), mcj_check_null(after));
+}
+McjObj* rt_Function_compose(McjObj* self, McjObj* before) {
+    return mcj_alloc<McjComposedFnObj>(&MCJ_CLS_java_util_function_Function, McjComposedFnObj::Kind::FN_COMPOSE,
+                                       mcj_check_null(self), mcj_check_null(before));
+}
+int32_t rt_Predicate_test(McjObj* self, McjObj* x) { return mcj_check_null(self)->j_test(x) ? 1 : 0; }
+McjObj* rt_Predicate_and(McjObj* self, McjObj* other) {
+    return mcj_alloc<McjComposedFnObj>(&MCJ_CLS_java_util_function_Predicate, McjComposedFnObj::Kind::PRED_AND,
+                                       mcj_check_null(self), mcj_check_null(other));
+}
+McjObj* rt_Predicate_or(McjObj* self, McjObj* other) {
+    return mcj_alloc<McjComposedFnObj>(&MCJ_CLS_java_util_function_Predicate, McjComposedFnObj::Kind::PRED_OR,
+                                       mcj_check_null(self), mcj_check_null(other));
+}
+McjObj* rt_Predicate_negate(McjObj* self) {
+    return mcj_alloc<McjComposedFnObj>(&MCJ_CLS_java_util_function_Predicate, McjComposedFnObj::Kind::PRED_NEGATE,
+                                       mcj_check_null(self));
+}
+McjObj* rt_Predicate_not(McjObj* target) { return rt_Predicate_negate(target); }
+void rt_Consumer_accept(McjObj* self, McjObj* x) { mcj_check_null(self)->j_accept(x); }
+McjObj* rt_Consumer_andThen(McjObj* self, McjObj* after) {
+    return mcj_alloc<McjComposedFnObj>(&MCJ_CLS_java_util_function_Consumer, McjComposedFnObj::Kind::CONS_AND_THEN,
+                                       mcj_check_null(self), mcj_check_null(after));
+}
+void rt_BiConsumer_accept(McjObj* self, McjObj* x, McjObj* y) { mcj_check_null(self)->j_biAccept(x, y); }
+McjObj* rt_BiConsumer_andThen(McjObj* self, McjObj* after) {
+    return mcj_alloc<McjComposedFnObj>(&MCJ_CLS_java_util_function_BiConsumer, McjComposedFnObj::Kind::BICONS_AND_THEN,
+                                       mcj_check_null(self), mcj_check_null(after));
+}
+McjObj* rt_Supplier_get(McjObj* self) { return mcj_check_null(self)->j_get(); }
+McjObj* rt_BiFunction_apply(McjObj* self, McjObj* a, McjObj* b) { return mcj_check_null(self)->j_biApply(a, b); }
+
+// Stream / Collectors / List.toArray(IntFunction) / IntStream.spliterator
+int32_t rt_Stream_isParallel(McjObj* self) { mcj_check_null(self); return 0; }
+McjObj* rt_Stream_onClose(McjObj* self, McjObj* handler) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self));
+    mcj_check_null(handler);
+    s->close_handlers.push_back(handler);
+    return s;
+}
+void rt_Stream_close(McjObj* self) { mcj_check_null(self)->j_close(); }
+McjObj* rt_Stream_iterator(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* s = dynamic_cast<McjStreamObj*>(self)) return mcj_alloc<McjVecIterator>(s->data);
+    if (auto* is = dynamic_cast<McjIntStreamObj*>(self)) {
+        std::vector<McjObj*> out; out.reserve(is->data.size());
+        for (int32_t v : is->data) out.push_back(rt_Integer_valueOf_I(v));
+        return mcj_alloc<McjVecIterator>(std::move(out));
+    }
+    if (auto* ls = dynamic_cast<McjLongStreamObj*>(self)) {
+        std::vector<McjObj*> out; out.reserve(ls->data.size());
+        for (int64_t v : ls->data) out.push_back(rt_Long_valueOf_J(v));
+        return mcj_alloc<McjVecIterator>(std::move(out));
+    }
+    return self->j_iterator();
+}
+McjObj* rt_Stream_spliterator(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* s = dynamic_cast<McjStreamObj*>(self)) {
+        auto* spl = mcj_alloc<McjSpliteratorObj>();
+        spl->items = s->data;
+        spl->est_size = static_cast<int64_t>(s->data.size());
+        spl->chars = 0x00000010 | 0x00000040 | 0x00004000;
+        return spl;
+    }
+    if (dynamic_cast<McjIntStreamObj*>(self)) return rt_IntStream_spliterator(self);
+    return rt_Spliterators_spliteratorUnknownSize(rt_Stream_iterator(self), 0);
+}
+McjObj* rt_Stream_self(McjObj* self) { return mcj_check_null(self); }
+McjObj* rt_Stream_sorted_Cmp(McjObj* self, McjObj* cmp) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self));
+    mcj_check_null(cmp);
+    std::vector<McjObj*> out = s->data;
+    std::stable_sort(out.begin(), out.end(), [cmp](McjObj* a, McjObj* b) { return cmp->j_compare(a, b) < 0; });
+    return make_derived_stream(std::move(out), s);
+}
+McjObj* rt_Stream_peek(McjObj* self, McjObj* action) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self));
+    mcj_check_null(action);
+    for (McjObj* e : s->data) action->j_accept(e);
+    return s;
+}
+McjObj* rt_Stream_reduce_2(McjObj* self, McjObj* identity, McjObj* accumulator) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self));
+    mcj_check_null(accumulator);
+    McjObj* acc = identity;
+    for (McjObj* e : s->data) acc = accumulator->j_biApply(acc, e);
+    return acc;
+}
+McjObj* rt_Stream_toArray_Fn(McjObj* self, McjObj* gen) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self));
+    mcj_check_null(gen);
+    int32_t n = static_cast<int32_t>(s->data.size());
+    auto* out = static_cast<McjObjArray*>(mcj_check_null(gen->j_apply(rt_Integer_valueOf_I(n))));
+    for (int32_t i = 0; i < n; ++i) mcj_aastore(out, i, s->data[static_cast<size_t>(i)]);
+    return out;
+}
+McjObj* rt_List_toArray_Fn(McjObj* self, McjObj* gen) {
+    mcj_check_null(self);
+    mcj_check_null(gen);
+    std::vector<McjObj*> snap;
+    McjObj* it = self->j_iterator();
+    while (it->j_hasNext()) snap.push_back(it->j_next());
+    int32_t n = static_cast<int32_t>(snap.size());
+    auto* out = static_cast<McjObjArray*>(mcj_check_null(gen->j_apply(rt_Integer_valueOf_I(n))));
+    for (int32_t i = 0; i < n; ++i) mcj_aastore(out, i, snap[static_cast<size_t>(i)]);
+    return out;
+}
+McjObj* rt_IntStream_spliterator(McjObj* self) {
+    auto* s = static_cast<McjIntStreamObj*>(mcj_check_null(self));
+    auto* spl = mcj_alloc<McjSpliteratorObj>(&MCJ_CLS_java_util_Spliterator_OfInt);
+    spl->items.reserve(s->data.size());
+    for (int32_t v : s->data) spl->items.push_back(rt_Integer_valueOf_I(v));
+    spl->est_size = static_cast<int64_t>(s->data.size());
+    spl->chars = 0x00000010 | 0x00000040 | 0x00004000 | 0x00000100 | 0x00000400; // ORDERED|SIZED|SUBSIZED|NONNULL|IMMUTABLE
+    return spl;
+}
+McjObj* rt_Collectors_counting() { return mcj_alloc<McjCollectorObj>(4); }
+McjObj* rt_Collectors_toCollection(McjObj* sup) {
+    auto* c = mcj_alloc<McjCollectorObj>(5);
+    c->supplier = mcj_check_null(sup);
+    return c;
+}
+McjObj* rt_Collectors_toMap_2(McjObj* key_fn, McjObj* val_fn) {
+    auto* c = mcj_alloc<McjCollectorObj>(6);
+    c->supplier = mcj_check_null(key_fn);
+    c->accumulator = mcj_check_null(val_fn);
+    return c;
+}
+McjObj* rt_Collectors_groupingBy_2(McjObj* classifier, McjObj* downstream) {
+    auto* c = mcj_alloc<McjCollectorObj>(7);
+    c->supplier = mcj_check_null(classifier);
+    c->combiner = mcj_check_null(downstream);
+    return c;
+}
+McjObj* rt_Collectors_groupingBy_1(McjObj* classifier) {
+    return rt_Collectors_groupingBy_2(classifier, rt_Collectors_toList());
+}
+
+// Spliterator / Spliterators / StreamSupport / ServiceLoader
+int32_t rt_Spliterator_characteristics(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* ms = dynamic_cast<McjSpliteratorObj*>(self)) return ms->chars;
+    if (auto fn = find_method_trampoline(self, "characteristics", "()I")) return fn(self, nullptr, 0).i;
+    return 0;
+}
+int32_t rt_Spliterator_hasCharacteristics(McjObj* self, int32_t chars) {
+    return (rt_Spliterator_characteristics(self) & chars) == chars ? 1 : 0;
+}
+int64_t rt_Spliterator_estimateSize(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* ms = dynamic_cast<McjSpliteratorObj*>(self)) return ms->est_size;
+    if (auto fn = find_method_trampoline(self, "estimateSize", "()J")) return fn(self, nullptr, 0).j;
+    return INT64_MAX;
+}
+int32_t rt_Spliterator_tryAdvance(McjObj* self, McjObj* action) {
+    mcj_check_null(self);
+    mcj_check_null(action);
+    if (auto* ms = dynamic_cast<McjSpliteratorObj*>(self)) {
+        McjObj* v = nullptr;
+        if (!ms->advance_one(v)) return 0;
+        action->j_accept(v);
+        return 1;
+    }
+    if (auto fn = find_method_trampoline(self, "tryAdvance", "(Ljava/util/function/Consumer;)Z")) {
+        McjSlot arg{};
+        arg.r = action;
+        return fn(self, &arg, 1).i != 0 ? 1 : 0;
+    }
+    return 0;
+}
+void rt_Spliterator_forEachRemaining(McjObj* self, McjObj* action) {
+    while (rt_Spliterator_tryAdvance(self, action) != 0) {}
+}
+McjObj* rt_Spliterator_trySplit(McjObj* self) {
+    mcj_check_null(self);
+    return nullptr;
+}
+McjObj* rt_Spliterators_iterator(McjObj* spl) {
+    mcj_check_null(spl);
+    return mcj_alloc<McjSpliteratorIteratorObj>(spl);
+}
+McjObj* rt_Spliterators_spliterator_ColI(McjObj* col, int32_t chars) {
+    mcj_check_null(col);
+    auto* spl = mcj_alloc<McjSpliteratorObj>();
+    McjObj* it = col->j_iterator();
+    while (it->j_hasNext()) spl->items.push_back(it->j_next());
+    spl->est_size = static_cast<int64_t>(spl->items.size());
+    spl->chars = chars | 0x00000040 | 0x00004000; // SIZED | SUBSIZED
+    return spl;
+}
+McjObj* rt_Spliterators_spliterator_ItJI(McjObj* it, int64_t size, int32_t chars) {
+    mcj_check_null(it);
+    auto* spl = mcj_alloc<McjSpliteratorObj>();
+    spl->iter = it;
+    spl->est_size = size;
+    spl->chars = chars | 0x00000040 | 0x00004000;
+    return spl;
+}
+McjObj* rt_Spliterators_spliterator_ArrI(McjObj* arr_obj, int32_t chars) {
+    auto* arr = static_cast<McjObjArray*>(mcj_check_null(arr_obj));
+    auto* spl = mcj_alloc<McjSpliteratorObj>();
+    spl->items = arr->elems;
+    spl->est_size = static_cast<int64_t>(arr->elems.size());
+    spl->chars = chars | 0x00000040 | 0x00004000;
+    return spl;
+}
+McjObj* rt_Spliterators_spliteratorUnknownSize(McjObj* it, int32_t chars) {
+    mcj_check_null(it);
+    auto* spl = mcj_alloc<McjSpliteratorObj>();
+    spl->iter = it;
+    spl->est_size = INT64_MAX;
+    spl->chars = chars & ~(0x00000040 | 0x00004000);
+    return spl;
+}
+McjObj* rt_StreamSupport_stream(McjObj* spl, int32_t /*parallel*/) {
+    mcj_check_null(spl);
+    std::vector<McjObj*> out;
+    if (auto* ms = dynamic_cast<McjSpliteratorObj*>(spl)) {
+        McjObj* v = nullptr;
+        while (ms->advance_one(v)) out.push_back(v);
+    } else {
+        McjObj* it = rt_Spliterators_iterator(spl);
+        while (it->j_hasNext()) out.push_back(it->j_next());
+    }
+    return mcj_alloc<McjStreamObj>(std::move(out));
+}
+McjObj* rt_ServiceLoader_load_1(McjObj* service) {
+    auto* list = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ServiceLoader);
+    if (!service) return list;
+    McjObj* sname_obj = rt_Class_getName(service);
+    if (!sname_obj) return list;
+    std::string res_path = "META-INF/services/" + static_cast<McjString*>(sname_obj)->to_utf8();
+    McjObj* is = rt_ClassLoader_getSystemResourceAsStream(mcj_str_from_utf8(res_path));
+    if (!is) return list;
+    auto* bytes = static_cast<McjByteArray*>(rt_InputStream_readAllBytes(is));
+    rt_InputStream_close(is);
+    if (!bytes) return list;
+    std::string text(reinterpret_cast<const char*>(bytes->elems.data()), bytes->elems.size());
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        size_t hash = line.find('#');
+        if (hash != std::string::npos) line.erase(hash);
+        size_t a = 0, b = line.size();
+        while (a < b && std::isspace(static_cast<unsigned char>(line[a]))) ++a;
+        while (b > a && std::isspace(static_cast<unsigned char>(line[b - 1]))) --b;
+        if (a >= b) continue;
+        std::string impl = line.substr(a, b - a);
+        try {
+            McjObj* cls = rt_Class_forName(mcj_str_from_utf8(impl));
+            McjObj* ctor = rt_Class_getDeclaredConstructor(cls, nullptr);
+            McjObj* inst = rt_Constructor_newInstance(ctor, nullptr);
+            if (inst) list->items.push_back(inst);
+        } catch (McjObj*) {
+            // Skip providers unavailable or not retained in closed-world AOT.
+        }
+    }
+    return list;
+}
+McjObj* rt_ServiceLoader_load_2(McjObj* service, McjObj* /*cl*/) {
+    return rt_ServiceLoader_load_1(service);
+}
+
+// ConcurrentHashMap.KeySetView & ConcurrentSkipListMap/Set & ConcurrentLinkedDeque
+McjObj* rt_CHM_keySetView(McjObj* self) {
+    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    return mcj_alloc<McjMapKeySetObj>(m, &MCJ_CLS_java_util_concurrent_ConcurrentHashMap_KeySetView);
+}
+McjObj* rt_CHM_newKeySet() {
+    auto* s = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_concurrent_ConcurrentHashMap_KeySetView);
+    s->backing = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_concurrent_ConcurrentHashMap);
+    return s;
+}
+McjObj* rt_CHM_newKeySet_I(int32_t initial_cap) {
+    if (initial_cap < 0) mcj_throw_iae("Illegal initial capacity");
+    return rt_CHM_newKeySet();
+}
+McjObj* mcj_new_ConcurrentLinkedDeque() {
+    auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_concurrent_ConcurrentLinkedDeque);
+    l->synchronized_ops = true;
+    return l;
+}
+McjObj* mcj_new_ConcurrentSkipListMap() {
+    return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_concurrent_ConcurrentSkipListMap);
+}
+McjObj* mcj_new_ConcurrentSkipListSet() {
+    auto* s = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_concurrent_ConcurrentSkipListSet);
+    s->backing = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_concurrent_ConcurrentSkipListMap);
+    return s;
+}
+
+// Logger single-arg convenience methods (no-op)
+void rt_Logger_log_S(McjObj* self, McjObj* /*msg*/) { mcj_check_null(self); }
+
+// Java 8 default methods on Iterable / Iterator / Collection / List
+McjObj* rt_Iterable_spliterator(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass && self->klass->cls_id >= MCJ_CID_USER_BASE) {
+        if (auto fn = find_user_method_rec(self->klass, "spliterator", "()Ljava/util/Spliterator;")) {
+            return fn(self, nullptr, 0).r;
+        }
+    }
+    return rt_Spliterators_spliteratorUnknownSize(self->j_iterator(), 0);
+}
+void rt_Iterator_forEachRemaining(McjObj* self, McjObj* consumer) {
+    mcj_check_null(self);
+    mcj_check_null(consumer);
+    if (self->klass && self->klass->cls_id >= MCJ_CID_USER_BASE) {
+        if (auto fn = find_user_method_rec(self->klass, "forEachRemaining", "(Ljava/util/function/Consumer;)V")) {
+            McjSlot a[1]; a[0].r = consumer; fn(self, a, 1); return;
+        }
+    }
+    while (self->j_hasNext()) consumer->j_accept(self->j_next());
+}
+void rt_List_replaceAll(McjObj* self, McjObj* op) {
+    mcj_check_null(self);
+    mcj_check_null(op);
+    if (auto* l = as_concrete_list(self)) {
+        ListLockGuard lk(l);
+        if (l->unmodifiable) mcj_throw_uoe();
+        McjListBase* r = list_root(l);
+        int32_t off = list_off(l);
+        int32_t n = list_len(l);
+        for (int32_t i = 0; i < n; ++i) {
+            r->items[static_cast<size_t>(off + i)] = op->j_apply(r->items[static_cast<size_t>(off + i)]);
+        }
+        return;
+    }
+    if (auto fn = find_user_method_rec(self->klass, "replaceAll", "(Ljava/util/function/UnaryOperator;)V")) {
+        McjSlot a[1]; a[0].r = op; fn(self, a, 1); return;
+    }
+    int32_t n = dyn_map_call0(self, "size", "()I").i;
+    auto gfn = find_user_method_rec(self->klass, "get", "(I)Ljava/lang/Object;");
+    auto sfn = find_user_method_rec(self->klass, "set", "(ILjava/lang/Object;)Ljava/lang/Object;");
+    if (!gfn || !sfn) mcj_throw_uoe("List.replaceAll");
+    for (int32_t i = 0; i < n; ++i) {
+        McjSlot ga[1]; ga[0].i = i;
+        McjObj* nv = op->j_apply(gfn(self, ga, 1).r);
+        McjSlot sa[2]; sa[0].i = i; sa[1].r = nv;
+        sfn(self, sa, 2);
+    }
+}
+int32_t rt_AbstractList_add(McjObj* self, McjObj* e) {
+    mcj_check_null(self);
+    if (as_concrete_list(self)) return rt_Collection_add(self, e);
+    int32_t sz = rt_Collection_size(self);
+    rt_List_add_I(self, sz, e);
+    return 1;
+}
+void rt_AbstractList_clear(McjObj* self) {
+    mcj_check_null(self);
+    if (as_concrete_list(self)) { rt_Collection_clear(self); return; }
+    int32_t sz = rt_Collection_size(self);
+    if (auto fn = find_user_method_rec(self->klass, "removeRange", "(II)V")) {
+        McjSlot a[2]{}; a[0].i = 0; a[1].i = sz;
+        fn(self, a, 2);
+        return;
+    }
+    for (int32_t i = sz - 1; i >= 0; --i) (void)rt_List_remove_I(self, i);
+}
+int32_t rt_AbstractList_equals(McjObj* self, McjObj* other) {
+    mcj_check_null(self);
+    if (self == other) return 1;
+    if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_List)) return 0;
+    McjObj* it1 = self->j_iterator();
+    McjObj* it2 = other->j_iterator();
+    while (it1->j_hasNext() && it2->j_hasNext()) {
+        if (!java_eq(it1->j_next(), it2->j_next())) return 0;
+    }
+    return (!it1->j_hasNext() && !it2->j_hasNext()) ? 1 : 0;
+}
+int32_t rt_AbstractCollection_remove(McjObj* self, McjObj* o) {
+    mcj_check_null(self);
+    if (as_concrete_list(self) || is_set_like(self) || is_pq(self)) return rt_Collection_remove_Obj(self, o);
+    McjObj* it = self->j_iterator();
+    while (it->j_hasNext()) {
+        if (java_eq(it->j_next(), o)) {
+            rt_Iterator_remove(it);
+            return 1;
+        }
+    }
+    return 0;
 }
