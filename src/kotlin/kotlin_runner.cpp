@@ -109,9 +109,19 @@ std::string resolve_runner_cp_entry(const KotlinToolchain& tc, const std::string
     return runner_dir;
 }
 
+// DO NOT ENABLE BY DEFAULT:
+// Experimental Kotlin `-Xbackend-threads` (e.g. `0` on many-core hosts) has an upstream
+// Kotlin 2.0.21 concurrency race — reproduced even with MCJ_NOS=0 on unmodified
+// `kotlin-compiler-embeddable-2.0.21.jar` — that intermittently drops 1–2
+// `JvmPropertySignature.field` entries (-3 to -7 bytes) inside `@kotlin.Metadata.d1`
+// on 0–3 of 1,702 classes in `memories` (`ConversationMergeResult`, `DefaultAppContainer`,
+// `LanguageOption`). Default stays `1` (flag omitted in McjKotlinRunner, including during
+// project-scoped mcj-nos warmup); callers may opt in explicitly via `MCJ_K2_BACKEND_THREADS`.
+// Do NOT re-enable by default without re-verifying bit-exact determinism across repeated
+// clean builds on a newer Kotlin version.
 std::string resolve_backend_threads() {
     const char* env = std::getenv("MCJ_K2_BACKEND_THREADS");
-    if (!env || !*env) return "0";
+    if (!env || !*env) return "1";
     std::string_view sv(env);
     bool valid = !sv.empty() && sv.size() <= 9;
     for (char c : sv) {
@@ -119,8 +129,8 @@ std::string resolve_backend_threads() {
     }
     if (!valid) {
         std::cerr << "[mcj] ignoring invalid MCJ_K2_BACKEND_THREADS='" << sv
-                  << "' (expected non-negative integer), using 0\n";
-        return "0";
+                  << "' (expected non-negative integer), using 1\n";
+        return "1";
     }
     return std::string(sv);
 }

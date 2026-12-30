@@ -360,8 +360,8 @@ public final class McjKotlinRunner {
             String jvmTarget = first(req, "jvm_target", "17");
             String moduleName = first(req, "module_name", "app");
             String globalSnapDirStr = first(req, "global_snap_dir", "");
-            String backendThreads = first(req, "backend_threads", "0");
-            if (!isNonNegativeInt(backendThreads)) backendThreads = "0";
+            String backendThreads = first(req, "backend_threads", "1");
+            if (!isNonNegativeInt(backendThreads)) backendThreads = "1";
             boolean incremental = "1".equals(first(req, "incremental", "1"));
             boolean cpUnchanged = "1".equals(first(req, "cp_unchanged", "0"));
             boolean cleanCache = "1".equals(first(req, "clean_cache", "0"));
@@ -481,8 +481,18 @@ public final class McjKotlinRunner {
             kargs.add("-Xlambdas=class");
             kargs.add("-Xsam-conversions=class");
             kargs.add("-Xskip-prerelease-check");
-            // FR-16: parallelize JVM IR-to-bytecode backend codegen across available cores (0 = all)
-            kargs.add("-Xbackend-threads=" + backendThreads);
+            // DO NOT ENABLE BY DEFAULT:
+            // Experimental Kotlin `-Xbackend-threads` (e.g. `0` on many-core hosts) has an upstream
+            // Kotlin 2.0.21 concurrency race — reproduced even with MCJ_NOS=0 on unmodified
+            // `kotlin-compiler-embeddable-2.0.21.jar` — that intermittently drops 1–2
+            // `JvmPropertySignature.field` entries (-3 to -7 bytes) inside `@kotlin.Metadata.d1`
+            // on 0–3 of 1,702 classes in `memories` (`ConversationMergeResult`, `DefaultAppContainer`,
+            // `LanguageOption`). Only forward `-Xbackend-threads` when the caller explicitly opts in
+            // to a value != 1 via MCJ_K2_BACKEND_THREADS. Do NOT re-enable by default without
+            // re-verifying bit-exact determinism across repeated clean builds on a newer Kotlin version.
+            if (!"1".equals(backendThreads)) {
+                kargs.add("-Xbackend-threads=" + backendThreads);
+            }
 
             if (!cpList.isEmpty()) {
                 kargs.add("-classpath");
