@@ -145,7 +145,7 @@ Verified on a live Android 16 (API 36 `x86_64`) emulator (`cmd package compile -
 | Hot APK repack + zipalign + **native `apksigner`** (`--no-java-fallback`) | ~15–30 s | **898–914 ms** (zero JVM!) | — |
 | Clean K2 build (`--clean`, global `cp-snaps/` + `-Xbackend-threads=0`) | ~45–60 s | **29.4 s** K2 (`-11.5 s` vs `40.9 s` cold single-threaded: `-3.32 s` global `cp-snaps/` + `-8.20 s` `-Xbackend-threads=0`) | — |
 | 1-file `strings.xml` value-only edit (`R.txt` unchanged -> `kt=0 ms`) | ~10–25 s | **812 ms** (`--no-dex`) / **4.53 s** (`--apk`) — down from `49.7 s` | — |
-| 1-file incremental `.kt` edit (Linux `x86_64` `mcj-nos` v3 demand-paged `MAP_PRIVATE` + heap compaction) | ~20–40 s | **`33.6 ms`** median pure restore (`492 MB` default / `323 MB` CLI image); **`1.82 s`** (`MCJ_NOS_PROJECT=1`, 1,702/1,702 SHA-256 identical vs `8.04 s` `MCJ_NOS=0`, **4.4× faster**; CLI `KotlinCoreTest.kt` **`1.01 s`** vs `4.31 s` = **4.2×**) | — |
+| 1-file incremental `.kt` edit (Linux `x86_64` `mcj-nos` v3 eager 4-worker `pread64` + heap compaction) | ~20–40 s | **`70.7 ms`** median pure restore (`78.3 ms` first restore vs `844 ms` lazy; `492 MB` generic / `323 MB` CLI image); **`1.03 s`** (`MCJ_NOS_PROJECT=1`, 1,702/1,702 SHA-256 identical vs `8.04 s` `MCJ_NOS=0`, **7.8× faster**; CLI `KotlinCoreTest.kt` **`1.01 s`** vs `4.31 s` = **4.2×**) | — |
 | 1-file incremental edit -> signed APK (one-shot K2) | 2m 01s | **~6.8 s** | — |
 
 ## Known Compatibility Issues

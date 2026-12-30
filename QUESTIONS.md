@@ -18,7 +18,7 @@ This document tracks genuinely unresolved architectural, specification, and prod
 | **North-star `mcj aot` target** | Execute Android SDK Java tools (`apksigner.jar`, `d8.jar` `D8`/`R8`) natively via cached `mcj aot` binaries (dogfooding `mcj aot` rather than reimplementing SDK tools in C++). |
 | **Third-party libraries & code size** | Grab official third-party Java JARs / native C/C++ libraries (cached locally under `~/.cache/mcj/`, never committed to git) and compile them directly; **code duplication is explicitly OK in favor of execution speed**. |
 | **Java frontend (`src/java/`)** | Keep, expand, and optimize the native C++20 `src/java/` frontend (`254/261 = 97.3%` spec pass rate) with the `javac.real` shim fallback for unsupported flags. |
-| **Kotlin K2 acceleration (`mcj-nos`)** | Removed native C++ `kt_frontend` (`-3,049` LOC) and kept `src/java/` for Java + 100% Kotlin K2 accelerated by `mcj-nos` (`src/nos/`), a clean-room rootless Linux `x86_64` stock-OpenJDK checkpoint/restore zygote (zero CRaC, zero persistent background daemons, scrubbed env, `MCJ_NOS=0` escape hatch, optional `MCJ_NOS_PROJECT=1` per-project zygote). |
+| **Kotlin K2 acceleration (`mcj-nos`)** | Removed native C++ `kt_frontend` (`-3,049` LOC) and kept `src/java/` for Java + 100% Kotlin K2 accelerated by `mcj-nos` (`src/nos/`), a clean-room rootless Linux `x86_64` stock-OpenJDK v3 checkpoint/restore zygote (zero CRaC, zero persistent background daemons, scrubbed env, `ST_NOEXEC` fail-closed, heap-compacted `ParallelGC 10/20`, **eager 4-worker `pread64` restore** to avoid COW minor-fault overhead & first-`PROT_EXEC`-`mmap` stalls: `70.7 ms` median / `78.3 ms` first pure restore and 12.5% faster K2 edits vs lazy `MAP_PRIVATE`, `MCJ_NOS=0` escape hatch). |
 | **Host NDK & JDK/SDK detection** | Android NDK LTS installed & verified; `detect_java_home()` and `detect_android_sdk()` auto-detect full JDK 17–21 and SDK 35 with zero env vars. |
 
 ---
@@ -30,12 +30,10 @@ This document tracks genuinely unresolved architectural, specification, and prod
 
 ---
 
-## 2. Kotlin K2 & `mcj-nos` Open Tradeoffs
+## 2. Kotlin K2 Open Tradeoffs
 
 - **Kotlin 2.0.21 `-Xbackend-threads=0` metadata determinism (`MCJ_K2_BACKEND_THREADS`):** Defaulting to `-Xbackend-threads=0` cuts clean `memories` K2 compilation by **-8.20 s** (`37.57 s -> 29.37 s`) with zero bytecode diffs (`dexdump -f` and `mcj test` pass), **but** on many-core hosts Kotlin 2.0.21's backend intermittently drops 1–2 `JvmPropertySignature.field` entries (`-3` to `-7` B) inside `@kotlin.Metadata.d1` on 0–3 of 1,702 classes even with `MCJ_NOS=0` (`MCJ_K2_BACKEND_THREADS=4` saw 0 diffs and `-5.64 s`; `MCJ_K2_BACKEND_THREADS=1` is 100% bit-exact). **Question:** Keep `0` as the default (with `MCJ_K2_BACKEND_THREADS=1` for bit-exact builds), or default to `4` (or `1` on `--release` builds) on Kotlin 2.0.x?
   - *Pragmatic Default Proceeding Now:* Default to `0` (`MCJ_K2_BACKEND_THREADS` overrides anytime).
-- **`mcj-nos` v3 lazy `MAP_PRIVATE` vs. eager 4-worker `pread64` on compacted images:** On top of the heap-compacted `ParallelGC` (`-XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20`, `598 MB` default / `1.25 GB` project image), demand-paged `MAP_PRIVATE` achieves **`33.6 ms`** median pure restore and **`750 MB`** peak RSS (`-40%` vs `1.24 GB`), but kernel COW minor faults (`125k` vs `43k`) make full 1-file K2 edits slower than eager 4-worker `pread64` (`1.82 s` vs **`0.95–1.03 s`** on `MCJ_NOS_PROJECT=1`, and `5.56 s` vs `4.48 s` on default zygote; `111 ms` pure restore). **Question:** Keep lazy `MAP_PRIVATE` as the default, or switch to eager `pread64` (or an opt-in mode / selective eager mapping for writable heap VMAs)?
-  - *Pragmatic Default Proceeding Now:* Demand-paged `MAP_PRIVATE` v3 (`<50 ms` pure restore, lower peak RSS, zero fault-in of unused pages).
 
 ---
 
