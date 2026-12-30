@@ -270,6 +270,8 @@ static uint32_t unicode_to_lower(uint32_t cp) {
     if (cp >= 0x0391 && cp <= 0x03A1) return cp + 32;
     if (cp >= 0x03A3 && cp <= 0x03AB) return cp + 32;
     if (cp >= 0x0410 && cp <= 0x042F) return cp + 32;
+    if (cp == 0x0130) return 'i';    // LATIN CAPITAL LETTER I WITH DOT ABOVE
+    if (cp == 0x03F4) return 0x03B8; // GREEK CAPITAL THETA SYMBOL
     if (cp == 0x0178) return 0x00FF;
     return cp;
 }
@@ -280,6 +282,8 @@ static uint32_t unicode_to_upper(uint32_t cp) {
     if (cp >= 0x03B1 && cp <= 0x03C1) return cp - 32;
     if (cp >= 0x03C3 && cp <= 0x03CB) return cp - 32;
     if (cp >= 0x0430 && cp <= 0x044F) return cp - 32;
+    if (cp == 0x0131) return 'I';    // LATIN SMALL LETTER DOTLESS I
+    if (cp == 0x03D1) return 0x0398; // GREEK THETA SYMBOL
     if (cp == 0x00FF) return 0x0178;
     return cp;
 }
@@ -733,8 +737,11 @@ int32_t rt_String_equalsIgnoreCase(McjObj* self, McjObj* other) {
         uint32_t c1 = static_cast<uint16_t>(s->data[i]);
         uint32_t c2 = static_cast<uint16_t>(o->data[i]);
         if (c1 == c2) continue;
-        if (unicode_to_upper(c1) != unicode_to_upper(c2) &&
-            unicode_to_lower(c1) != unicode_to_lower(c2)) return 0;
+        uint32_t u1 = unicode_to_upper(c1);
+        uint32_t u2 = unicode_to_upper(c2);
+        if (u1 == u2) continue;
+        if (unicode_to_lower(u1) == unicode_to_lower(u2)) continue;
+        return 0;
     }
     return 1;
 }
@@ -944,6 +951,14 @@ McjObj* rt_String_split_I(McjObj* self, McjObj* regex, int32_t limit) {
 }
 McjObj* rt_String_toLowerCase(McjObj* self) {
     auto* s = static_cast<McjString*>(mcj_check_null(self));
+    bool changed = false;
+    for (char16_t c : s->data) {
+        if (static_cast<char16_t>(unicode_to_lower(static_cast<uint16_t>(c))) != c) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return s;
     std::u16string out = s->data;
     for (char16_t& c : out) c = static_cast<char16_t>(unicode_to_lower(static_cast<uint16_t>(c)));
     return mcj_alloc<McjString>(std::move(out));
@@ -951,6 +966,14 @@ McjObj* rt_String_toLowerCase(McjObj* self) {
 McjObj* rt_String_toLowerCase_L(McjObj* self, McjObj* /*locale*/) { return rt_String_toLowerCase(self); }
 McjObj* rt_String_toUpperCase(McjObj* self) {
     auto* s = static_cast<McjString*>(mcj_check_null(self));
+    bool changed = false;
+    for (char16_t c : s->data) {
+        if (static_cast<char16_t>(unicode_to_upper(static_cast<uint16_t>(c))) != c) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return s;
     std::u16string out = s->data;
     for (char16_t& c : out) c = static_cast<char16_t>(unicode_to_upper(static_cast<uint16_t>(c)));
     return mcj_alloc<McjString>(std::move(out));
@@ -986,12 +1009,27 @@ McjObj* rt_String_stripTrailing(McjObj* self) {
 }
 McjObj* rt_String_repeat(McjObj* self, int32_t count) {
     auto* s = static_cast<McjString*>(mcj_check_null(self));
-    if (count < 0) mcj_throw_iae("count is negative");
+    if (count < 0) mcj_throw_iae(("count is negative: " + std::to_string(count)).c_str());
     if (count == 0 || s->data.empty()) return mcj_str_literal("", 0);
     if (count == 1) return s;
+    size_t len = s->data.size();
+    if (len > static_cast<size_t>(std::numeric_limits<int32_t>::max()) / static_cast<size_t>(count)) {
+        mcj_throw_oom("Required length exceeds implementation limit");
+    }
+    size_t total = len * static_cast<size_t>(count);
     std::u16string out;
-    out.reserve(s->data.size() * static_cast<size_t>(count));
-    for (int32_t i = 0; i < count; ++i) out += s->data;
+    try {
+        out.resize(total);
+    } catch (const std::bad_alloc&) {
+        mcj_throw_oom("Required length exceeds implementation limit");
+    }
+    std::memcpy(out.data(), s->data.data(), len * sizeof(char16_t));
+    size_t copied = len;
+    while (copied < total) {
+        size_t chunk = std::min(copied, total - copied);
+        std::memcpy(out.data() + copied, out.data(), chunk * sizeof(char16_t));
+        copied += chunk;
+    }
     return mcj_alloc<McjString>(std::move(out));
 }
 McjObj* rt_String_toCharArray(McjObj* self) {
@@ -1398,7 +1436,7 @@ McjObj* rt_SB_delete(McjObj* self, int32_t start, int32_t end) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     int32_t n = static_cast<int32_t>(sb->buf.size());
     if (end > n) end = n;
-    if (start < 0 || start > n || start > end) mcj_throw_sioobe(start, n);
+    if (start < 0 || start > end) mcj_throw_sioobe_range(start, end, n);
     sb->buf.erase(static_cast<size_t>(start), static_cast<size_t>(end - start));
     return sb;
 }
@@ -1413,7 +1451,7 @@ McjObj* rt_SB_replace(McjObj* self, int32_t start, int32_t end, McjObj* s) {
     auto* str = static_cast<McjString*>(mcj_check_null(s));
     int32_t n = static_cast<int32_t>(sb->buf.size());
     if (end > n) end = n;
-    if (start < 0 || start > n || start > end) mcj_throw_sioobe(start, n);
+    if (start < 0 || start > end) mcj_throw_sioobe_range(start, end, n);
     sb->buf.replace(static_cast<size_t>(start), static_cast<size_t>(end - start), str->data);
     return sb;
 }
@@ -1732,7 +1770,7 @@ static std::string format_signed_radix(int64_t v, int32_t radix) {
 }
 
 static int64_t decode_integer_str(McjObj* str_obj, int64_t min_val, int64_t max_val) {
-    if (!str_obj) mcj_throw_nfe("null");
+    if (!str_obj) mcj_throw_npe();
     std::string s = static_cast<McjString*>(str_obj)->to_utf8();
     if (s.empty()) mcj_throw_nfe("Zero length string");
     size_t idx = 0;
@@ -2443,7 +2481,11 @@ int32_t rt_Objects_compare(McjObj* a, McjObj* b, McjObj* cmp) {
 }
 McjObj* rt_Objects_requireNonNull(McjObj* o) { return mcj_check_null(o); }
 McjObj* rt_Objects_requireNonNull_msg(McjObj* o, McjObj* msg) {
-    if (!o) mcj_throw_npe(msg ? static_cast<McjString*>(msg)->to_utf8().c_str() : nullptr);
+    if (!o) {
+        // Preserve exact String reference identity for message (checked by BasicObjectsTest)
+        mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_lang_NullPointerException,
+                                          msg ? static_cast<McjString*>(msg) : nullptr, nullptr));
+    }
     return o;
 }
 McjObj* rt_Objects_requireNonNullElse(McjObj* o, McjObj* def) {
@@ -2463,4 +2505,372 @@ int32_t rt_Objects_checkFromToIndex(int32_t from, int32_t to, int32_t len) {
 int32_t rt_Objects_checkFromIndexSize(int32_t from, int32_t size, int32_t len) {
     if ((len | from | size) < 0 || size > len - from) mcj_throw_ioobe("Range out of bounds");
     return from;
+}
+
+// ===========================================================================
+// Milestone 2: String/SB/Primitive/Character/Math/Objects additions
+// ===========================================================================
+void rt_String_init_BIII(McjObj* self, McjObj* bytes, int32_t hibyte, int32_t offset, int32_t count) {
+    auto* s = static_cast<McjString*>(mcj_check_null(self));
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(bytes));
+    if (offset < 0 || count < 0 || offset > arr->length - count) {
+        mcj_throw_sioobe_range(offset, offset + count, arr->length);
+    }
+    uint16_t hi = static_cast<uint16_t>((hibyte & 0xFF) << 8);
+    s->data.resize(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+        s->data[static_cast<size_t>(i)] = static_cast<char16_t>(hi | static_cast<uint8_t>(arr->elems[static_cast<size_t>(offset + i)]));
+    }
+}
+void rt_String_init_BI(McjObj* self, McjObj* bytes, int32_t hibyte) {
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(bytes));
+    rt_String_init_BIII(self, bytes, hibyte, 0, arr->length);
+}
+McjObj* rt_String_transform(McjObj* self, McjObj* fn) {
+    mcj_check_null(self);
+    return mcj_check_null(fn)->j_apply(self);
+}
+McjObj* mcj_string_case_insensitive_order() {
+    struct Cmp : McjObj {
+        Cmp() : McjObj(&MCJ_CLS_java_util_Comparator) {}
+        int32_t j_compare(McjObj* a, McjObj* b) override { return rt_String_compareToIgnoreCase(a, b); }
+    };
+    static Cmp c;
+    return &c;
+}
+
+int32_t rt_SB_codePointAt(McjObj* self, int32_t idx) {
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    int32_t n = static_cast<int32_t>(sb->buf.size());
+    if (idx < 0 || idx >= n) mcj_throw_sioobe(idx, n);
+    uint16_t c1 = static_cast<uint16_t>(sb->buf[static_cast<size_t>(idx)]);
+    if (c1 >= 0xD800 && c1 <= 0xDBFF && idx + 1 < n) {
+        uint16_t c2 = static_cast<uint16_t>(sb->buf[static_cast<size_t>(idx + 1)]);
+        if (c2 >= 0xDC00 && c2 <= 0xDFFF) return 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+    }
+    return c1;
+}
+int32_t rt_SB_codePointBefore(McjObj* self, int32_t idx) {
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    int32_t n = static_cast<int32_t>(sb->buf.size());
+    int32_t i = idx - 1;
+    if (i < 0 || i >= n) mcj_throw_sioobe(i, n);
+    uint16_t c2 = static_cast<uint16_t>(sb->buf[static_cast<size_t>(i)]);
+    if (c2 >= 0xDC00 && c2 <= 0xDFFF && i > 0) {
+        uint16_t c1 = static_cast<uint16_t>(sb->buf[static_cast<size_t>(i - 1)]);
+        if (c1 >= 0xD800 && c1 <= 0xDBFF) return 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+    }
+    return c2;
+}
+int32_t rt_SB_codePointCount(McjObj* self, int32_t begin, int32_t end) {
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    int32_t n = static_cast<int32_t>(sb->buf.size());
+    if (begin < 0 || end > n || begin > end) mcj_throw_ioobe();
+    int32_t cnt = end - begin;
+    for (int32_t i = begin; i < end - 1; ++i) {
+        uint16_t c1 = static_cast<uint16_t>(sb->buf[static_cast<size_t>(i)]);
+        uint16_t c2 = static_cast<uint16_t>(sb->buf[static_cast<size_t>(i + 1)]);
+        if (c1 >= 0xD800 && c1 <= 0xDBFF && c2 >= 0xDC00 && c2 <= 0xDFFF) { --cnt; ++i; }
+    }
+    return cnt;
+}
+int32_t rt_SB_offsetByCodePoints(McjObj* self, int32_t idx, int32_t offset) {
+    return rt_String_offsetByCodePoints(rt_SB_toString(self), idx, offset);
+}
+void rt_SB_trimToSize(McjObj* self) { static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.shrink_to_fit(); }
+
+int32_t rt_Boolean_getBoolean(McjObj* name) {
+    if (!name) return 0;
+    auto* s = static_cast<McjString*>(name);
+    if (s->data.empty()) return 0;
+    McjObj* v = rt_System_getProperty(name);
+    return v ? rt_Boolean_parseBoolean(v) : 0;
+}
+McjObj* rt_Byte_decode(McjObj* nm) {
+    return rt_Byte_valueOf_B(static_cast<int32_t>(decode_integer_str(nm, -128, 127)));
+}
+McjObj* rt_Short_decode(McjObj* nm) {
+    return rt_Short_valueOf_S(static_cast<int32_t>(decode_integer_str(nm, -32768, 32767)));
+}
+
+static McjString* cs_sub_to_str(McjObj* s, int32_t begin, int32_t end) {
+    mcj_check_null(s);
+    int32_t n = s->j_charSequenceLength();
+    if (begin < 0 || begin > end || end > n) mcj_throw_ioobe("Range out of bounds");
+    std::u16string sub(static_cast<size_t>(end - begin), u'\0');
+    for (int32_t i = begin; i < end; ++i) {
+        sub[static_cast<size_t>(i - begin)] = static_cast<char16_t>(s->j_charSequenceCharAt(i));
+    }
+    return mcj_alloc<McjString>(std::move(sub));
+}
+int32_t rt_Integer_parseInt_CS(McjObj* s, int32_t begin, int32_t end, int32_t radix) {
+    return static_cast<int32_t>(parse_signed_radix(cs_sub_to_str(s, begin, end), radix,
+                                                   std::numeric_limits<int32_t>::min(),
+                                                   std::numeric_limits<int32_t>::max()));
+}
+int32_t rt_Integer_parseUnsignedInt_CS(McjObj* s, int32_t begin, int32_t end, int32_t radix) {
+    return static_cast<int32_t>(parse_unsigned_radix(cs_sub_to_str(s, begin, end), radix, 0xFFFFFFFFULL));
+}
+int64_t rt_Long_parseLong_CS(McjObj* s, int32_t begin, int32_t end, int32_t radix) {
+    return parse_signed_radix(cs_sub_to_str(s, begin, end), radix,
+                              std::numeric_limits<int64_t>::min(),
+                              std::numeric_limits<int64_t>::max());
+}
+int64_t rt_Long_parseUnsignedLong_CS(McjObj* s, int32_t begin, int32_t end, int32_t radix) {
+    return static_cast<int64_t>(parse_unsigned_radix(cs_sub_to_str(s, begin, end), radix,
+                                                     std::numeric_limits<uint64_t>::max()));
+}
+McjObj* rt_Integer_getInteger_S(McjObj* nm) {
+    if (!nm || static_cast<McjString*>(nm)->data.empty()) return nullptr;
+    McjObj* v = rt_System_getProperty(nm);
+    if (!v) return nullptr;
+    try { return rt_Integer_decode(v); } catch (McjObj*) { return nullptr; }
+}
+McjObj* rt_Integer_getInteger_SI(McjObj* nm, int32_t val) {
+    McjObj* r = rt_Integer_getInteger_S(nm);
+    return r ? r : rt_Integer_valueOf_I(val);
+}
+McjObj* rt_Long_getLong_S(McjObj* nm) {
+    if (!nm || static_cast<McjString*>(nm)->data.empty()) return nullptr;
+    McjObj* v = rt_System_getProperty(nm);
+    if (!v) return nullptr;
+    try { return rt_Long_decode(v); } catch (McjObj*) { return nullptr; }
+}
+McjObj* rt_Long_getLong_SJ(McjObj* nm, int64_t val) {
+    McjObj* r = rt_Long_getLong_S(nm);
+    return r ? r : rt_Long_valueOf_J(val);
+}
+
+int32_t rt_Character_isTitleCase(int32_t c) {
+    if (c < 0 || c > 0x10FFFF) return 0;
+    return (c == 0x01C5 || c == 0x01C8 || c == 0x01CB || c == 0x01F2) ? 1 : 0;
+}
+int32_t rt_Character_toTitleCase(int32_t c) {
+    if (c < 0 || c > 0x10FFFF) return c;
+    return rt_Character_toUpperCase(c);
+}
+int32_t rt_Character_isDefined(int32_t c) {
+    return (c >= 0 && c <= 0x10FFFF && !(c >= 0xFDD0 && c <= 0xFDEF) && (c & 0xFFFE) != 0xFFFE) ? 1 : 0;
+}
+int32_t rt_Character_isAlphabetic(int32_t c) { return (c >= 0 && c <= 0x10FFFF) ? rt_Character_isLetter(c) : 0; }
+int32_t rt_Character_isIdeographic(int32_t c) { return (c >= 0x4E00 && c <= 0x9FFF) ? 1 : 0; }
+int32_t rt_Character_isMirrored(int32_t c) {
+    return (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '<' || c == '>') ? 1 : 0;
+}
+int32_t rt_Character_isIdentifierIgnorable(int32_t c) {
+    if (c < 0 || c > 0x10FFFF) return 0;
+    return ((c >= 0x0000 && c <= 0x0008) || (c >= 0x000E && c <= 0x001B) || (c >= 0x007F && c <= 0x009F)) ? 1 : 0;
+}
+int32_t rt_Character_getType(int32_t c) {
+    if (c < 0 || c > 0x10FFFF) return 0; // UNASSIGNED
+    if (c >= 'A' && c <= 'Z') return 1;  // UPPERCASE_LETTER
+    if (c >= 'a' && c <= 'z') return 2;  // LOWERCASE_LETTER
+    if (c >= '0' && c <= '9') return 9;  // DECIMAL_DIGIT_NUMBER
+    if (c == ' ') return 12;             // SPACE_SEPARATOR
+    if (c < 0x20 || (c >= 0x7F && c <= 0x9F)) return 15; // CONTROL
+    if (c >= 0xD800 && c <= 0xDFFF) return 19; // SURROGATE
+    if (rt_Character_isUpperCase(c)) return 1;
+    if (rt_Character_isLowerCase(c)) return 2;
+    if (rt_Character_isLetter(c)) return 5; // OTHER_LETTER
+    if (rt_Character_isDigit(c)) return 9;
+    return 24; // OTHER_PUNCTUATION fallback
+}
+int32_t rt_Character_getDirectionality(int32_t c) {
+    if (c < 0 || c > 0x10FFFF) return -1; // DIRECTIONALITY_UNDEFINED
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return 0; // L
+    if (c >= '0' && c <= '9') return 3; // EN
+    if (c == ' ') return 12; // WS
+    return 0;
+}
+
+int32_t rt_Math_ceilDiv_I(int32_t x, int32_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int32_t>::min() && y == -1) return x;
+    int32_t q = x / y;
+    if ((x ^ y) >= 0 && (q * y != x)) ++q;
+    return q;
+}
+int64_t rt_Math_ceilDiv_JI(int64_t x, int32_t y) { return rt_Math_ceilDiv_J(x, static_cast<int64_t>(y)); }
+int64_t rt_Math_ceilDiv_J(int64_t x, int64_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int64_t>::min() && y == -1) return x;
+    int64_t q = x / y;
+    if ((x ^ y) >= 0 && (q * y != x)) ++q;
+    return q;
+}
+int32_t rt_Math_ceilMod_I(int32_t x, int32_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int32_t>::min() && y == -1) return 0;
+    int32_t r = x % y;
+    if ((x ^ y) >= 0 && r != 0) r -= y;
+    return r;
+}
+int32_t rt_Math_ceilMod_JI(int64_t x, int32_t y) { return static_cast<int32_t>(rt_Math_ceilMod_J(x, static_cast<int64_t>(y))); }
+int64_t rt_Math_ceilMod_J(int64_t x, int64_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int64_t>::min() && y == -1) return 0;
+    int64_t r = x % y;
+    if ((x ^ y) >= 0 && r != 0) r -= y;
+    return r;
+}
+int32_t rt_Math_divideExact_I(int32_t x, int32_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int32_t>::min() && y == -1) mcj_throw_arith("integer overflow");
+    return x / y;
+}
+int64_t rt_Math_divideExact_J(int64_t x, int64_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int64_t>::min() && y == -1) mcj_throw_arith("long overflow");
+    return x / y;
+}
+int32_t rt_Math_floorDivExact_I(int32_t x, int32_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int32_t>::min() && y == -1) mcj_throw_arith("integer overflow");
+    return rt_Math_floorDiv_I(x, y);
+}
+int64_t rt_Math_floorDivExact_J(int64_t x, int64_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int64_t>::min() && y == -1) mcj_throw_arith("long overflow");
+    return rt_Math_floorDiv_J(x, y);
+}
+int32_t rt_Math_ceilDivExact_I(int32_t x, int32_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int32_t>::min() && y == -1) mcj_throw_arith("integer overflow");
+    return rt_Math_ceilDiv_I(x, y);
+}
+int64_t rt_Math_ceilDivExact_J(int64_t x, int64_t y) {
+    if (y == 0) mcj_throw_arith("/ by zero");
+    if (x == std::numeric_limits<int64_t>::min() && y == -1) mcj_throw_arith("long overflow");
+    return rt_Math_ceilDiv_J(x, y);
+}
+int64_t rt_Math_unsignedMultiplyHigh(int64_t x, int64_t y) {
+    unsigned __int128 p = static_cast<unsigned __int128>(static_cast<uint64_t>(x)) *
+                          static_cast<unsigned __int128>(static_cast<uint64_t>(y));
+    return static_cast<int64_t>(p >> 64);
+}
+
+McjObj* rt_Objects_toIdentityString(McjObj* o) {
+    mcj_check_null(o);
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "%s@%x", o->klass->dot_name, static_cast<uint32_t>(rt_System_identityHashCode(o)));
+    return mcj_str_from_utf8(buf);
+}
+int64_t rt_Objects_checkIndex_J(int64_t idx, int64_t len) {
+    if (idx < 0 || idx >= len) mcj_throw_ioobe("Index out of bounds");
+    return idx;
+}
+int64_t rt_Objects_checkFromToIndex_J(int64_t from, int64_t to, int64_t len) {
+    if (from < 0 || from > to || to > len) mcj_throw_ioobe("Range out of bounds");
+    return from;
+}
+int64_t rt_Objects_checkFromIndexSize_J(int64_t from, int64_t size, int64_t len) {
+    if ((len | from | size) < 0 || size > len - from) mcj_throw_ioobe("Range out of bounds");
+    return from;
+}
+McjObj* rt_Objects_requireNonNull_Sup(McjObj* o, McjObj* sup) {
+    if (o) return o;
+    McjObj* msg = sup ? sup->j_get() : nullptr;
+    mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_lang_NullPointerException,
+                                      msg ? static_cast<McjString*>(msg) : nullptr, nullptr));
+}
+McjObj* rt_Objects_requireNonNullElseGet(McjObj* o, McjObj* sup) {
+    if (o) return o;
+    return mcj_check_null(mcj_check_null(sup)->j_get());
+}
+
+// Pass 2E: Character CharSequence/char[] code point helpers & String.lines
+int32_t rt_Character_codePointAt_CS(McjObj* cs, int32_t idx) {
+    mcj_check_null(cs);
+    int32_t n = cs->j_charSequenceLength();
+    if (idx < 0 || idx >= n) mcj_throw_ioobe();
+    uint16_t c1 = cs->j_charSequenceCharAt(idx);
+    if (c1 >= 0xD800 && c1 <= 0xDBFF && idx + 1 < n) {
+        uint16_t c2 = cs->j_charSequenceCharAt(idx + 1);
+        if (c2 >= 0xDC00 && c2 <= 0xDFFF) return 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+    }
+    return c1;
+}
+int32_t rt_Character_codePointBefore_CS(McjObj* cs, int32_t idx) {
+    mcj_check_null(cs);
+    int32_t n = cs->j_charSequenceLength();
+    int32_t i = idx - 1;
+    if (i < 0 || i >= n) mcj_throw_ioobe();
+    uint16_t c2 = cs->j_charSequenceCharAt(i);
+    if (c2 >= 0xDC00 && c2 <= 0xDFFF && i > 0) {
+        uint16_t c1 = cs->j_charSequenceCharAt(i - 1);
+        if (c1 >= 0xD800 && c1 <= 0xDBFF) return 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+    }
+    return c2;
+}
+int32_t rt_Character_codePointCount_CS(McjObj* cs, int32_t begin, int32_t end) {
+    mcj_check_null(cs);
+    int32_t n = cs->j_charSequenceLength();
+    if (begin < 0 || end > n || begin > end) mcj_throw_ioobe();
+    int32_t cnt = end - begin;
+    for (int32_t i = begin; i < end - 1; ++i) {
+        uint16_t c1 = cs->j_charSequenceCharAt(i);
+        uint16_t c2 = cs->j_charSequenceCharAt(i + 1);
+        if (c1 >= 0xD800 && c1 <= 0xDBFF && c2 >= 0xDC00 && c2 <= 0xDFFF) { --cnt; ++i; }
+    }
+    return cnt;
+}
+int32_t rt_Character_offsetByCodePoints_CS(McjObj* cs, int32_t idx, int32_t offset) {
+    return rt_String_offsetByCodePoints(cs_sub_to_str(cs, 0, mcj_check_null(cs)->j_charSequenceLength()), idx, offset);
+}
+int32_t rt_Character_codePointAt_CII(McjObj* arr_obj, int32_t idx, int32_t limit) {
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(arr_obj));
+    if (idx < 0 || idx >= limit || limit > a->length) mcj_throw_ioobe();
+    uint16_t c1 = a->elems[static_cast<size_t>(idx)];
+    if (c1 >= 0xD800 && c1 <= 0xDBFF && idx + 1 < limit) {
+        uint16_t c2 = a->elems[static_cast<size_t>(idx + 1)];
+        if (c2 >= 0xDC00 && c2 <= 0xDFFF) return 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+    }
+    return c1;
+}
+int32_t rt_Character_codePointAt_C(McjObj* arr_obj, int32_t idx) {
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(arr_obj));
+    return rt_Character_codePointAt_CII(arr_obj, idx, a->length);
+}
+int32_t rt_Character_codePointBefore_CII(McjObj* arr_obj, int32_t idx, int32_t start) {
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(arr_obj));
+    if (idx <= start || start < 0 || idx > a->length) mcj_throw_ioobe();
+    int32_t i = idx - 1;
+    uint16_t c2 = a->elems[static_cast<size_t>(i)];
+    if (c2 >= 0xDC00 && c2 <= 0xDFFF && i > start) {
+        uint16_t c1 = a->elems[static_cast<size_t>(i - 1)];
+        if (c1 >= 0xD800 && c1 <= 0xDBFF) return 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+    }
+    return c2;
+}
+int32_t rt_Character_codePointBefore_C(McjObj* arr_obj, int32_t idx) {
+    return rt_Character_codePointBefore_CII(arr_obj, idx, 0);
+}
+int32_t rt_Character_codePointCount_C(McjObj* arr_obj, int32_t off, int32_t count) {
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(arr_obj));
+    if (off < 0 || count < 0 || off > a->length - count) mcj_throw_ioobe();
+    int32_t cnt = count;
+    int32_t end = off + count;
+    for (int32_t i = off; i < end - 1; ++i) {
+        uint16_t c1 = a->elems[static_cast<size_t>(i)];
+        uint16_t c2 = a->elems[static_cast<size_t>(i + 1)];
+        if (c1 >= 0xD800 && c1 <= 0xDBFF && c2 >= 0xDC00 && c2 <= 0xDFFF) { --cnt; ++i; }
+    }
+    return cnt;
+}
+McjObj* rt_String_lines(McjObj* self) {
+    auto* s = static_cast<McjString*>(mcj_check_null(self));
+    const auto& u = s->data;
+    McjObj* list = mcj_new_ArrayList();
+    rt_List_init(list);
+    size_t i = 0, n = u.size();
+    while (i < n) {
+        size_t start = i;
+        while (i < n && u[i] != u'\n' && u[i] != u'\r') ++i;
+        rt_Collection_add(list, mcj_alloc<McjString>(u.substr(start, i - start)));
+        if (i < n) {
+            if (u[i] == u'\r' && i + 1 < n && u[i + 1] == u'\n') i += 2;
+            else ++i;
+        }
+    }
+    return rt_Collection_stream(list);
 }

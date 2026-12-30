@@ -589,22 +589,133 @@ void test_reflection_and_resources() {
     McjObj* arr = rt_ReflectArray_newInstance_I(mcj_get_class_obj(&MCJ_CLS_PRIM_I), 3);
     rt_ReflectArray_setInt(arr, 1, 123);
     CHECK(rt_Number_intValue(rt_ReflectArray_get(arr, 1)) == 123);
+    // JLS widening checks on Reflect Array
+    McjObj* carr = rt_ReflectArray_newInstance_I(mcj_get_class_obj(&MCJ_CLS_PRIM_C), 2);
+    rt_ReflectArray_setChar(carr, 0, 'A');
+    CHECK(rt_ReflectArray_getInt(carr, 0) == 'A');
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_ReflectArray_setShort(carr, 0, 1));
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_ReflectArray_setInt(carr, 0, 1));
+
+    // Package & ObjectStreamClass
+    McjObj* pkg = rt_Class_getPackage(s_cls);
+    CHECK(pkg != nullptr);
+    CHECK_EQ_STR(rt_Package_getName(pkg), "java.lang");
+    McjObj* osc = rt_ObjectStreamClass_lookup(s_cls);
+    CHECK(osc != nullptr);
+    CHECK(rt_ObjectStreamClass_forClass(osc) == s_cls);
+}
+
+void test_milestone2_fixes() {
+    // IllegalCharsetNameException(null).getMessage() == "null" (interned)
+    McjObj* icne = mcj_new_IllegalCharsetNameException();
+    rt_IllegalCharsetNameException_init_S(icne, nullptr);
+    CHECK(rt_Throwable_getMessage(icne) == mcj_str_literal("null", 4));
+
+    // new String(byte[], int hibyte) masks hibyte & 0xFF
+    McjObj* ba = mcj_new_prim_array(8, 2);
+    mcj_bastore(ba, 0, 0x34);
+    mcj_bastore(ba, 1, 0x56);
+    McjObj* hs = mcj_new_String();
+    rt_String_init_BI(hs, ba, 0x123412);
+    CHECK(rt_String_charAt(hs, 0) == 0x1234);
+    CHECK(rt_String_charAt(hs, 1) == 0x1256);
+
+    // toLowerCase/toUpperCase same-instance when unchanged
+    McjObj* lo = S("already lower 123");
+    CHECK(rt_String_toLowerCase(lo) == lo);
+    McjObj* hi = S("ALREADY UPPER 123");
+    CHECK(rt_String_toUpperCase(hi) == hi);
+
+    // equalsIgnoreCase asymmetric Unicode pairs
+    CHECK(rt_String_equalsIgnoreCase(mcj_str_from_utf16(reinterpret_cast<const uint16_t*>(u"\u0130"), 1),
+                                     mcj_str_from_utf16(reinterpret_cast<const uint16_t*>(u"\u0131"), 1)) == 1);
+    CHECK(rt_String_equalsIgnoreCase(mcj_str_from_utf16(reinterpret_cast<const uint16_t*>(u"\u03D1"), 1),
+                                     mcj_str_from_utf16(reinterpret_cast<const uint16_t*>(u"\u03F4"), 1)) == 1);
+
+    // String.repeat OOM guard
+    CHECK_THROWS(MCJ_CID_OUT_OF_MEMORY_ERROR, rt_String_repeat(S("ab"), INT32_MAX));
+
+    // Integer/Long/Byte/Short decode(null) -> NPE
+    CHECK_THROWS(MCJ_CID_NULL_POINTER_EXCEPTION, rt_Integer_decode(nullptr));
+    CHECK_THROWS(MCJ_CID_NULL_POINTER_EXCEPTION, rt_Long_decode(nullptr));
+    CHECK(rt_Number_byteValue(rt_Byte_decode(S("0x10"))) == 16);
+    CHECK(rt_Number_shortValue(rt_Short_decode(S("#100"))) == 256);
+
+    // BigDecimal.toPlainString OOM guard
+    McjObj* huge = mcj_new_BigDecimal();
+    rt_BigDecimal_init_S(huge, S("1E-2147483647"));
+    CHECK_THROWS(MCJ_CID_OUT_OF_MEMORY_ERROR, rt_BigDecimal_toPlainString(huge));
+
+    // Self-referential set hashCode -> StackOverflowError (no SIGSEGV)
+    McjObj* s = mcj_new_HashSet();
+    rt_Set_init(s);
+    rt_Collection_add(s, s);
+    CHECK_THROWS(MCJ_CID_STACK_OVERFLOW_ERROR, rt_Object_hashCode(s));
+
+    // EmptyMapIterator fail-fast CME
+    McjObj* hm = mcj_new_HashMap();
+    rt_Map_init(hm);
+    McjObj* it = rt_Iterable_iterator(rt_Map_entrySet(hm));
+    rt_Map_put(hm, S("k"), S("v"));
+    CHECK_THROWS(MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, rt_Iterator_next(it));
+
+    // SubList modCount CME (incl. nested subList)
+    McjObj* root = mcj_new_ArrayList();
+    rt_List_init(root);
+    McjObj* sub = rt_List_subList(root, 0, 0);
+    rt_Collection_add(root, S("x"));
+    CHECK_THROWS(MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, rt_Collection_size(sub));
+    McjObj* subsub = rt_List_subList(sub, 0, 0);
+    CHECK_THROWS(MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, rt_Collection_size(subsub));
+    CHECK_THROWS(MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, rt_Collection_add(subsub, S("y")));
+
+    // Pattern \p{InCombiningDiacriticalMarks}+
+    McjObj* pat = rt_Pattern_compile(S("\\p{InCombiningDiacriticalMarks}+"));
+    CHECK(pat != nullptr);
+
+    // WeakReference & CyclicBarrier
+    McjObj* wr = mcj_new_WeakReference();
+    McjObj* target = S("kept");
+    rt_Reference_init_O(wr, target);
+    CHECK(rt_Reference_get(wr) == target);
+    rt_Reference_clear(wr);
+    CHECK(rt_Reference_get(wr) == nullptr);
+
+    McjObj* cb = mcj_new_CyclicBarrier();
+    rt_CyclicBarrier_init_I(cb, 2);
+    int32_t idx_t = -1;
+    std::thread bt([&]() { idx_t = rt_CyclicBarrier_await(cb); });
+    int32_t idx_m = rt_CyclicBarrier_await(cb);
+    bt.join();
+    CHECK((idx_t == 0 && idx_m == 1) || (idx_t == 1 && idx_m == 0));
+
+    // IntBuffer view over ByteBuffer
+    McjObj* bb = rt_ByteBuffer_allocate(8);
+    McjObj* ib = rt_ByteBuffer_asIntBuffer(bb);
+    rt_IntBuffer_put_I(ib, 0x11223344);
+    CHECK(rt_ByteBuffer_getInt_I(bb, 0) == 0x11223344);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     mcj_rt_init(argc, argv);
-    test_arithmetic_and_slots();
-    test_strings_and_builders();
-    test_arrays_and_types();
-    test_primitives_and_math();
-    test_monitors_clinit_stack();
-    test_collections_and_utils();
-    test_io_and_nio();
-    test_concurrency();
-    test_math_and_zip();
-    test_reflection_and_resources();
+    try {
+        test_arithmetic_and_slots();
+        test_strings_and_builders();
+        test_arrays_and_types();
+        test_primitives_and_math();
+        test_monitors_clinit_stack();
+        test_collections_and_utils();
+        test_io_and_nio();
+        test_concurrency();
+        test_math_and_zip();
+        test_reflection_and_resources();
+        test_milestone2_fixes();
+    } catch (McjObj* ex) {
+        mcj_print_uncaught_exception(ex);
+        return 2;
+    }
     mcj_rt_shutdown();
 
     std::printf("runtime_test: %d passed, %d failed\n", g_passed, g_failed);

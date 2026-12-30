@@ -783,17 +783,29 @@ struct McjBigDecimalObj : McjNumber {
     std::string to_plain_string() const {
         if (scale == 0) return int_val.to_string(10);
         std::string digits = int_val.abs().to_string(10);
-        std::string sign_prefix = (int_val.sign < 0) ? "-" : "";
+        bool neg = (int_val.sign < 0);
+        std::string sign_prefix = neg ? "-" : "";
+        int64_t sign_len = neg ? 1 : 0;
         if (scale < 0) {
             if (int_val.is_zero()) return "0";
-            digits.append(static_cast<size_t>(-static_cast<int64_t>(scale)), '0');
+            int64_t zeros = -static_cast<int64_t>(scale);
+            int64_t total = sign_len + static_cast<int64_t>(digits.size()) + zeros;
+            if (total > std::numeric_limits<int32_t>::max()) {
+                mcj_throw_oom("BigDecimal string representation exceeds maximum length");
+            }
+            digits.append(static_cast<size_t>(zeros), '0');
             return sign_prefix + digits;
         }
-        size_t sc = static_cast<size_t>(scale);
-        if (digits.size() <= sc) {
-            return sign_prefix + "0." + std::string(sc - digits.size(), '0') + digits;
+        int64_t sc = static_cast<int64_t>(scale);
+        if (static_cast<int64_t>(digits.size()) <= sc) {
+            int64_t total = sign_len + 2 + sc;
+            if (total > std::numeric_limits<int32_t>::max()) {
+                mcj_throw_oom("BigDecimal string representation exceeds maximum length");
+            }
+            return sign_prefix + "0." + std::string(static_cast<size_t>(sc) - digits.size(), '0') + digits;
         }
-        return sign_prefix + digits.substr(0, digits.size() - sc) + "." + digits.substr(digits.size() - sc);
+        size_t usc = static_cast<size_t>(scale);
+        return sign_prefix + digits.substr(0, digits.size() - usc) + "." + digits.substr(digits.size() - usc);
     }
 
     std::string to_java_string() const {
@@ -903,7 +915,7 @@ void parse_big_decimal(const std::string& s, BigVal& out_val, int32_t& out_scale
             char c = s[i++];
             if (c < '0' || c > '9') mcj_throw_nfe(("Invalid BigDecimal exponent: " + s).c_str());
             exp = exp * 10 + (c - '0');
-            if (exp > 1000000000LL) mcj_throw_nfe("Exponent overflow");
+            if (exp > 100000000000LL) mcj_throw_nfe("Exponent overflow");
         }
         exp *= esgn;
     }
@@ -1127,6 +1139,16 @@ int64_t rt_BigInteger_longValueExact(McjObj* self) {
     const auto& v = bi_val(self);
     if (v.bit_length() <= 63) return v.to_i64();
     mcj_throw_arith("BigInteger out of long range");
+}
+int32_t rt_BigInteger_byteValueExact(McjObj* self) {
+    const auto& v = bi_val(self);
+    if (v.bit_length() <= 7) return static_cast<int32_t>(static_cast<int8_t>(v.twos_word(0)));
+    mcj_throw_arith("BigInteger out of byte range");
+}
+int32_t rt_BigInteger_shortValueExact(McjObj* self) {
+    const auto& v = bi_val(self);
+    if (v.bit_length() <= 15) return static_cast<int32_t>(static_cast<int16_t>(v.twos_word(0)));
+    mcj_throw_arith("BigInteger out of short range");
 }
 
 // ===========================================================================

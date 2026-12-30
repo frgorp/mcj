@@ -375,6 +375,28 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_METHOD_HANDLES = 407,
     MCJ_CID_METHOD_HANDLES_LOOKUP = 408,
 
+    // Additional runtime classes (Milestone 2)
+    MCJ_CID_PACKAGE = 410,
+    MCJ_CID_UTF_DATA_FORMAT_EXCEPTION = 411,
+    MCJ_CID_OBJECT_STREAM_CLASS = 412,
+    MCJ_CID_REFERENCE = 413,
+    MCJ_CID_WEAK_REFERENCE = 414,
+    MCJ_CID_SOFT_REFERENCE = 415,
+    MCJ_CID_PHANTOM_REFERENCE = 416,
+    MCJ_CID_REFERENCE_QUEUE = 417,
+    MCJ_CID_CYCLIC_BARRIER = 418,
+    MCJ_CID_BROKEN_BARRIER_EXCEPTION = 419,
+    MCJ_CID_PRIORITY_BLOCKING_QUEUE = 420,
+    MCJ_CID_ENUM_SET = 421,
+    MCJ_CID_STREAM = 422,
+    MCJ_CID_INT_STREAM = 423,
+    MCJ_CID_COLLECTORS = 424,
+    MCJ_CID_COLLECTOR = 425,
+    MCJ_CID_INVALID_MARK_EXCEPTION = 426,
+    MCJ_CID_SYSTEM_LOGGER = 427,
+    MCJ_CID_SYSTEM_LOGGER_LEVEL = 428,
+    MCJ_CID_OBJECT_STREAM_FIELD = 429,
+
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
 };
@@ -626,6 +648,10 @@ McjObj* mcj_make_method_handle(uint8_t ref_kind, const char* owner, const char* 
 [[noreturn]] void mcj_throw_stack_overflow();
 [[noreturn]] void mcj_throw_illegal_charset_name(const char* msg);
 [[noreturn]] void mcj_throw_unsupported_charset(const char* msg);
+[[noreturn]] void mcj_throw_oom(const char* detail = nullptr);
+[[noreturn]] void mcj_throw_utf_data_format(const char* detail = nullptr);
+[[noreturn]] void mcj_throw_sioobe_range(int32_t start, int32_t end, int32_t len);
+[[noreturn]] void mcj_throw_sioobe_msg(const char* detail);
 
 template <typename T>
 inline T* mcj_check_null(T* p) {
@@ -689,27 +715,23 @@ inline int64_t mcj_d2l(double v) {
 }
 
 inline int32_t mcj_fcmpl(float a, float b) {
-    if (a > b) return 1;
-    if (a == b) return 0;
-    return -1; // a < b or either is NaN
+    if (std::isnan(a) || std::isnan(b)) return -1;
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
 inline int32_t mcj_fcmpg(float a, float b) {
-    if (a < b) return -1;
-    if (a == b) return 0;
-    return 1; // a > b or either is NaN
+    if (std::isnan(a) || std::isnan(b)) return 1;
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
 inline int32_t mcj_dcmpl(double a, double b) {
-    if (a > b) return 1;
-    if (a == b) return 0;
-    return -1; // a < b or either is NaN
+    if (std::isnan(a) || std::isnan(b)) return -1;
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
 inline int32_t mcj_dcmpg(double a, double b) {
-    if (a < b) return -1;
-    if (a == b) return 0;
-    return 1; // a > b or either is NaN
+    if (std::isnan(a) || std::isnan(b)) return 1;
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
 inline float mcj_bits_to_float(uint32_t bits) {
@@ -1000,6 +1022,26 @@ extern const McjClassInfo MCJ_CLS_java_lang_invoke_MethodType;
 extern const McjClassInfo MCJ_CLS_java_lang_invoke_MethodHandle;
 extern const McjClassInfo MCJ_CLS_java_lang_invoke_MethodHandles;
 extern const McjClassInfo MCJ_CLS_java_lang_invoke_MethodHandles_Lookup;
+extern const McjClassInfo MCJ_CLS_java_lang_Package;
+extern const McjClassInfo MCJ_CLS_java_io_UTFDataFormatException;
+extern const McjClassInfo MCJ_CLS_java_io_ObjectStreamClass;
+extern const McjClassInfo MCJ_CLS_java_lang_ref_Reference;
+extern const McjClassInfo MCJ_CLS_java_lang_ref_WeakReference;
+extern const McjClassInfo MCJ_CLS_java_lang_ref_SoftReference;
+extern const McjClassInfo MCJ_CLS_java_lang_ref_PhantomReference;
+extern const McjClassInfo MCJ_CLS_java_lang_ref_ReferenceQueue;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_CyclicBarrier;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_BrokenBarrierException;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_PriorityBlockingQueue;
+extern const McjClassInfo MCJ_CLS_java_util_EnumSet;
+extern const McjClassInfo MCJ_CLS_java_util_stream_Stream;
+extern const McjClassInfo MCJ_CLS_java_util_stream_IntStream;
+extern const McjClassInfo MCJ_CLS_java_util_stream_Collectors;
+extern const McjClassInfo MCJ_CLS_java_util_stream_Collector;
+extern const McjClassInfo MCJ_CLS_java_nio_InvalidMarkException;
+extern const McjClassInfo MCJ_CLS_java_lang_System_Logger;
+extern const McjClassInfo MCJ_CLS_java_lang_System_Logger_Level;
+extern const McjClassInfo MCJ_CLS_java_io_ObjectStreamField;
 
 // ---------------------------------------------------------------------------
 // 11. Core Inheritable Java Object Structs
@@ -1174,10 +1216,10 @@ struct McjBoxChar : McjObj {
 
 struct McjNumber : McjObj {
     explicit McjNumber(const McjClassInfo* k) : McjObj(k) {}
-    virtual int32_t num_int_value() const = 0;
-    virtual int64_t num_long_value() const = 0;
-    virtual float num_float_value() const = 0;
-    virtual double num_double_value() const = 0;
+    virtual int32_t num_int_value() const { mcj_throw_abstract_method("java/lang/Number.intValue()I"); }
+    virtual int64_t num_long_value() const { mcj_throw_abstract_method("java/lang/Number.longValue()J"); }
+    virtual float num_float_value() const { mcj_throw_abstract_method("java/lang/Number.floatValue()F"); }
+    virtual double num_double_value() const { mcj_throw_abstract_method("java/lang/Number.doubleValue()D"); }
 };
 
 struct McjBoxByte : McjNumber {
@@ -1328,6 +1370,15 @@ struct McjFilterOutputStream : McjOutputStream {
     void mcj_trace(McjGcVisitor& v) override;
 };
 
+struct McjDataOutputStream : McjFilterOutputStream {
+    int32_t written = 0;
+    explicit McjDataOutputStream(const McjClassInfo* k = &MCJ_CLS_java_io_DataOutputStream,
+                                 McjOutputStream* inner = nullptr)
+        : McjFilterOutputStream(k, inner) {}
+    void os_write(int32_t b) override;
+    void os_write_buf(McjByteArray* b, int32_t off, int32_t len) override;
+};
+
 struct McjPrintStream : McjFilterOutputStream {
     bool auto_flush = false;
     bool has_error = false;
@@ -1370,6 +1421,12 @@ struct McjListBase : McjObj {
     uint32_t mod_count = 0;
     bool unmodifiable = false;
     bool synchronized_ops = false;
+    // Live subList view tracking (when sub_root != nullptr, items is unused)
+    McjListBase* sub_root = nullptr;
+    McjListBase* sub_parent = nullptr;
+    int32_t sub_offset = 0;
+    int32_t sub_size = 0;
+    uint32_t sub_expected_mod = 0;
     explicit McjListBase(const McjClassInfo* k = &MCJ_CLS_java_util_ArrayList) : McjObj(k) {}
     McjString* j_toString() override;
     bool j_equals(McjObj* other) override;
@@ -1388,6 +1445,7 @@ struct McjMapBase : McjObj {
     bool j_equals(McjObj* other) override;
     int32_t j_hashCode() override;
     McjObj* j_clone() override;
+    virtual bool j_removeEldestEntry(McjObj* /*eldest*/) { return false; }
     void mcj_trace(McjGcVisitor& v) override;
 };
 
@@ -1437,6 +1495,7 @@ McjObj* mcj_file_path_separator();
 McjObj* mcj_collections_empty_list();
 McjObj* mcj_collections_empty_set();
 McjObj* mcj_collections_empty_map();
+McjObj* mcj_string_case_insensitive_order();
 
 // Runtime factory & method API declarations
 #include "mcj_rt_api.h"

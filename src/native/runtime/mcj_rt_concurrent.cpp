@@ -1178,3 +1178,137 @@ int32_t rt_Future_cancel(McjObj* self, int32_t /*may_interrupt*/) {
     if (ok) f->cv.notify_all();
     return ok ? 1 : 0;
 }
+
+// ===========================================================================
+// 6. Milestone 2: Thread.dumpStack, shutdown join, CyclicBarrier
+// ===========================================================================
+void rt_Thread_dumpStack() {
+    auto* ex = mcj_alloc<McjThrowable>(&MCJ_CLS_java_lang_Exception, mcj_str_from_utf8("Stack trace"), nullptr);
+    rt_Throwable_printStackTrace(ex);
+}
+
+namespace mcj_rt_internal {
+void wait_for_non_daemon_threads() {
+    while (true) {
+        McjThread* target = nullptr;
+        {
+            auto& reg = thread_registry();
+            std::lock_guard<std::mutex> rlk(reg.mu);
+            for (McjObj* obj : reg.live_threads) {
+                auto* t = static_cast<McjThread*>(obj);
+                if (!t || !t->impl || t == tl_current_thread) continue;
+                std::lock_guard<std::mutex> tlk(t->impl->mu);
+                if (!t->impl->daemon && t->impl->started && !t->impl->finished) {
+                    target = t;
+                    break;
+                }
+            }
+        }
+        if (!target) break;
+        try {
+            rt_Thread_join(target);
+        } catch (McjObj*) {
+            // Continue waiting for other non-daemon threads on shutdown
+        }
+    }
+}
+} // namespace mcj_rt_internal
+
+struct McjCyclicBarrierObj : McjObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    int32_t parties = 1;
+    int32_t waiting = 0;
+    uint64_t generation = 0;
+    bool broken = false;
+    McjObj* action = nullptr;
+    McjCyclicBarrierObj() : McjObj(&MCJ_CLS_java_util_concurrent_CyclicBarrier) {}
+    void mcj_trace(McjGcVisitor& v) override { v.visit(action); }
+};
+
+McjObj* mcj_new_CyclicBarrier() { return mcj_alloc<McjCyclicBarrierObj>(); }
+void rt_CyclicBarrier_init_IR(McjObj* self, int32_t parties, McjObj* action) {
+    auto* cb = static_cast<McjCyclicBarrierObj*>(mcj_check_null(self));
+    if (parties <= 0) mcj_throw_iae("parties <= 0");
+    cb->parties = parties;
+    cb->action = action;
+}
+void rt_CyclicBarrier_init_I(McjObj* self, int32_t parties) { rt_CyclicBarrier_init_IR(self, parties, nullptr); }
+
+static int32_t cb_await_impl(McjCyclicBarrierObj* cb, bool timed, int64_t nanos) {
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    std::unique_lock<std::mutex> lk(cb->mu);
+    if (cb->broken) mcj_throw(mcj_new_BrokenBarrierException());
+    uint64_t gen = cb->generation;
+    ++cb->waiting;
+    int32_t index = cb->parties - cb->waiting;
+    if (index == 0) {
+        McjObj* act = cb->action;
+        cb->waiting = 0;
+        ++cb->generation;
+        bool failed = false;
+        if (act) {
+            try {
+                act->j_run();
+            } catch (McjObj*) {
+                cb->broken = true;
+                failed = true;
+                cb->cv.notify_all();
+                throw;
+            }
+        }
+        if (!failed) cb->cv.notify_all();
+        return 0;
+    }
+    mcj_rt_internal::thread_set_waiting_cv(&cb->cv);
+    bool woke = true;
+    auto pred = [&]() { return cb->generation != gen || cb->broken || mcj_rt_internal::thread_is_interrupted(); };
+    if (!timed) {
+        cb->cv.wait(lk, pred);
+    } else {
+        woke = cb->cv.wait_for(lk, std::chrono::nanoseconds(nanos < 0 ? 0 : nanos), pred);
+    }
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        cb->broken = true;
+        cb->cv.notify_all();
+        mcj_throw_interrupted();
+    }
+    if (!woke && cb->generation == gen) {
+        cb->broken = true;
+        cb->cv.notify_all();
+        mcj_throw(mcj_new_TimeoutException());
+    }
+    if (cb->broken && cb->generation == gen) {
+        mcj_throw(mcj_new_BrokenBarrierException());
+    }
+    return index;
+}
+int32_t rt_CyclicBarrier_await(McjObj* self) {
+    return cb_await_impl(static_cast<McjCyclicBarrierObj*>(mcj_check_null(self)), false, 0);
+}
+int32_t rt_CyclicBarrier_await_JTU(McjObj* self, int64_t timeout, McjObj* unit) {
+    mcj_check_null(unit);
+    return cb_await_impl(static_cast<McjCyclicBarrierObj*>(mcj_check_null(self)), true,
+                         timeunit_to_nanos_raw(unit, timeout));
+}
+void rt_CyclicBarrier_reset(McjObj* self) {
+    auto* cb = static_cast<McjCyclicBarrierObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(cb->mu);
+    cb->broken = true;
+    ++cb->generation;
+    cb->waiting = 0;
+    cb->broken = false;
+    cb->cv.notify_all();
+}
+int32_t rt_CyclicBarrier_getParties(McjObj* self) { return static_cast<McjCyclicBarrierObj*>(mcj_check_null(self))->parties; }
+int32_t rt_CyclicBarrier_getNumberWaiting(McjObj* self) {
+    auto* cb = static_cast<McjCyclicBarrierObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(cb->mu);
+    return cb->waiting;
+}
+int32_t rt_CyclicBarrier_isBroken(McjObj* self) {
+    auto* cb = static_cast<McjCyclicBarrierObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(cb->mu);
+    return cb->broken ? 1 : 0;
+}

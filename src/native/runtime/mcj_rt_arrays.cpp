@@ -957,3 +957,58 @@ static int32_t prim_compare(McjObj* a, McjObj* b) {
 int32_t rt_Arrays_compare_B(McjObj* a, McjObj* b) { return prim_compare<McjByteArray>(a, b); }
 int32_t rt_Arrays_compare_I(McjObj* a, McjObj* b) { return prim_compare<McjIntArray>(a, b); }
 int32_t rt_Arrays_compare_J(McjObj* a, McjObj* b) { return prim_compare<McjLongArray>(a, b); }
+
+template <typename ArrT>
+static int32_t prim_mismatch_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    auto* aa = static_cast<ArrT*>(mcj_check_null(a));
+    auto* bb = static_cast<ArrT*>(mcj_check_null(b));
+    if (af > at) mcj_throw_iae();
+    if (af < 0 || at > aa->length) mcj_throw_aioobe(af < 0 ? af : at, aa->length);
+    if (bf > bt) mcj_throw_iae();
+    if (bf < 0 || bt > bb->length) mcj_throw_aioobe(bf < 0 ? bf : bt, bb->length);
+    int32_t al = at - af, bl = bt - bf, n = std::min(al, bl);
+    for (int32_t i = 0; i < n; ++i) {
+        if (aa->elems[static_cast<size_t>(af + i)] != bb->elems[static_cast<size_t>(bf + i)]) return i;
+    }
+    return (al != bl) ? n : -1;
+}
+int32_t rt_Arrays_mismatch_B_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    return prim_mismatch_range<McjByteArray>(a, af, at, b, bf, bt);
+}
+int32_t rt_Arrays_mismatch_I_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    return prim_mismatch_range<McjIntArray>(a, af, at, b, bf, bt);
+}
+int32_t rt_Arrays_mismatch_J_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    return prim_mismatch_range<McjLongArray>(a, af, at, b, bf, bt);
+}
+int32_t rt_Arrays_mismatch_Obj_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
+    auto* bb = static_cast<McjObjArray*>(mcj_check_null(b));
+    if (af > at) mcj_throw_iae();
+    if (af < 0 || at > aa->length) mcj_throw_aioobe(af < 0 ? af : at, aa->length);
+    if (bf > bt) mcj_throw_iae();
+    if (bf < 0 || bt > bb->length) mcj_throw_aioobe(bf < 0 ? bf : bt, bb->length);
+    int32_t al = at - af, bl = bt - bf, n = std::min(al, bl);
+    for (int32_t i = 0; i < n; ++i) {
+        if (!rt_Objects_equals(aa->elems[static_cast<size_t>(af + i)], bb->elems[static_cast<size_t>(bf + i)])) return i;
+    }
+    return (al != bl) ? n : -1;
+}
+McjObj* rt_Arrays_stream_Obj(McjObj* a) { return rt_Stream_of_arr(a); }
+McjObj* rt_Arrays_stream_I(McjObj* a) { return rt_IntStream_of_arr(a); }
+McjObj* rt_Arrays_stream_Obj_II(McjObj* a, int32_t start, int32_t end) {
+    auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
+    if (start > end) mcj_throw_iae();
+    if (start < 0 || end > aa->length) mcj_throw_aioobe(start < 0 ? start : end, aa->length);
+    auto* sub = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, end - start);
+    for (int32_t i = start; i < end; ++i) sub->elems[static_cast<size_t>(i - start)] = aa->elems[static_cast<size_t>(i)];
+    return rt_Stream_of_arr(sub);
+}
+McjObj* rt_Arrays_stream_I_II(McjObj* a, int32_t start, int32_t end) {
+    auto* aa = static_cast<McjIntArray*>(mcj_check_null(a));
+    if (start > end) mcj_throw_iae();
+    if (start < 0 || end > aa->length) mcj_throw_aioobe(start < 0 ? start : end, aa->length);
+    auto* sub = static_cast<McjIntArray*>(mcj_new_prim_array(10, end - start));
+    for (int32_t i = start; i < end; ++i) sub->elems[static_cast<size_t>(i - start)] = aa->elems[static_cast<size_t>(i)];
+    return rt_IntStream_of_arr(sub);
+}

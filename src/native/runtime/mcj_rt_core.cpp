@@ -113,6 +113,7 @@ McjObj* create_default_sys_out();
 McjObj* create_default_sys_err();
 McjObj* create_properties_from_map(const std::unordered_map<std::string, std::string>& m);
 McjObj* create_string_map_from_env(const std::unordered_map<std::string, std::string>& m);
+void wait_for_non_daemon_threads();
 
 } // namespace mcj_rt_internal
 
@@ -306,6 +307,20 @@ void mcj_gc_collect() {
         }
 
         // 6. Sweep
+        // First clear any Weak/Soft/Phantom references pointing to unmarked objects
+        for (McjObj* obj : st.live_objects) {
+            int32_t cid = obj->klass ? obj->klass->cls_id : 0;
+            if (cid == MCJ_CID_WEAK_REFERENCE || cid == MCJ_CID_SOFT_REFERENCE || cid == MCJ_CID_PHANTOM_REFERENCE) {
+                if ((obj->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) != 0) {
+                    auto* ref = reinterpret_cast<McjObj**>(reinterpret_cast<uint8_t*>(obj) + sizeof(McjObj));
+                    McjObj* target = *ref;
+                    if (target && (target->gc_bits & MCJ_GC_MANAGED) &&
+                        (target->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) == 0) {
+                        *ref = nullptr;
+                    }
+                }
+            }
+        }
         for (auto it = st.live_objects.begin(); it != st.live_objects.end(); ) {
             McjObj* obj = *it;
             if ((obj->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) == 0) {
@@ -1005,6 +1020,28 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_invoke_MethodHandle, MCJ_CID_METHOD_HAND
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_invoke_MethodHandles, MCJ_CID_METHOD_HANDLES, "java/lang/invoke/MethodHandles", "java.lang.invoke.MethodHandles", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_invoke_MethodHandles_Lookup, MCJ_CID_METHOD_HANDLES_LOOKUP, "java/lang/invoke/MethodHandles$Lookup", "java.lang.invoke.MethodHandles$Lookup", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 
+// Milestone 2 additions
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Package, MCJ_CID_PACKAGE, "java/lang/Package", "java.lang.Package", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_UTFDataFormatException, MCJ_CID_UTF_DATA_FORMAT_EXCEPTION, "java/io/UTFDataFormatException", "java.io.UTFDataFormatException", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_IOException, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjThrowable), nullptr, mcj_new_UTFDataFormatException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_ObjectStreamClass, MCJ_CID_OBJECT_STREAM_CLASS, "java/io/ObjectStreamClass", "java.io.ObjectStreamClass", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_Reference, MCJ_CID_REFERENCE, "java/lang/ref/Reference", "java.lang.ref.Reference", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_WeakReference, MCJ_CID_WEAK_REFERENCE, "java/lang/ref/WeakReference", "java.lang.ref.WeakReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ref_Reference, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_WeakReference);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_SoftReference, MCJ_CID_SOFT_REFERENCE, "java/lang/ref/SoftReference", "java.lang.ref.SoftReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ref_Reference, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_SoftReference);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_PhantomReference, MCJ_CID_PHANTOM_REFERENCE, "java/lang/ref/PhantomReference", "java.lang.ref.PhantomReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ref_Reference, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_PhantomReference);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_ReferenceQueue, MCJ_CID_REFERENCE_QUEUE, "java/lang/ref/ReferenceQueue", "java.lang.ref.ReferenceQueue", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_ReferenceQueue);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_CyclicBarrier, MCJ_CID_CYCLIC_BARRIER, "java/util/concurrent/CyclicBarrier", "java.util.concurrent.CyclicBarrier", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_CyclicBarrier);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_BrokenBarrierException, MCJ_CID_BROKEN_BARRIER_EXCEPTION, "java/util/concurrent/BrokenBarrierException", "java.util.concurrent.BrokenBarrierException", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Exception, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjThrowable), nullptr, mcj_new_BrokenBarrierException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_PriorityBlockingQueue, MCJ_CID_PRIORITY_BLOCKING_QUEUE, "java/util/concurrent/PriorityBlockingQueue", "java.util.concurrent.PriorityBlockingQueue", MCJ_ACC_PUBLIC, &MCJ_CLS_java_util_PriorityQueue, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_PriorityBlockingQueue);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_EnumSet, MCJ_CID_ENUM_SET, "java/util/EnumSet", "java.util.EnumSet", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_util_HashSet, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjSetBase), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_stream_Stream, MCJ_CID_STREAM, "java/util/stream/Stream", "java.util.stream.Stream", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_stream_IntStream, MCJ_CID_INT_STREAM, "java/util/stream/IntStream", "java.util.stream.IntStream", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_stream_Collectors, MCJ_CID_COLLECTORS, "java/util/stream/Collectors", "java.util.stream.Collectors", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_stream_Collector, MCJ_CID_COLLECTOR, "java/util/stream/Collector", "java.util.stream.Collector", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_InvalidMarkException, MCJ_CID_INVALID_MARK_EXCEPTION, "java/nio/InvalidMarkException", "java.nio.InvalidMarkException", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_IllegalStateException, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjThrowable), nullptr, mcj_new_InvalidMarkException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_System_Logger, MCJ_CID_SYSTEM_LOGGER, "java/lang/System$Logger", "java.lang.System$Logger", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_System_Logger_Level, MCJ_CID_SYSTEM_LOGGER_LEVEL, "java/lang/System$Logger$Level", "java.lang.System$Logger$Level", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM, &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_ObjectStreamField, MCJ_CID_OBJECT_STREAM_FIELD, "java/io/ObjectStreamField", "java.io.ObjectStreamField", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+
 #undef MCJ_DEFINE_CLASS_INFO
 
 // ===========================================================================
@@ -1147,6 +1184,16 @@ struct ClassRegistry {
             &MCJ_CLS_java_lang_reflect_Modifier, &MCJ_CLS_java_lang_invoke_MethodType,
             &MCJ_CLS_java_lang_invoke_MethodHandle, &MCJ_CLS_java_lang_invoke_MethodHandles,
             &MCJ_CLS_java_lang_invoke_MethodHandles_Lookup,
+            &MCJ_CLS_java_lang_Package, &MCJ_CLS_java_io_UTFDataFormatException,
+            &MCJ_CLS_java_io_ObjectStreamClass, &MCJ_CLS_java_lang_ref_Reference,
+            &MCJ_CLS_java_lang_ref_WeakReference, &MCJ_CLS_java_lang_ref_SoftReference,
+            &MCJ_CLS_java_lang_ref_PhantomReference, &MCJ_CLS_java_lang_ref_ReferenceQueue,
+            &MCJ_CLS_java_util_concurrent_CyclicBarrier, &MCJ_CLS_java_util_concurrent_BrokenBarrierException,
+            &MCJ_CLS_java_util_concurrent_PriorityBlockingQueue, &MCJ_CLS_java_util_EnumSet,
+            &MCJ_CLS_java_util_stream_Stream, &MCJ_CLS_java_util_stream_IntStream,
+            &MCJ_CLS_java_util_stream_Collectors, &MCJ_CLS_java_util_stream_Collector,
+            &MCJ_CLS_java_nio_InvalidMarkException, &MCJ_CLS_java_lang_System_Logger,
+            &MCJ_CLS_java_lang_System_Logger_Level, &MCJ_CLS_java_io_ObjectStreamField,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }
@@ -1496,6 +1543,94 @@ static McjThrowable* make_ex(const McjClassInfo* cls, const char* msg) {
     std::snprintf(buf, sizeof(buf), "Index %d out of bounds for length %d", idx, len);
     throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_StringIndexOutOfBoundsException, buf));
 }
+[[noreturn]] void mcj_throw_sioobe_range(int32_t start, int32_t end, int32_t len) {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "Range [%d, %d) out of bounds for length %d", start, end, len);
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_StringIndexOutOfBoundsException, buf));
+}
+[[noreturn]] void mcj_throw_sioobe_msg(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_StringIndexOutOfBoundsException, detail));
+}
+[[noreturn]] void mcj_throw_oom(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_OutOfMemoryError, detail));
+}
+[[noreturn]] void mcj_throw_utf_data_format(const char* detail) {
+    throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_io_UTFDataFormatException, detail));
+}
+
+McjObj* mcj_new_UTFDataFormatException() { return mcj_alloc<McjThrowable>(&MCJ_CLS_java_io_UTFDataFormatException); }
+McjObj* mcj_new_BrokenBarrierException() { return mcj_alloc<McjThrowable>(&MCJ_CLS_java_util_concurrent_BrokenBarrierException); }
+McjObj* mcj_new_InvalidMarkException() { return mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_InvalidMarkException); }
+
+void rt_IllegalCharsetNameException_init_S(McjObj* self, McjObj* name) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->detail_message = name ? static_cast<McjString*>(name) : mcj_str_literal("null", 4);
+    t->capture_stack_trace();
+}
+McjObj* rt_IllegalCharsetNameException_getCharsetName(McjObj* self) {
+    return static_cast<McjThrowable*>(mcj_check_null(self))->detail_message;
+}
+void rt_UnsupportedCharsetException_init_S(McjObj* self, McjObj* name) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
+    t->detail_message = name ? static_cast<McjString*>(name) : mcj_str_literal("null", 4);
+    t->capture_stack_trace();
+}
+
+namespace {
+// IMPORTANT: referent MUST be the first field right after McjObj so GC sweep clearing works!
+struct McjRefObj : McjObj {
+    McjObj* referent = nullptr;
+    McjObj* queue = nullptr;
+    bool enqueued = false;
+    explicit McjRefObj(const McjClassInfo* k) : McjObj(k) {}
+    void mcj_trace(McjGcVisitor& v) override {
+        // Deliberately do NOT trace referent (weak/soft/phantom)!
+        v.visit(queue);
+    }
+};
+struct McjRefQueueObj : McjObj {
+    McjRefQueueObj() : McjObj(&MCJ_CLS_java_lang_ref_ReferenceQueue) {}
+};
+} // namespace
+
+McjObj* mcj_new_WeakReference() { return mcj_alloc<McjRefObj>(&MCJ_CLS_java_lang_ref_WeakReference); }
+McjObj* mcj_new_SoftReference() { return mcj_alloc<McjRefObj>(&MCJ_CLS_java_lang_ref_SoftReference); }
+McjObj* mcj_new_PhantomReference() { return mcj_alloc<McjRefObj>(&MCJ_CLS_java_lang_ref_PhantomReference); }
+McjObj* mcj_new_ReferenceQueue() { return mcj_alloc<McjRefQueueObj>(); }
+void rt_Reference_init_O(McjObj* self, McjObj* referent) {
+    static_cast<McjRefObj*>(mcj_check_null(self))->referent = referent;
+}
+void rt_Reference_init_OQ(McjObj* self, McjObj* referent, McjObj* queue) {
+    auto* r = static_cast<McjRefObj*>(mcj_check_null(self));
+    r->referent = referent;
+    r->queue = queue;
+}
+McjObj* rt_Reference_get(McjObj* self) {
+    auto* r = static_cast<McjRefObj*>(mcj_check_null(self));
+    if (r->klass->cls_id == MCJ_CID_PHANTOM_REFERENCE) return nullptr;
+    return r->referent;
+}
+void rt_Reference_clear(McjObj* self) { static_cast<McjRefObj*>(mcj_check_null(self))->referent = nullptr; }
+int32_t rt_Reference_enqueue(McjObj* self) {
+    auto* r = static_cast<McjRefObj*>(mcj_check_null(self));
+    r->referent = nullptr;
+    if (!r->queue || r->enqueued) return 0;
+    r->enqueued = true;
+    return 1;
+}
+int32_t rt_Reference_isEnqueued(McjObj* self) {
+    return static_cast<McjRefObj*>(mcj_check_null(self))->enqueued ? 1 : 0;
+}
+int32_t rt_Reference_refersTo(McjObj* self, McjObj* obj) {
+    return static_cast<McjRefObj*>(mcj_check_null(self))->referent == obj ? 1 : 0;
+}
+void rt_Reference_reachabilityFence(McjObj* ref) {
+    volatile McjObj* volatile sink = ref;
+    (void)sink;
+}
+void rt_ReferenceQueue_init(McjObj* self) { mcj_check_null(self); }
+McjObj* rt_ReferenceQueue_poll(McjObj* self) { mcj_check_null(self); return nullptr; }
+McjObj* rt_ReferenceQueue_remove(McjObj* self) { mcj_check_null(self); return nullptr; }
 [[noreturn]] void mcj_throw_ioobe(const char* detail) {
     throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_IndexOutOfBoundsException, detail));
 }
@@ -2091,9 +2226,28 @@ McjObj* rt_System_lineSeparator() {
     return sep;
 }
 void rt_System_gc() { mcj_gc_collect(); }
+static void run_shutdown_hooks_only() {
+    static std::atomic<bool> hooks_ran{false};
+    if (hooks_ran.exchange(true)) return;
+    std::vector<McjObj*> hooks;
+    {
+        std::lock_guard<std::mutex> lk(mcj_rt_internal::shutdown_hooks_mu());
+        hooks = mcj_rt_internal::shutdown_hooks();
+    }
+    for (McjObj* h : hooks) {
+        try {
+            if (h) h->j_run();
+        } catch (...) {
+        }
+    }
+}
+
 void rt_System_exit(int32_t status) {
-    mcj_rt_shutdown();
-    std::exit(status);
+    // JLS §12.8: System.exit does NOT wait for non-daemon threads (e.g. deadlocked <clinit>).
+    run_shutdown_hooks_only();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(status);
 }
 void rt_System_setOut(McjObj* ps) { mcj_rt_internal::g_sys_out_ptr.store(ps, std::memory_order_release); }
 void rt_System_setErr(McjObj* ps) { mcj_rt_internal::g_sys_err_ptr.store(ps, std::memory_order_release); }
@@ -2163,22 +2317,19 @@ void mcj_rt_init(int /*argc*/, char** /*argv*/) {
 void mcj_rt_shutdown() {
     static std::atomic<bool> shutting_down{false};
     if (shutting_down.exchange(true)) return;
-    std::vector<McjObj*> hooks;
-    {
-        std::lock_guard<std::mutex> lk(mcj_rt_internal::shutdown_hooks_mu());
-        hooks = mcj_rt_internal::shutdown_hooks();
-    }
-    for (McjObj* h : hooks) {
-        try {
-            if (h) h->j_run();
-        } catch (...) {
+    mcj_rt_internal::wait_for_non_daemon_threads();
+    run_shutdown_hooks_only();
+    if (McjObj* out = mcj_rt_internal::g_sys_out_ptr.load()) {
+        auto* ps = dynamic_cast<McjPrintStream*>(out);
+        if (!ps || ps->std_fd == 0) {
+            try { rt_OutputStream_flush(out); } catch (...) {}
         }
     }
-    if (McjObj* out = mcj_rt_internal::g_sys_out_ptr.load()) {
-        try { rt_OutputStream_flush(out); } catch (...) {}
-    }
     if (McjObj* err = mcj_rt_internal::g_sys_err_ptr.load()) {
-        try { rt_OutputStream_flush(err); } catch (...) {}
+        auto* ps = dynamic_cast<McjPrintStream*>(err);
+        if (!ps || ps->std_fd == 0) {
+            try { rt_OutputStream_flush(err); } catch (...) {}
+        }
     }
     std::fflush(stdout);
     std::fflush(stderr);

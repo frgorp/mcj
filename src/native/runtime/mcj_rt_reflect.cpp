@@ -357,7 +357,16 @@ McjObj* rt_Class_asSubclass(McjObj* self, McjObj* cls) {
     return self;
 }
 int32_t rt_Class_getModifiers(McjObj* self) {
-    return static_cast<int32_t>(as_ci(self)->flags & 0xFFFFu);
+    const McjClassInfo* ci = as_ci(self);
+    uint32_t m = ci->flags & 0xFFFFu;
+    if (ci->flags & MCJ_CLS_ARRAY) {
+        // JLS/JVMS: array class modifiers are (component element public/protected/private) | FINAL | ABSTRACT
+        uint32_t elem_vis = ci->element_type ? (ci->element_type->flags & (MCJ_ACC_PUBLIC | MCJ_ACC_PROTECTED | MCJ_ACC_PRIVATE)) : MCJ_ACC_PUBLIC;
+        m = elem_vis | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT;
+    } else if (ci->flags & MCJ_CLS_PRIMITIVE) {
+        m = MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ABSTRACT;
+    }
+    return static_cast<int32_t>(m);
 }
 
 McjObj* rt_Class_newInstance(McjObj* self) {
@@ -562,35 +571,170 @@ McjObj* rt_ReflectArray_get(McjObj* arr, int32_t idx) {
 void rt_ReflectArray_set(McjObj* arr, int32_t idx, McjObj* val) {
     mcj_check_null(arr);
     if (!(arr->klass->flags & MCJ_CLS_ARRAY)) mcj_throw_iae("Argument is not an array");
-    switch (arr->klass->cls_id) {
-        case MCJ_CID_ARR_Z: mcj_bastore(arr, idx, rt_Boolean_booleanValue(val)); break;
-        case MCJ_CID_ARR_B: mcj_bastore(arr, idx, rt_Number_byteValue(val)); break;
-        case MCJ_CID_ARR_C: mcj_castore(arr, idx, rt_Character_charValue(val)); break;
-        case MCJ_CID_ARR_S: mcj_sastore(arr, idx, rt_Number_shortValue(val)); break;
-        case MCJ_CID_ARR_I: mcj_iastore(arr, idx, rt_Number_intValue(val)); break;
-        case MCJ_CID_ARR_J: mcj_lastore(arr, idx, rt_Number_longValue(val)); break;
-        case MCJ_CID_ARR_F: mcj_fastore(arr, idx, rt_Number_floatValue(val)); break;
-        case MCJ_CID_ARR_D: mcj_dastore(arr, idx, rt_Number_doubleValue(val)); break;
-        default: mcj_aastore(arr, idx, val); break;
+    int32_t cid = arr->klass->cls_id;
+    if (cid >= MCJ_CID_ARR_Z && cid <= MCJ_CID_ARR_D) {
+        if (!val) mcj_throw_iae("Attempt to set null into primitive array");
+        switch (val->klass->cls_id) {
+            case MCJ_CID_BOOLEAN: rt_ReflectArray_setBoolean(arr, idx, static_cast<McjBoxBool*>(val)->value); return;
+            case MCJ_CID_BYTE:    rt_ReflectArray_setByte(arr, idx, static_cast<McjBoxByte*>(val)->value); return;
+            case MCJ_CID_CHARACTER: rt_ReflectArray_setChar(arr, idx, static_cast<McjBoxChar*>(val)->value); return;
+            case MCJ_CID_SHORT:   rt_ReflectArray_setShort(arr, idx, static_cast<McjBoxShort*>(val)->value); return;
+            case MCJ_CID_INTEGER: rt_ReflectArray_setInt(arr, idx, static_cast<McjBoxInt*>(val)->value); return;
+            case MCJ_CID_LONG:    rt_ReflectArray_setLong(arr, idx, static_cast<McjBoxLong*>(val)->value); return;
+            case MCJ_CID_FLOAT:   rt_ReflectArray_setFloat(arr, idx, static_cast<McjBoxFloat*>(val)->value); return;
+            case MCJ_CID_DOUBLE:  rt_ReflectArray_setDouble(arr, idx, static_cast<McjBoxDouble*>(val)->value); return;
+            default: mcj_throw_iae("argument type mismatch");
+        }
     }
+    if (val && !mcj_is_assignable_from(arr->klass->component_type, val->klass)) {
+        mcj_throw_iae("argument type mismatch");
+    }
+    mcj_aastore(arr, idx, val);
 }
 
-int32_t rt_ReflectArray_getInt(McjObj* arr, int32_t idx) { return mcj_iaload(arr, idx); }
-void rt_ReflectArray_setInt(McjObj* arr, int32_t idx, int32_t val) { mcj_iastore(arr, idx, val); }
-int64_t rt_ReflectArray_getLong(McjObj* arr, int32_t idx) { return mcj_laload(arr, idx); }
-void rt_ReflectArray_setLong(McjObj* arr, int32_t idx, int64_t val) { mcj_lastore(arr, idx, val); }
-int32_t rt_ReflectArray_getBoolean(McjObj* arr, int32_t idx) { return mcj_baload(arr, idx) ? 1 : 0; }
-void rt_ReflectArray_setBoolean(McjObj* arr, int32_t idx, int32_t val) { mcj_bastore(arr, idx, val ? 1 : 0); }
-int32_t rt_ReflectArray_getByte(McjObj* arr, int32_t idx) { return mcj_baload(arr, idx); }
-void rt_ReflectArray_setByte(McjObj* arr, int32_t idx, int32_t val) { mcj_bastore(arr, idx, val); }
-int32_t rt_ReflectArray_getChar(McjObj* arr, int32_t idx) { return mcj_caload(arr, idx); }
-void rt_ReflectArray_setChar(McjObj* arr, int32_t idx, int32_t val) { mcj_castore(arr, idx, val); }
-int32_t rt_ReflectArray_getShort(McjObj* arr, int32_t idx) { return mcj_saload(arr, idx); }
-void rt_ReflectArray_setShort(McjObj* arr, int32_t idx, int32_t val) { mcj_sastore(arr, idx, val); }
-float rt_ReflectArray_getFloat(McjObj* arr, int32_t idx) { return mcj_faload(arr, idx); }
-void rt_ReflectArray_setFloat(McjObj* arr, int32_t idx, float val) { mcj_fastore(arr, idx, val); }
-double rt_ReflectArray_getDouble(McjObj* arr, int32_t idx) { return mcj_daload(arr, idx); }
-void rt_ReflectArray_setDouble(McjObj* arr, int32_t idx, double val) { mcj_dastore(arr, idx, val); }
+int32_t rt_ReflectArray_getBoolean(McjObj* arr, int32_t idx) {
+    mcj_check_null(arr);
+    if (arr->klass->cls_id != MCJ_CID_ARR_Z) mcj_throw_iae("argument type mismatch");
+    return mcj_baload(arr, idx) ? 1 : 0;
+}
+void rt_ReflectArray_setBoolean(McjObj* arr, int32_t idx, int32_t val) {
+    mcj_check_null(arr);
+    if (arr->klass->cls_id != MCJ_CID_ARR_Z) mcj_throw_iae("argument type mismatch");
+    mcj_bastore(arr, idx, val ? 1 : 0);
+}
+int32_t rt_ReflectArray_getByte(McjObj* arr, int32_t idx) {
+    mcj_check_null(arr);
+    if (arr->klass->cls_id != MCJ_CID_ARR_B) mcj_throw_iae("argument type mismatch");
+    return mcj_baload(arr, idx);
+}
+void rt_ReflectArray_setByte(McjObj* arr, int32_t idx, int32_t val) {
+    mcj_check_null(arr);
+    int8_t b = static_cast<int8_t>(val);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_B: mcj_bastore(arr, idx, b); break;
+        case MCJ_CID_ARR_S: mcj_sastore(arr, idx, b); break;
+        case MCJ_CID_ARR_I: mcj_iastore(arr, idx, b); break;
+        case MCJ_CID_ARR_J: mcj_lastore(arr, idx, b); break;
+        case MCJ_CID_ARR_F: mcj_fastore(arr, idx, static_cast<float>(b)); break;
+        case MCJ_CID_ARR_D: mcj_dastore(arr, idx, static_cast<double>(b)); break;
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+int32_t rt_ReflectArray_getChar(McjObj* arr, int32_t idx) {
+    mcj_check_null(arr);
+    if (arr->klass->cls_id != MCJ_CID_ARR_C) mcj_throw_iae("argument type mismatch");
+    return mcj_caload(arr, idx);
+}
+void rt_ReflectArray_setChar(McjObj* arr, int32_t idx, int32_t val) {
+    mcj_check_null(arr);
+    uint16_t c = static_cast<uint16_t>(val);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_C: mcj_castore(arr, idx, c); break;
+        case MCJ_CID_ARR_I: mcj_iastore(arr, idx, c); break;
+        case MCJ_CID_ARR_J: mcj_lastore(arr, idx, c); break;
+        case MCJ_CID_ARR_F: mcj_fastore(arr, idx, static_cast<float>(c)); break;
+        case MCJ_CID_ARR_D: mcj_dastore(arr, idx, static_cast<double>(c)); break;
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+int32_t rt_ReflectArray_getShort(McjObj* arr, int32_t idx) {
+    mcj_check_null(arr);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_B: return mcj_baload(arr, idx);
+        case MCJ_CID_ARR_S: return mcj_saload(arr, idx);
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+void rt_ReflectArray_setShort(McjObj* arr, int32_t idx, int32_t val) {
+    mcj_check_null(arr);
+    int16_t s = static_cast<int16_t>(val);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_S: mcj_sastore(arr, idx, s); break;
+        case MCJ_CID_ARR_I: mcj_iastore(arr, idx, s); break;
+        case MCJ_CID_ARR_J: mcj_lastore(arr, idx, s); break;
+        case MCJ_CID_ARR_F: mcj_fastore(arr, idx, static_cast<float>(s)); break;
+        case MCJ_CID_ARR_D: mcj_dastore(arr, idx, static_cast<double>(s)); break;
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+int32_t rt_ReflectArray_getInt(McjObj* arr, int32_t idx) {
+    mcj_check_null(arr);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_B: return mcj_baload(arr, idx);
+        case MCJ_CID_ARR_C: return mcj_caload(arr, idx);
+        case MCJ_CID_ARR_S: return mcj_saload(arr, idx);
+        case MCJ_CID_ARR_I: return mcj_iaload(arr, idx);
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+void rt_ReflectArray_setInt(McjObj* arr, int32_t idx, int32_t val) {
+    mcj_check_null(arr);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_I: mcj_iastore(arr, idx, val); break;
+        case MCJ_CID_ARR_J: mcj_lastore(arr, idx, val); break;
+        case MCJ_CID_ARR_F: mcj_fastore(arr, idx, static_cast<float>(val)); break;
+        case MCJ_CID_ARR_D: mcj_dastore(arr, idx, static_cast<double>(val)); break;
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+int64_t rt_ReflectArray_getLong(McjObj* arr, int32_t idx) {
+    mcj_check_null(arr);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_B: return mcj_baload(arr, idx);
+        case MCJ_CID_ARR_C: return mcj_caload(arr, idx);
+        case MCJ_CID_ARR_S: return mcj_saload(arr, idx);
+        case MCJ_CID_ARR_I: return mcj_iaload(arr, idx);
+        case MCJ_CID_ARR_J: return mcj_laload(arr, idx);
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+void rt_ReflectArray_setLong(McjObj* arr, int32_t idx, int64_t val) {
+    mcj_check_null(arr);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_J: mcj_lastore(arr, idx, val); break;
+        case MCJ_CID_ARR_F: mcj_fastore(arr, idx, static_cast<float>(val)); break;
+        case MCJ_CID_ARR_D: mcj_dastore(arr, idx, static_cast<double>(val)); break;
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+float rt_ReflectArray_getFloat(McjObj* arr, int32_t idx) {
+    mcj_check_null(arr);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_B: return static_cast<float>(mcj_baload(arr, idx));
+        case MCJ_CID_ARR_C: return static_cast<float>(mcj_caload(arr, idx));
+        case MCJ_CID_ARR_S: return static_cast<float>(mcj_saload(arr, idx));
+        case MCJ_CID_ARR_I: return static_cast<float>(mcj_iaload(arr, idx));
+        case MCJ_CID_ARR_J: return static_cast<float>(mcj_laload(arr, idx));
+        case MCJ_CID_ARR_F: return mcj_faload(arr, idx);
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+void rt_ReflectArray_setFloat(McjObj* arr, int32_t idx, float val) {
+    mcj_check_null(arr);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_F: mcj_fastore(arr, idx, val); break;
+        case MCJ_CID_ARR_D: mcj_dastore(arr, idx, static_cast<double>(val)); break;
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+double rt_ReflectArray_getDouble(McjObj* arr, int32_t idx) {
+    mcj_check_null(arr);
+    switch (arr->klass->cls_id) {
+        case MCJ_CID_ARR_B: return static_cast<double>(mcj_baload(arr, idx));
+        case MCJ_CID_ARR_C: return static_cast<double>(mcj_caload(arr, idx));
+        case MCJ_CID_ARR_S: return static_cast<double>(mcj_saload(arr, idx));
+        case MCJ_CID_ARR_I: return static_cast<double>(mcj_iaload(arr, idx));
+        case MCJ_CID_ARR_J: return static_cast<double>(mcj_laload(arr, idx));
+        case MCJ_CID_ARR_F: return static_cast<double>(mcj_faload(arr, idx));
+        case MCJ_CID_ARR_D: return mcj_daload(arr, idx);
+        default: mcj_throw_iae("argument type mismatch");
+    }
+}
+void rt_ReflectArray_setDouble(McjObj* arr, int32_t idx, double val) {
+    mcj_check_null(arr);
+    if (arr->klass->cls_id != MCJ_CID_ARR_D) mcj_throw_iae("argument type mismatch");
+    mcj_dastore(arr, idx, val);
+}
 
 // ===========================================================================
 // 4. java.lang.reflect.Modifier
@@ -826,3 +970,325 @@ McjObj* rt_MethodHandle_invokeWithArguments(McjObj* self, McjObj* args_obj) {
     McjSlot res = mh->fn(recv, slots.empty() ? nullptr : slots.data(), pass_n);
     return box_from_slot(res, ret_c);
 }
+
+// ===========================================================================
+// 7. Milestone 2: Package, ObjectStreamClass, Constructor, EnumConstants, etc.
+// ===========================================================================
+namespace {
+struct McjPackageObj : McjObj {
+    std::string name;
+    explicit McjPackageObj(std::string n) : McjObj(&MCJ_CLS_java_lang_Package), name(std::move(n)) {}
+    McjString* j_toString() override { return mcj_str_from_utf8("package " + name); }
+    bool j_equals(McjObj* o) override { return o && o->klass->cls_id == MCJ_CID_PACKAGE && static_cast<McjPackageObj*>(o)->name == name; }
+    int32_t j_hashCode() override { return static_cast<int32_t>(std::hash<std::string>{}(name)); }
+};
+
+struct McjObjectStreamClassObj : McjObj {
+    const McjClassInfo* target = nullptr;
+    explicit McjObjectStreamClassObj(const McjClassInfo* t)
+        : McjObj(&MCJ_CLS_java_io_ObjectStreamClass), target(t) {}
+    McjString* j_toString() override {
+        return mcj_str_from_utf8(std::string(target ? target->dot_name : "null") + ": static final long serialVersionUID = 0L;");
+    }
+};
+
+struct McjReflectCtorObj : McjObj {
+    const McjClassInfo* owner = nullptr;
+    const McjMethodInfo* info = nullptr;
+    bool accessible = false;
+    McjReflectCtorObj(const McjClassInfo* o, const McjMethodInfo* m)
+        : McjObj(&MCJ_CLS_java_lang_reflect_Constructor), owner(o), info(m) {}
+};
+
+std::string ci_to_desc(const McjClassInfo* ci) {
+    if (!ci) return "Ljava/lang/Object;";
+    switch (ci->prim_kind) {
+        case MCJ_PRIM_BOOL: return "Z";
+        case MCJ_PRIM_BYTE: return "B";
+        case MCJ_PRIM_CHAR: return "C";
+        case MCJ_PRIM_SHORT: return "S";
+        case MCJ_PRIM_INT: return "I";
+        case MCJ_PRIM_LONG: return "J";
+        case MCJ_PRIM_FLOAT: return "F";
+        case MCJ_PRIM_DOUBLE: return "D";
+        case MCJ_PRIM_VOID: return "V";
+        default: break;
+    }
+    if (ci->flags & MCJ_CLS_ARRAY) return ci->name;
+    return std::string("L") + ci->name + ";";
+}
+} // namespace
+
+McjObj* rt_Class_getPackage(McjObj* self) {
+    const McjClassInfo* ci = as_ci(self);
+    if ((ci->flags & MCJ_CLS_PRIMITIVE) || (ci->flags & MCJ_CLS_ARRAY)) return nullptr;
+    std::string_view n = ci->dot_name;
+    size_t dot = n.rfind('.');
+    if (dot == std::string_view::npos) return nullptr;
+    return mcj_alloc<McjPackageObj>(std::string(n.substr(0, dot)));
+}
+McjObj* rt_Package_getName(McjObj* self) { return mcj_str_from_utf8(static_cast<McjPackageObj*>(mcj_check_null(self))->name); }
+McjObj* rt_Package_getImplementationTitle(McjObj* self) { mcj_check_null(self); return nullptr; }
+McjObj* rt_Package_getImplementationVersion(McjObj* self) { mcj_check_null(self); return nullptr; }
+McjObj* rt_Package_getImplementationVendor(McjObj* self) { mcj_check_null(self); return nullptr; }
+McjObj* rt_Package_getSpecificationTitle(McjObj* self) { mcj_check_null(self); return nullptr; }
+McjObj* rt_Package_getSpecificationVersion(McjObj* self) { mcj_check_null(self); return nullptr; }
+McjObj* rt_Package_getSpecificationVendor(McjObj* self) { mcj_check_null(self); return nullptr; }
+
+McjObj* rt_ObjectStreamClass_lookupAny(McjObj* cls) {
+    if (!cls) return nullptr;
+    const McjClassInfo* ci = as_ci(cls);
+    return mcj_alloc<McjObjectStreamClassObj>(ci);
+}
+McjObj* rt_ObjectStreamClass_lookup(McjObj* cls) {
+    if (!cls) return nullptr;
+    const McjClassInfo* ci = as_ci(cls);
+    if (!mcj_is_assignable_from(&MCJ_CLS_java_io_Serializable, ci)) return nullptr;
+    return mcj_alloc<McjObjectStreamClassObj>(ci);
+}
+McjObj* rt_ObjectStreamClass_getName(McjObj* self) {
+    const McjClassInfo* t = static_cast<McjObjectStreamClassObj*>(mcj_check_null(self))->target;
+    return mcj_str_from_utf8(t ? t->dot_name : "");
+}
+McjObj* rt_ObjectStreamClass_forClass(McjObj* self) {
+    const McjClassInfo* t = static_cast<McjObjectStreamClassObj*>(mcj_check_null(self))->target;
+    return t ? mcj_get_class_obj(t) : nullptr;
+}
+int64_t rt_ObjectStreamClass_getSerialVersionUID(McjObj* self) {
+    mcj_check_null(self);
+    return 0;
+}
+
+McjObj* rt_Class_getEnumConstants(McjObj* self) {
+    const McjClassInfo* ci = as_ci(self);
+    if (!rt_Class_isEnum(self)) return nullptr;
+    if (ci->cls_id == MCJ_CID_ROUNDING_MODE) {
+        auto* arr = mcj_new_obj_array(ci, 8);
+        for (int32_t i = 0; i < 8; ++i) arr->elems[static_cast<size_t>(i)] = mcj_rounding_mode(i);
+        return arr;
+    }
+    if (ci->cls_id == MCJ_CID_TIME_UNIT) {
+        auto* arr = mcj_new_obj_array(ci, 7);
+        for (int32_t i = 0; i < 7; ++i) arr->elems[static_cast<size_t>(i)] = mcj_time_unit(i);
+        return arr;
+    }
+    std::string self_desc = ci_to_desc(ci);
+    std::vector<McjObj*> vals;
+    for (uint32_t i = 0; i < ci->field_count; ++i) {
+        const auto& f = ci->fields[i];
+        if ((f.flags & (MCJ_ACC_STATIC | MCJ_ACC_ENUM)) == (MCJ_ACC_STATIC | MCJ_ACC_ENUM) &&
+            f.static_addr && self_desc == f.desc) {
+            vals.push_back(*reinterpret_cast<McjObj* const*>(f.static_addr));
+        }
+    }
+    auto* arr = mcj_new_obj_array(ci, static_cast<int32_t>(vals.size()));
+    for (size_t i = 0; i < vals.size(); ++i) arr->elems[i] = vals[i];
+    return arr;
+}
+
+McjObj* rt_Class_getDeclaredConstructors(McjObj* self) {
+    const McjClassInfo* ci = as_ci(self);
+    std::vector<const McjMethodInfo*> cs;
+    for (uint32_t i = 0; i < ci->method_count; ++i) {
+        if (std::strcmp(ci->methods[i].name, "<init>") == 0) cs.push_back(&ci->methods[i]);
+    }
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_reflect_Constructor, static_cast<int32_t>(cs.size()));
+    for (size_t i = 0; i < cs.size(); ++i) arr->elems[i] = mcj_alloc<McjReflectCtorObj>(ci, cs[i]);
+    return arr;
+}
+McjObj* rt_Class_getConstructors(McjObj* self) {
+    const McjClassInfo* ci = as_ci(self);
+    std::vector<const McjMethodInfo*> cs;
+    for (uint32_t i = 0; i < ci->method_count; ++i) {
+        if ((ci->methods[i].flags & MCJ_ACC_PUBLIC) && std::strcmp(ci->methods[i].name, "<init>") == 0) {
+            cs.push_back(&ci->methods[i]);
+        }
+    }
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_reflect_Constructor, static_cast<int32_t>(cs.size()));
+    for (size_t i = 0; i < cs.size(); ++i) arr->elems[i] = mcj_alloc<McjReflectCtorObj>(ci, cs[i]);
+    return arr;
+}
+McjObj* rt_Class_getDeclaredConstructor(McjObj* self, McjObj* param_types) {
+    const McjClassInfo* ci = as_ci(self);
+    for (uint32_t i = 0; i < ci->method_count; ++i) {
+        if (std::strcmp(ci->methods[i].name, "<init>") == 0 && params_match(&ci->methods[i], param_types)) {
+            return mcj_alloc<McjReflectCtorObj>(ci, &ci->methods[i]);
+        }
+    }
+    throw_ex(&MCJ_CLS_java_lang_NoSuchMethodException, "<init>");
+}
+McjObj* rt_Class_getConstructor(McjObj* self, McjObj* param_types) {
+    const McjClassInfo* ci = as_ci(self);
+    for (uint32_t i = 0; i < ci->method_count; ++i) {
+        if ((ci->methods[i].flags & MCJ_ACC_PUBLIC) &&
+            std::strcmp(ci->methods[i].name, "<init>") == 0 && params_match(&ci->methods[i], param_types)) {
+            return mcj_alloc<McjReflectCtorObj>(ci, &ci->methods[i]);
+        }
+    }
+    throw_ex(&MCJ_CLS_java_lang_NoSuchMethodException, "<init>");
+}
+McjObj* rt_Class_getAnnotation(McjObj* self, McjObj* ann_cls) { mcj_check_null(self); mcj_check_null(ann_cls); return nullptr; }
+int32_t rt_Class_isAnnotationPresent(McjObj* self, McjObj* ann_cls) { return rt_Class_getAnnotation(self, ann_cls) != nullptr ? 1 : 0; }
+
+int32_t rt_Field_isSynthetic(McjObj* self) {
+    return (static_cast<McjReflectFieldObj*>(mcj_check_null(self))->info->flags & MCJ_ACC_SYNTHETIC) ? 1 : 0;
+}
+int32_t rt_Field_isEnumConstant(McjObj* self) {
+    return (static_cast<McjReflectFieldObj*>(mcj_check_null(self))->info->flags & MCJ_ACC_ENUM) ? 1 : 0;
+}
+McjObj* rt_Field_getAnnotation(McjObj* self, McjObj* ann_cls) { mcj_check_null(self); mcj_check_null(ann_cls); return nullptr; }
+
+int32_t rt_Method_isDefault(McjObj* self) {
+    auto* rm = static_cast<McjReflectMethodObj*>(mcj_check_null(self));
+    uint32_t fl = rm->info->flags;
+    return ((rm->owner->flags & MCJ_ACC_INTERFACE) &&
+            (fl & (MCJ_ACC_ABSTRACT | MCJ_ACC_STATIC | MCJ_ACC_PUBLIC)) == MCJ_ACC_PUBLIC) ? 1 : 0;
+}
+int32_t rt_Method_isSynthetic(McjObj* self) {
+    return (static_cast<McjReflectMethodObj*>(mcj_check_null(self))->info->flags & MCJ_ACC_SYNTHETIC) ? 1 : 0;
+}
+int32_t rt_Method_isBridge(McjObj* self) {
+    return (static_cast<McjReflectMethodObj*>(mcj_check_null(self))->info->flags & 0x0040u) ? 1 : 0;
+}
+int32_t rt_Method_isVarArgs(McjObj* self) {
+    return (static_cast<McjReflectMethodObj*>(mcj_check_null(self))->info->flags & 0x0080u) ? 1 : 0;
+}
+McjObj* rt_Method_getAnnotation(McjObj* self, McjObj* ann_cls) { mcj_check_null(self); mcj_check_null(ann_cls); return nullptr; }
+int32_t rt_Method_isAnnotationPresent(McjObj* self, McjObj* ann_cls) { return rt_Method_getAnnotation(self, ann_cls) != nullptr ? 1 : 0; }
+
+McjObj* rt_Constructor_getName(McjObj* self) {
+    return mcj_str_from_utf8(static_cast<McjReflectCtorObj*>(mcj_check_null(self))->owner->dot_name);
+}
+int32_t rt_Constructor_getModifiers(McjObj* self) {
+    return static_cast<int32_t>(static_cast<McjReflectCtorObj*>(mcj_check_null(self))->info->flags & 0xFFFFu);
+}
+McjObj* rt_Constructor_getParameterTypes(McjObj* self) {
+    std::vector<const McjClassInfo*> params;
+    const McjClassInfo* ret = nullptr;
+    parse_method_desc(static_cast<McjReflectCtorObj*>(mcj_check_null(self))->info->desc, params, ret);
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_Class, static_cast<int32_t>(params.size()));
+    for (size_t i = 0; i < params.size(); ++i) arr->elems[i] = params[i] ? mcj_get_class_obj(params[i]) : nullptr;
+    return arr;
+}
+McjObj* rt_Constructor_getDeclaringClass(McjObj* self) {
+    return mcj_get_class_obj(static_cast<McjReflectCtorObj*>(mcj_check_null(self))->owner);
+}
+void rt_Constructor_setAccessible(McjObj* self, int32_t flag) {
+    static_cast<McjReflectCtorObj*>(mcj_check_null(self))->accessible = (flag != 0);
+}
+McjObj* rt_Constructor_newInstance(McjObj* self, McjObj* args_obj) {
+    auto* rc = static_cast<McjReflectCtorObj*>(mcj_check_null(self));
+    if (!rc->owner->new_instance_fn || (rc->owner->flags & (MCJ_ACC_ABSTRACT | MCJ_ACC_INTERFACE))) {
+        throw_ex(&MCJ_CLS_java_lang_InstantiationException, rc->owner->dot_name);
+    }
+    if (!rc->info->invoke) mcj_throw_uoe("Constructor has no AOT invoke trampoline");
+    char ret_c = 'V';
+    auto pchars = parse_param_type_chars(rc->info->desc, ret_c);
+    auto* args_arr = static_cast<McjObjArray*>(args_obj);
+    int32_t argc = args_arr ? args_arr->length : 0;
+    if (static_cast<size_t>(argc) != pchars.size()) mcj_throw_iae("wrong number of arguments");
+    std::vector<McjSlot> slots(static_cast<size_t>(argc));
+    for (int32_t i = 0; i < argc; ++i) {
+        slots[static_cast<size_t>(i)] = unbox_to_slot(args_arr->elems[static_cast<size_t>(i)], pchars[static_cast<size_t>(i)]);
+    }
+    McjObj* inst = rc->owner->new_instance_fn();
+    try {
+        rc->info->invoke(inst, slots.empty() ? nullptr : slots.data(), argc);
+    } catch (McjObj* ex) {
+        McjObj* ite = mcj_new_InvocationTargetException();
+        rt_InvocationTargetException_init_T(ite, ex);
+        mcj_throw(ite);
+    }
+    return inst;
+}
+
+McjObj* rt_MethodType_methodType_C(McjObj* rtype) {
+    return mcj_make_method_type(("()" + ci_to_desc(as_ci(rtype))).c_str());
+}
+McjObj* rt_MethodType_methodType_CC(McjObj* rtype, McjObj* ptype0) {
+    return mcj_make_method_type(("(" + ci_to_desc(as_ci(ptype0)) + ")" + ci_to_desc(as_ci(rtype))).c_str());
+}
+McjObj* rt_MethodType_methodType_CA(McjObj* rtype, McjObj* ptypes) {
+    std::string d = "(";
+    if (ptypes) {
+        auto* arr = static_cast<McjObjArray*>(ptypes);
+        for (int32_t i = 0; i < arr->length; ++i) d += ci_to_desc(as_ci(arr->elems[static_cast<size_t>(i)]));
+    }
+    d += ")" + ci_to_desc(as_ci(rtype));
+    return mcj_make_method_type(d.c_str());
+}
+McjObj* rt_MethodType_methodType_CCA(McjObj* rtype, McjObj* ptype0, McjObj* ptypes) {
+    std::string d = "(" + ci_to_desc(as_ci(ptype0));
+    if (ptypes) {
+        auto* arr = static_cast<McjObjArray*>(ptypes);
+        for (int32_t i = 0; i < arr->length; ++i) d += ci_to_desc(as_ci(arr->elems[static_cast<size_t>(i)]));
+    }
+    d += ")" + ci_to_desc(as_ci(rtype));
+    return mcj_make_method_type(d.c_str());
+}
+McjObj* rt_MethodType_returnType(McjObj* self) {
+    std::vector<const McjClassInfo*> params;
+    const McjClassInfo* ret = nullptr;
+    parse_method_desc(static_cast<McjMethodTypeObj*>(mcj_check_null(self))->desc.c_str(), params, ret);
+    return ret ? mcj_get_class_obj(ret) : nullptr;
+}
+int32_t rt_MethodType_parameterCount(McjObj* self) {
+    std::vector<const McjClassInfo*> params;
+    const McjClassInfo* ret = nullptr;
+    parse_method_desc(static_cast<McjMethodTypeObj*>(mcj_check_null(self))->desc.c_str(), params, ret);
+    return static_cast<int32_t>(params.size());
+}
+McjObj* rt_MethodType_parameterType(McjObj* self, int32_t idx) {
+    std::vector<const McjClassInfo*> params;
+    const McjClassInfo* ret = nullptr;
+    parse_method_desc(static_cast<McjMethodTypeObj*>(mcj_check_null(self))->desc.c_str(), params, ret);
+    if (idx < 0 || static_cast<size_t>(idx) >= params.size()) mcj_throw_ioobe();
+    return mcj_get_class_obj(params[static_cast<size_t>(idx)]);
+}
+McjObj* rt_MethodType_parameterArray(McjObj* self) {
+    std::vector<const McjClassInfo*> params;
+    const McjClassInfo* ret = nullptr;
+    parse_method_desc(static_cast<McjMethodTypeObj*>(mcj_check_null(self))->desc.c_str(), params, ret);
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_Class, static_cast<int32_t>(params.size()));
+    for (size_t i = 0; i < params.size(); ++i) arr->elems[i] = mcj_get_class_obj(params[i]);
+    return arr;
+}
+McjObj* rt_MethodHandles_lookup() {
+    static McjObj lookup(&MCJ_CLS_java_lang_invoke_MethodHandles_Lookup);
+    return &lookup;
+}
+
+McjObj* rt_Class_getAnnotationsByType(McjObj* self, McjObj* ann_cls) {
+    mcj_check_null(self);
+    return mcj_new_obj_array(as_ci(ann_cls), 0);
+}
+McjObj* rt_ObjectStreamClass_getFields(McjObj* self) {
+    mcj_check_null(self);
+    return mcj_new_obj_array(&MCJ_CLS_java_io_ObjectStreamField, 0);
+}
+McjObj* rt_ObjectStreamClass_getField(McjObj* self, McjObj* name) {
+    mcj_check_null(self);
+    mcj_check_null(name);
+    return nullptr;
+}
+McjObj* rt_MethodType_parameterList(McjObj* self) {
+    return rt_Arrays_asList(rt_MethodType_parameterArray(self));
+}
+namespace {
+struct McjSystemLoggerObj : McjObj {
+    McjString* name = nullptr;
+    explicit McjSystemLoggerObj(McjString* n) : McjObj(&MCJ_CLS_java_lang_System_Logger), name(n) {}
+    void mcj_trace(McjGcVisitor& v) override { v.visit(name); }
+};
+} // namespace
+McjObj* rt_System_getLogger(McjObj* name) {
+    return mcj_alloc<McjSystemLoggerObj>(static_cast<McjString*>(mcj_check_null(name)));
+}
+McjObj* rt_System_getLogger_RB(McjObj* name, McjObj* /*bundle*/) { return rt_System_getLogger(name); }
+McjObj* rt_SystemLogger_getName(McjObj* self) { return static_cast<McjSystemLoggerObj*>(mcj_check_null(self))->name; }
+int32_t rt_SystemLogger_isLoggable(McjObj* self, McjObj* level) { mcj_check_null(self); mcj_check_null(level); return 0; }
+void rt_SystemLogger_log_LS(McjObj* s, McjObj* l, McjObj*) { mcj_check_null(s); mcj_check_null(l); }
+void rt_SystemLogger_log_LO(McjObj* s, McjObj* l, McjObj*) { mcj_check_null(s); mcj_check_null(l); }
+void rt_SystemLogger_log_LSup(McjObj* s, McjObj* l, McjObj*) { mcj_check_null(s); mcj_check_null(l); }
+void rt_SystemLogger_log_LST(McjObj* s, McjObj* l, McjObj*, McjObj*) { mcj_check_null(s); mcj_check_null(l); }
+void rt_SystemLogger_log_LSO(McjObj* s, McjObj* l, McjObj*, McjObj*) { mcj_check_null(s); mcj_check_null(l); }
