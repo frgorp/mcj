@@ -847,12 +847,28 @@ bool McjObj::j_equals(McjObj* other) {
     if (klass && klass->hooks && klass->hooks->j_equals) {
         return klass->hooks->j_equals(this, other) != 0;
     }
+    if (klass && klass->super_class && klass->super_class != &MCJ_CLS_java_lang_Object) {
+        if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractSet, klass)) {
+            return rt_AbstractSet_equals(this, other) != 0;
+        }
+        if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractMap, klass)) {
+            return rt_AbstractMap_equals(this, other) != 0;
+        }
+    }
     return this == other;
 }
 
 int32_t McjObj::j_hashCode() {
     if (klass && klass->hooks && klass->hooks->j_hashCode) {
         return klass->hooks->j_hashCode(this);
+    }
+    if (klass && klass->super_class && klass->super_class != &MCJ_CLS_java_lang_Object) {
+        if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractSet, klass)) {
+            return rt_AbstractSet_hashCode(this);
+        }
+        if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractMap, klass)) {
+            return rt_AbstractMap_hashCode(this);
+        }
     }
     return static_cast<int32_t>(compute_identity_hash(this));
 }

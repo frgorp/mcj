@@ -1582,6 +1582,167 @@ static void test_phase_b_d8() {
     auto* ufis = mcj_alloc<McjFilterInputStream>(&fis_ci);
     rt_FilterIS_init(ufis, bais);
     CHECK(rt_FilterIS_read(ufis) == 0x41 && fis_hook_calls == 0);
+
+    // Phase B2: TreeMap O(log N) std::map index + navigable & range ops
+    McjObj* tm2 = mcj_new_TreeMap(); rt_Map_init(tm2);
+    for (int i = 0; i < 200; i += 2) {
+        rt_Map_put(tm2, mcj_box_int(i), mcj_box_int(i * 10));
+    }
+    CHECK(rt_Map_size(tm2) == 100);
+    CHECK(mcj_unbox_int(rt_Map_put(tm2, mcj_box_int(50), mcj_box_int(999))) == 500);
+    CHECK(rt_Map_size(tm2) == 100 && mcj_unbox_int(rt_Map_get(tm2, mcj_box_int(50))) == 999);
+    CHECK(mcj_unbox_int(rt_Map_floorKey(tm2, mcj_box_int(51))) == 50);
+    CHECK(mcj_unbox_int(rt_Map_lowerKey(tm2, mcj_box_int(50))) == 48);
+    CHECK(mcj_unbox_int(rt_Map_ceilingKey(tm2, mcj_box_int(49))) == 50);
+    CHECK(mcj_unbox_int(rt_Map_higherKey(tm2, mcj_box_int(50))) == 52);
+    CHECK(rt_Map_lowerKey(tm2, mcj_box_int(0)) == nullptr);
+    CHECK(rt_Map_higherKey(tm2, mcj_box_int(198)) == nullptr);
+    McjObj* fe = rt_Map_floorEntry(tm2, mcj_box_int(51));
+    CHECK(fe != nullptr && mcj_unbox_int(rt_MapEntry_getKey(fe)) == 50 && mcj_unbox_int(rt_MapEntry_getValue(fe)) == 999);
+    CHECK(rt_Map_floorEntry(tm2, mcj_box_int(-1)) == nullptr);
+    CHECK(rt_Map_size(rt_Map_subMap(tm2, mcj_box_int(10), mcj_box_int(20))) == 5);
+    CHECK(rt_Map_size(rt_Map_headMap(tm2, mcj_box_int(10))) == 5);
+    CHECK(rt_Map_size(rt_Map_tailMap(tm2, mcj_box_int(190))) == 5);
+    CHECK(mcj_unbox_int(rt_Map_remove(tm2, mcj_box_int(50))) == 999 && rt_Map_size(tm2) == 99);
+    CHECK(rt_Map_containsKey(tm2, mcj_box_int(50)) == 0);
+    CHECK_THROWS(MCJ_CID_NULL_POINTER_EXCEPTION, rt_Map_floorEntry(tm2, nullptr));
+    rt_Map_clear(tm2);
+    CHECK(rt_Map_size(tm2) == 0 && rt_Map_floorKey(tm2, mcj_box_int(0)) == nullptr);
+
+    // Custom comparator TreeMap
+    McjObj* tmr = mcj_new_TreeMap(); rt_TreeMap_init_Cmp(tmr, rt_Comparator_reverseOrder());
+    rt_Map_put(tmr, S("a"), S("1")); rt_Map_put(tmr, S("c"), S("3")); rt_Map_put(tmr, S("b"), S("2"));
+    CHECK_EQ_STR(rt_Map_firstKey(tmr), "c");
+    CHECK_EQ_STR(rt_Map_lastKey(tmr), "a");
+    CHECK_EQ_STR(rt_Map_floorKey(tmr, S("b")), "b");
+    CHECK_EQ_STR(rt_Map_higherKey(tmr, S("b")), "a");
+
+    // AbstractSet / AbstractMap equals & hashCode + Map.entrySet().hashCode()
+    McjObj* hm = mcj_new_HashMap(); rt_Map_init(hm);
+    rt_Map_put(hm, S("k1"), S("v1")); rt_Map_put(hm, S("k2"), S("v2"));
+    int32_t expected_eh = (S("k1")->j_hashCode() ^ S("v1")->j_hashCode()) +
+                          (S("k2")->j_hashCode() ^ S("v2")->j_hashCode());
+    CHECK(rt_Map_entrySet(hm)->j_hashCode() == expected_eh);
+
+    struct TestAbsSet : McjObj {
+        McjObj* backing = nullptr;
+        TestAbsSet(const McjClassInfo* ci, McjObj* b) : McjObj(ci), backing(b) {}
+        void mcj_trace(McjGcVisitor& v) override { v.visit(backing); }
+    };
+    static McjObjHooks abs_set_hooks = []() {
+        McjObjHooks h{};
+        h.j_iterator = [](McjObj* s) -> McjObj* { return static_cast<TestAbsSet*>(s)->backing->j_iterator(); };
+        return h;
+    }();
+    static const McjMethodInfo abs_set_methods[] = {
+        {"size", "()I", MCJ_ACC_PUBLIC,
+         [](McjObj* s, const McjSlot*, int32_t) -> McjSlot { McjSlot r{}; r.i = rt_Collection_size(static_cast<TestAbsSet*>(s)->backing); return r; }},
+        {"contains", "(Ljava/lang/Object;)Z", MCJ_ACC_PUBLIC,
+         [](McjObj* s, const McjSlot* a, int32_t) -> McjSlot { McjSlot r{}; r.i = rt_Collection_contains(static_cast<TestAbsSet*>(s)->backing, a[0].r); return r; }},
+    };
+    static const McjClassInfo abs_set_ci = {
+        MCJ_CID_USER_BASE + 9903, "TestAbsSet", "TestAbsSet", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_util_AbstractSet, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(TestAbsSet),
+        nullptr, nullptr, nullptr, 0, abs_set_methods, 2, nullptr, &abs_set_hooks
+    };
+    McjObj* hs = mcj_new_HashSet(); rt_Set_init(hs);
+    rt_Collection_add(hs, S("alpha")); rt_Collection_add(hs, S("beta"));
+    auto* as1 = mcj_alloc<TestAbsSet>(&abs_set_ci, hs);
+    auto* as2 = mcj_alloc<TestAbsSet>(&abs_set_ci, hs);
+    CHECK(as1->j_hashCode() == hs->j_hashCode());
+    CHECK(as1->j_equals(as2) && as1->j_equals(hs) && hs->j_equals(as1));
+    CHECK(rt_AbstractSet_hashCode(mcj_collections_empty_set()) == 0);
+
+    // AbstractMap (entrySet-only) size/containsKey/get + equals/hashCode
+    struct TestAbsMap : McjObj {
+        McjObj* backing = nullptr;
+        TestAbsMap(const McjClassInfo* ci, McjObj* b) : McjObj(ci), backing(b) {}
+        void mcj_trace(McjGcVisitor& v) override { v.visit(backing); }
+    };
+    static const McjMethodInfo abs_map_methods[] = {
+        {"entrySet", "()Ljava/util/Set;", MCJ_ACC_PUBLIC,
+         [](McjObj* m, const McjSlot*, int32_t) -> McjSlot { McjSlot r{}; r.r = rt_Map_entrySet(static_cast<TestAbsMap*>(m)->backing); return r; }},
+    };
+    static const McjClassInfo abs_map_ci = {
+        MCJ_CID_USER_BASE + 9904, "TestAbsMap", "TestAbsMap", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_util_AbstractMap, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(TestAbsMap),
+        nullptr, nullptr, nullptr, 0, abs_map_methods, 1, nullptr, nullptr
+    };
+    auto* am = mcj_alloc<TestAbsMap>(&abs_map_ci, hm);
+    CHECK(rt_Map_size(am) == 2 && rt_Map_containsKey(am, S("k1")) == 1 && rt_Map_containsKey(am, S("nope")) == 0);
+    CHECK_EQ_STR(rt_Map_get(am, S("k2")), "v2");
+    CHECK(am->j_hashCode() == expected_eh && am->j_equals(hm));
+
+    // User Map.Entry equals & McjMapEntrySetObj.contains
+    struct TestEntry : McjObj {
+        McjObj* k = nullptr;
+        McjObj* v = nullptr;
+        TestEntry(const McjClassInfo* ci, McjObj* k_, McjObj* v_) : McjObj(ci), k(k_), v(v_) {}
+        void mcj_trace(McjGcVisitor& vis) override { vis.visit(k); vis.visit(v); }
+    };
+    static const McjClassInfo* entry_ifaces[] = { &MCJ_CLS_java_util_Map_Entry };
+    static const McjMethodInfo entry_methods[] = {
+        {"getKey", "()Ljava/lang/Object;", MCJ_ACC_PUBLIC,
+         [](McjObj* e, const McjSlot*, int32_t) -> McjSlot { McjSlot r{}; r.r = static_cast<TestEntry*>(e)->k; return r; }},
+        {"getValue", "()Ljava/lang/Object;", MCJ_ACC_PUBLIC,
+         [](McjObj* e, const McjSlot*, int32_t) -> McjSlot { McjSlot r{}; r.r = static_cast<TestEntry*>(e)->v; return r; }},
+    };
+    static const McjClassInfo entry_ci = {
+        MCJ_CID_USER_BASE + 9905, "TestEntry", "TestEntry", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_lang_Object, entry_ifaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(TestEntry),
+        nullptr, nullptr, nullptr, 0, entry_methods, 2, nullptr, nullptr
+    };
+    auto* ue = mcj_alloc<TestEntry>(&entry_ci, S("k1"), S("v1"));
+    CHECK(rt_Collection_contains(rt_Map_entrySet(hm), ue) == 1);
+    McjObj* se = mcj_new_SimpleEntry(); rt_SimpleEntry_init(se, S("k1"), S("v1"));
+    CHECK(se->j_equals(ue));
+
+    // ConcurrentHashMap cross-map compute + get (must NOT deadlock) & per-key atomicity
+    McjObj* chmA = mcj_new_ConcurrentHashMap(); rt_Map_init(chmA);
+    McjObj* chmB = mcj_new_ConcurrentHashMap(); rt_Map_init(chmB);
+    rt_Map_put(chmA, S("x"), S("fromA"));
+    rt_Map_put(chmB, S("y"), S("fromB"));
+    std::atomic<int> entered{0};
+    struct CrossBiFn : McjObj {
+        McjObj* other_map;
+        McjObj* other_key;
+        std::atomic<int>* entered;
+        CrossBiFn(McjObj* m, McjObj* k, std::atomic<int>* e)
+            : McjObj(&MCJ_CLS_java_lang_Object), other_map(m), other_key(k), entered(e) {}
+        McjObj* j_biApply(McjObj*, McjObj*) override {
+            entered->fetch_add(1, std::memory_order_acq_rel);
+            while (entered->load(std::memory_order_acquire) < 2) {
+                std::this_thread::yield();
+            }
+            return rt_Map_get(other_map, other_key);
+        }
+    };
+    auto* fnAB = mcj_alloc<CrossBiFn>(chmB, S("y"), &entered);
+    auto* fnBA = mcj_alloc<CrossBiFn>(chmA, S("x"), &entered);
+    std::thread t1([&]() { rt_Map_compute(chmA, S("resA"), fnAB); });
+    std::thread t2([&]() { rt_Map_compute(chmB, S("resB"), fnBA); });
+    t1.join();
+    t2.join();
+    CHECK_EQ_STR(rt_Map_get(chmA, S("resA")), "fromB");
+    CHECK_EQ_STR(rt_Map_get(chmB, S("resB")), "fromA");
+
+    // Per-key atomicity on ConcurrentHashMap.compute
+    struct IncBiFn : McjObj {
+        IncBiFn() : McjObj(&MCJ_CLS_java_lang_Object) {}
+        McjObj* j_biApply(McjObj*, McjObj* old_v) override {
+            int32_t cur = old_v ? mcj_unbox_int(old_v) : 0;
+            return mcj_box_int(cur + 1);
+        }
+    };
+    auto* inc_fn = mcj_alloc<IncBiFn>();
+    std::vector<std::thread> incs;
+    for (int t = 0; t < 4; ++t) {
+        incs.emplace_back([&]() {
+            for (int i = 0; i < 200; ++i) rt_Map_compute(chmA, S("cnt"), inc_fn);
+        });
+    }
+    for (auto& th : incs) th.join();
+    CHECK(mcj_unbox_int(rt_Map_get(chmA, S("cnt"))) == 800);
 }
 
 } // namespace

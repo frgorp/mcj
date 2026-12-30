@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <random>
 #include <regex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 // ===========================================================================
@@ -75,9 +77,12 @@ struct McjMapEntryObj : McjObj {
     McjMapEntryObj(McjObj* k = nullptr, McjObj* v = nullptr, McjMapBase* o = nullptr)
         : McjObj(&MCJ_CLS_java_util_AbstractMap_SimpleEntry), key(k), value(v), owner(o) {}
     bool j_equals(McjObj* other) override {
+        if (other == this) return true;
         if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Map_Entry)) return false;
-        auto* e = static_cast<McjMapEntryObj*>(other);
-        return java_eq(key, e->key) && java_eq(value, e->value);
+        if (auto* e = dynamic_cast<McjMapEntryObj*>(other)) {
+            return java_eq(key, e->key) && java_eq(value, e->value);
+        }
+        return java_eq(key, rt_MapEntry_getKey(other)) && java_eq(value, rt_MapEntry_getValue(other));
     }
     int32_t j_hashCode() override {
         return (key ? key->j_hashCode() : 0) ^ (value ? value->j_hashCode() : 0);
@@ -236,10 +241,26 @@ struct McjMapImpl {
     bool access_order = false;
     bool unmodifiable = false;
     bool synchronized_ops = false;
+    bool is_concurrent = false;
     McjObj* comparator = nullptr;
     McjObj* defaults = nullptr; // for Properties
     uint32_t mod_count = 0;
     mutable std::recursive_mutex mu;
+
+    // Per-key-hash compute serialization for ConcurrentHashMap/ConcurrentSkipListMap
+    // so mu is NEVER held across user remapping callbacks (preventing get()-vs-compute()
+    // lock-order deadlocks and eliminating whole-map stalls while keeping per-key atomicity).
+    struct ComputeState {
+        struct Entry {
+            uint32_t hash;
+            std::thread::id owner;
+            int32_t depth;
+        };
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<Entry> active;
+    };
+    std::unique_ptr<ComputeState> compute_state;
 
     // Ordered entries vector/list for simplicity + exact LinkedHashMap/TreeMap order,
     // plus hash index map for O(1) average lookup in HASH/LINKED/IDENTITY!
@@ -262,25 +283,32 @@ struct McjMapImpl {
             return a->j_equals(b);
         }
     };
+    struct JavaTreeCmp {
+        McjObj* const* cmp_ptr = nullptr;
+        bool operator()(McjObj* a, McjObj* b) const {
+            return cmp_objs(a, b, cmp_ptr ? *cmp_ptr : nullptr) < 0;
+        }
+    };
     std::unordered_map<McjObj*, Iter, JavaKeyHash, JavaKeyEq> index;
+    std::map<McjObj*, Iter, JavaTreeCmp> tree_index;
 
     explicit McjMapImpl(MapMode m)
-        : mode(m), index(0, JavaKeyHash{m == MapMode::IDENTITY}, JavaKeyEq{m == MapMode::IDENTITY}) {}
+        : mode(m),
+          index(0, JavaKeyHash{m == MapMode::IDENTITY}, JavaKeyEq{m == MapMode::IDENTITY}),
+          tree_index(JavaTreeCmp{&comparator}) {}
 
     Iter find_tree_lower(McjObj* k) {
-        auto it = entries.begin();
-        while (it != entries.end() && cmp_objs(it->first, k, comparator) < 0) ++it;
-        return it;
+        if (!comparator && !k) mcj_throw_npe();
+        auto tit = tree_index.lower_bound(k);
+        return tit == tree_index.end() ? entries.end() : tit->second;
     }
 
     Iter find_key(McjObj* k) {
         if (!allow_null_key && !k) mcj_throw_npe();
         if (mode == MapMode::TREE) {
             if (!comparator && !k) mcj_throw_npe();
-            for (auto it = entries.begin(); it != entries.end(); ++it) {
-                if (cmp_objs(it->first, k, comparator) == 0) return it;
-            }
-            return entries.end();
+            auto tit = tree_index.find(k);
+            return tit == tree_index.end() ? entries.end() : tit->second;
         }
         auto it = index.find(k);
         return it == index.end() ? entries.end() : it->second;
@@ -296,18 +324,15 @@ struct McjMapImpl {
                 // Validate key comparability/nullability against itself (JDK-5045147)
                 (void)cmp_objs(k, k, comparator);
             }
-            auto it = entries.begin();
-            while (it != entries.end()) {
-                int32_t c = cmp_objs(it->first, k, comparator);
-                if (c == 0) {
-                    McjObj* old = it->second;
-                    it->second = v;
-                    return old;
-                }
-                if (c > 0) break;
-                ++it;
+            auto tit = tree_index.lower_bound(k);
+            if (tit != tree_index.end() && cmp_objs(tit->first, k, comparator) == 0) {
+                McjObj* old = tit->second->second;
+                tit->second->second = v;
+                return old;
             }
-            entries.insert(it, {k, v});
+            Iter pos = (tit == tree_index.end()) ? entries.end() : tit->second;
+            Iter ins = entries.emplace(pos, k, v);
+            tree_index.emplace_hint(tit, k, ins);
             ++mod_count;
             return nullptr;
         }
@@ -335,7 +360,8 @@ struct McjMapImpl {
         auto eit = find_key(k);
         if (eit == entries.end()) return nullptr;
         McjObj* old = eit->second;
-        if (mode != MapMode::TREE) index.erase(eit->first);
+        if (mode == MapMode::TREE) tree_index.erase(eit->first);
+        else index.erase(eit->first);
         entries.erase(eit);
         ++mod_count;
         return old;
@@ -346,6 +372,7 @@ struct McjMapImpl {
         if (!entries.empty()) {
             entries.clear();
             index.clear();
+            tree_index.clear();
             ++mod_count;
         }
     }
@@ -449,6 +476,18 @@ struct McjMapKeySetObj : McjSetBase {
 
 struct McjMapEntrySetObj : McjSetBase {
     explicit McjMapEntrySetObj(McjMapBase* m) : McjSetBase(&MCJ_CLS_java_util_Set, m) {}
+    int32_t j_hashCode() override {
+        ColDepthGuard dg;
+        std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
+        if (synchronized_ops || backing->impl->synchronized_ops) lk.lock();
+        uint32_t h = 0;
+        for (const auto& kv : backing->impl->entries) {
+            uint32_t kh = kv.first ? static_cast<uint32_t>(kv.first->j_hashCode()) : 0u;
+            uint32_t vh = kv.second ? static_cast<uint32_t>(kv.second->j_hashCode()) : 0u;
+            h += (kh ^ vh);
+        }
+        return static_cast<int32_t>(h);
+    }
     McjObj* j_iterator() override {
         if (backing == mcj_collections_empty_map() ||
             (backing->klass->cls_id == MCJ_CID_HASHTABLE && backing->impl->entries.empty())) {
@@ -711,15 +750,18 @@ McjString* McjPriorityQueueObj::j_toString() {
 
 McjMapBase::McjMapBase(const McjClassInfo* k) : McjObj(k) {
     MapMode m = MapMode::HASH;
-    bool no_null_k = false, no_null_v = false, sync = false;
+    bool no_null_k = false, no_null_v = false, sync = false, conc = false;
     for (const McjClassInfo* p = k; p; p = p->super_class) {
         if (p->cls_id == MCJ_CID_CONCURRENT_SKIP_LIST_MAP) {
-            m = MapMode::TREE; no_null_k = true; no_null_v = true; sync = true; break;
+            m = MapMode::TREE; no_null_k = true; no_null_v = true; sync = true; conc = true; break;
         }
         if (p->cls_id == MCJ_CID_LINKEDHASHMAP) { m = MapMode::LINKED; break; }
         if (p->cls_id == MCJ_CID_TREEMAP) { m = MapMode::TREE; break; }
         if (p->cls_id == MCJ_CID_IDENTITYHASHMAP) { m = MapMode::IDENTITY; break; }
-        if (p->cls_id == MCJ_CID_HASHTABLE || p->cls_id == MCJ_CID_PROPERTIES || p->cls_id == MCJ_CID_CONCURRENT_HASHMAP) {
+        if (p->cls_id == MCJ_CID_CONCURRENT_HASHMAP) {
+            no_null_k = true; no_null_v = true; sync = true; conc = true; break;
+        }
+        if (p->cls_id == MCJ_CID_HASHTABLE || p->cls_id == MCJ_CID_PROPERTIES) {
             no_null_k = true; no_null_v = true; sync = true; break;
         }
         if (p->cls_id == MCJ_CID_ENUM_MAP) {
@@ -730,6 +772,8 @@ McjMapBase::McjMapBase(const McjClassInfo* k) : McjObj(k) {
     impl->allow_null_key = !no_null_k;
     impl->allow_null_val = !no_null_v;
     impl->synchronized_ops = sync;
+    impl->is_concurrent = conc;
+    if (conc) impl->compute_state = std::make_unique<McjMapImpl::ComputeState>();
 }
 McjMapBase::~McjMapBase() { delete impl; }
 McjString* McjMapBase::j_toString() {
@@ -1244,12 +1288,20 @@ int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
     if (auto* lq = dynamic_cast<McjLifoQueueObj*>(self)) return rt_Collection_contains(lq->deque, o);
     if (auto* mv = dynamic_cast<McjMapValuesObj*>(self)) return rt_Map_containsValue(mv->backing, o);
     if (auto* mes = dynamic_cast<McjMapEntrySetObj*>(self)) {
-        auto* e = dynamic_cast<McjMapEntryObj*>(o);
-        if (!e) return 0;
+        if (!o || !mcj_instanceof(o, &MCJ_CLS_java_util_Map_Entry)) return 0;
+        McjObj* ek = nullptr;
+        McjObj* ev = nullptr;
+        if (auto* e = dynamic_cast<McjMapEntryObj*>(o)) {
+            ek = e->key;
+            ev = e->value;
+        } else {
+            ek = rt_MapEntry_getKey(o);
+            ev = rt_MapEntry_getValue(o);
+        }
         std::unique_lock<std::recursive_mutex> lk(mes->backing->impl->mu, std::defer_lock);
         if (mes->backing->impl->synchronized_ops) lk.lock();
-        auto it = mes->backing->impl->find_key(e->key);
-        return (it != mes->backing->impl->entries.end() && java_eq(it->second, e->value)) ? 1 : 0;
+        auto it = mes->backing->impl->find_key(ek);
+        return (it != mes->backing->impl->entries.end() && java_eq(it->second, ev)) ? 1 : 0;
     }
     if (is_set_like(self)) {
         auto* s = static_cast<McjSetBase*>(self);
@@ -1327,8 +1379,7 @@ int32_t rt_Collection_add(McjObj* self, McjObj* e) {
         if (s->unmodifiable) mcj_throw_uoe();
         std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
         if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
-        if (s->backing->impl->find_key(e) != s->backing->impl->entries.end()) return 0;
-        s->backing->impl->put(e, mcj_bool_true());
+        if (s->backing->impl->put(e, mcj_bool_true()) != nullptr) return 0;
         return 1;
     }
     if (is_pq(self)) {
@@ -2032,12 +2083,75 @@ inline McjSlot dyn_map_call2(McjObj* o, const char* name, const char* desc, McjO
 }
 } // namespace
 
+namespace {
+struct ConcurrentKeyGuard {
+    McjMapImpl::ComputeState* cs = nullptr;
+    uint32_t kh = 0;
+    bool active = false;
+    ConcurrentKeyGuard(McjMapImpl* imp, McjObj* k) {
+        if (!imp->is_concurrent || !imp->compute_state) return;
+        cs = imp->compute_state.get();
+        if (imp->mode == MapMode::IDENTITY) {
+            kh = k ? static_cast<uint32_t>(rt_System_identityHashCode(k)) : 0u;
+        } else {
+            kh = k ? static_cast<uint32_t>(k->j_hashCode()) : 0u;
+        }
+        std::thread::id me = std::this_thread::get_id();
+        std::unique_lock<std::mutex> lk(cs->mu);
+        while (true) {
+            bool blocked = false;
+            for (auto& e : cs->active) {
+                if (e.hash == kh) {
+                    if (e.owner == me) {
+                        ++e.depth;
+                        active = true;
+                        return;
+                    }
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) {
+                cs->active.push_back({kh, me, 1});
+                active = true;
+                return;
+            }
+            cs->cv.wait(lk);
+        }
+    }
+    ~ConcurrentKeyGuard() {
+        if (!active) return;
+        std::thread::id me = std::this_thread::get_id();
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lk(cs->mu);
+            for (size_t i = 0; i < cs->active.size(); ++i) {
+                if (cs->active[i].hash == kh && cs->active[i].owner == me) {
+                    if (--cs->active[i].depth <= 0) {
+                        cs->active[i] = cs->active.back();
+                        cs->active.pop_back();
+                        notify = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if (notify) cs->cv.notify_all();
+    }
+    ConcurrentKeyGuard(const ConcurrentKeyGuard&) = delete;
+    ConcurrentKeyGuard& operator=(const ConcurrentKeyGuard&) = delete;
+};
+} // namespace
+
 #define MCJ_MAP_LOCK(m) std::unique_lock<std::recursive_mutex> __lk((m)->impl->mu, std::defer_lock); if ((m)->impl->synchronized_ops) __lk.lock()
 
 int32_t rt_Map_size(McjObj* self) {
     mcj_check_null(self);
     auto* m = as_map_base(self);
-    if (!m) return dyn_map_call0(self, "size", "()I").i;
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "size", "()I")) return fn(self, nullptr, 0).i;
+        return rt_Collection_size(rt_Map_entrySet(self));
+    }
     MCJ_MAP_LOCK(m);
     return static_cast<int32_t>(m->impl->entries.size());
 }
@@ -2053,7 +2167,16 @@ int32_t rt_Map_isEmpty(McjObj* self) {
 int32_t rt_Map_containsKey(McjObj* self, McjObj* k) {
     mcj_check_null(self);
     auto* m = as_map_base(self);
-    if (!m) return dyn_map_call1(self, "containsKey", "(Ljava/lang/Object;)Z", k).i != 0 ? 1 : 0;
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "containsKey", "(Ljava/lang/Object;)Z")) {
+            McjSlot a[1]; a[0].r = k; return fn(self, a, 1).i != 0 ? 1 : 0;
+        }
+        McjObj* it = rt_Map_entrySet(self)->j_iterator();
+        while (it->j_hasNext()) {
+            if (java_eq(k, rt_MapEntry_getKey(it->j_next()))) return 1;
+        }
+        return 0;
+    }
     MCJ_MAP_LOCK(m);
     return m->impl->find_key(k) != m->impl->entries.end() ? 1 : 0;
 }
@@ -2078,7 +2201,17 @@ int32_t rt_Map_containsValue(McjObj* self, McjObj* v) {
 McjObj* rt_Map_get(McjObj* self, McjObj* k) {
     mcj_check_null(self);
     auto* m = as_map_base(self);
-    if (!m) return dyn_map_call1(self, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", k).r;
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "get", "(Ljava/lang/Object;)Ljava/lang/Object;")) {
+            McjSlot a[1]; a[0].r = k; return fn(self, a, 1).r;
+        }
+        McjObj* it = rt_Map_entrySet(self)->j_iterator();
+        while (it->j_hasNext()) {
+            McjObj* e = it->j_next();
+            if (java_eq(k, rt_MapEntry_getKey(e))) return rt_MapEntry_getValue(e);
+        }
+        return nullptr;
+    }
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     if (it == m->impl->entries.end()) return nullptr;
@@ -2235,6 +2368,28 @@ McjObj* rt_Map_computeIfAbsent(McjObj* self, McjObj* k, McjObj* fn) {
         if (nv != nullptr) rt_Map_put(self, k, nv);
         return nv;
     }
+    if (m->impl->is_concurrent) {
+        if (!m->impl->allow_null_key && !k) mcj_throw_npe();
+        {
+            std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+            auto it = m->impl->find_key(k);
+            if (it != m->impl->entries.end() && it->second != nullptr) return it->second;
+        }
+        ConcurrentKeyGuard kg(m->impl, k);
+        {
+            std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+            auto it = m->impl->find_key(k);
+            if (it != m->impl->entries.end() && it->second != nullptr) return it->second;
+        }
+        McjObj* nv = fn->j_apply(k);
+        if (nv != nullptr) {
+            std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+            auto it = m->impl->find_key(k);
+            if (it != m->impl->entries.end() && it->second != nullptr) return it->second;
+            m->impl->put(k, nv);
+        }
+        return nv;
+    }
     MCJ_MAP_LOCK(m);
     auto it = m->impl->find_key(k);
     if (it != m->impl->entries.end() && it->second != nullptr) return it->second;
@@ -2255,6 +2410,25 @@ McjObj* rt_Map_merge(McjObj* self, McjObj* k, McjObj* v, McjObj* fn) {
         McjObj* nv = old ? fn->j_biApply(old, v) : v;
         if (!nv) rt_Map_remove(self, k);
         else rt_Map_put(self, k, nv);
+        return nv;
+    }
+    if (m->impl->is_concurrent) {
+        if (!m->impl->allow_null_key && !k) mcj_throw_npe();
+        ConcurrentKeyGuard kg(m->impl, k);
+        McjObj* old = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+            auto it = m->impl->find_key(k);
+            old = (it != m->impl->entries.end()) ? it->second : nullptr;
+            if (!old) {
+                m->impl->put(k, v);
+                return v;
+            }
+        }
+        McjObj* nv = fn->j_biApply(old, v);
+        std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+        if (!nv) m->impl->remove_key(k);
+        else m->impl->put(k, nv);
         return nv;
     }
     MCJ_MAP_LOCK(m);
@@ -2278,6 +2452,15 @@ void rt_Map_forEach(McjObj* self, McjObj* bi_consumer) {
             McjObj* e = it->j_next();
             bi_consumer->j_biAccept(rt_MapEntry_getKey(e), rt_MapEntry_getValue(e));
         }
+        return;
+    }
+    if (m->impl->is_concurrent) {
+        std::vector<std::pair<McjObj*, McjObj*>> snap;
+        {
+            std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+            snap.assign(m->impl->entries.begin(), m->impl->entries.end());
+        }
+        for (const auto& kv : snap) bi_consumer->j_biAccept(kv.first, kv.second);
         return;
     }
     MCJ_MAP_LOCK(m);
@@ -2321,6 +2504,12 @@ McjObj* rt_Map_lastKey(McjObj* self) {
 }
 McjObj* rt_Map_ceilingKey(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
+    if (m->impl->mode == MapMode::TREE) {
+        if (!m->impl->comparator && !k) mcj_throw_npe();
+        auto tit = m->impl->tree_index.lower_bound(k);
+        return tit == m->impl->tree_index.end() ? nullptr : tit->first;
+    }
     for (const auto& kv : m->impl->entries) {
         if (cmp_objs(kv.first, k, m->impl->comparator) >= 0) return kv.first;
     }
@@ -2328,6 +2517,12 @@ McjObj* rt_Map_ceilingKey(McjObj* self, McjObj* k) {
 }
 McjObj* rt_Map_higherKey(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
+    if (m->impl->mode == MapMode::TREE) {
+        if (!m->impl->comparator && !k) mcj_throw_npe();
+        auto tit = m->impl->tree_index.upper_bound(k);
+        return tit == m->impl->tree_index.end() ? nullptr : tit->first;
+    }
     for (const auto& kv : m->impl->entries) {
         if (cmp_objs(kv.first, k, m->impl->comparator) > 0) return kv.first;
     }
@@ -2335,6 +2530,14 @@ McjObj* rt_Map_higherKey(McjObj* self, McjObj* k) {
 }
 McjObj* rt_Map_floorKey(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
+    if (m->impl->mode == MapMode::TREE) {
+        if (!m->impl->comparator && !k) mcj_throw_npe();
+        auto tit = m->impl->tree_index.upper_bound(k);
+        if (tit == m->impl->tree_index.begin()) return nullptr;
+        --tit;
+        return tit->first;
+    }
     McjObj* best = nullptr;
     for (const auto& kv : m->impl->entries) {
         if (cmp_objs(kv.first, k, m->impl->comparator) <= 0) best = kv.first;
@@ -2344,6 +2547,14 @@ McjObj* rt_Map_floorKey(McjObj* self, McjObj* k) {
 }
 McjObj* rt_Map_lowerKey(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
+    if (m->impl->mode == MapMode::TREE) {
+        if (!m->impl->comparator && !k) mcj_throw_npe();
+        auto tit = m->impl->tree_index.lower_bound(k);
+        if (tit == m->impl->tree_index.begin()) return nullptr;
+        --tit;
+        return tit->first;
+    }
     McjObj* best = nullptr;
     for (const auto& kv : m->impl->entries) {
         if (cmp_objs(kv.first, k, m->impl->comparator) < 0) best = kv.first;
@@ -2378,6 +2589,13 @@ McjObj* rt_Map_pollLastEntry(McjObj* self) {
 McjObj* rt_Map_floorEntry(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     MCJ_MAP_LOCK(m);
+    if (m->impl->mode == MapMode::TREE) {
+        if (!m->impl->comparator && !k) mcj_throw_npe();
+        auto tit = m->impl->tree_index.upper_bound(k);
+        if (tit == m->impl->tree_index.begin()) return nullptr;
+        --tit;
+        return mcj_alloc<McjMapEntryObj>(tit->second->first, tit->second->second, m);
+    }
     const std::pair<McjObj*, McjObj*>* best = nullptr;
     for (const auto& kv : m->impl->entries) {
         if (cmp_objs(kv.first, k, m->impl->comparator) <= 0) best = &kv;
@@ -4136,6 +4354,25 @@ McjObj* rt_Map_computeIfPresent(McjObj* self, McjObj* k, McjObj* fn) {
         rt_Map_remove(self, k);
         return nullptr;
     }
+    if (m->impl->is_concurrent) {
+        if (!m->impl->allow_null_key && !k) mcj_throw_npe();
+        ConcurrentKeyGuard kg(m->impl, k);
+        McjObj* old = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+            auto it = m->impl->find_key(k);
+            if (it == m->impl->entries.end() || it->second == nullptr) return nullptr;
+            old = it->second;
+        }
+        McjObj* nv = fn->j_biApply(k, old);
+        std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+        if (nv != nullptr) {
+            m->impl->put(k, nv);
+            return nv;
+        }
+        m->impl->remove_key(k);
+        return nullptr;
+    }
     std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
     if (m->impl->synchronized_ops) lk.lock();
     auto it = m->impl->find_key(k);
@@ -4165,6 +4402,28 @@ McjObj* rt_Map_compute(McjObj* self, McjObj* k, McjObj* fn) {
         rt_Map_put(self, k, nv);
         return nv;
     }
+    if (m->impl->is_concurrent) {
+        if (!m->impl->allow_null_key && !k) mcj_throw_npe();
+        ConcurrentKeyGuard kg(m->impl, k);
+        McjObj* old = nullptr;
+        bool present = false;
+        {
+            std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+            auto it = m->impl->find_key(k);
+            if (it != m->impl->entries.end()) {
+                present = true;
+                old = it->second;
+            }
+        }
+        McjObj* nv = fn->j_biApply(k, old);
+        std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+        if (nv == nullptr) {
+            if (present || m->impl->find_key(k) != m->impl->entries.end()) m->impl->remove_key(k);
+            return nullptr;
+        }
+        m->impl->put(k, nv);
+        return nv;
+    }
     std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
     if (m->impl->synchronized_ops) lk.lock();
     auto it = m->impl->find_key(k);
@@ -4192,6 +4451,21 @@ void rt_Map_replaceAll(McjObj* self, McjObj* fn) {
         }
         return;
     }
+    if (m->impl->is_concurrent) {
+        std::vector<std::pair<McjObj*, McjObj*>> snap;
+        {
+            std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+            snap.assign(m->impl->entries.begin(), m->impl->entries.end());
+        }
+        for (const auto& kv : snap) {
+            McjObj* nv = fn->j_biApply(kv.first, kv.second);
+            if (!m->impl->allow_null_val && !nv) mcj_throw_npe();
+            std::lock_guard<std::recursive_mutex> lk(m->impl->mu);
+            auto it = m->impl->find_key(kv.first);
+            if (it != m->impl->entries.end()) it->second = nv;
+        }
+        return;
+    }
     std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
     if (m->impl->synchronized_ops) lk.lock();
     for (auto& kv : m->impl->entries) {
@@ -4208,6 +4482,13 @@ McjObj* rt_Map_subMap(McjObj* self, McjObj* from, McjObj* to) {
     if (cmp_objs(from, to, m->impl->comparator) > 0) mcj_throw_iae("fromKey > toKey");
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
     out->impl->comparator = m->impl->comparator;
+    if (m->impl->mode == MapMode::TREE) {
+        auto end = m->impl->tree_index.lower_bound(to);
+        for (auto it = m->impl->tree_index.lower_bound(from); it != end; ++it) {
+            out->impl->put(it->second->first, it->second->second);
+        }
+        return out;
+    }
     for (const auto& kv : m->impl->entries) {
         if (cmp_objs(kv.first, from, m->impl->comparator) >= 0 &&
             cmp_objs(kv.first, to, m->impl->comparator) < 0) {
@@ -4220,6 +4501,14 @@ McjObj* rt_Map_headMap(McjObj* self, McjObj* to) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
     out->impl->comparator = m->impl->comparator;
+    if (m->impl->mode == MapMode::TREE) {
+        if (!m->impl->comparator && !to) mcj_throw_npe();
+        auto end = m->impl->tree_index.lower_bound(to);
+        for (auto it = m->impl->tree_index.begin(); it != end; ++it) {
+            out->impl->put(it->second->first, it->second->second);
+        }
+        return out;
+    }
     for (const auto& kv : m->impl->entries) {
         if (cmp_objs(kv.first, to, m->impl->comparator) < 0) out->impl->put(kv.first, kv.second);
     }
@@ -4229,6 +4518,13 @@ McjObj* rt_Map_tailMap(McjObj* self, McjObj* from) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
     out->impl->comparator = m->impl->comparator;
+    if (m->impl->mode == MapMode::TREE) {
+        if (!m->impl->comparator && !from) mcj_throw_npe();
+        for (auto it = m->impl->tree_index.lower_bound(from); it != m->impl->tree_index.end(); ++it) {
+            out->impl->put(it->second->first, it->second->second);
+        }
+        return out;
+    }
     for (const auto& kv : m->impl->entries) {
         if (cmp_objs(kv.first, from, m->impl->comparator) >= 0) out->impl->put(kv.first, kv.second);
     }
@@ -5972,6 +6268,78 @@ int32_t rt_AbstractList_equals(McjObj* self, McjObj* other) {
         if (!java_eq(it1->j_next(), it2->j_next())) return 0;
     }
     return (!it1->j_hasNext() && !it2->j_hasNext()) ? 1 : 0;
+}
+int32_t rt_AbstractList_hashCode(McjObj* self) {
+    mcj_check_null(self);
+    ColDepthGuard dg;
+    uint32_t h = 1;
+    McjObj* it = self->j_iterator();
+    while (it->j_hasNext()) {
+        McjObj* e = it->j_next();
+        h = 31u * h + (e ? static_cast<uint32_t>(e->j_hashCode()) : 0u);
+    }
+    return static_cast<int32_t>(h);
+}
+int32_t rt_AbstractSet_equals(McjObj* self, McjObj* other) {
+    mcj_check_null(self);
+    if (self == other) return 1;
+    if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Set)) return 0;
+    ColDepthGuard dg;
+    if (rt_Collection_size(other) != rt_Collection_size(self)) return 0;
+    try {
+        return rt_Collection_containsAll(self, other) != 0 ? 1 : 0;
+    } catch (McjObj* ex) {
+        if (mcj_instanceof(ex, &MCJ_CLS_java_lang_ClassCastException) ||
+            mcj_instanceof(ex, &MCJ_CLS_java_lang_NullPointerException)) return 0;
+        throw;
+    }
+}
+int32_t rt_AbstractSet_hashCode(McjObj* self) {
+    mcj_check_null(self);
+    ColDepthGuard dg;
+    uint32_t h = 0;
+    McjObj* it = self->j_iterator();
+    while (it->j_hasNext()) {
+        McjObj* e = it->j_next();
+        if (e) h += static_cast<uint32_t>(e->j_hashCode());
+    }
+    return static_cast<int32_t>(h);
+}
+int32_t rt_AbstractMap_equals(McjObj* self, McjObj* other) {
+    mcj_check_null(self);
+    if (self == other) return 1;
+    if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Map)) return 0;
+    ColDepthGuard dg;
+    if (rt_Map_size(other) != rt_Map_size(self)) return 0;
+    try {
+        McjObj* it = rt_Map_entrySet(self)->j_iterator();
+        while (it->j_hasNext()) {
+            McjObj* e = it->j_next();
+            McjObj* k = rt_MapEntry_getKey(e);
+            McjObj* v = rt_MapEntry_getValue(e);
+            if (!v) {
+                if (rt_Map_get(other, k) != nullptr || !rt_Map_containsKey(other, k)) return 0;
+            } else {
+                if (!java_eq(v, rt_Map_get(other, k))) return 0;
+            }
+        }
+        return 1;
+    } catch (McjObj* ex) {
+        if (mcj_instanceof(ex, &MCJ_CLS_java_lang_ClassCastException) ||
+            mcj_instanceof(ex, &MCJ_CLS_java_lang_NullPointerException)) return 0;
+        throw;
+    }
+}
+int32_t rt_AbstractMap_hashCode(McjObj* self) {
+    mcj_check_null(self);
+    ColDepthGuard dg;
+    uint32_t h = 0;
+    McjObj* it = rt_Map_entrySet(self)->j_iterator();
+    while (it->j_hasNext()) {
+        McjObj* e = it->j_next();
+        if (e) h += static_cast<uint32_t>(e->j_hashCode());
+    }
+    return static_cast<int32_t>(h);
 }
 int32_t rt_AbstractCollection_remove(McjObj* self, McjObj* o) {
     mcj_check_null(self);
