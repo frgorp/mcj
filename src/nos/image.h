@@ -12,7 +12,7 @@
 namespace nos {
 using Word = unsigned long;
 constexpr int Page = 4096, TidOffset = 720;
-constexpr int MaxThreads = 512, StackSize = 16384, Workers = 4;
+constexpr int MaxThreads = 512, StackSize = 16384;
 constexpr int MaxXstate = 16384, MaxFiles = 2048, MaxMaps = 8192, MaxRuns = 262144;
 struct Machine {
     char release[80], boot_id[40];
@@ -63,9 +63,9 @@ struct State {
     Image image;
     Map old[MaxMaps];
     Word island_end;
-    int old_count, pages, next_run, barrier, workers[Workers];
+    int old_count, pages, barrier;
     alignas(Page) char bounce[3][16 * Page];
-    alignas(16) char stacks[MaxThreads + Workers][StackSize];
+    alignas(16) char stacks[MaxThreads][StackSize];
 };
 extern "C" void nos_restore(State*);
 extern "C" char nos_begin[], nos_end[];

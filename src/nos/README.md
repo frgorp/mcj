@@ -39,6 +39,13 @@ place, restarting the read with the new caller's stdin. Stdout and stderr are
 also inherited; **environment and working directory are from checkpoint**.
 Restores can run in parallel if the application isolates its own outputs.
 
+Restore overlays aligned nonzero pages from `pages.bin` with `MAP_PRIVATE`.
+Untouched pages remain demand-paged, and concurrent restores share file data
+but not writes. No image descriptor remains open in the application. Store the
+image on a filesystem that permits executable private mappings (required for
+JIT pages); an incompatible mount returns 42. Never truncate the backing file
+while a restored process runs. Remove stale images by unlinking, not rewriting.
+
 The optional key file should identify JVM flags, program and toolchain versions,
 and any other build inputs not covered by open files and mappings. Restore
 returns 42 for incompatible images or setup failures; use a cold build instead.

@@ -137,21 +137,27 @@ void dump_pages(int pid, Image& im, int fd) {
     static Word entries[65536];
     static char data[256 * Page];
     static const char zero[Page]{};
+    // pages.bin has no header or byte-sized records. It starts at offset 0,
+    // and both the packed write cursor and the run cursor advance by Page.
+    // Never coalesce across VMAs: permissions can differ at their boundary.
+    int first_run = 0;
     auto add = [&](Word addr, Word off) {
-        if (im.h.runs) {
+        if (im.h.runs > first_run) {
             Run& last = im.runs[im.h.runs - 1];
             Word next = last.offset >= Guard ? last.offset : last.offset + last.size;
-            if (last.addr + last.size == addr && next == off && last.size < sizeof data) {
+            if (last.addr + last.size == addr && next == off) {
                 last.size += Page;
                 return;
             }
         }
         require(im.h.runs < MaxRuns, "too many page runs");
+        require(off >= Guard || off % Page == 0, "unaligned checkpoint run");
         im.runs[im.h.runs++] = {addr, Page, off};
     };
     for (int i = 0; i < im.h.maps; ++i) {
         const auto& m = im.maps[i];
         if (m.kind >= Vvar || m.shared) continue;
+        first_run = im.h.runs;
         // Clean file pages come from the validated file. Private COW pages
         // must override it even when zero. Absent anonymous pages stay lazy.
         auto needed = [&](Word bits) {

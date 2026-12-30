@@ -22,7 +22,7 @@ File describe(const string& path, int fd) {
     return f;
 }
 namespace {
-constexpr char Magic[] = "MCJNOS\0\2";
+constexpr char Magic[] = "MCJNOS\0\3";
 constexpr Word Seed = 14695981039346656037UL;
 Word hash(const void* data, size_t size, Word h = Seed) {
     auto p = static_cast<const unsigned char*>(data);

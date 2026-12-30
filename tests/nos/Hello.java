@@ -6,6 +6,11 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 
 public final class Hello {
+    private static long hotLoop() {
+        long result = 0;
+        for (int i = 0; i < 5_000_000; ++i) result += i;
+        return result;
+    }
     public static void main(String[] args) throws Exception {
         var release = new CountDownLatch(1);
         var ready = new CountDownLatch(3);
@@ -21,12 +26,13 @@ public final class Hello {
         }
         ready.await();
         long old = Long.parseLong(Files.readSymbolicLink(Path.of("/proc/self")).toString());
+        long before = hotLoop(); // exercise JIT mappings before and after checkpoint
         System.gc();
         var reader = new BufferedReader(new InputStreamReader(System.in));
         long start = System.nanoTime();
         Files.createFile(Path.of(args[0]));
         String input = reader.readLine();
-        if (input == null || System.nanoTime() <= start) throw new AssertionError();
+        if (input == null || System.nanoTime() <= start || hotLoop() != before) throw new AssertionError();
         release.countDown();
         for (Thread t : threads) t.join();
         byte[] data = new byte[50 << 20];

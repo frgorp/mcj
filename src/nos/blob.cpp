@@ -92,43 +92,47 @@ void spawn(State* s, int index, Entry entry, Word tid, Word tls, Word clear_tid)
                    "r"(fs), "r"(state), "r"(slot), "b"(entry) : "rcx", "r11", "memory", "cc");
     ok(result, "clone");
 }
-void load(State* s) {
-    auto& im = s->image;
-    for (;;) {
-        int i = __atomic_fetch_add(&s->next_run, 1, __ATOMIC_RELAXED);
-        if (i >= im.h.runs) return;
-        auto& r = im.runs[i];
-        if (r.offset == Guard) continue;
-        if (r.offset == Zero) {
-            clear(r.addr, r.size);
-            continue;
-        }
-        for (Word off = 0; off < r.size;) {
-            long n = raw(SYS_pread64, s->pages, r.addr+off, r.size-off, r.offset+off);
-            if (n <= 0) fail("pread", n);
-            off += n;
-        }
+// Aligned runs stay file-backed until written. Each restore gets independent
+// COW pages, and the kernel retains the backing inode after close/unlink.
+void overlay(int fd, const Run& r, int prot) {
+    if (r.offset == Guard) return;
+    if (r.offset == Zero) {
+        clear(r.addr, r.size); // explicit private override of original file data
+        return;
     }
-}
-void worker(State* s, int) {
-    load(s);
-    raw(SYS_exit, 0);
-    __builtin_unreachable();
+    if ((r.addr | r.size | r.offset) % Page == 0) {
+        ok(raw(SYS_mmap, r.addr, r.size, prot, MAP_PRIVATE | MAP_FIXED, fd, r.offset),
+           "map private image pages");
+        return;
+    }
+    // A partial run cannot replace its neighbors. Copy just its bytes into
+    // the initial writable VMA; executable mappings must obey mount policy.
+    if (prot & PROT_EXEC) fail("unaligned executable run", 0);
+    for (Word off = 0; off < r.size;) {
+        long n = raw(SYS_pread64, fd, r.addr + off, r.size - off, r.offset + off);
+        if (n <= 0) fail("pread", n);
+        off += n;
+    }
 }
 void pages(State* s) {
     auto& im = s->image;
-    for (int i = 1; i < Workers; ++i)
-        spawn(s, MaxThreads + i, worker, Word(&s->workers[i]), 0, Word(&s->workers[i]));
-    load(s);
-    for (int i = 1; i < Workers; ++i)
-        while (int tid = __atomic_load_n(&s->workers[i], __ATOMIC_ACQUIRE))
-            raw(SYS_futex, Word(&s->workers[i]), FUTEX_WAIT, tid);
-    raw(SYS_close, s->pages);
+    int run = 0;
     for (int i = 0; i < im.h.maps; ++i) {
         const auto& m = im.maps[i];
-        if (m.kind < Vvar && !m.shared && m.prot != (PROT_READ | PROT_WRITE))
+        if (m.kind >= Vvar || m.shared) continue;
+        const Word end = m.start + m.size;
+        while (run < im.h.runs && im.runs[run].addr < end) {
+            const auto& r = im.runs[run++];
+            if (r.addr < m.start || r.size > end - r.addr ||
+                (r.offset < Guard && (r.offset > im.h.bytes || r.size > im.h.bytes - r.offset)))
+                fail("invalid image run", 0);
+            overlay(s->pages, r, m.prot);
+        }
+        if (m.prot != (PROT_READ | PROT_WRITE))
             ok(raw(SYS_mprotect, m.start, m.size, m.prot), "mprotect");
     }
+    if (run != im.h.runs) fail("unmapped image run", 0);
+    ok(raw(SYS_close, s->pages), "close pages");
     for (int i = 0; i < im.h.runs; ++i) {
         const auto& r = im.runs[i];
         if (r.offset == Guard)

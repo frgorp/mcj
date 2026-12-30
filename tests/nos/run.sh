@@ -29,7 +29,10 @@ payload() {
     cat "$name"
     grep -q "input=$name" "$name"
     grep -q "$expected" "$name"
-    if [[ $name == im* ]]; then grep -qx "received $name" "$name.err"; fi
+    if [[ $name == im* ]]; then
+        grep -qx "received $name" "$name.err"
+        grep -q "cow=${name:2:1} " "$name"
+    fi
 }
 series() {
     local im=$1 expected=$2
@@ -48,7 +51,10 @@ printf abc > data
 echo v1 > key
 run SNAP=yes "$nos" checkpoint im --key-file key --wait-stdin ready -- ./basic ready
 [[ $(stat -c %a im) == 700 && $(stat -c %a im/meta.bin) == 600 && $(stat -c %a im/pages.bin) == 600 ]]
+[[ $(( $(stat -c %s im/pages.bin) % 4096 )) == 0 ]]
+before=$(cksum im/pages.bin)
 series im counter=42 --key-file key
+[[ $(cksum im/pages.bin) == "$before" ]]
 
 echo v2 > key
 stale
@@ -67,7 +73,15 @@ touch -r basic timestamp
 touch -d @1234 basic
 stale
 touch -r timestamp basic
+cp im/pages.bin saved-pages
+truncate -s -1 im/pages.bin
+stale
+mv saved-pages im/pages.bin
 cp im/meta.bin original
+# A v2 image must force a cold rebuild rather than invoke the restorer.
+printf '\002' | dd of=im/meta.bin bs=1 seek=7 conv=notrunc status=none
+stale
+cp original im/meta.bin
 boot=$(cat /proc/sys/kernel/random/boot_id)
 # Alter only our copy of the saved boot ID, never the host's state.
 LC_ALL=C sed -i "s/$boot/XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX/" im/meta.bin
