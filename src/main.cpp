@@ -11,6 +11,7 @@
 #include "kotlin/kotlin_runner.h"
 #include "kotlin/kt_frontend.h"
 #include "native/aot_compiler.h"
+#include "native/aot_loader.h"
 
 #include <filesystem>
 #include <iostream>
@@ -31,28 +32,36 @@ void print_usage() {
         "  mcj test <project-dir> [--filter <pattern>] [--compile-only] [--clean] [-Dkey=value ...]\n"
         "  mcj lint <project-dir> [--strict] [--sdk-lint]\n"
         "  mcj dex <input.class|dir|jar ...> -o <classes.dex>\n"
-        "  mcj aot <input.java|.kt|.class|.jar|dir ...> -o <out_bin> [--target host|android-arm64] [--shared] [--main <cls>]\n"
+        "  mcj aot <input.java|.kt|.class|.jar|dir ...> -o <out_bin> [aot options]\n"
         "\n"
         "Options:\n"
-        "  -d <dir>               Output directory for .class files (default: .)\n"
-        "  -cp, -classpath <cp>   Colon-separated classpath (.jar, .aar, .jmod, or dirs)\n"
-        "  --android-sdk <path>   Android SDK path (auto-detected from $ANDROID_HOME)\n"
-        "  --api <level>          Android API level for android.jar (default: latest)\n"
-        "  --no-android           Do not auto-load android.jar (use JDK stdlib)\n"
-        "  --k2                   Force Kotlin .kt files through one-shot Kotlin K2 compiler\n"
-        "  --dex <out.dex>        Emit Android classes.dex directly (skips d8!)\n"
-        "  --dex-only <out.dex>   Emit only classes.dex (do not write .class files)\n"
-        "  --native <out>         AOT-compile to native ELF binary (or .so with --shared)\n"
-        "  --target <arch>        AOT target: host (default) or android-arm64 (NDK)\n"
-        "  --shared               AOT-compile as shared library (.so) instead of executable\n"
-        "  --main <class>         Explicit main class for AOT entry point\n"
-        "  --emit-cpp             Write generated AOT C++ source instead of invoking C++ compiler\n"
-        "  --keep-cpp             Keep generated intermediate .cpp file alongside AOT binary\n"
-        "  -O0..-O3               AOT native optimization level (default: -O3)\n"
-        "  --stats                Print phase timing breakdown\n"
-        "  -v, --version          Show version\n"
-        "  -h, --help             Show this help\n"
-        "  @argfile               Read additional arguments from file\n";
+        "  -d <dir>                   Output directory for .class files (default: .)\n"
+        "  -cp, -classpath <cp>       Colon-separated classpath (.jar, .aar, .jmod, dirs, or dir/*)\n"
+        "  --android-sdk <path>       Android SDK path (auto-detected from $ANDROID_HOME)\n"
+        "  --api <level>              Android API level for android.jar (default: latest)\n"
+        "  --no-android               Do not auto-load android.jar (use JDK stdlib)\n"
+        "  --k2                       Force Kotlin .kt files through one-shot Kotlin K2 compiler\n"
+        "  --dex <out.dex>            Emit Android classes.dex directly (skips d8!)\n"
+        "  --dex-only <out.dex>       Emit only classes.dex (do not write .class files)\n"
+        "  --native <out>             AOT-compile to native ELF binary (or .so with --shared)\n"
+        "  --target <arch>            AOT target: host (default) or android-arm64 (NDK)\n"
+        "  --shared                   AOT-compile as shared library (.so) instead of executable\n"
+        "  --main <class>             Explicit main class for AOT entry point (overrides MANIFEST.MF)\n"
+        "  --keep <class|glob>        Preserve class/package pattern during AOT tree-shaking (repeatable)\n"
+        "  --all-classes              Disable AOT reachability tree-shaking\n"
+        "  --shake-methods            Enable method-level RTA tree-shaking in AOT loader\n"
+        "  --no-resources             Do not embed non-.class JAR resources in AOT binary\n"
+        "  --release-version <N>      Target Java version for Multi-Release JARs (default: 25)\n"
+        "  -j, --jobs <N>             Parallel C++ compilation jobs for AOT (default: auto)\n"
+        "  --max-classes-per-tu <N>   Classes per generated AOT C++ translation unit (default: 24)\n"
+        "  --emit-cpp                 Write generated AOT C++ source instead of invoking C++ compiler\n"
+        "  --keep-cpp                 Keep generated intermediate .cpp file(s) alongside AOT binary\n"
+        "  -O0..-O3                   AOT native optimization level (default: -O3)\n"
+        "  --verbose                  Verbose loader & AOT diagnostics\n"
+        "  --stats                    Print phase timing breakdown\n"
+        "  -v, --version              Show version\n"
+        "  -h, --help                 Show this help\n"
+        "  @argfile                   Read additional arguments from file\n";
 }
 
 bool compile_sources_in_memory(
@@ -140,6 +149,36 @@ bool compile_sources_in_memory(
     return true;
 }
 
+std::vector<std::string> expand_cli_args(int argc, char** argv, int start_idx) {
+    std::vector<std::string> args;
+    for (int i = start_idx; i < argc; ++i) {
+        std::string a = argv[i];
+        if (!a.empty() && a[0] == '@' && a.size() > 1) {
+            std::string content;
+            if (mcj::read_file_string(a.substr(1), content)) {
+                std::string cur;
+                char quote = 0;
+                for (char c : content) {
+                    if (quote) {
+                        if (c == quote) quote = 0;
+                        else cur.push_back(c);
+                    } else if (c == '"' || c == '\'') {
+                        quote = c;
+                    } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                        if (!cur.empty()) { args.push_back(cur); cur.clear(); }
+                    } else {
+                        cur.push_back(c);
+                    }
+                }
+                if (!cur.empty()) args.push_back(cur);
+            }
+        } else {
+            args.push_back(std::move(a));
+        }
+    }
+    return args;
+}
+
 int run_aot_subcommand(int argc, char** argv) {
     mcj::Timer total_t;
     mcj::AotOptions opts;
@@ -147,29 +186,55 @@ int run_aot_subcommand(int argc, char** argv) {
     std::vector<std::string> kt_files;
     std::vector<std::string> bin_inputs;
     std::vector<std::string> cp_entries;
+    std::vector<std::string> keep_patterns;
+    bool all_classes = false;
+    bool shake_methods = false;
+    bool embed_resources = true;
+    int release_version = 25;
+    int jobs = 0;
+    int max_classes_per_tu = 24;
+    bool verbose = false;
     bool use_android = false;
     int api_level = 0;
     std::string android_sdk = mcj::detect_android_sdk();
 
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if ((a == "-o" || a == "--output") && i + 1 < argc) opts.output_path = argv[++i];
-        else if (a == "--main" && i + 1 < argc) opts.main_class = argv[++i];
-        else if (a == "--target" && i + 1 < argc) opts.target = argv[++i];
+    std::vector<std::string> args = expand_cli_args(argc, argv, 2);
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if ((a == "-o" || a == "--output") && i + 1 < args.size()) opts.output_path = args[++i];
+        else if (a == "--main" && i + 1 < args.size()) opts.main_class = args[++i];
+        else if (a == "--target" && i + 1 < args.size()) opts.target = args[++i];
         else if (a == "--shared") opts.shared_lib = true;
         else if (a == "--emit-cpp") opts.emit_cpp_only = true;
         else if (a == "--keep-cpp") opts.keep_cpp = true;
         else if (a == "--stats") opts.stats = true;
+        else if (a == "--verbose" || a == "-v") verbose = true;
+        else if (a == "--all-classes") all_classes = true;
+        else if (a == "--shake-methods") shake_methods = true;
+        else if (a == "--no-resources") embed_resources = false;
+        else if (a == "--keep" && i + 1 < args.size()) keep_patterns.push_back(args[++i]);
+        else if ((a == "-j" || a == "--jobs") && i + 1 < args.size()) jobs = std::atoi(args[++i].c_str());
+        else if (mcj::starts_with(a, "-j") && a.size() > 2) jobs = std::atoi(a.c_str() + 2);
+        else if (a == "--max-classes-per-tu" && i + 1 < args.size()) max_classes_per_tu = std::atoi(args[++i].c_str());
+        else if ((a == "--release-version" || a == "--java-version") && i + 1 < args.size()) {
+            release_version = std::atoi(args[++i].c_str());
+        }
         else if (a == "-O0") opts.opt_level = 0;
         else if (a == "-O1") opts.opt_level = 1;
         else if (a == "-O2") opts.opt_level = 2;
         else if (a == "-O3") opts.opt_level = 3;
-        else if ((a == "-cp" || a == "-classpath") && i + 1 < argc) cp_entries.push_back(argv[++i]);
-        else if (a == "--android-sdk" && i + 1 < argc) { android_sdk = argv[++i]; use_android = true; }
-        else if (a == "--api" && i + 1 < argc) { api_level = std::atoi(argv[++i]); use_android = true; }
+        else if ((a == "-cp" || a == "-classpath" || a == "--class-path") && i + 1 < args.size()) {
+            cp_entries.push_back(args[++i]);
+        }
+        else if (a == "--android-sdk" && i + 1 < args.size()) { android_sdk = args[++i]; use_android = true; }
+        else if (a == "--api" && i + 1 < args.size()) { api_level = std::atoi(args[++i].c_str()); use_android = true; }
         else if (a == "--android") use_android = true;
         else if (a == "--no-android") use_android = false;
         else if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        else if (!a.empty() && a[0] == '-') {
+            std::cerr << "mcj aot: unknown option: " << a << "\n";
+            return 1;
+        }
         else if (mcj::ends_with(a, ".java")) java_files.push_back(a);
         else if (mcj::ends_with(a, ".kt")) kt_files.push_back(a);
         else bin_inputs.push_back(a);
@@ -183,16 +248,67 @@ int run_aot_subcommand(int argc, char** argv) {
         opts.output_path = opts.emit_cpp_only ? "a.out.cpp" : (opts.shared_lib ? "libmcj_app.so" : "a.out");
     }
 
-    std::vector<std::vector<uint8_t>> class_bufs;
+    mcj::AotLoadOptions load_opts;
+    load_opts.inputs = bin_inputs;
+    load_opts.classpath = cp_entries;
+    load_opts.main_class = opts.main_class;
+    load_opts.keep_patterns = keep_patterns;
+    load_opts.all_classes = all_classes || opts.shared_lib;
+    load_opts.tree_shake = !load_opts.all_classes;
+    load_opts.shake_methods = shake_methods;
+    load_opts.embed_resources = embed_resources;
+    load_opts.target_java_version = release_version;
 
     if (!java_files.empty() || !kt_files.empty()) {
         std::vector<mcj::EmittedClass> emitted;
         if (!compile_sources_in_memory(java_files, kt_files, cp_entries, use_android, android_sdk, api_level, emitted)) {
             return 1;
         }
-        for (auto& ec : emitted) class_bufs.push_back(std::move(ec.bytes));
+        load_opts.memory_classes.reserve(emitted.size());
+        for (auto& ec : emitted) load_opts.memory_classes.push_back(std::move(ec.bytes));
     }
 
+    mcj::AotProgram program;
+    std::string err;
+    if (!mcj::load_aot_program(load_opts, program, err)) {
+        std::cerr << "mcj aot: " << err << "\n";
+        return 1;
+    }
+    if (verbose) {
+        for (const auto& w : program.warnings) {
+            std::cerr << "[mcj aot] warning: " << w << "\n";
+        }
+    }
+    if (opts.stats || verbose) {
+        std::cerr << "[mcj aot] loaded " << program.load_stats.classes_kept << "/"
+                  << program.load_stats.total_classes_scanned << " classes (pruned "
+                  << program.load_stats.classes_pruned << ", resources "
+                  << program.load_stats.resources_embedded << ", main="
+                  << (program.main_class.empty() ? "<none>" : mcj::slash_to_dot(program.main_class))
+                  << ") in " << program.load_stats.load_ms << " ms\n";
+    }
+
+    if (opts.main_class.empty() && !program.main_class.empty()) {
+        opts.main_class = program.main_class;
+    }
+
+#if __has_include("native/aot_types.h")
+    opts.jobs = jobs;
+    opts.max_classes_per_tu = max_classes_per_tu;
+    opts.all_classes = all_classes || opts.shared_lib;
+    opts.embed_resources = embed_resources;
+    opts.keep_patterns = keep_patterns;
+    opts.classpath = cp_entries;
+    opts.verbose = verbose;
+    if (!mcj::compile_program_to_native(program, opts, err)) {
+        std::cerr << "mcj aot: " << err << "\n";
+        return 1;
+    }
+#else
+    (void)jobs;
+    (void)max_classes_per_tu;
+    // Pre-merge compatibility path until compile_program_to_native lands from aot_compiler
+    std::vector<std::vector<uint8_t>> class_bufs = std::move(load_opts.memory_classes);
     for (const auto& inp : bin_inputs) {
         std::error_code ec;
         if (fs::is_directory(inp, ec)) {
@@ -211,25 +327,18 @@ int run_aot_subcommand(int argc, char** argv) {
                         if (z.extract_entry(e, b)) class_bufs.push_back(std::move(b));
                     }
                 }
-            } else {
-                std::cerr << "mcj aot: cannot open archive " << inp << "\n";
-                return 1;
             }
         } else {
             std::vector<uint8_t> b;
             if (mcj::read_file_bytes(inp, b)) class_bufs.push_back(std::move(b));
-            else {
-                std::cerr << "mcj aot: cannot read " << inp << "\n";
-                return 1;
-            }
         }
     }
-
-    std::string err;
     if (!mcj::compile_classes_to_native(class_bufs, opts, err)) {
         std::cerr << "mcj aot: " << err << "\n";
         return 1;
     }
+#endif
+
     if (opts.stats) {
         std::cerr << "[mcj aot] total " << total_t.elapsed_ms() << " ms\n";
     }
@@ -376,30 +485,21 @@ int main(int argc, char** argv) {
     if (sub == "aot") return run_aot_subcommand(argc, argv);
 
     // Expand @argfiles
-    std::vector<std::string> args;
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (!a.empty() && a[0] == '@' && a.size() > 1) {
-            std::string content;
-            if (mcj::read_file_string(a.substr(1), content)) {
-                std::string cur;
-                for (char c : content) {
-                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                        if (!cur.empty()) { args.push_back(cur); cur.clear(); }
-                    } else cur.push_back(c);
-                }
-                if (!cur.empty()) args.push_back(cur);
-            }
-        } else {
-            args.push_back(std::move(a));
-        }
-    }
+    std::vector<std::string> args = expand_cli_args(argc, argv, 1);
 
     std::string out_dir = ".";
     bool explicit_out_dir = false;
     std::string dex_out;
     std::string native_out;
     mcj::AotOptions aot_opts;
+    std::vector<std::string> aot_keep_patterns;
+    bool aot_all_classes = false;
+    bool aot_shake_methods = false;
+    bool aot_embed_resources = true;
+    int aot_release_version = 25;
+    int aot_jobs = 0;
+    int aot_max_classes_per_tu = 24;
+    bool aot_verbose = false;
     bool write_classes = true;
     bool use_android = true;
     bool show_stats = false;
@@ -414,7 +514,7 @@ int main(int argc, char** argv) {
         const std::string& a = args[i];
         if (a == "-h" || a == "--help") { print_usage(); return 0; }
         if (a == "-v" || a == "--version" || a == "-version") {
-            std::cout << "mcj 0.3.0\n";
+            std::cout << "mcj 0.4.0\n";
             return 0;
         }
         if (a == "-d" && i + 1 < args.size()) { out_dir = args[++i]; explicit_out_dir = true; }
@@ -430,6 +530,16 @@ int main(int argc, char** argv) {
         else if (a == "--target" && i + 1 < args.size()) { aot_opts.target = args[++i]; }
         else if (a == "--shared") { aot_opts.shared_lib = true; }
         else if (a == "--main" && i + 1 < args.size()) { aot_opts.main_class = args[++i]; }
+        else if (a == "--keep" && i + 1 < args.size()) { aot_keep_patterns.push_back(args[++i]); }
+        else if (a == "--all-classes") { aot_all_classes = true; }
+        else if (a == "--shake-methods") { aot_shake_methods = true; }
+        else if (a == "--no-resources") { aot_embed_resources = false; }
+        else if ((a == "--release-version" || a == "--java-version") && i + 1 < args.size()) {
+            aot_release_version = std::atoi(args[++i].c_str());
+        }
+        else if ((a == "-j" || a == "--jobs") && i + 1 < args.size()) { aot_jobs = std::atoi(args[++i].c_str()); }
+        else if (a == "--max-classes-per-tu" && i + 1 < args.size()) { aot_max_classes_per_tu = std::atoi(args[++i].c_str()); }
+        else if (a == "--verbose") { aot_verbose = true; }
         else if (a == "--emit-cpp") { aot_opts.emit_cpp_only = true; }
         else if (a == "--keep-cpp") { aot_opts.keep_cpp = true; }
         else if (a == "-O0") { aot_opts.opt_level = 0; }
@@ -627,15 +737,56 @@ int main(int argc, char** argv) {
     double ms_aot = 0.0;
     if (!native_out.empty()) {
         mcj::Timer t_aot;
+        aot_opts.output_path = native_out;
+        std::string aot_err;
+#if __has_include("native/aot_types.h")
+        mcj::AotLoadOptions lopts;
+        lopts.classpath = cp_entries;
+        lopts.main_class = aot_opts.main_class;
+        lopts.keep_patterns = aot_keep_patterns;
+        lopts.all_classes = aot_all_classes || aot_opts.shared_lib;
+        lopts.tree_shake = !lopts.all_classes;
+        lopts.shake_methods = aot_shake_methods;
+        lopts.embed_resources = aot_embed_resources;
+        lopts.target_java_version = aot_release_version;
+        lopts.memory_classes.reserve(emitted.size());
+        for (auto& ec : emitted) lopts.memory_classes.push_back(ec.bytes);
+        mcj::AotProgram program;
+        if (!mcj::load_aot_program(lopts, program, aot_err)) {
+            std::cerr << "mcj: native AOT load failed: " << aot_err << "\n";
+            return 1;
+        }
+        aot_opts.jobs = aot_jobs;
+        aot_opts.max_classes_per_tu = aot_max_classes_per_tu;
+        aot_opts.all_classes = aot_all_classes || aot_opts.shared_lib;
+        aot_opts.embed_resources = aot_embed_resources;
+        aot_opts.keep_patterns = aot_keep_patterns;
+        aot_opts.classpath = cp_entries;
+        aot_opts.verbose = aot_verbose;
+        if (aot_opts.main_class.empty() && !program.main_class.empty()) {
+            aot_opts.main_class = program.main_class;
+        }
+        if (!mcj::compile_program_to_native(program, aot_opts, aot_err)) {
+            std::cerr << "mcj: native AOT failed: " << aot_err << "\n";
+            return 1;
+        }
+#else
+        (void)aot_keep_patterns;
+        (void)aot_all_classes;
+        (void)aot_shake_methods;
+        (void)aot_embed_resources;
+        (void)aot_release_version;
+        (void)aot_jobs;
+        (void)aot_max_classes_per_tu;
+        (void)aot_verbose;
         std::vector<std::vector<uint8_t>> bufs;
         bufs.reserve(emitted.size());
         for (auto& ec : emitted) bufs.push_back(ec.bytes);
-        aot_opts.output_path = native_out;
-        std::string aot_err;
         if (!mcj::compile_classes_to_native(bufs, aot_opts, aot_err)) {
             std::cerr << "mcj: native AOT failed: " << aot_err << "\n";
             return 1;
         }
+#endif
         ms_aot = t_aot.elapsed_ms();
     }
 

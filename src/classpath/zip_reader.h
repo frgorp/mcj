@@ -9,9 +9,11 @@ namespace mcj {
 struct ZipEntry {
     std::string name;
     uint16_t method = 0; // 0 = stored, 8 = deflated
-    uint32_t compressed_size = 0;
-    uint32_t uncompressed_size = 0;
-    uint32_t local_header_offset = 0;
+    uint64_t compressed_size = 0;
+    uint64_t uncompressed_size = 0;
+    uint64_t local_header_offset = 0;
+
+    bool is_directory() const { return !name.empty() && name.back() == '/'; }
 };
 
 class ZipArchive {
