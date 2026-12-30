@@ -125,3 +125,12 @@ This document tracks architectural, specification, and product questions raised 
   - `src/java/` compiles simple Android/Java sources in milliseconds (~20 ms warm) with zero external dependency or license entanglement (and shares AST lowering with `src/kotlin/kt_frontend.cpp`).
   - AOT-compiled `javac`/`ecj` would offer instant 100% JLS coverage (including full annotation processing and complex type inference), at the cost of a much larger stdlib/reflection surface in `libmcj_rt.a`, slower startup/binary size, and GPLv2+CPE / EPL-2.0 licensing.
 - **Pragmatic Default Proceeding Now:** Keep, expand, and optimize the native C++20 `src/java/` frontend (Java 8–21 constructs + bytecode/speed optimizations) while preserving the `javac.real` fallback shim for unsupported edge cases.
+
+---
+
+## 12. Native Java Frontend (`src/java/`) Tradeoffs
+
+- **Default classfile version (v49.0 vs. v60/v61):** Currently defaults to **v49.0** (auto-bumping to v52 for interface `default`/`static`/`InterfaceMethodref` and v55 for interface `private`, emitting `StackMapTable` for `>=v50`) for compile speed and DEX simplicity. `Record` and `PermittedSubclasses` attributes are emitted so `r instanceof Record`, accessors, and `equals`/`hashCode`/`toString` work, but reflective `Class.isRecord()` / `Class.isSealed()` on HotSpot require bumping to v60/v61 (or an opt-in `--release`/`-target`).
+- **DEX-ready lambdas & string concatenation vs. `invokedynamic`:** Lambdas and string concatenation continue lowering to synthetic `$$Lambda$N` classes and `StringBuilder` so outputs feed straight into `mcj dex` without desugaring. This trades off `invokedynamic`-specific reflection tests (3 of 261 in the spec suite). Confirm if a JVM-only flag to emit `invokedynamic` is desired later.
+- **External `@Retention` lookup table:** Same-CU `@interface` declarations read `@Retention` directly, while external classpath annotations use a curated lookup table because `ClassSummary` in `src/classpath/` does not yet index annotations. Confirm if indexing annotation metadata into `.mcjidx` is worth the added cache/parse cost.
+
