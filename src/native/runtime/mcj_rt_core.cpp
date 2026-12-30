@@ -1233,6 +1233,88 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_annotation_Annotation, MCJ_CID_ANNOTATIO
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Type, MCJ_CID_REFLECT_TYPE, "java/lang/reflect/Type", "java.lang.reflect.Type", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ConcurrentMap, MCJ_CID_CONCURRENT_MAP, "java/util/concurrent/ConcurrentMap", "java.util.concurrent.ConcurrentMap", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 
+// SDK-tool Phase A (apksigner)
+static const McjClassInfo* const kIfKey[] = { &MCJ_CLS_java_security_Key };
+static const McjClassInfo* const kIfKeySpec[] = { &MCJ_CLS_java_security_spec_KeySpec };
+static const McjClassInfo* const kIfAlgParamSpec[] = { &MCJ_CLS_java_security_spec_AlgorithmParameterSpec };
+static const McjClassInfo* const kIfPrincipal[] = { &MCJ_CLS_java_security_Principal, &MCJ_CLS_java_io_Serializable };
+static const McjClassInfo* const kIfCopyOpt[] = { &MCJ_CLS_java_nio_file_CopyOption };
+static const McjClassInfo* const kIfCloseablePA[] = { &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_lang_AutoCloseable };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Console, MCJ_CID_CONSOLE, "java/io/Console", "java.io.Console", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_PushbackInputStream, MCJ_CID_PUSHBACK_INPUTSTREAM, "java/io/PushbackInputStream", "java.io.PushbackInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterInputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream), nullptr, mcj_new_PushbackInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_RandomAccessFile, MCJ_CID_RANDOM_ACCESS_FILE, "java/io/RandomAccessFile", "java.io.RandomAccessFile", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfCloseablePA, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_RandomAccessFile);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_SecurityManager, MCJ_CID_SECURITY_MANAGER, "java/lang/SecurityManager", "java.lang.SecurityManager", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_net_URL, MCJ_CID_URL, "java/net/URL", "java.net.URL", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_FileChannel, MCJ_CID_FILE_CHANNEL, "java/nio/channels/FileChannel", "java.nio.channels.FileChannel", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCloseablePA, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_CopyOption, MCJ_CID_COPY_OPTION, "java/nio/file/CopyOption", "java.nio.file.CopyOption", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_StandardCopyOption, MCJ_CID_STANDARD_COPY_OPTION, "java/nio/file/StandardCopyOption", "java.nio.file.StandardCopyOption", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM, &MCJ_CLS_java_lang_Enum, kIfCopyOpt, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_LinkOption, MCJ_CID_LINK_OPTION, "java/nio/file/LinkOption", "java.nio.file.LinkOption", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM, &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_text_MessageFormat, MCJ_CID_MESSAGE_FORMAT, "java/text/MessageFormat", "java.text.MessageFormat", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_time_Instant, MCJ_CID_INSTANT, "java/time/Instant", "java.time.Instant", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Phaser, MCJ_CID_PHASER, "java/util/concurrent/Phaser", "java.util.concurrent.Phaser", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Phaser);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_jar_Manifest, MCJ_CID_JAR_MANIFEST, "java/util/jar/Manifest", "java.util.jar.Manifest", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_JarManifest);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_jar_Attributes, MCJ_CID_JAR_ATTRIBUTES, "java/util/jar/Attributes", "java.util.jar.Attributes", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfMap, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, mcj_new_JarAttributes);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_jar_Attributes_Name, MCJ_CID_JAR_ATTRIBUTES_NAME, "java/util/jar/Attributes$Name", "java.util.jar.Attributes$Name", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_JarAttributesName);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_logging_Logger, MCJ_CID_LOGGER, "java/util/logging/Logger", "java.util.logging.Logger", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_logging_Level, MCJ_CID_LOG_LEVEL, "java/util/logging/Level", "java.util.logging.Level", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_stream_LongStream, MCJ_CID_LONG_STREAM, "java/util/stream/LongStream", "java.util.stream.LongStream", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+#define MCJ_DEF_EX(sym, cid, iname, dname, sup, fn) \
+    MCJ_DEFINE_CLASS_INFO(sym, cid, iname, dname, MCJ_ACC_PUBLIC, &sup, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjThrowable), nullptr, fn)
+MCJ_DEF_EX(MCJ_CLS_java_security_GeneralSecurityException, MCJ_CID_GENERAL_SECURITY_EXCEPTION, "java/security/GeneralSecurityException", "java.security.GeneralSecurityException", MCJ_CLS_java_lang_Exception, mcj_new_GeneralSecurityException);
+MCJ_DEF_EX(MCJ_CLS_java_security_DigestException, MCJ_CID_DIGEST_EXCEPTION, "java/security/DigestException", "java.security.DigestException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_DigestException);
+MCJ_DEF_EX(MCJ_CLS_java_security_InvalidAlgorithmParameterException, MCJ_CID_INVALID_ALG_PARAM_EXCEPTION, "java/security/InvalidAlgorithmParameterException", "java.security.InvalidAlgorithmParameterException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_InvalidAlgorithmParameterException);
+MCJ_DEF_EX(MCJ_CLS_java_security_InvalidKeyException, MCJ_CID_INVALID_KEY_EXCEPTION, "java/security/InvalidKeyException", "java.security.InvalidKeyException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_InvalidKeyException);
+MCJ_DEF_EX(MCJ_CLS_java_security_KeyStoreException, MCJ_CID_KEY_STORE_EXCEPTION, "java/security/KeyStoreException", "java.security.KeyStoreException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_KeyStoreException);
+MCJ_DEF_EX(MCJ_CLS_java_security_NoSuchAlgorithmException, MCJ_CID_NO_SUCH_ALGORITHM_EXCEPTION, "java/security/NoSuchAlgorithmException", "java.security.NoSuchAlgorithmException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_NoSuchAlgorithmException);
+MCJ_DEF_EX(MCJ_CLS_java_security_NoSuchProviderException, MCJ_CID_NO_SUCH_PROVIDER_EXCEPTION, "java/security/NoSuchProviderException", "java.security.NoSuchProviderException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_NoSuchProviderException);
+MCJ_DEF_EX(MCJ_CLS_java_security_SignatureException, MCJ_CID_SIGNATURE_EXCEPTION, "java/security/SignatureException", "java.security.SignatureException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_SignatureException);
+MCJ_DEF_EX(MCJ_CLS_java_security_UnrecoverableKeyException, MCJ_CID_UNRECOVERABLE_KEY_EXCEPTION, "java/security/UnrecoverableKeyException", "java.security.UnrecoverableKeyException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_UnrecoverableKeyException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_AccessController, MCJ_CID_ACCESS_CONTROLLER, "java/security/AccessController", "java.security.AccessController", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_PrivilegedAction, MCJ_CID_PRIVILEGED_ACTION, "java/security/PrivilegedAction", "java.security.PrivilegedAction", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_Key, MCJ_CID_KEY, "java/security/Key", "java.security.Key", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_PublicKey, MCJ_CID_PUBLIC_KEY, "java/security/PublicKey", "java.security.PublicKey", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfKey, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_PrivateKey, MCJ_CID_PRIVATE_KEY, "java/security/PrivateKey", "java.security.PrivateKey", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfKey, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_Principal, MCJ_CID_PRINCIPAL, "java/security/Principal", "java.security.Principal", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_Provider, MCJ_CID_PROVIDER, "java/security/Provider", "java.security.Provider", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_util_Properties, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjMapBase), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_Security, MCJ_CID_SECURITY, "java/security/Security", "java.security.Security", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_MessageDigest, MCJ_CID_MESSAGE_DIGEST, "java/security/MessageDigest", "java.security.MessageDigest", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_Signature, MCJ_CID_SIGNATURE, "java/security/Signature", "java.security.Signature", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_KeyFactory, MCJ_CID_KEY_FACTORY, "java/security/KeyFactory", "java.security.KeyFactory", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_KeyStore, MCJ_CID_KEY_STORE, "java/security/KeyStore", "java.security.KeyStore", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_cert_Certificate, MCJ_CID_CERTIFICATE, "java/security/cert/Certificate", "java.security.cert.Certificate", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_cert_X509Certificate, MCJ_CID_X509_CERTIFICATE, "java/security/cert/X509Certificate", "java.security.cert.X509Certificate", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_security_cert_Certificate, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_cert_CertificateFactory, MCJ_CID_CERTIFICATE_FACTORY, "java/security/cert/CertificateFactory", "java.security.cert.CertificateFactory", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEF_EX(MCJ_CLS_java_security_cert_CertificateException, MCJ_CID_CERTIFICATE_EXCEPTION, "java/security/cert/CertificateException", "java.security.cert.CertificateException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_CertificateException);
+MCJ_DEF_EX(MCJ_CLS_java_security_cert_CertificateEncodingException, MCJ_CID_CERTIFICATE_ENCODING_EXCEPTION, "java/security/cert/CertificateEncodingException", "java.security.cert.CertificateEncodingException", MCJ_CLS_java_security_cert_CertificateException, mcj_new_CertificateEncodingException);
+MCJ_DEF_EX(MCJ_CLS_java_security_cert_CertificateExpiredException, MCJ_CID_CERTIFICATE_EXPIRED_EXCEPTION, "java/security/cert/CertificateExpiredException", "java.security.cert.CertificateExpiredException", MCJ_CLS_java_security_cert_CertificateException, mcj_new_CertificateExpiredException);
+MCJ_DEF_EX(MCJ_CLS_java_security_cert_CertificateNotYetValidException, MCJ_CID_CERTIFICATE_NOT_YET_VALID_EXCEPTION, "java/security/cert/CertificateNotYetValidException", "java.security.cert.CertificateNotYetValidException", MCJ_CLS_java_security_cert_CertificateException, mcj_new_CertificateNotYetValidException);
+MCJ_DEF_EX(MCJ_CLS_java_security_cert_CertificateParsingException, MCJ_CID_CERTIFICATE_PARSING_EXCEPTION, "java/security/cert/CertificateParsingException", "java.security.cert.CertificateParsingException", MCJ_CLS_java_security_cert_CertificateException, mcj_new_CertificateParsingException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_interfaces_RSAKey, MCJ_CID_RSA_KEY, "java/security/interfaces/RSAKey", "java.security.interfaces.RSAKey", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_interfaces_ECKey, MCJ_CID_EC_KEY, "java/security/interfaces/ECKey", "java.security.interfaces.ECKey", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_interfaces_DSAKey, MCJ_CID_DSA_KEY, "java/security/interfaces/DSAKey", "java.security.interfaces.DSAKey", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_interfaces_DSAParams, MCJ_CID_DSA_PARAMS, "java/security/interfaces/DSAParams", "java.security.interfaces.DSAParams", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_spec_KeySpec, MCJ_CID_KEY_SPEC, "java/security/spec/KeySpec", "java.security.spec.KeySpec", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_spec_AlgorithmParameterSpec, MCJ_CID_ALG_PARAM_SPEC, "java/security/spec/AlgorithmParameterSpec", "java.security.spec.AlgorithmParameterSpec", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_spec_EncodedKeySpec, MCJ_CID_ENCODED_KEY_SPEC, "java/security/spec/EncodedKeySpec", "java.security.spec.EncodedKeySpec", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfKeySpec, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_spec_PKCS8EncodedKeySpec, MCJ_CID_PKCS8_ENCODED_KEY_SPEC, "java/security/spec/PKCS8EncodedKeySpec", "java.security.spec.PKCS8EncodedKeySpec", MCJ_ACC_PUBLIC, &MCJ_CLS_java_security_spec_EncodedKeySpec, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_spec_X509EncodedKeySpec, MCJ_CID_X509_ENCODED_KEY_SPEC, "java/security/spec/X509EncodedKeySpec", "java.security.spec.X509EncodedKeySpec", MCJ_ACC_PUBLIC, &MCJ_CLS_java_security_spec_EncodedKeySpec, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_spec_MGF1ParameterSpec, MCJ_CID_MGF1_PARAM_SPEC, "java/security/spec/MGF1ParameterSpec", "java.security.spec.MGF1ParameterSpec", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfAlgParamSpec, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_spec_PSSParameterSpec, MCJ_CID_PSS_PARAM_SPEC, "java/security/spec/PSSParameterSpec", "java.security.spec.PSSParameterSpec", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfAlgParamSpec, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_spec_ECParameterSpec, MCJ_CID_EC_PARAM_SPEC, "java/security/spec/ECParameterSpec", "java.security.spec.ECParameterSpec", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfAlgParamSpec, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEF_EX(MCJ_CLS_java_security_spec_InvalidKeySpecException, MCJ_CID_INVALID_KEY_SPEC_EXCEPTION, "java/security/spec/InvalidKeySpecException", "java.security.spec.InvalidKeySpecException", MCJ_CLS_java_security_GeneralSecurityException, mcj_new_InvalidKeySpecException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_javax_security_auth_x500_X500Principal, MCJ_CID_X500_PRINCIPAL, "javax/security/auth/x500/X500Principal", "javax.security.auth.x500.X500Principal", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kIfPrincipal, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_javax_crypto_SecretKey, MCJ_CID_SECRET_KEY, "javax/crypto/SecretKey", "javax.crypto.SecretKey", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfKey, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_javax_crypto_SecretKeyFactory, MCJ_CID_SECRET_KEY_FACTORY, "javax/crypto/SecretKeyFactory", "javax.crypto.SecretKeyFactory", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_javax_crypto_EncryptedPrivateKeyInfo, MCJ_CID_ENCRYPTED_PRIVATE_KEY_INFO, "javax/crypto/EncryptedPrivateKeyInfo", "javax.crypto.EncryptedPrivateKeyInfo", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_javax_crypto_spec_PBEKeySpec, MCJ_CID_PBE_KEY_SPEC, "javax/crypto/spec/PBEKeySpec", "javax.crypto.spec.PBEKeySpec", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfKeySpec, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_org_conscrypt_NativeCrypto, MCJ_CID_CONSCRYPT_NATIVE_CRYPTO, "org/conscrypt/NativeCrypto", "org.conscrypt.NativeCrypto", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfExecSvcPA[] = { &MCJ_CLS_java_util_concurrent_ExecutorService };
+static const McjClassInfo* const kIfRejHandlerPA[] = { &MCJ_CLS_java_util_concurrent_RejectedExecutionHandler };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_RejectedExecutionHandler, MCJ_CID_REJECTED_EXECUTION_HANDLER, "java/util/concurrent/RejectedExecutionHandler", "java.util.concurrent.RejectedExecutionHandler", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ThreadPoolExecutor, MCJ_CID_THREAD_POOL_EXECUTOR, "java/util/concurrent/ThreadPoolExecutor", "java.util.concurrent.ThreadPoolExecutor", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfExecSvcPA, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_ThreadPoolExecutor);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ThreadPoolExecutor_CallerRunsPolicy, MCJ_CID_CALLER_RUNS_POLICY, "java/util/concurrent/ThreadPoolExecutor$CallerRunsPolicy", "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfRejHandlerPA, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_CallerRunsPolicy);
+#undef MCJ_DEF_EX
+
 #undef MCJ_DEFINE_CLASS_INFO
 
 // ===========================================================================
@@ -1402,6 +1484,39 @@ struct ClassRegistry {
             &MCJ_CLS_java_util_AbstractSet, &MCJ_CLS_java_util_AbstractQueue, &MCJ_CLS_java_util_AbstractMap,
             &MCJ_CLS_java_lang_annotation_Annotation, &MCJ_CLS_java_lang_reflect_Type,
             &MCJ_CLS_java_util_concurrent_ConcurrentMap,
+            &MCJ_CLS_java_io_Console, &MCJ_CLS_java_io_PushbackInputStream, &MCJ_CLS_java_io_RandomAccessFile,
+            &MCJ_CLS_java_lang_SecurityManager, &MCJ_CLS_java_net_URL, &MCJ_CLS_java_nio_channels_FileChannel,
+            &MCJ_CLS_java_nio_file_CopyOption, &MCJ_CLS_java_nio_file_StandardCopyOption, &MCJ_CLS_java_nio_file_LinkOption,
+            &MCJ_CLS_java_text_MessageFormat, &MCJ_CLS_java_time_Instant,
+            &MCJ_CLS_java_util_concurrent_Phaser,
+            &MCJ_CLS_java_util_jar_Manifest, &MCJ_CLS_java_util_jar_Attributes, &MCJ_CLS_java_util_jar_Attributes_Name,
+            &MCJ_CLS_java_util_logging_Logger, &MCJ_CLS_java_util_logging_Level, &MCJ_CLS_java_util_stream_LongStream,
+            &MCJ_CLS_java_security_GeneralSecurityException, &MCJ_CLS_java_security_DigestException,
+            &MCJ_CLS_java_security_InvalidAlgorithmParameterException, &MCJ_CLS_java_security_InvalidKeyException,
+            &MCJ_CLS_java_security_KeyStoreException, &MCJ_CLS_java_security_NoSuchAlgorithmException,
+            &MCJ_CLS_java_security_NoSuchProviderException, &MCJ_CLS_java_security_SignatureException,
+            &MCJ_CLS_java_security_UnrecoverableKeyException, &MCJ_CLS_java_security_AccessController,
+            &MCJ_CLS_java_security_PrivilegedAction, &MCJ_CLS_java_security_Key,
+            &MCJ_CLS_java_security_PublicKey, &MCJ_CLS_java_security_PrivateKey,
+            &MCJ_CLS_java_security_Principal, &MCJ_CLS_java_security_Provider, &MCJ_CLS_java_security_Security,
+            &MCJ_CLS_java_security_MessageDigest, &MCJ_CLS_java_security_Signature,
+            &MCJ_CLS_java_security_KeyFactory, &MCJ_CLS_java_security_KeyStore,
+            &MCJ_CLS_java_security_cert_Certificate, &MCJ_CLS_java_security_cert_X509Certificate,
+            &MCJ_CLS_java_security_cert_CertificateFactory, &MCJ_CLS_java_security_cert_CertificateException,
+            &MCJ_CLS_java_security_cert_CertificateEncodingException, &MCJ_CLS_java_security_cert_CertificateExpiredException,
+            &MCJ_CLS_java_security_cert_CertificateNotYetValidException, &MCJ_CLS_java_security_cert_CertificateParsingException,
+            &MCJ_CLS_java_security_interfaces_RSAKey, &MCJ_CLS_java_security_interfaces_ECKey,
+            &MCJ_CLS_java_security_interfaces_DSAKey, &MCJ_CLS_java_security_interfaces_DSAParams,
+            &MCJ_CLS_java_security_spec_KeySpec, &MCJ_CLS_java_security_spec_AlgorithmParameterSpec,
+            &MCJ_CLS_java_security_spec_EncodedKeySpec, &MCJ_CLS_java_security_spec_PKCS8EncodedKeySpec,
+            &MCJ_CLS_java_security_spec_X509EncodedKeySpec, &MCJ_CLS_java_security_spec_MGF1ParameterSpec,
+            &MCJ_CLS_java_security_spec_PSSParameterSpec, &MCJ_CLS_java_security_spec_ECParameterSpec,
+            &MCJ_CLS_java_security_spec_InvalidKeySpecException, &MCJ_CLS_javax_security_auth_x500_X500Principal,
+            &MCJ_CLS_javax_crypto_SecretKey, &MCJ_CLS_javax_crypto_SecretKeyFactory,
+            &MCJ_CLS_javax_crypto_EncryptedPrivateKeyInfo, &MCJ_CLS_javax_crypto_spec_PBEKeySpec,
+            &MCJ_CLS_org_conscrypt_NativeCrypto, &MCJ_CLS_java_util_concurrent_RejectedExecutionHandler,
+            &MCJ_CLS_java_util_concurrent_ThreadPoolExecutor,
+            &MCJ_CLS_java_util_concurrent_ThreadPoolExecutor_CallerRunsPolicy,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }
@@ -1770,6 +1885,23 @@ McjObj* mcj_new_UTFDataFormatException() { return mcj_alloc<McjThrowable>(&MCJ_C
 McjObj* mcj_new_BrokenBarrierException() { return mcj_alloc<McjThrowable>(&MCJ_CLS_java_util_concurrent_BrokenBarrierException); }
 McjObj* mcj_new_InvalidMarkException() { return mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_InvalidMarkException); }
 McjObj* mcj_new_CharacterCodingException() { return mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_charset_CharacterCodingException); }
+#define MCJ_PA_EX_FAC(Name, Cls) McjObj* mcj_new_##Name() { return mcj_alloc<McjThrowable>(&Cls); }
+MCJ_PA_EX_FAC(GeneralSecurityException, MCJ_CLS_java_security_GeneralSecurityException)
+MCJ_PA_EX_FAC(DigestException, MCJ_CLS_java_security_DigestException)
+MCJ_PA_EX_FAC(InvalidAlgorithmParameterException, MCJ_CLS_java_security_InvalidAlgorithmParameterException)
+MCJ_PA_EX_FAC(InvalidKeyException, MCJ_CLS_java_security_InvalidKeyException)
+MCJ_PA_EX_FAC(KeyStoreException, MCJ_CLS_java_security_KeyStoreException)
+MCJ_PA_EX_FAC(NoSuchAlgorithmException, MCJ_CLS_java_security_NoSuchAlgorithmException)
+MCJ_PA_EX_FAC(NoSuchProviderException, MCJ_CLS_java_security_NoSuchProviderException)
+MCJ_PA_EX_FAC(SignatureException, MCJ_CLS_java_security_SignatureException)
+MCJ_PA_EX_FAC(UnrecoverableKeyException, MCJ_CLS_java_security_UnrecoverableKeyException)
+MCJ_PA_EX_FAC(CertificateException, MCJ_CLS_java_security_cert_CertificateException)
+MCJ_PA_EX_FAC(CertificateEncodingException, MCJ_CLS_java_security_cert_CertificateEncodingException)
+MCJ_PA_EX_FAC(CertificateExpiredException, MCJ_CLS_java_security_cert_CertificateExpiredException)
+MCJ_PA_EX_FAC(CertificateNotYetValidException, MCJ_CLS_java_security_cert_CertificateNotYetValidException)
+MCJ_PA_EX_FAC(CertificateParsingException, MCJ_CLS_java_security_cert_CertificateParsingException)
+MCJ_PA_EX_FAC(InvalidKeySpecException, MCJ_CLS_java_security_spec_InvalidKeySpecException)
+#undef MCJ_PA_EX_FAC
 
 void rt_IllegalCharsetNameException_init_S(McjObj* self, McjObj* name) {
     auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
@@ -2470,6 +2602,26 @@ void rt_System_loadLibrary(McjObj* name) {
     std::string msg = "Native library loading not supported in AOT: ";
     if (name) msg += mcj_obj_to_utf8(name);
     mcj_throw_unsatisfied_link(msg.c_str());
+}
+void rt_System_load(McjObj* path) { rt_System_loadLibrary(path); }
+McjObj* rt_System_mapLibraryName(McjObj* name) {
+    mcj_check_null(name);
+    return mcj_str_from_utf8("lib" + static_cast<McjString*>(name)->to_utf8() + ".so");
+}
+McjObj* rt_System_console() { return nullptr; }
+McjObj* rt_System_getSecurityManager() { return nullptr; }
+McjObj* rt_AccessController_doPrivileged(McjObj* action) {
+    mcj_check_null(action);
+    for (const McjClassInfo* ci = action->klass; ci; ci = ci->super_class) {
+        for (uint32_t i = 0; i < ci->method_count; ++i) {
+            const auto& m = ci->methods[i];
+            if (m.invoke && std::strcmp(m.name, "run") == 0 &&
+                (std::strcmp(m.desc, "()Ljava/lang/Object;") == 0 || std::strncmp(m.desc, "()L", 3) == 0)) {
+                return m.invoke(action, nullptr, 0).r;
+            }
+        }
+    }
+    mcj_throw_uoe("PrivilegedAction.run() not retained by AOT");
 }
 
 McjObj* rt_Runtime_getRuntime() {

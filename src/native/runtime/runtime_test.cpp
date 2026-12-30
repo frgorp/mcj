@@ -978,6 +978,158 @@ void test_milestone3_fixes() {
 #endif
 }
 
+void test_phase_a_apksigner() {
+    // OptionalInt / OptionalLong
+    CHECK(!rt_OptionalInt_isPresent(rt_OptionalInt_empty()));
+    CHECK(rt_OptionalInt_orElse(rt_OptionalInt_empty(), 42) == 42);
+    CHECK(rt_OptionalInt_getAsInt(rt_OptionalInt_of(7)) == 7);
+    CHECK(rt_OptionalLong_getAsLong(rt_OptionalLong_of(99LL)) == 99LL);
+    CHECK(rt_OptionalLong_orElse(rt_OptionalLong_empty(), -1LL) == -1LL);
+
+    // LongStream & IntStream.min
+    CHECK(rt_LongStream_sum(rt_LongStream_range(1, 5)) == 10LL);
+    CHECK(rt_LongStream_sum(rt_LongStream_rangeClosed(1, 5)) == 15LL);
+    CHECK(rt_OptionalInt_getAsInt(rt_IntStream_min(rt_IntStream_range(3, 8))) == 3);
+    CHECK(!rt_OptionalInt_isPresent(rt_IntStream_min(rt_IntStream_range(5, 5))));
+
+    // MessageFormat & Instant & Logger & Type
+    auto* mf_args = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, 2);
+    mf_args->elems[0] = mcj_str_from_utf8("v3");
+    mf_args->elems[1] = rt_Integer_valueOf_I(2026);
+    CHECK(static_cast<McjString*>(rt_MessageFormat_format(mcj_str_from_utf8("APK ''{0}'' ({1,number})"), mf_args))->to_utf8()
+          == "APK 'v3' (2026)");
+    CHECK(rt_Instant_getEpochSecond(rt_Instant_now()) > 1700000000LL);
+    CHECK(rt_Instant_getEpochSecond(rt_Instant_ofEpochMilli(-1)) == -1LL);
+    CHECK(rt_Instant_getNano(rt_Instant_ofEpochMilli(-1)) == 999000000);
+    CHECK(rt_Logger_isLoggable(rt_Logger_getLogger(mcj_str_from_utf8("test")), mcj_log_level(3)) == 0);
+    CHECK(static_cast<McjString*>(rt_Type_getTypeName(mcj_get_class_obj(&MCJ_CLS_java_lang_String)))->to_utf8()
+          == "java.lang.String");
+
+    // jar.Manifest & Attributes (case-insensitive Name + continuation line)
+    const char* mf_txt = "Manifest-Version: 1.0\r\nCreated-By: mcj\r\n -test\r\n\r\nName: a.txt\r\nSHA-256-Digest: abc\r\n\r\n";
+    auto* mf_bytes = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(std::strlen(mf_txt))));
+    std::memcpy(mf_bytes->elems.data(), mf_txt, std::strlen(mf_txt));
+    McjObj* bais = mcj_new_ByteArrayInputStream();
+    rt_BAIS_init_B(bais, mf_bytes);
+    McjObj* mf = mcj_new_JarManifest();
+    rt_JarManifest_init_IS(mf, bais);
+    McjObj* ma = rt_JarManifest_getMainAttributes(mf);
+    CHECK(mcj_obj_to_utf8(rt_JarAttributes_getValue_Name(ma, mcj_attr_name(0))) == "1.0");
+    CHECK(mcj_obj_to_utf8(rt_JarAttributes_getValue_S(ma, mcj_str_from_utf8("created-by"))) == "mcj-test");
+    McjObj* ea = rt_JarManifest_getAttributes(mf, mcj_str_from_utf8("a.txt"));
+    CHECK(ea != nullptr && mcj_obj_to_utf8(rt_JarAttributes_getValue_S(ea, mcj_str_from_utf8("SHA-256-Digest"))) == "abc");
+
+    // PushbackInputStream
+    McjObj* bais2 = mcj_new_ByteArrayInputStream();
+    rt_BAIS_init_B(bais2, mf_bytes);
+    McjObj* pbis = mcj_new_PushbackInputStream();
+    rt_PushbackIS_init(pbis, bais2);
+    CHECK(rt_InputStream_read(pbis) == 'M');
+    rt_PushbackIS_unread_I(pbis, 'Z');
+    CHECK(rt_InputStream_read(pbis) == 'Z');
+    CHECK(rt_InputStream_read(pbis) == 'a');
+
+    // Phaser
+    McjObj* ph = mcj_new_Phaser();
+    rt_Phaser_init_I(ph, 1);
+    CHECK(rt_Phaser_arriveAndAwaitAdvance(ph) == 1);
+    CHECK(rt_Phaser_arriveAndDeregister(ph) == 1);
+    CHECK(rt_Phaser_getPhase(ph) == -1);
+
+    // RandomAccessFile & FileChannel
+    std::string tmp_path = "/tmp/mcj_rt_raf_test_" + std::to_string(rt_Instant_getEpochSecond(rt_Instant_now())) + ".bin";
+    McjObj* raf = mcj_new_RandomAccessFile();
+    rt_RAF_init_SS(raf, mcj_str_from_utf8(tmp_path), mcj_str_from_utf8("rw"));
+    auto* wbuf = static_cast<McjByteArray*>(mcj_new_prim_array(8, 5));
+    std::memcpy(wbuf->elems.data(), "hello", 5);
+    rt_RAF_write_BII(raf, wbuf, 0, 5);
+    CHECK(rt_RAF_length(raf) == 5);
+    McjObj* ch = rt_RAF_getChannel(raf);
+    CHECK(rt_FileChannel_size(ch) == 5);
+    rt_FileChannel_position_J(ch, 1);
+    McjObj* bb = rt_ByteBuffer_allocate(3);
+    CHECK(rt_FileChannel_read_BB(ch, bb) == 3);
+    rt_Buffer_flip(bb);
+    CHECK(rt_ByteBuffer_get(bb) == 'e' && rt_ByteBuffer_get(bb) == 'l' && rt_ByteBuffer_get(bb) == 'l');
+    McjObj* ro = rt_ByteBuffer_asReadOnlyBuffer(bb);
+    CHECK(rt_Buffer_isReadOnly(ro) == 1);
+    rt_RAF_setLength(raf, 2);
+    CHECK(rt_RAF_length(raf) == 2);
+    rt_RAF_close(raf);
+    std::remove(tmp_path.c_str());
+
+    // Conscrypt stub throws UnsatisfiedLinkError
+    bool caught_ule = false;
+    try { rt_NativeCrypto_clinit(); } catch (McjObj* ex) {
+        caught_ule = mcj_instanceof(ex, &MCJ_CLS_java_lang_UnsatisfiedLinkError) != 0;
+    }
+    CHECK(caught_ule);
+
+#if (!defined(MCJ_HAS_OPENSSL) || MCJ_HAS_OPENSSL) && defined(__has_include) && !defined(MCJ_RT_NO_OPENSSL) && !defined(__ANDROID__)
+#  if __has_include(<openssl/evp.h>)
+    // SHA-256("abc") = ba7816bf... + clone()
+    McjObj* md = rt_MessageDigest_getInstance(mcj_str_from_utf8("SHA-256"));
+    CHECK(rt_MessageDigest_getDigestLength(md) == 32);
+    auto* abc = static_cast<McjByteArray*>(mcj_new_prim_array(8, 2));
+    abc->elems[0] = 'a'; abc->elems[1] = 'b';
+    rt_MessageDigest_update_Ba(md, abc);
+    McjObj* md2 = rt_MessageDigest_clone(md);
+    rt_MessageDigest_update_B(md, 'c');
+    rt_MessageDigest_update_B(md2, 'c');
+    auto* d1 = static_cast<McjByteArray*>(rt_MessageDigest_digest(md));
+    auto* d2 = static_cast<McjByteArray*>(rt_MessageDigest_digest(md2));
+    CHECK(d1->elems.size() == 32 && static_cast<uint8_t>(d1->elems[0]) == 0xba && static_cast<uint8_t>(d1->elems[1]) == 0x78);
+    CHECK(rt_MessageDigest_isEqual(d1, d2) == 1);
+
+    // KeyStore + X509Certificate + Signature using ~/.android/debug.keystore if present
+    const char* home = std::getenv("HOME");
+    if (home) {
+        std::string ks_path = std::string(home) + "/.android/debug.keystore";
+        if (FILE* f = std::fopen(ks_path.c_str(), "rb")) {
+            std::fclose(f);
+            McjObj* ks = rt_KeyStore_getInstance_S(mcj_str_from_utf8("PKCS12"));
+            McjObj* fis = mcj_new_FileInputStream();
+            rt_FIS_init_S(fis, mcj_str_from_utf8(ks_path));
+            auto* pw = static_cast<McjCharArray*>(mcj_new_prim_array(5, 7));
+            const char* pws = "android";
+            for (int i = 0; i < 7; ++i) pw->elems[static_cast<size_t>(i)] = static_cast<uint16_t>(pws[i]);
+            rt_KeyStore_load(ks, fis, pw);
+            rt_InputStream_close(fis);
+            CHECK(rt_KeyStore_isKeyEntry(ks, mcj_str_from_utf8("androiddebugkey")) == 1);
+            McjObj* priv = rt_KeyStore_getKey(ks, mcj_str_from_utf8("androiddebugkey"), pw);
+            auto* chain = static_cast<McjObjArray*>(rt_KeyStore_getCertificateChain(ks, mcj_str_from_utf8("androiddebugkey")));
+            CHECK(priv != nullptr && chain != nullptr && chain->elems.size() >= 1);
+            McjObj* cert = chain->elems[0];
+            int32_t cver = rt_X509Cert_getVersion(cert);
+            CHECK(cver == 1 || cver == 3);
+            McjObj* pub = rt_X509Cert_getPublicKey(cert);
+            CHECK(mcj_instanceof(pub, &MCJ_CLS_java_security_interfaces_RSAKey) != 0);
+            rt_X509Cert_verify_PK(cert, pub);
+            McjObj* sig = rt_Signature_getInstance(mcj_str_from_utf8("SHA256withRSA"));
+            rt_Signature_initSign(sig, priv);
+            rt_Signature_update_Ba(sig, abc);
+            McjObj* sbytes = rt_Signature_sign(sig);
+            rt_Signature_initVerify_PK(sig, pub);
+            rt_Signature_update_Ba(sig, abc);
+            CHECK(rt_Signature_verify(sig, sbytes) == 1);
+            // Round-trip DER through CertificateFactory + KeyFactory X509EncodedKeySpec
+            McjObj* der = rt_X509Cert_getEncoded(cert);
+            McjObj* cf = rt_CertFactory_getInstance(mcj_str_from_utf8("X.509"));
+            McjObj* cbais = mcj_new_ByteArrayInputStream();
+            rt_BAIS_init_B(cbais, der);
+            McjObj* cert2 = rt_CertFactory_generateCertificate(cf, cbais);
+            CHECK(cert->j_equals(cert2));
+            McjObj* kf = rt_KeyFactory_getInstance(mcj_str_from_utf8("RSA"));
+            McjObj* xspec = mcj_new_X509EncodedKeySpec();
+            rt_EncodedKeySpec_init_B(xspec, rt_Key_getEncoded(pub));
+            McjObj* pub2 = rt_KeyFactory_generatePublic(kf, xspec);
+            CHECK(pub->j_equals(pub2));
+        }
+    }
+#  endif
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -995,6 +1147,7 @@ int main(int argc, char** argv) {
         test_reflection_and_resources();
         test_milestone2_fixes();
         test_milestone3_fixes();
+        test_phase_a_apksigner();
     } catch (McjObj* ex) {
         mcj_print_uncaught_exception(ex);
         return 2;

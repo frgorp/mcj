@@ -1448,3 +1448,116 @@ int32_t rt_CyclicBarrier_isBroken(McjObj* self) {
     std::lock_guard<std::mutex> lk(cb->mu);
     return cb->broken ? 1 : 0;
 }
+
+McjObj* rt_ExecutorService_shutdownNow(McjObj* self) {
+    auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
+    McjObj* drained = mcj_new_ArrayList();
+    {
+        std::lock_guard<std::mutex> lk(ex->mu);
+        ex->shutdown_flag = true;
+        while (!ex->tasks.empty()) {
+            if (ex->tasks.front().runnable) rt_Collection_add(drained, ex->tasks.front().runnable);
+            ex->tasks.pop_front();
+        }
+        if (ex->active_workers == 0) {
+            ex->terminated = true;
+            ex->term_cv.notify_all();
+        }
+    }
+    ex->cv.notify_all();
+    return drained;
+}
+
+McjObj* mcj_new_ThreadPoolExecutor() {
+    auto* ex = mcj_alloc<McjExecutorObj>(1);
+    ex->klass = &MCJ_CLS_java_util_concurrent_ThreadPoolExecutor;
+    return ex;
+}
+void rt_TPE_init_5(McjObj* self, int32_t core, int32_t max_p, int64_t /*keep_alive*/,
+                   McjObj* /*unit*/, McjObj* /*queue*/) {
+    auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
+    int32_t n = std::max(core, max_p);
+    ex->max_workers = n > 0 ? n : 1;
+}
+void rt_TPE_init_6(McjObj* self, int32_t core, int32_t max_p, int64_t keep_alive,
+                   McjObj* unit, McjObj* queue, McjObj* /*handler*/) {
+    rt_TPE_init_5(self, core, max_p, keep_alive, unit, queue);
+}
+McjObj* mcj_new_CallerRunsPolicy() {
+    return mcj_alloc<McjObj>(&MCJ_CLS_java_util_concurrent_ThreadPoolExecutor_CallerRunsPolicy);
+}
+
+// java.util.concurrent.Phaser
+namespace {
+struct McjPhaserObj : McjObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    int32_t phase = 0;
+    int32_t parties = 0;
+    int32_t arrived = 0;
+    bool terminated = false;
+    McjPhaserObj() : McjObj(&MCJ_CLS_java_util_concurrent_Phaser) {}
+};
+} // namespace
+McjObj* mcj_new_Phaser() { return mcj_alloc<McjPhaserObj>(); }
+void rt_Phaser_init(McjObj* self) { mcj_check_null(self); }
+void rt_Phaser_init_I(McjObj* self, int32_t parties) {
+    if (parties < 0) mcj_throw_iae("Illegal number of parties");
+    static_cast<McjPhaserObj*>(mcj_check_null(self))->parties = parties;
+}
+int32_t rt_Phaser_register(McjObj* self) {
+    auto* p = static_cast<McjPhaserObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(p->mu);
+    if (p->terminated) return -1;
+    ++p->parties;
+    return p->phase;
+}
+int32_t rt_Phaser_arriveAndDeregister(McjObj* self) {
+    auto* p = static_cast<McjPhaserObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(p->mu);
+    if (p->terminated) return -1;
+    int32_t cur = p->phase;
+    if (p->parties > 0) --p->parties;
+    if (p->parties == 0) {
+        p->terminated = true;
+        p->cv.notify_all();
+    } else if (p->arrived >= p->parties) {
+        p->arrived = 0;
+        ++p->phase;
+        p->cv.notify_all();
+    }
+    return cur;
+}
+int32_t rt_Phaser_arriveAndAwaitAdvance(McjObj* self) {
+    auto* p = static_cast<McjPhaserObj*>(mcj_check_null(self));
+    std::unique_lock<std::mutex> lk(p->mu);
+    if (p->terminated) return -1;
+    int32_t cur = p->phase;
+    ++p->arrived;
+    if (p->arrived >= p->parties) {
+        p->arrived = 0;
+        ++p->phase;
+        p->cv.notify_all();
+        return p->phase;
+    }
+    p->cv.wait(lk, [&]() { return p->terminated || p->phase != cur; });
+    return p->terminated ? -1 : p->phase;
+}
+int32_t rt_Phaser_arrive(McjObj* self) {
+    auto* p = static_cast<McjPhaserObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(p->mu);
+    if (p->terminated) return -1;
+    int32_t cur = p->phase;
+    ++p->arrived;
+    if (p->arrived >= p->parties) {
+        p->arrived = 0;
+        ++p->phase;
+        p->cv.notify_all();
+    }
+    return cur;
+}
+int32_t rt_Phaser_getPhase(McjObj* self) {
+    auto* p = static_cast<McjPhaserObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(p->mu);
+    return p->terminated ? -1 : p->phase;
+}

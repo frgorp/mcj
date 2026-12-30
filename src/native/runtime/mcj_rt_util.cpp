@@ -3973,3 +3973,561 @@ McjObj* rt_SortedSet_tailSet(McjObj* self, McjObj* from) {
     out->backing = static_cast<McjMapBase*>(sub_map);
     return out;
 }
+
+// ===========================================================================
+// SDK-tool Phase A: OptionalInt, OptionalLong, logging.Logger/Level,
+// jar.Manifest/Attributes/Attributes$Name, MessageFormat, Instant,
+// Stream.mapToInt/mapToLong, IntStream.anyMatch/min, LongStream
+// ===========================================================================
+
+namespace {
+
+struct McjOptionalIntObj : McjObj {
+    bool present = false;
+    int32_t value = 0;
+    McjOptionalIntObj() : McjObj(&MCJ_CLS_java_util_OptionalInt) {}
+    McjOptionalIntObj(bool p, int32_t v) : McjObj(&MCJ_CLS_java_util_OptionalInt), present(p), value(v) {}
+    bool j_equals(McjObj* o) override {
+        if (this == o) return true;
+        auto* other = dynamic_cast<McjOptionalIntObj*>(o);
+        if (!other) return false;
+        return present == other->present && (!present || value == other->value);
+    }
+    int32_t j_hashCode() override { return present ? value : 0; }
+    McjString* j_toString() override {
+        return present ? mcj_str_from_utf8("OptionalInt[" + std::to_string(value) + "]")
+                       : mcj_str_from_utf8("OptionalInt.empty");
+    }
+};
+
+struct McjOptionalLongObj : McjObj {
+    bool present = false;
+    int64_t value = 0;
+    McjOptionalLongObj() : McjObj(&MCJ_CLS_java_util_OptionalLong) {}
+    McjOptionalLongObj(bool p, int64_t v) : McjObj(&MCJ_CLS_java_util_OptionalLong), present(p), value(v) {}
+    bool j_equals(McjObj* o) override {
+        if (this == o) return true;
+        auto* other = dynamic_cast<McjOptionalLongObj*>(o);
+        if (!other) return false;
+        return present == other->present && (!present || value == other->value);
+    }
+    int32_t j_hashCode() override {
+        return present ? static_cast<int32_t>(static_cast<uint64_t>(value) ^ (static_cast<uint64_t>(value) >> 32)) : 0;
+    }
+    McjString* j_toString() override {
+        return present ? mcj_str_from_utf8("OptionalLong[" + std::to_string(value) + "]")
+                       : mcj_str_from_utf8("OptionalLong.empty");
+    }
+};
+
+struct McjLogLevelObj : McjObj {
+    std::string name;
+    int32_t value = 0;
+    McjLogLevelObj(std::string n, int32_t v)
+        : McjObj(&MCJ_CLS_java_util_logging_Level), name(std::move(n)), value(v) {}
+    McjString* j_toString() override { return mcj_str_from_utf8(name); }
+    int32_t j_hashCode() override { return value; }
+    bool j_equals(McjObj* o) override {
+        auto* other = dynamic_cast<McjLogLevelObj*>(o);
+        return other && other->value == value;
+    }
+};
+
+struct McjAttrNameObj : McjObj {
+    std::string name;
+    int32_t hash = 0;
+    McjAttrNameObj() : McjObj(&MCJ_CLS_java_util_jar_Attributes_Name) {}
+    explicit McjAttrNameObj(std::string n)
+        : McjObj(&MCJ_CLS_java_util_jar_Attributes_Name) {
+        set(std::move(n));
+    }
+    void set(std::string n) {
+        name = std::move(n);
+        uint32_t h = 0;
+        for (unsigned char c : name) {
+            unsigned char lc = (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+            h = h * 31u + lc;
+        }
+        hash = static_cast<int32_t>(h);
+    }
+    McjString* j_toString() override { return mcj_str_from_utf8(name); }
+    int32_t j_hashCode() override { return hash; }
+    bool j_equals(McjObj* o) override {
+        if (this == o) return true;
+        auto* other = dynamic_cast<McjAttrNameObj*>(o);
+        if (!other || name.size() != other->name.size()) return false;
+        for (size_t i = 0; i < name.size(); ++i) {
+            unsigned char a = static_cast<unsigned char>(name[i]);
+            unsigned char b = static_cast<unsigned char>(other->name[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return true;
+    }
+};
+
+struct McjJarManifestObj : McjObj {
+    McjMapBase* main_attrs = nullptr;
+    McjMapBase* entries = nullptr;
+    McjJarManifestObj() : McjObj(&MCJ_CLS_java_util_jar_Manifest) {}
+    void mcj_trace(McjGcVisitor& v) override {
+        v.visit(main_attrs);
+        v.visit(entries);
+    }
+};
+
+struct McjInstantObj : McjObj {
+    int64_t seconds = 0;
+    int32_t nanos = 0;
+    McjInstantObj(int64_t s, int32_t n) : McjObj(&MCJ_CLS_java_time_Instant), seconds(s), nanos(n) {}
+    bool j_equals(McjObj* o) override {
+        auto* other = dynamic_cast<McjInstantObj*>(o);
+        return other && other->seconds == seconds && other->nanos == nanos;
+    }
+    int32_t j_hashCode() override {
+        return static_cast<int32_t>(static_cast<uint64_t>(seconds) ^ (static_cast<uint64_t>(seconds) >> 32)) + 51 * nanos;
+    }
+    McjString* j_toString() override {
+        return mcj_str_from_utf8(std::to_string(seconds) + "s");
+    }
+};
+
+struct McjLongStreamObj : McjObj {
+    std::vector<int64_t> data;
+    McjLongStreamObj() : McjObj(&MCJ_CLS_java_util_stream_LongStream) {}
+    explicit McjLongStreamObj(std::vector<int64_t> d)
+        : McjObj(&MCJ_CLS_java_util_stream_LongStream), data(std::move(d)) {}
+};
+
+static bool is_valid_attr_name(const std::string& s) {
+    if (s.empty() || s.size() > 70) return false;
+    for (unsigned char c : s) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void parse_manifest_bytes(const std::string& raw, McjMapBase* main_attrs, McjMapBase* entries) {
+    // Split into logical lines handling CR, LF, CRLF and RFC-822 leading-space continuation.
+    std::vector<std::string> lines;
+    size_t i = 0;
+    const size_t n = raw.size();
+    while (i < n) {
+        size_t start = i;
+        while (i < n && raw[i] != '\n' && raw[i] != '\r') ++i;
+        std::string line = raw.substr(start, i - start);
+        if (i < n && raw[i] == '\r') {
+            ++i;
+            if (i < n && raw[i] == '\n') ++i;
+        } else if (i < n && raw[i] == '\n') {
+            ++i;
+        }
+        if (!line.empty() && line[0] == ' ' && !lines.empty() && !lines.back().empty()) {
+            lines.back().append(line.substr(1));
+        } else {
+            lines.push_back(std::move(line));
+        }
+    }
+
+    McjMapBase* cur_section = main_attrs;
+    bool in_main = true;
+    bool need_name = false;
+    for (const std::string& line : lines) {
+        if (line.empty()) {
+            if (in_main) {
+                if (main_attrs->impl && !main_attrs->impl->entries.empty()) {
+                    in_main = false;
+                    need_name = true;
+                    cur_section = nullptr;
+                }
+            } else {
+                need_name = true;
+                cur_section = nullptr;
+            }
+            continue;
+        }
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) mcj_throw_ioe("invalid header field");
+        std::string key = line.substr(0, colon);
+        size_t vs = colon + 1;
+        if (vs < line.size() && line[vs] == ' ') ++vs;
+        std::string val = line.substr(vs);
+        if (need_name) {
+            std::string kl = key;
+            for (char& c : kl) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (kl != "name") mcj_throw_ioe("Manifest section must start with Name");
+            McjObj* entry_key = mcj_str_from_utf8(val);
+            McjObj* existing = rt_Map_get(entries, entry_key);
+            if (existing) {
+                cur_section = static_cast<McjMapBase*>(existing);
+            } else {
+                cur_section = static_cast<McjMapBase*>(mcj_new_JarAttributes());
+                rt_Map_put(entries, entry_key, cur_section);
+            }
+            need_name = false;
+            continue;
+        }
+        if (cur_section) {
+            if (!is_valid_attr_name(key)) mcj_throw_ioe(("invalid header field name: " + key).c_str());
+            rt_Map_put(cur_section, mcj_alloc<McjAttrNameObj>(key), mcj_str_from_utf8(val));
+        }
+    }
+}
+
+static void write_manifest_line(std::string& out, const std::string& name, const std::string& val) {
+    std::string full = name + ": " + val;
+    size_t pos = 0;
+    size_t limit = 70;
+    while (pos < full.size()) {
+        if (pos > 0) {
+            out.push_back(' ');
+            limit = 69;
+        }
+        size_t chunk = std::min(limit, full.size() - pos);
+        out.append(full, pos, chunk);
+        out.append("\r\n");
+        pos += chunk;
+    }
+}
+
+} // namespace
+
+// OptionalInt
+McjObj* rt_OptionalInt_empty() {
+    static std::once_flag once;
+    static McjOptionalIntObj* inst = nullptr;
+    std::call_once(once, []() {
+        inst = new McjOptionalIntObj(false, 0);
+        mcj_gc_pin_object(inst);
+    });
+    return inst;
+}
+McjObj* rt_OptionalInt_of(int32_t v) { return mcj_alloc<McjOptionalIntObj>(true, v); }
+int32_t rt_OptionalInt_isPresent(McjObj* self) {
+    return static_cast<McjOptionalIntObj*>(mcj_check_null(self))->present ? 1 : 0;
+}
+int32_t rt_OptionalInt_isEmpty(McjObj* self) {
+    return static_cast<McjOptionalIntObj*>(mcj_check_null(self))->present ? 0 : 1;
+}
+int32_t rt_OptionalInt_getAsInt(McjObj* self) {
+    auto* o = static_cast<McjOptionalIntObj*>(mcj_check_null(self));
+    if (!o->present) mcj_throw_nsee("No value present");
+    return o->value;
+}
+int32_t rt_OptionalInt_orElse(McjObj* self, int32_t other) {
+    auto* o = static_cast<McjOptionalIntObj*>(mcj_check_null(self));
+    return o->present ? o->value : other;
+}
+int32_t rt_OptionalInt_orElseGet(McjObj* self, McjObj* sup) {
+    auto* o = static_cast<McjOptionalIntObj*>(mcj_check_null(self));
+    if (o->present) return o->value;
+    return rt_Number_intValue(mcj_check_null(sup)->j_get());
+}
+int32_t rt_OptionalInt_orElseThrow(McjObj* self) { return rt_OptionalInt_getAsInt(self); }
+
+// OptionalLong
+McjObj* rt_OptionalLong_empty() {
+    static std::once_flag once;
+    static McjOptionalLongObj* inst = nullptr;
+    std::call_once(once, []() {
+        inst = new McjOptionalLongObj(false, 0);
+        mcj_gc_pin_object(inst);
+    });
+    return inst;
+}
+McjObj* rt_OptionalLong_of(int64_t v) { return mcj_alloc<McjOptionalLongObj>(true, v); }
+int32_t rt_OptionalLong_isPresent(McjObj* self) {
+    return static_cast<McjOptionalLongObj*>(mcj_check_null(self))->present ? 1 : 0;
+}
+int32_t rt_OptionalLong_isEmpty(McjObj* self) {
+    return static_cast<McjOptionalLongObj*>(mcj_check_null(self))->present ? 0 : 1;
+}
+int64_t rt_OptionalLong_getAsLong(McjObj* self) {
+    auto* o = static_cast<McjOptionalLongObj*>(mcj_check_null(self));
+    if (!o->present) mcj_throw_nsee("No value present");
+    return o->value;
+}
+int64_t rt_OptionalLong_orElse(McjObj* self, int64_t other) {
+    auto* o = static_cast<McjOptionalLongObj*>(mcj_check_null(self));
+    return o->present ? o->value : other;
+}
+
+// java.util.logging.Level & Logger (no-op logger matching SDK CLI defaults)
+McjObj* mcj_log_level(int32_t id) {
+    static std::once_flag once;
+    static McjLogLevelObj* levels[9] = {};
+    std::call_once(once, []() {
+        struct Spec { const char* name; int32_t val; };
+        static const Spec kSpecs[9] = {
+            {"OFF", INT32_MAX}, {"SEVERE", 1000}, {"WARNING", 900},
+            {"INFO", 800}, {"CONFIG", 700}, {"FINE", 500},
+            {"FINER", 400}, {"FINEST", 300}, {"ALL", INT32_MIN},
+        };
+        for (int i = 0; i < 9; ++i) {
+            levels[i] = new McjLogLevelObj(kSpecs[i].name, kSpecs[i].val);
+            mcj_gc_pin_object(levels[i]);
+        }
+    });
+    if (id < 0 || id >= 9) id = 3;
+    return levels[id];
+}
+McjObj* rt_Logger_getLogger(McjObj* /*name*/) {
+    static std::once_flag once;
+    static McjObj* inst = nullptr;
+    std::call_once(once, []() {
+        inst = new McjObj(&MCJ_CLS_java_util_logging_Logger);
+        mcj_gc_pin_object(inst);
+    });
+    return inst;
+}
+void rt_Logger_log_LS(McjObj* self, McjObj* /*lvl*/, McjObj* /*msg*/) { mcj_check_null(self); }
+void rt_Logger_log_LSO(McjObj* self, McjObj* /*lvl*/, McjObj* /*msg*/, McjObj* /*param*/) { mcj_check_null(self); }
+void rt_Logger_log_LSOa(McjObj* self, McjObj* /*lvl*/, McjObj* /*msg*/, McjObj* /*params*/) { mcj_check_null(self); }
+void rt_Logger_log_LST(McjObj* self, McjObj* /*lvl*/, McjObj* /*msg*/, McjObj* /*thrown*/) { mcj_check_null(self); }
+int32_t rt_Logger_isLoggable(McjObj* self, McjObj* /*lvl*/) { mcj_check_null(self); return 0; }
+
+// java.util.jar.Attributes$Name, Attributes, Manifest
+McjObj* mcj_new_JarAttributesName() { return mcj_alloc<McjAttrNameObj>(); }
+void rt_JarAttrName_init_S(McjObj* self, McjObj* name_obj) {
+    auto* a = static_cast<McjAttrNameObj*>(mcj_check_null(self));
+    std::string s = static_cast<McjString*>(mcj_check_null(name_obj))->to_utf8();
+    if (!is_valid_attr_name(s)) mcj_throw_iae(s.c_str());
+    a->set(std::move(s));
+}
+McjObj* mcj_attr_name(int32_t id) {
+    static std::once_flag once;
+    static McjAttrNameObj* names[6] = {};
+    std::call_once(once, []() {
+        static const char* const kNames[6] = {
+            "Manifest-Version", "Signature-Version", "Content-Type",
+            "Main-Class", "Class-Path", "Name",
+        };
+        for (int i = 0; i < 6; ++i) {
+            names[i] = new McjAttrNameObj(kNames[i]);
+            mcj_gc_pin_object(names[i]);
+        }
+    });
+    if (id < 0 || id >= 6) id = 0;
+    return names[id];
+}
+McjObj* mcj_new_JarAttributes() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_jar_Attributes); }
+void rt_JarAttributes_init(McjObj* self) { rt_Map_init(self); }
+void rt_JarAttributes_init_I(McjObj* self, int32_t cap) { rt_Map_init_I(self, cap); }
+void rt_JarAttributes_init_Attr(McjObj* self, McjObj* other) { rt_Map_init_Map(self, other); }
+McjObj* rt_JarAttributes_getValue_Name(McjObj* self, McjObj* name_obj) {
+    if (!name_obj) return nullptr;
+    return rt_Map_get(self, name_obj);
+}
+McjObj* rt_JarAttributes_getValue_S(McjObj* self, McjObj* name_str) {
+    auto* key = mcj_alloc<McjAttrNameObj>();
+    rt_JarAttrName_init_S(key, name_str);
+    return rt_Map_get(self, key);
+}
+McjObj* rt_JarAttributes_putValue_SS(McjObj* self, McjObj* name_str, McjObj* val_str) {
+    auto* key = mcj_alloc<McjAttrNameObj>();
+    rt_JarAttrName_init_S(key, name_str);
+    return rt_Map_put(self, key, val_str);
+}
+
+McjObj* mcj_new_JarManifest() { return mcj_alloc<McjJarManifestObj>(); }
+void rt_JarManifest_init(McjObj* self) {
+    auto* m = static_cast<McjJarManifestObj*>(mcj_check_null(self));
+    m->main_attrs = static_cast<McjMapBase*>(mcj_new_JarAttributes());
+    m->entries = static_cast<McjMapBase*>(mcj_new_LinkedHashMap());
+}
+void rt_JarManifest_init_IS(McjObj* self, McjObj* is) {
+    rt_JarManifest_init(self);
+    auto* m = static_cast<McjJarManifestObj*>(self);
+    auto* bytes = static_cast<McjByteArray*>(rt_InputStream_readAllBytes(is));
+    std::string raw(reinterpret_cast<const char*>(bytes->elems.data()), bytes->elems.size());
+    parse_manifest_bytes(raw, m->main_attrs, m->entries);
+}
+McjObj* rt_JarManifest_getMainAttributes(McjObj* self) {
+    return static_cast<McjJarManifestObj*>(mcj_check_null(self))->main_attrs;
+}
+McjObj* rt_JarManifest_getAttributes(McjObj* self, McjObj* name) {
+    auto* m = static_cast<McjJarManifestObj*>(mcj_check_null(self));
+    return rt_Map_get(m->entries, name);
+}
+McjObj* rt_JarManifest_getEntries(McjObj* self) {
+    return static_cast<McjJarManifestObj*>(mcj_check_null(self))->entries;
+}
+void rt_JarManifest_clear(McjObj* self) {
+    auto* m = static_cast<McjJarManifestObj*>(mcj_check_null(self));
+    rt_Map_clear(m->main_attrs);
+    rt_Map_clear(m->entries);
+}
+void rt_JarManifest_write(McjObj* self, McjObj* os) {
+    auto* m = static_cast<McjJarManifestObj*>(mcj_check_null(self));
+    mcj_check_null(os);
+    std::string out;
+    if (m->main_attrs && m->main_attrs->impl) {
+        McjObj* ver_key = mcj_attr_name(0);
+        McjObj* ver_val = rt_Map_get(m->main_attrs, ver_key);
+        if (ver_val) write_manifest_line(out, "Manifest-Version", mcj_obj_to_utf8(ver_val));
+        for (const auto& kv : m->main_attrs->impl->entries) {
+            if (!kv.first || kv.first->j_equals(ver_key)) continue;
+            write_manifest_line(out, mcj_obj_to_utf8(kv.first), kv.second ? mcj_obj_to_utf8(kv.second) : "");
+        }
+    }
+    out.append("\r\n");
+    if (m->entries && m->entries->impl) {
+        for (const auto& ekv : m->entries->impl->entries) {
+            if (!ekv.first || !ekv.second) continue;
+            write_manifest_line(out, "Name", mcj_obj_to_utf8(ekv.first));
+            auto* attrs = static_cast<McjMapBase*>(ekv.second);
+            if (attrs->impl) {
+                for (const auto& kv : attrs->impl->entries) {
+                    if (!kv.first) continue;
+                    write_manifest_line(out, mcj_obj_to_utf8(kv.first), kv.second ? mcj_obj_to_utf8(kv.second) : "");
+                }
+            }
+            out.append("\r\n");
+        }
+    }
+    auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(out.size())));
+    if (!out.empty()) std::memcpy(arr->elems.data(), out.data(), out.size());
+    rt_OutputStream_write_B(os, arr);
+}
+
+// java.text.MessageFormat.format(String, Object...)
+McjObj* rt_MessageFormat_format(McjObj* pat_obj, McjObj* args_obj) {
+    std::string pat = static_cast<McjString*>(mcj_check_null(pat_obj))->to_utf8();
+    auto* args = static_cast<McjObjArray*>(args_obj);
+    std::string out;
+    out.reserve(pat.size() + 16);
+    bool in_quote = false;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        char c = pat[i];
+        if (c == '\'') {
+            if (i + 1 < pat.size() && pat[i + 1] == '\'') {
+                out.push_back('\'');
+                ++i;
+            } else {
+                in_quote = !in_quote;
+            }
+        } else if (!in_quote && c == '{') {
+            size_t j = i + 1;
+            int32_t idx = 0;
+            bool has_digit = false;
+            while (j < pat.size() && pat[j] >= '0' && pat[j] <= '9') {
+                idx = idx * 10 + (pat[j] - '0');
+                has_digit = true;
+                ++j;
+            }
+            size_t close = pat.find('}', j);
+            if (!has_digit || close == std::string::npos) {
+                out.push_back(c);
+                continue;
+            }
+            if (args && idx >= 0 && static_cast<size_t>(idx) < args->elems.size()) {
+                McjObj* arg = args->elems[static_cast<size_t>(idx)];
+                out.append(arg ? mcj_obj_to_utf8(arg) : "null");
+            } else {
+                out.append(pat, i, close - i + 1);
+            }
+            i = close;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return mcj_str_from_utf8(out);
+}
+
+// java.time.Instant
+McjObj* rt_Instant_now() {
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    auto secs = std::chrono::duration_cast<std::chrono::seconds>(now);
+    auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now - secs);
+    return mcj_alloc<McjInstantObj>(secs.count(), static_cast<int32_t>(nanos.count()));
+}
+McjObj* rt_Instant_ofEpochSecond(int64_t sec) { return mcj_alloc<McjInstantObj>(sec, 0); }
+McjObj* rt_Instant_ofEpochMilli(int64_t ms) {
+    int64_t sec = ms / 1000;
+    int64_t rem = ms % 1000;
+    if (rem < 0) { rem += 1000; --sec; }
+    return mcj_alloc<McjInstantObj>(sec, static_cast<int32_t>(rem * 1000000LL));
+}
+int64_t rt_Instant_getEpochSecond(McjObj* self) {
+    return static_cast<McjInstantObj*>(mcj_check_null(self))->seconds;
+}
+int32_t rt_Instant_getNano(McjObj* self) {
+    return static_cast<McjInstantObj*>(mcj_check_null(self))->nanos;
+}
+int64_t rt_Instant_toEpochMilli(McjObj* self) {
+    auto* inst = static_cast<McjInstantObj*>(mcj_check_null(self));
+    return inst->seconds * 1000LL + inst->nanos / 1000000LL;
+}
+
+// Stream / IntStream / LongStream additions
+McjObj* rt_Stream_mapToInt(McjObj* self, McjObj* fn) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self));
+    mcj_check_null(fn);
+    std::vector<int32_t> out;
+    out.reserve(s->data.size());
+    for (McjObj* e : s->data) out.push_back(rt_Number_intValue(fn->j_apply(e)));
+    return mcj_alloc<McjIntStreamObj>(std::move(out));
+}
+McjObj* rt_Stream_mapToLong(McjObj* self, McjObj* fn) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self));
+    mcj_check_null(fn);
+    std::vector<int64_t> out;
+    out.reserve(s->data.size());
+    for (McjObj* e : s->data) out.push_back(rt_Number_longValue(fn->j_apply(e)));
+    return mcj_alloc<McjLongStreamObj>(std::move(out));
+}
+int32_t rt_IntStream_anyMatch(McjObj* self, McjObj* pred) {
+    auto* s = static_cast<McjIntStreamObj*>(mcj_check_null(self));
+    mcj_check_null(pred);
+    for (int32_t v : s->data) {
+        if (pred->j_test(rt_Integer_valueOf_I(v))) return 1;
+    }
+    return 0;
+}
+McjObj* rt_IntStream_min(McjObj* self) {
+    auto* s = static_cast<McjIntStreamObj*>(mcj_check_null(self));
+    if (s->data.empty()) return rt_OptionalInt_empty();
+    int32_t best = s->data[0];
+    for (size_t i = 1; i < s->data.size(); ++i) if (s->data[i] < best) best = s->data[i];
+    return rt_OptionalInt_of(best);
+}
+McjObj* rt_LongStream_range(int64_t start, int64_t end) {
+    std::vector<int64_t> d;
+    if (end > start) {
+        uint64_t cnt = static_cast<uint64_t>(end) - static_cast<uint64_t>(start);
+        d.reserve(static_cast<size_t>(cnt));
+        for (int64_t i = start; i < end; ++i) d.push_back(i);
+    }
+    return mcj_alloc<McjLongStreamObj>(std::move(d));
+}
+McjObj* rt_LongStream_rangeClosed(int64_t start, int64_t end) {
+    std::vector<int64_t> d;
+    if (end >= start) {
+        uint64_t cnt = static_cast<uint64_t>(end) - static_cast<uint64_t>(start) + 1;
+        d.reserve(static_cast<size_t>(cnt));
+        for (int64_t i = start;; ++i) {
+            d.push_back(i);
+            if (i == end) break;
+        }
+    }
+    return mcj_alloc<McjLongStreamObj>(std::move(d));
+}
+int64_t rt_LongStream_sum(McjObj* self) {
+    auto* s = static_cast<McjLongStreamObj*>(mcj_check_null(self));
+    uint64_t sum = 0;
+    for (int64_t v : s->data) sum += static_cast<uint64_t>(v);
+    return static_cast<int64_t>(sum);
+}
+int64_t rt_LongStream_count(McjObj* self) {
+    return static_cast<int64_t>(static_cast<McjLongStreamObj*>(mcj_check_null(self))->data.size());
+}
+McjObj* rt_LongStream_toArray(McjObj* self) {
+    auto* s = static_cast<McjLongStreamObj*>(mcj_check_null(self));
+    auto* arr = static_cast<McjLongArray*>(mcj_new_prim_array(11, static_cast<int32_t>(s->data.size())));
+    arr->elems = s->data;
+    return arr;
+}

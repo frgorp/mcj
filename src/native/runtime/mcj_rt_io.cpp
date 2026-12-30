@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2262,4 +2264,360 @@ McjObj* rt_URLDecoder_decode_CS(McjObj* s_obj, McjObj* cs_obj) {
 }
 McjObj* rt_URLDecoder_decode_S(McjObj* s_obj, McjObj* enc_obj) {
     return rt_URLDecoder_decode_CS(s_obj, rt_Charset_forName(enc_obj));
+}
+
+// ===========================================================================
+// SDK-tool Phase A: ByteBuffer internal helpers, RandomAccessFile, FileChannel,
+// PushbackInputStream, Console, File.getCanonicalFile, Files.move, URL
+// ===========================================================================
+namespace mcj_rt_internal {
+const uint8_t* bb_readable_ptr(McjObj* bb_obj, int32_t& out_rem) {
+    auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
+    out_rem = bb->lim - bb->pos;
+    if (out_rem <= 0) { out_rem = 0; return nullptr; }
+    return reinterpret_cast<const uint8_t*>(bb->hb->elems.data()) + bb->offset + bb->pos;
+}
+void bb_advance(McjObj* bb_obj, int32_t n) {
+    auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
+    bb->pos += n;
+}
+} // namespace mcj_rt_internal
+
+McjObj* rt_ByteBuffer_asReadOnlyBuffer(McjObj* self) {
+    auto* d = static_cast<McjByteBufferObj*>(rt_ByteBuffer_duplicate(self));
+    d->read_only = true;
+    return d;
+}
+
+McjObj* rt_File_getCanonicalFile(McjObj* self) {
+    auto* s = static_cast<McjString*>(rt_File_getCanonicalPath(self));
+    return mcj_alloc<McjFileObj>(s->to_utf8());
+}
+
+McjObj* mcj_standard_copy_option(int32_t ord) {
+    static const char* const kNames[3] = { "REPLACE_EXISTING", "COPY_ATTRIBUTES", "ATOMIC_MOVE" };
+    static McjEnumBase* vals[3] = { nullptr, nullptr, nullptr };
+    if (ord < 0 || ord >= 3) ord = 0;
+    if (!vals[ord]) {
+        auto* e = new McjEnumBase(&MCJ_CLS_java_nio_file_StandardCopyOption);
+        e->enum_name = mcj_str_literal(kNames[ord], std::strlen(kNames[ord]));
+        e->enum_ordinal = ord;
+        mcj_gc_pin_object(e);
+        vals[ord] = e;
+    }
+    return vals[ord];
+}
+
+McjObj* rt_Files_move(McjObj* src_obj, McjObj* dst_obj, McjObj* opts_obj) {
+    const std::string& src = static_cast<McjPathObj*>(mcj_check_null(src_obj))->path;
+    const std::string& dst = static_cast<McjPathObj*>(mcj_check_null(dst_obj))->path;
+    bool replace = false;
+    if (auto* arr = dynamic_cast<McjObjArray*>(opts_obj)) {
+        for (int32_t i = 0; i < arr->length; ++i) {
+            if (arr->elems[static_cast<size_t>(i)] == mcj_standard_copy_option(0)) replace = true;
+        }
+    }
+    std::error_code ec;
+    if (replace) fs::remove(dst, ec);
+    ec.clear();
+    fs::rename(src, dst, ec);
+    if (ec) {
+        ec.clear();
+        auto cp_opt = replace ? fs::copy_options::overwrite_existing : fs::copy_options::none;
+        fs::copy_file(src, dst, cp_opt, ec);
+        if (ec) mcj_throw_ioe(ec.message().c_str());
+        fs::remove(src, ec);
+    }
+    return dst_obj;
+}
+McjObj* rt_Files_getPosixFilePermissions(McjObj* path, McjObj* /*opts*/) {
+    mcj_check_null(path);
+    return mcj_new_HashSet();
+}
+McjObj* rt_Files_setPosixFilePermissions(McjObj* path, McjObj* perms) {
+    mcj_check_null(path);
+    mcj_check_null(perms);
+    return path;
+}
+
+namespace {
+struct McjPushbackIS : McjFilterInputStream {
+    std::vector<int32_t> pb;
+    explicit McjPushbackIS(McjInputStream* inner = nullptr)
+        : McjFilterInputStream(&MCJ_CLS_java_io_PushbackInputStream, inner) {}
+    int32_t is_read() override {
+        if (!pb.empty()) {
+            int32_t b = pb.back();
+            pb.pop_back();
+            return b & 0xFF;
+        }
+        return in ? in->is_read() : -1;
+    }
+    int32_t is_read_buf(McjByteArray* b, int32_t off, int32_t len) override {
+        mcj_check_null(b);
+        if (off < 0 || len < 0 || off > b->length - len) mcj_throw_ioobe();
+        if (len == 0) return 0;
+        int32_t got = 0;
+        while (!pb.empty() && got < len) {
+            b->elems[static_cast<size_t>(off + got)] = static_cast<int8_t>(pb.back());
+            pb.pop_back();
+            ++got;
+        }
+        if (got < len && in) {
+            int32_t r = in->is_read_buf(b, off + got, len - got);
+            if (r > 0) got += r;
+        }
+        return got > 0 ? got : -1;
+    }
+    int32_t is_available() override {
+        return static_cast<int32_t>(pb.size()) + (in ? in->is_available() : 0);
+    }
+};
+
+struct McjSharedFd {
+    int fd = -1;
+    bool writable = false;
+    std::mutex mu;
+    ~McjSharedFd() {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+};
+
+struct McjFileChannelObj : McjObj {
+    std::shared_ptr<McjSharedFd> sfd;
+    explicit McjFileChannelObj(std::shared_ptr<McjSharedFd> f)
+        : McjObj(&MCJ_CLS_java_nio_channels_FileChannel), sfd(std::move(f)) {}
+    void j_close() override {
+        if (!sfd) return;
+        std::lock_guard<std::mutex> lk(sfd->mu);
+        if (sfd->fd >= 0) { ::close(sfd->fd); sfd->fd = -1; }
+    }
+};
+
+struct McjRandomAccessFileObj : McjObj {
+    std::shared_ptr<McjSharedFd> sfd;
+    McjFileChannelObj* channel = nullptr;
+    McjRandomAccessFileObj() : McjObj(&MCJ_CLS_java_io_RandomAccessFile) {}
+    void j_close() override {
+        if (!sfd) return;
+        std::lock_guard<std::mutex> lk(sfd->mu);
+        if (sfd->fd >= 0) { ::close(sfd->fd); sfd->fd = -1; }
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(channel); }
+};
+
+struct McjUrlObj : McjObj {
+    std::string spec;
+    std::string resource_path;
+    McjUrlObj(std::string s, std::string rp)
+        : McjObj(&MCJ_CLS_java_net_URL), spec(std::move(s)), resource_path(std::move(rp)) {}
+    McjString* j_toString() override { return mcj_str_from_utf8(spec); }
+};
+} // namespace
+
+McjObj* mcj_new_PushbackInputStream() { return mcj_alloc<McjPushbackIS>(); }
+void rt_PushbackIS_init(McjObj* self, McjObj* in) {
+    static_cast<McjPushbackIS*>(mcj_check_null(self))->in = static_cast<McjInputStream*>(in);
+}
+void rt_PushbackIS_init_I(McjObj* self, McjObj* in, int32_t size) {
+    if (size <= 0) mcj_throw_iae("size <= 0");
+    static_cast<McjPushbackIS*>(mcj_check_null(self))->in = static_cast<McjInputStream*>(in);
+}
+void rt_PushbackIS_unread_I(McjObj* self, int32_t b) {
+    static_cast<McjPushbackIS*>(mcj_check_null(self))->pb.push_back(b & 0xFF);
+}
+
+static std::shared_ptr<McjSharedFd> open_raf_fd(const std::string& path, const std::string& mode) {
+    int flags = O_RDONLY;
+    bool writable = false;
+    if (mode == "r") { flags = O_RDONLY; }
+    else if (mode == "rw" || mode == "rws" || mode == "rwd") { flags = O_RDWR | O_CREAT; writable = true; }
+    else mcj_throw_iae(("Illegal mode \"" + mode + "\"").c_str());
+    int fd = ::open(path.c_str(), flags, 0666);
+    if (fd < 0) {
+        if (errno == ENOENT) mcj_throw_fnfe(path.c_str());
+        mcj_throw_ioe(std::strerror(errno));
+    }
+    auto sfd = std::make_shared<McjSharedFd>();
+    sfd->fd = fd;
+    sfd->writable = writable;
+    return sfd;
+}
+
+McjObj* mcj_new_RandomAccessFile() { return mcj_alloc<McjRandomAccessFileObj>(); }
+void rt_RAF_init_FS(McjObj* self, McjObj* file_obj, McjObj* mode_obj) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    const std::string& p = static_cast<McjFileObj*>(mcj_check_null(file_obj))->path;
+    std::string m = static_cast<McjString*>(mcj_check_null(mode_obj))->to_utf8();
+    raf->sfd = open_raf_fd(p, m);
+}
+void rt_RAF_init_SS(McjObj* self, McjObj* path_obj, McjObj* mode_obj) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    std::string p = static_cast<McjString*>(mcj_check_null(path_obj))->to_utf8();
+    std::string m = static_cast<McjString*>(mcj_check_null(mode_obj))->to_utf8();
+    raf->sfd = open_raf_fd(p, m);
+}
+McjObj* rt_RAF_getChannel(McjObj* self) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    if (!raf->channel) raf->channel = mcj_alloc<McjFileChannelObj>(raf->sfd);
+    return raf->channel;
+}
+int64_t rt_RAF_length(McjObj* self) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    if (!raf->sfd || raf->sfd->fd < 0) mcj_throw_ioe("Stream Closed");
+    struct stat st{};
+    if (::fstat(raf->sfd->fd, &st) != 0) mcj_throw_ioe(std::strerror(errno));
+    return static_cast<int64_t>(st.st_size);
+}
+int64_t rt_RAF_getFilePointer(McjObj* self) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    if (!raf->sfd || raf->sfd->fd < 0) mcj_throw_ioe("Stream Closed");
+    off_t pos = ::lseek(raf->sfd->fd, 0, SEEK_CUR);
+    if (pos < 0) mcj_throw_ioe(std::strerror(errno));
+    return static_cast<int64_t>(pos);
+}
+void rt_RAF_seek(McjObj* self, int64_t pos) {
+    if (pos < 0) mcj_throw_ioe("Negative seek offset");
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    if (!raf->sfd || raf->sfd->fd < 0) mcj_throw_ioe("Stream Closed");
+    if (::lseek(raf->sfd->fd, static_cast<off_t>(pos), SEEK_SET) < 0) mcj_throw_ioe(std::strerror(errno));
+}
+void rt_RAF_setLength(McjObj* self, int64_t new_len) {
+    if (new_len < 0) mcj_throw_ioe("Negative length");
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    if (!raf->sfd || raf->sfd->fd < 0) mcj_throw_ioe("Stream Closed");
+    if (::ftruncate(raf->sfd->fd, static_cast<off_t>(new_len)) != 0) mcj_throw_ioe(std::strerror(errno));
+    off_t cur = ::lseek(raf->sfd->fd, 0, SEEK_CUR);
+    if (cur > static_cast<off_t>(new_len)) ::lseek(raf->sfd->fd, static_cast<off_t>(new_len), SEEK_SET);
+}
+int32_t rt_RAF_read_BII(McjObj* self, McjObj* buf_obj, int32_t off, int32_t len) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(buf_obj));
+    if (off < 0 || len < 0 || off > arr->length - len) mcj_throw_ioobe();
+    if (len == 0) return 0;
+    if (!raf->sfd || raf->sfd->fd < 0) mcj_throw_ioe("Stream Closed");
+    ssize_t r = ::read(raf->sfd->fd, arr->elems.data() + off, static_cast<size_t>(len));
+    if (r < 0) mcj_throw_ioe(std::strerror(errno));
+    return r == 0 ? -1 : static_cast<int32_t>(r);
+}
+int32_t rt_RAF_read_B(McjObj* self, McjObj* buf_obj) {
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(buf_obj));
+    return rt_RAF_read_BII(self, buf_obj, 0, arr->length);
+}
+int32_t rt_RAF_read(McjObj* self) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    if (!raf->sfd || raf->sfd->fd < 0) mcj_throw_ioe("Stream Closed");
+    uint8_t b = 0;
+    ssize_t r = ::read(raf->sfd->fd, &b, 1);
+    if (r < 0) mcj_throw_ioe(std::strerror(errno));
+    return r == 0 ? -1 : static_cast<int32_t>(b);
+}
+void rt_RAF_write_BII(McjObj* self, McjObj* buf_obj, int32_t off, int32_t len) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(buf_obj));
+    if (off < 0 || len < 0 || off > arr->length - len) mcj_throw_ioobe();
+    if (!raf->sfd || raf->sfd->fd < 0) mcj_throw_ioe("Stream Closed");
+    int32_t done = 0;
+    while (done < len) {
+        ssize_t w = ::write(raf->sfd->fd, arr->elems.data() + off + done, static_cast<size_t>(len - done));
+        if (w < 0) mcj_throw_ioe(std::strerror(errno));
+        done += static_cast<int32_t>(w);
+    }
+}
+void rt_RAF_write_B(McjObj* self, McjObj* buf_obj) {
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(buf_obj));
+    rt_RAF_write_BII(self, buf_obj, 0, arr->length);
+}
+void rt_RAF_write_I(McjObj* self, int32_t b) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    if (!raf->sfd || raf->sfd->fd < 0) mcj_throw_ioe("Stream Closed");
+    uint8_t v = static_cast<uint8_t>(b & 0xFF);
+    if (::write(raf->sfd->fd, &v, 1) != 1) mcj_throw_ioe(std::strerror(errno));
+}
+void rt_RAF_close(McjObj* self) { mcj_check_null(self)->j_close(); }
+
+int64_t rt_FileChannel_size(McjObj* self) {
+    auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    struct stat st{};
+    if (::fstat(fc->sfd->fd, &st) != 0) mcj_throw_ioe(std::strerror(errno));
+    return static_cast<int64_t>(st.st_size);
+}
+int64_t rt_FileChannel_position(McjObj* self) {
+    auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    off_t p = ::lseek(fc->sfd->fd, 0, SEEK_CUR);
+    if (p < 0) mcj_throw_ioe(std::strerror(errno));
+    return static_cast<int64_t>(p);
+}
+McjObj* rt_FileChannel_position_J(McjObj* self, int64_t pos) {
+    if (pos < 0) mcj_throw_iae("Negative position");
+    auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    if (::lseek(fc->sfd->fd, static_cast<off_t>(pos), SEEK_SET) < 0) mcj_throw_ioe(std::strerror(errno));
+    return fc;
+}
+int32_t rt_FileChannel_read_BB(McjObj* self, McjObj* bb_obj) {
+    auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
+    if (bb->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException));
+    if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    int32_t rem = bb->lim - bb->pos;
+    if (rem <= 0) return 0;
+    std::lock_guard<std::mutex> lk(fc->sfd->mu);
+    ssize_t r = ::read(fc->sfd->fd, bb->hb->elems.data() + bb->offset + bb->pos, static_cast<size_t>(rem));
+    if (r < 0) mcj_throw_ioe(std::strerror(errno));
+    if (r == 0) return -1;
+    bb->pos += static_cast<int32_t>(r);
+    return static_cast<int32_t>(r);
+}
+int32_t rt_FileChannel_read_BBJ(McjObj* self, McjObj* bb_obj, int64_t pos) {
+    if (pos < 0) mcj_throw_iae("Negative position");
+    auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
+    if (bb->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException));
+    if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    int32_t rem = bb->lim - bb->pos;
+    if (rem <= 0) return 0;
+    ssize_t r = ::pread(fc->sfd->fd, bb->hb->elems.data() + bb->offset + bb->pos, static_cast<size_t>(rem), static_cast<off_t>(pos));
+    if (r < 0) mcj_throw_ioe(std::strerror(errno));
+    if (r == 0) return -1;
+    bb->pos += static_cast<int32_t>(r);
+    return static_cast<int32_t>(r);
+}
+int32_t rt_FileChannel_write_BB(McjObj* self, McjObj* bb_obj) {
+    auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
+    if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    int32_t rem = bb->lim - bb->pos;
+    if (rem <= 0) return 0;
+    std::lock_guard<std::mutex> lk(fc->sfd->mu);
+    ssize_t w = ::write(fc->sfd->fd, bb->hb->elems.data() + bb->offset + bb->pos, static_cast<size_t>(rem));
+    if (w < 0) mcj_throw_ioe(std::strerror(errno));
+    bb->pos += static_cast<int32_t>(w);
+    return static_cast<int32_t>(w);
+}
+void rt_FileChannel_close(McjObj* self) { mcj_check_null(self)->j_close(); }
+int32_t rt_FileChannel_isOpen(McjObj* self) {
+    auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    return (fc->sfd && fc->sfd->fd >= 0) ? 1 : 0;
+}
+
+McjObj* rt_Console_readPassword(McjObj* self, McjObj* /*fmt*/, McjObj* /*args*/) {
+    mcj_check_null(self);
+    return nullptr;
+}
+
+namespace mcj_rt_internal {
+McjObj* make_resource_url(const std::string& resource_path) {
+    return mcj_alloc<McjUrlObj>("mcj-resource:/" + resource_path, resource_path);
+}
+} // namespace mcj_rt_internal
+
+McjObj* rt_URL_openStream(McjObj* self) {
+    auto* u = static_cast<McjUrlObj*>(mcj_check_null(self));
+    if (!u->resource_path.empty()) {
+        if (McjObj* is = rt_ClassLoader_getSystemResourceAsStream(mcj_str_from_utf8(u->resource_path))) return is;
+    }
+    mcj_throw_fnfe(u->spec.c_str());
 }

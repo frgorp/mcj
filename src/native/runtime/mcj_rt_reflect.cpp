@@ -18,6 +18,7 @@ struct ResourceStore {
     std::unordered_map<std::string, std::pair<const uint8_t*, size_t>> entries;
 };
 ResourceStore& resource_store();
+McjObj* make_resource_url(const std::string& resource_path);
 } // namespace mcj_rt_internal
 
 namespace {
@@ -204,6 +205,9 @@ void* resolve_field_ptr(const McjReflectFieldObj* rf, McjObj* obj) {
     mcj_check_null(obj);
     if (!mcj_is_assignable_from(rf->owner, obj->klass)) {
         mcj_throw_iae("Can not access field on incompatible receiver");
+    }
+    if (rf->info->offset == 0) {
+        mcj_throw_uoe("Reflective instance field offset unavailable (AOT emitted offset=0)");
     }
     return reinterpret_cast<uint8_t*>(obj) + rf->info->offset;
 }
@@ -396,6 +400,33 @@ McjObj* rt_Class_getDeclaringClass(McjObj* self) {
 McjObj* rt_Method_getExceptionTypes(McjObj* self) {
     mcj_check_null(self);
     return mcj_new_obj_array(&MCJ_CLS_java_lang_Class, 0);
+}
+McjObj* rt_Type_getTypeName(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* c = dynamic_cast<McjClass*>(self)) {
+        return mcj_str_from_utf8(c->target && c->target->dot_name ? c->target->dot_name : "");
+    }
+    return self->j_toString();
+}
+static McjObj* lookup_resource_url(const std::string& raw) {
+    std::string p = raw;
+    while (!p.empty() && p[0] == '/') p.erase(p.begin());
+    auto& st = mcj_rt_internal::resource_store();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.entries.find(p) == st.entries.end()) return nullptr;
+    return mcj_rt_internal::make_resource_url(p);
+}
+McjObj* rt_Class_getResource(McjObj* self, McjObj* name_obj) {
+    const McjClassInfo* ci = as_ci(self);
+    std::string nm = static_cast<McjString*>(mcj_check_null(name_obj))->to_utf8();
+    if (!nm.empty() && nm[0] == '/') return lookup_resource_url(nm);
+    std::string base = ci->name ? ci->name : "";
+    size_t slash = base.rfind('/');
+    return lookup_resource_url((slash != std::string::npos ? base.substr(0, slash + 1) : "") + nm);
+}
+McjObj* rt_ClassLoader_getResource(McjObj* self, McjObj* name_obj) {
+    mcj_check_null(self);
+    return lookup_resource_url(static_cast<McjString*>(mcj_check_null(name_obj))->to_utf8());
 }
 int32_t rt_Class_isInstance(McjObj* self, McjObj* obj) { return mcj_instanceof(obj, as_ci(self)); }
 int32_t rt_Class_isAssignableFrom(McjObj* self, McjObj* cls) {
@@ -846,9 +877,9 @@ McjObj* rt_Field_get(McjObj* self, McjObj* obj) {
     if (!ptr) return nullptr;
     switch (rf->info->desc[0]) {
         case 'Z': return rt_Boolean_valueOf_Z(*reinterpret_cast<const int32_t*>(ptr));
-        case 'B': return rt_Byte_valueOf_B(*reinterpret_cast<const int8_t*>(ptr));
-        case 'C': return rt_Character_valueOf(*reinterpret_cast<const uint16_t*>(ptr));
-        case 'S': return rt_Short_valueOf_S(*reinterpret_cast<const int16_t*>(ptr));
+        case 'B': return rt_Byte_valueOf_B(static_cast<int8_t>(*reinterpret_cast<const int32_t*>(ptr)));
+        case 'C': return rt_Character_valueOf(static_cast<uint16_t>(*reinterpret_cast<const int32_t*>(ptr)));
+        case 'S': return rt_Short_valueOf_S(static_cast<int16_t>(*reinterpret_cast<const int32_t*>(ptr)));
         case 'I': return rt_Integer_valueOf_I(*reinterpret_cast<const int32_t*>(ptr));
         case 'J': return rt_Long_valueOf_J(*reinterpret_cast<const int64_t*>(ptr));
         case 'F': return rt_Float_valueOf_F(*reinterpret_cast<const float*>(ptr));
@@ -862,9 +893,9 @@ void rt_Field_set(McjObj* self, McjObj* obj, McjObj* val) {
     if (!ptr) return;
     switch (rf->info->desc[0]) {
         case 'Z': *reinterpret_cast<int32_t*>(ptr) = rt_Boolean_booleanValue(val); break;
-        case 'B': *reinterpret_cast<int8_t*>(ptr) = static_cast<int8_t>(rt_Number_byteValue(val)); break;
-        case 'C': *reinterpret_cast<uint16_t*>(ptr) = static_cast<uint16_t>(rt_Character_charValue(val)); break;
-        case 'S': *reinterpret_cast<int16_t*>(ptr) = static_cast<int16_t>(rt_Number_shortValue(val)); break;
+        case 'B': *reinterpret_cast<int32_t*>(ptr) = static_cast<int32_t>(static_cast<int8_t>(rt_Number_byteValue(val))); break;
+        case 'C': *reinterpret_cast<int32_t*>(ptr) = static_cast<int32_t>(static_cast<uint16_t>(rt_Character_charValue(val))); break;
+        case 'S': *reinterpret_cast<int32_t*>(ptr) = static_cast<int32_t>(static_cast<int16_t>(rt_Number_shortValue(val))); break;
         case 'I': *reinterpret_cast<int32_t*>(ptr) = rt_Number_intValue(val); break;
         case 'J': *reinterpret_cast<int64_t*>(ptr) = rt_Number_longValue(val); break;
         case 'F': *reinterpret_cast<float*>(ptr) = rt_Number_floatValue(val); break;
