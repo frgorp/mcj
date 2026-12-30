@@ -63,6 +63,14 @@ struct MethodSigKey {
     }
 };
 
+struct MethodSigKeyHash {
+    size_t operator()(const MethodSigKey& k) const noexcept {
+        size_t h1 = std::hash<std::string>{}(k.name);
+        size_t h2 = std::hash<std::string>{}(k.desc);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
 struct ScopedVdispKey {
     std::string scope_pkg; // empty for public/protected global dispatch; package name for package-private dispatch
     std::string name;
@@ -209,6 +217,8 @@ public:
     // JVMS 5.4.3.3 / 5.4.3.4 / 5.4.5 method resolution.
     bool is_subclass_of(const std::string& sub, const std::string& sup) const;
     bool is_subinterface_of(const std::string& sub, const std::string& sup) const;
+    bool class_has_superiface(const std::string& cls_name, const std::string& target_iface) const;
+    bool has_defining_class_for_sig(const char* name, const char* desc) const;
     bool method_overrides(const ParsedClass& sub_cls, const ParsedMethod& sub_m,
                           const ParsedClass& sup_cls, const ParsedMethod& sup_m) const;
 
@@ -296,11 +306,20 @@ private:
     void collect_annotations();
 
     // Populated by build_dispatch_tables()
-    std::set<MethodSigKey> user_virtual_sigs_;
-    std::set<MethodSigKey> pkg_private_sigs_;
+    std::unordered_set<MethodSigKey, MethodSigKeyHash> user_virtual_sigs_;
+    std::unordered_set<MethodSigKey, MethodSigKeyHash> pkg_private_sigs_;
     std::set<ScopedVdispKey> vdisp_keys_;
     std::vector<ScopedVdispKey> vdisp_list_;
     std::map<ScopedVdispKey, std::string> vdisp_declared_owner_; // representative owner for package-private scope
+
+    // Fast O(1) precomputed dispatch & hierarchy indices (eliminates O(|V|*|C|) scans on huge JARs like d8.jar)
+    std::unordered_map<std::string, std::vector<std::string>> all_superifaces_;
+    std::unordered_map<std::string, std::unordered_set<std::string>> all_superifaces_set_;
+    std::unordered_map<std::string, std::vector<const ParsedClass*>> concrete_subtypes_of_;
+    std::unordered_map<MethodSigKey, std::vector<const ParsedClass*>, MethodSigKeyHash> sig_defining_classes_;
+    std::unordered_map<MethodSigKey, std::vector<std::pair<size_t, size_t>>, MethodSigKeyHash> sig_indy_lambdas_;
+    std::unordered_map<MethodSigKey, std::vector<std::pair<size_t, const ParsedClass*>>, MethodSigKeyHash> sig_indy_defaults_;
+    std::unordered_map<MethodSigKey, std::vector<std::pair<size_t, size_t>>, MethodSigKeyHash> sig_anno_attrs_;
 
     void init_builtins();
     bool has_default_methods_recursive(const std::string& iface_name, std::unordered_set<std::string>& vis) const;

@@ -1859,9 +1859,18 @@ bool compile_program_to_native(
         }
     }
     size_t est_vdisp_loc = ctx.vdisp_count() * 14 + ctx.indy_lambdas().size() * 30;
+    size_t total_est_loc = total_cls_loc + est_vdisp_loc;
     bool multi_tu = (nclasses > max_per_tu) ||
-                    (loc_budget > 0 && (total_cls_loc + est_vdisp_loc) > loc_budget &&
+                    (loc_budget > 0 && total_est_loc > loc_budget &&
                      (nclasses > 1 || total_cls_loc > loc_budget));
+    // Cap TU count on huge JARs (e.g. d8.jar) to ~4*jobs so process-spawn/PCH-mmap overhead stays tiny
+    size_t eff_loc_budget = loc_budget;
+    if (eff_loc_budget > 0) {
+        size_t max_tus = std::max<size_t>(eff_jobs * 4, 128);
+        if (total_est_loc / eff_loc_budget > max_tus) {
+            eff_loc_budget = (total_est_loc + max_tus - 1) / max_tus;
+        }
+    }
 
     std::string common_h_str;
     std::vector<GeneratedTu> tus;
@@ -1908,8 +1917,8 @@ bool compile_program_to_native(
         for (const auto* c : ctx.topo_order()) {
             size_t mloc = est_meta_loc(*c);
             if (!cur_unit.empty() &&
-                ((loc_budget > 0 && cur_loc + mloc > loc_budget) ||
-                 (loc_budget == 0 && cur_cls_cnt >= max_per_tu))) {
+                ((eff_loc_budget > 0 && cur_loc + mloc > eff_loc_budget) ||
+                 (eff_loc_budget == 0 && cur_cls_cnt >= max_per_tu))) {
                 flush_unit();
             }
             cur_unit.push_back({c, /*emit_meta_and_hooks=*/true, {}});
@@ -1920,7 +1929,7 @@ bool compile_program_to_native(
                 const auto& m = c->methods[mi];
                 if (!ctx.is_method_compiled(*c, m)) continue;
                 size_t ml = est_method_loc(m);
-                if (loc_budget > 0 && cur_loc > 0 && cur_loc + ml > loc_budget) {
+                if (eff_loc_budget > 0 && cur_loc > 0 && cur_loc + ml > eff_loc_budget) {
                     // Spill remaining methods of giant class into the next TU
                     flush_unit();
                     cur_unit.push_back({c, /*emit_meta_and_hooks=*/false, {}});
@@ -1936,11 +1945,11 @@ bool compile_program_to_native(
         struct DispatchRange { bool preamble; size_t begin; size_t end; };
         std::vector<DispatchRange> disp_ranges;
         size_t total_vd = ctx.vdisp_count();
-        size_t vd_per_tu = loc_budget > 0 ? std::max<size_t>(64, loc_budget / 14) : std::max<size_t>(total_vd, 1);
+        size_t vd_per_tu = eff_loc_budget > 0 ? std::max<size_t>(64, eff_loc_budget / 14) : std::max<size_t>(total_vd, 1);
         size_t preamble_est = ctx.indy_lambdas().size() * 30;
         if (total_vd == 0) {
             disp_ranges.push_back({true, 0, 0});
-        } else if (loc_budget > 0 && preamble_est >= loc_budget / 2) {
+        } else if (eff_loc_budget > 0 && preamble_est >= eff_loc_budget / 2) {
             disp_ranges.push_back({true, 0, 0});
             for (size_t b = 0; b < total_vd; b += vd_per_tu) {
                 disp_ranges.push_back({false, b, std::min(b + vd_per_tu, total_vd)});
@@ -2033,9 +2042,12 @@ bool compile_program_to_native(
     }
 
     // Build/load libmcj_rt.a and PCH (overlap cold PCH build with cold libmcj_rt.a when eff_jobs >= 2!)
+    // Use per-build aot_common.h PCH only for huge multi-MB headers (e.g. d8.jar's 12 MB header);
+    // for small/medium builds (<2 MB header), the cached mcj_rt.h PCH is already warm (0 ms build).
+    bool use_common_pch = multi_tu && misses.size() >= 32 && common_h_str.size() >= 2 * 1024 * 1024;
     if (use_precompiled_rt) {
-        bool want_pch_build = !misses.empty() && (!opts.no_obj_cache || misses.size() >= 3);
-        bool run_pch_parallel = !misses.empty() && eff_jobs >= 2 && want_pch_build;
+        bool want_rt_pch_build = !use_common_pch && !misses.empty() && (!opts.no_obj_cache || misses.size() >= 3);
+        bool run_pch_parallel = !use_common_pch && !misses.empty() && eff_jobs >= 2 && want_rt_pch_build;
         std::thread pch_thr;
         if (run_pch_parallel) {
             pch_thr = std::thread([&]() {
@@ -2050,10 +2062,10 @@ bool compile_program_to_native(
         ms_rt = t_rt.elapsed_ms();
         if (pch_thr.joinable()) pch_thr.join();
         if (!rt_ok) return false;
-        if (!run_pch_parallel && !misses.empty()) {
+        if (!use_common_pch && !run_pch_parallel && !misses.empty()) {
             Timer t_p;
             pch_flag = ensure_runtime_pch(rt_dir, cxx, rt_def_flags, cc_extra, warn_flags,
-                                          rt_hdr_hash, opts, /*build_if_missing=*/want_pch_build);
+                                          rt_hdr_hash, opts, /*build_if_missing=*/want_rt_pch_build);
             ms_pch = t_p.elapsed_ms();
         }
     }
@@ -2084,10 +2096,30 @@ bool compile_program_to_native(
         }
 
         if (multi_tu) {
-            if (!write_file_bytes((work_dir / "aot_common.h").string(),
+            fs::path common_h_p = work_dir / "aot_common.h";
+            if (!write_file_bytes(common_h_p.string(),
                                   reinterpret_cast<const uint8_t*>(common_h_str.data()), common_h_str.size())) {
                 err_out = "failed to write aot_common.h";
                 return false;
+            }
+            // For large multi-TU builds (e.g. apksigner, d8), precompile aot_common.h (incl. mcj_rt.h)
+            // ONCE so every worker TU skips reparsing multi-MB headers!
+            if (use_common_pch) {
+                Timer t_cpch;
+                bool is_clang = cxx.find("clang") != std::string::npos;
+                fs::path common_pch_p = work_dir / (is_clang ? "aot_common.h.pch" : "aot_common.h.gch");
+                std::string pcmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
+                                   rt_def_flags + cc_extra + inc_flag + warn_flags +
+                                   " -x c++-header \"" + common_h_p.string() + "\" -o \"" + common_pch_p.string() + "\"";
+                std::string plog;
+                if (run_shell_cmd(pcmd, plog) && fs::is_regular_file(common_pch_p, ec)) {
+                    pch_flag = is_clang ? (" -include-pch \"" + common_pch_p.string() + "\"")
+                                        : (" -include \"" + common_h_p.string() + "\"");
+                } else if (use_precompiled_rt) {
+                    pch_flag = ensure_runtime_pch(rt_dir, cxx, rt_def_flags, cc_extra, warn_flags,
+                                                  rt_hdr_hash, opts, /*build_if_missing=*/false);
+                }
+                ms_pch = t_cpch.elapsed_ms();
             }
         }
         // Write .cpp files for misses (and all TUs if --keep-cpp)

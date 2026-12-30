@@ -927,12 +927,19 @@ void AotContext::collect_all_superinterfaces(const std::string& cls_name,
 const ParsedClass* AotContext::resolve_default_interface_method(const std::string& cls_name,
                                                                 const std::string& name,
                                                                 const std::string& desc) const {
-    std::vector<std::string> ifaces;
-    std::unordered_set<std::string> vis;
-    collect_all_superinterfaces(cls_name, ifaces, vis);
+    const std::vector<std::string>* ifaces_ptr = nullptr;
+    std::vector<std::string> fallback_ifaces;
+    auto sit = all_superifaces_.find(cls_name);
+    if (sit != all_superifaces_.end()) {
+        ifaces_ptr = &sit->second;
+    } else {
+        std::unordered_set<std::string> vis;
+        collect_all_superinterfaces(cls_name, fallback_ifaces, vis);
+        ifaces_ptr = &fallback_ifaces;
+    }
 
     std::vector<const ParsedClass*> candidates;
-    for (const auto& inf_name : ifaces) {
+    for (const auto& inf_name : *ifaces_ptr) {
         const ParsedClass* ic = find_class(inf_name);
         if (!ic) continue;
         for (const auto& m : ic->methods) {
@@ -1146,7 +1153,52 @@ void AotContext::build_dispatch_tables() {
     user_virtual_sigs_.clear();
     pkg_private_sigs_.clear();
     vdisp_keys_.clear();
+    vdisp_list_.clear();
     vdisp_declared_owner_.clear();
+    all_superifaces_.clear();
+    all_superifaces_set_.clear();
+    concrete_subtypes_of_.clear();
+    sig_defining_classes_.clear();
+    sig_indy_lambdas_.clear();
+    sig_indy_defaults_.clear();
+    sig_anno_attrs_.clear();
+
+    // 0. Precompute superinterface closure & concrete subtype inverted index ONCE in O(N * depth)
+    for (const auto* c : topo_order_) {
+        std::vector<std::string> ifaces;
+        std::unordered_set<std::string> vis;
+        std::function<void(const std::string&)> dfs_inf = [&](const std::string& inf) {
+            if (inf.empty() || !vis.insert(inf).second) return;
+            ifaces.push_back(inf);
+            if (const ParsedClass* ic = find_class(inf)) {
+                for (const auto& p : ic->interfaces) dfs_inf(p);
+            } else if (const auto* bc = find_builtin_class(inf)) {
+                for (const auto& p : bc->interfaces) dfs_inf(p);
+            }
+        };
+        std::string cur = c->name;
+        std::unordered_set<std::string> cls_vis;
+        bool is_concrete = !(c->access_flags & (ACC_INTERFACE | ACC_ABSTRACT));
+        while (!cur.empty() && cls_vis.insert(cur).second) {
+            if (is_concrete) concrete_subtypes_of_[cur].push_back(c);
+            if (const ParsedClass* uc = find_class(cur)) {
+                for (const auto& inf : uc->interfaces) dfs_inf(inf);
+                cur = uc->super_name;
+            } else if (const auto* bc = find_builtin_class(cur)) {
+                for (const auto& inf : bc->interfaces) dfs_inf(inf);
+                cur = bc->super_internal;
+            } else {
+                break;
+            }
+        }
+        if (is_concrete) {
+            for (const auto& inf : ifaces) {
+                if (!cls_vis.count(inf)) concrete_subtypes_of_[inf].push_back(c);
+            }
+        }
+        all_superifaces_[c->name] = std::move(ifaces);
+        all_superifaces_set_[c->name] = std::move(vis);
+    }
 
     // 1. Collect all non-static, non-private methods defined on user classes & IndyLambda classes
     for (const auto* c : topo_order_) {
@@ -1156,25 +1208,61 @@ void AotContext::build_dispatch_tables() {
             }
             MethodSigKey key{m.name, m.descriptor};
             user_virtual_sigs_.insert(key);
+            if (is_method_compiled(*c, m)) {
+                sig_defining_classes_[key].push_back(c);
+            }
             if (!(m.access_flags & (ACC_PUBLIC | ACC_PROTECTED)) && !(c->access_flags & ACC_INTERFACE)) {
                 pkg_private_sigs_.insert(key);
             }
         }
     }
-    for (const auto& lam : indy_lambdas_) {
-        user_virtual_sigs_.insert({lam.sam_name, lam.sam_desc});
-        for (const auto& br : lam.bridges) {
-            user_virtual_sigs_.insert({br.name, br.desc});
+    for (size_t li = 0; li < indy_lambdas_.size(); ++li) {
+        const auto& lam = indy_lambdas_[li];
+        MethodSigKey sam_k{lam.sam_name, lam.sam_desc};
+        user_virtual_sigs_.insert(sam_k);
+        sig_indy_lambdas_[sam_k].push_back({li, SIZE_MAX});
+        std::unordered_set<MethodSigKey, MethodSigKeyHash> lam_own_sigs;
+        lam_own_sigs.insert(sam_k);
+        for (size_t bi = 0; bi < lam.bridges.size(); ++bi) {
+            MethodSigKey bk{lam.bridges[bi].name, lam.bridges[bi].desc};
+            user_virtual_sigs_.insert(bk);
+            sig_indy_lambdas_[bk].push_back({li, bi});
+            lam_own_sigs.insert(bk);
+        }
+        // Index any inherited compiled interface default methods on this lambda's interfaces
+        std::vector<std::string> all_ifaces;
+        std::unordered_set<std::string> seen_inf;
+        auto add_inf_tree = [&](const std::string& inf) {
+            if (inf.empty()) return;
+            if (seen_inf.insert(inf).second) all_ifaces.push_back(inf);
+            auto it = all_superifaces_.find(inf);
+            if (it != all_superifaces_.end()) {
+                for (const auto& s : it->second) {
+                    if (seen_inf.insert(s).second) all_ifaces.push_back(s);
+                }
+            }
+        };
+        add_inf_tree(lam.iface_internal);
+        for (const auto& ei : lam.extra_ifaces) add_inf_tree(ei);
+        std::unordered_set<MethodSigKey, MethodSigKeyHash> seen_def_sig;
+        for (const auto& inf : all_ifaces) {
+            const ParsedClass* ic = find_class(inf);
+            if (!ic) continue;
+            for (const auto& m : ic->methods) {
+                if ((m.access_flags & (ACC_STATIC | ACC_PRIVATE | ACC_ABSTRACT)) || !is_method_compiled(*ic, m)) continue;
+                MethodSigKey dk{m.name, m.descriptor};
+                if (lam_own_sigs.count(dk) || !seen_def_sig.insert(dk).second) continue;
+                const ParsedClass* winner = resolve_default_interface_method(inf, m.name, m.descriptor);
+                if (!winner) winner = ic;
+                if (is_sig_compiled(winner, m.name, m.descriptor)) {
+                    sig_indy_defaults_[dk].push_back({li, winner});
+                }
+            }
         }
     }
 
-    // 2. Register default global vdisp for all user virtual signatures
-    for (const auto& sig : user_virtual_sigs_) {
-        vdisp_keys_.insert({"", sig.name, sig.desc});
-    }
-
-    // 3. Scan bytecode for invokevirtual (0xB6) and invokeinterface (0xB9) calls to collect
-    //    any interface/abstract/package-private call sites
+    // 2. Scan bytecode for invokevirtual (0xB6) and invokeinterface (0xB9) calls to collect
+    //    ONLY signatures actually called virtually (eliminates thousands of dead vdisp_* on huge JARs!)
     auto rd_u2 = [](const std::vector<uint8_t>& bc, size_t p) -> uint16_t {
         return (uint16_t(bc[p]) << 8) | bc[p + 1];
     };
@@ -1198,7 +1286,7 @@ void AotContext::build_dispatch_tables() {
                     std::string o, n, dc;
                     c->cp_member(rd_u2(bc, pc + 1), o, n, dc);
                     if (is_anno_reflect_name(n)) uses_annotations_ = true;
-                    if (op != 0xB7 && !n.empty() && !dc.empty()) {
+                    if (op != 0xB7 && !n.empty() && !dc.empty() && !is_final_builtin_class(o)) {
                         MethodSigKey sig{n, dc};
                         if (pkg_private_sigs_.count(sig) && find_class(o) != nullptr) {
                             std::string pkg = aot_package_of(o);
@@ -1218,8 +1306,14 @@ void AotContext::build_dispatch_tables() {
     // Also include virtual targets invoked inside IndyLambda implMethods
     for (const auto& lam : indy_lambdas_) {
         if (is_anno_reflect_name(lam.impl_name)) uses_annotations_ = true;
-        if (lam.impl_ref_kind == 5 || lam.impl_ref_kind == 9) {
-            if (user_virtual_sigs_.count({lam.impl_name, lam.impl_desc}) || find_class(lam.impl_owner)) {
+        if ((lam.impl_ref_kind == 5 || lam.impl_ref_kind == 9) && !is_final_builtin_class(lam.impl_owner)) {
+            MethodSigKey sig{lam.impl_name, lam.impl_desc};
+            if (pkg_private_sigs_.count(sig) && find_class(lam.impl_owner) != nullptr) {
+                std::string pkg = aot_package_of(lam.impl_owner);
+                ScopedVdispKey sk{pkg, lam.impl_name, lam.impl_desc};
+                vdisp_keys_.insert(sk);
+                if (!vdisp_declared_owner_.count(sk)) vdisp_declared_owner_[sk] = lam.impl_owner;
+            } else if (user_virtual_sigs_.count(sig) || find_class(lam.impl_owner)) {
                 vdisp_keys_.insert({"", lam.impl_name, lam.impl_desc});
             }
         }
@@ -1230,16 +1324,32 @@ void AotContext::build_dispatch_tables() {
         if (!anno_types_.empty()) {
             user_virtual_sigs_.insert({"annotationType", "()Ljava/lang/Class;"});
             vdisp_keys_.insert({"", "annotationType", "()Ljava/lang/Class;"});
-            for (const auto& at : anno_types_) {
-                for (const auto& attr : at.attrs) {
+            for (size_t ati = 0; ati < anno_types_.size(); ++ati) {
+                const auto& at = anno_types_[ati];
+                for (size_t ai = 0; ai < at.attrs.size(); ++ai) {
+                    const auto& attr = at.attrs[ai];
                     std::string ad = "()" + attr.ret_desc;
-                    user_virtual_sigs_.insert({attr.name, ad});
+                    MethodSigKey ak{attr.name, ad};
+                    user_virtual_sigs_.insert(ak);
                     vdisp_keys_.insert({"", attr.name, ad});
+                    sig_anno_attrs_[ak].push_back({ati, ai});
                 }
             }
         }
     }
     vdisp_list_.assign(vdisp_keys_.begin(), vdisp_keys_.end());
+}
+
+bool AotContext::class_has_superiface(const std::string& cls_name, const std::string& target_iface) const {
+    auto it = all_superifaces_set_.find(cls_name);
+    if (it != all_superifaces_set_.end()) {
+        return it->second.count(target_iface) != 0;
+    }
+    return is_subinterface_of(cls_name, target_iface);
+}
+
+bool AotContext::has_defining_class_for_sig(const char* name, const char* desc) const {
+    return sig_defining_classes_.find(MethodSigKey{name, desc}) != sig_defining_classes_.end();
 }
 
 namespace {
@@ -1526,11 +1636,10 @@ constexpr PrimFuncHookSpec kPrimFuncHooks[] = {
 };
 
 bool has_rt_base_struct(const AotContext& ctx, const ParsedClass& c, const char* java_base, const char* expected_cpp_base) {
-    if (!ctx.is_subclass_of(c.name, java_base)) return false;
-    // Walk up user superclasses to find the root builtin C++ struct
+    // Walk up user superclasses ONCE to find the root builtin C++ struct (avoids scanning every class)
     const ParsedClass* cur = &c;
-    std::unordered_set<std::string> vis;
-    while (cur && vis.insert(cur->name).second) {
+    size_t steps = 0;
+    while (cur && steps++ < 64) {
         if (const ParsedClass* sup = ctx.find_class(cur->super_name)) {
             cur = sup;
         } else {
@@ -1539,25 +1648,17 @@ bool has_rt_base_struct(const AotContext& ctx, const ParsedClass& c, const char*
     }
     if (!cur) return false;
     std::string b = ctx.cpp_base_struct_for(*cur);
-    if (b == expected_cpp_base) return true;
-    if (std::string_view(expected_cpp_base) == "McjInputStream" && b == "McjFilterInputStream") return true;
-    if (std::string_view(expected_cpp_base) == "McjOutputStream" &&
-        (b == "McjFilterOutputStream" || b == "McjPrintStream" || b == "McjDataOutputStream")) return true;
-    return false;
+    if (b == "McjObj") return false;
+    bool match_cpp = (b == expected_cpp_base) ||
+        (std::string_view(expected_cpp_base) == "McjInputStream" && b == "McjFilterInputStream") ||
+        (std::string_view(expected_cpp_base) == "McjOutputStream" &&
+            (b == "McjFilterOutputStream" || b == "McjPrintStream" || b == "McjDataOutputStream"));
+    if (!match_cpp) return false;
+    return ctx.is_subclass_of(c.name, java_base);
 }
 
 bool class_implements_iface(const AotContext& ctx, const ParsedClass& c, const std::string& target_iface) {
-    std::string cur = c.name;
-    std::unordered_set<std::string> vis;
-    while (!cur.empty() && vis.insert(cur).second) {
-        const ParsedClass* pc = ctx.find_class(cur);
-        if (!pc) break;
-        for (const auto& inf : pc->interfaces) {
-            if (ctx.is_subinterface_of(inf, target_iface)) return true;
-        }
-        cur = pc->super_name;
-    }
-    return false;
+    return ctx.class_has_superiface(c.name, target_iface);
 }
 
 } // namespace
@@ -1603,6 +1704,7 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
         // Virtual hooks overridden at this class level
         for (const auto& hk : kObjHooks) {
             if (hk.requires_charseq && !is_charseq) continue;
+            if (!has_defining_class_for_sig(hk.jname, hk.jdesc)) continue;
             const ParsedClass* impl = resolve_virtual_impl(c->name, c->name, hk.jname, hk.jdesc);
             if (!impl || !is_sig_compiled(impl, hk.jname, hk.jdesc)) continue;
             const ParsedClass* sup_impl = find_class(c->super_name)
@@ -1618,6 +1720,7 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
             std::unordered_set<std::string_view> emitted_slots;
             for (const auto& pf : kPrimFuncHooks) {
                 if (emitted_slots.count(pf.slot)) continue;
+                if (!has_defining_class_for_sig(pf.jname, pf.jdesc)) continue;
                 if (!class_implements_iface(*this, *c, pf.iface)) continue;
                 const ParsedClass* boxed = resolve_virtual_impl(c->name, c->name, pf.boxed_name, pf.boxed_desc);
                 if (boxed && is_sig_compiled(boxed, pf.boxed_name, pf.boxed_desc)) continue;
@@ -1635,6 +1738,7 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
         }
         // Bridge inheritable runtime base-class virtual hooks (InputStream, OutputStream, Reader, Writer, Random)
         for (const auto& bh : kBaseHooks) {
+            if (!has_defining_class_for_sig(bh.jname, bh.jdesc)) continue;
             if (!has_rt_base_struct(*this, *c, bh.rt_base_java, bh.rt_base_struct)) continue;
             const ParsedClass* impl = resolve_virtual_impl(c->name, c->name, bh.jname, bh.jdesc);
             if (!impl || !is_sig_compiled(impl, bh.jname, bh.jdesc)) continue;
@@ -1745,6 +1849,7 @@ void AotContext::emit_class_clinit_and_hooks(std::ostream& out, const ParsedClas
     bool is_charseq = class_implements_iface(*this, c, "java/lang/CharSequence");
     for (const auto& hk : kObjHooks) {
         if (hk.requires_charseq && !is_charseq) continue;
+        if (!has_defining_class_for_sig(hk.jname, hk.jdesc)) continue;
         const ParsedClass* impl = resolve_virtual_impl(c.name, c.name, hk.jname, hk.jdesc);
         if (!impl || !is_sig_compiled(impl, hk.jname, hk.jdesc)) continue;
         const ParsedClass* sup_impl = find_class(c.super_name)
@@ -1783,6 +1888,7 @@ void AotContext::emit_class_clinit_and_hooks(std::ostream& out, const ParsedClas
         std::unordered_set<std::string_view> emitted_slots;
         for (const auto& pf : kPrimFuncHooks) {
             if (emitted_slots.count(pf.slot)) continue;
+            if (!has_defining_class_for_sig(pf.jname, pf.jdesc)) continue;
             if (!class_implements_iface(*this, c, pf.iface)) continue;
             const ParsedClass* boxed = resolve_virtual_impl(c.name, c.name, pf.boxed_name, pf.boxed_desc);
             if (boxed && is_sig_compiled(boxed, pf.boxed_name, pf.boxed_desc)) continue;
@@ -1810,6 +1916,7 @@ void AotContext::emit_class_clinit_and_hooks(std::ostream& out, const ParsedClas
     }
 
     for (const auto& bh : kBaseHooks) {
+        if (!has_defining_class_for_sig(bh.jname, bh.jdesc)) continue;
         if (!has_rt_base_struct(*this, c, bh.rt_base_java, bh.rt_base_struct)) continue;
         const ParsedClass* impl = resolve_virtual_impl(c.name, c.name, bh.jname, bh.jdesc);
         if (!impl || !is_sig_compiled(impl, bh.jname, bh.jdesc)) continue;
@@ -1945,117 +2052,85 @@ void AotContext::emit_vdisp_range(std::ostream& out, size_t begin, size_t end) c
         auto dit = vdisp_declared_owner_.find(vk);
         if (dit != vdisp_declared_owner_.end()) decl_owner = dit->second;
 
-        for (const auto* c : topo_order_) {
-            if (c->access_flags & (ACC_INTERFACE | ACC_ABSTRACT)) continue;
-            const ParsedClass* impl = resolve_virtual_impl(c->name, decl_owner, vk.name, vk.desc);
-            if (!impl) continue;
-            // Verify method was compiled
-            bool compiled = false;
-            for (const auto& m : impl->methods) {
-                if (m.name == vk.name && m.descriptor == vk.desc && is_method_compiled(*impl, m)) {
-                    compiled = true;
-                    break;
+        MethodSigKey sig_key{vk.name, vk.desc};
+        if (auto sdit = sig_defining_classes_.find(sig_key); sdit != sig_defining_classes_.end()) {
+            std::vector<const ParsedClass*> cand_classes;
+            if (sdit->second.size() == 1) {
+                auto csub = concrete_subtypes_of_.find(sdit->second[0]->name);
+                if (csub != concrete_subtypes_of_.end()) cand_classes = csub->second;
+            } else {
+                std::unordered_set<const ParsedClass*> seen_c;
+                for (const ParsedClass* dc : sdit->second) {
+                    auto csub = concrete_subtypes_of_.find(dc->name);
+                    if (csub == concrete_subtypes_of_.end()) continue;
+                    for (const ParsedClass* sub : csub->second) {
+                        if (seen_c.insert(sub).second) cand_classes.push_back(sub);
+                    }
                 }
+                std::sort(cand_classes.begin(), cand_classes.end(), [&](const ParsedClass* a, const ParsedClass* b) {
+                    return user_cid(a->name) < user_cid(b->name);
+                });
             }
-            if (!compiled) continue;
-            out << "        case " << aot_cid_name(c->name) << ": ";
-            if (ret != "V") out << "return ";
-            out << aot_fn_name(impl->name, vk.name, vk.desc) << "(self";
-            for (size_t i = 0; i < params.size(); ++i) out << ", a" << i;
-            out << ");";
-            if (ret == "V") out << " return;";
-            out << "\n";
+            for (const ParsedClass* c : cand_classes) {
+                const ParsedClass* impl = resolve_virtual_impl(c->name, decl_owner, vk.name, vk.desc);
+                if (!impl || !is_sig_compiled(impl, vk.name, vk.desc)) continue;
+                out << "        case " << aot_cid_name(c->name) << ": ";
+                if (ret != "V") out << "return ";
+                out << aot_fn_name(impl->name, vk.name, vk.desc) << "(self";
+                for (size_t i = 0; i < params.size(); ++i) out << ", a" << i;
+                out << ");";
+                if (ret == "V") out << " return;";
+                out << "\n";
+            }
         }
 
-        // Dispatch synthetic IndyLambda classes matching this (name, desc)
+        // Dispatch synthetic IndyLambda classes matching this (name, desc) in O(1)
         if (vk.scope_pkg.empty()) {
-            for (const auto& lam : indy_lambdas_) {
-                if (lam.sam_name == vk.name && lam.sam_desc == vk.desc) {
+            if (auto lit = sig_indy_lambdas_.find(sig_key); lit != sig_indy_lambdas_.end()) {
+                for (const auto& [li, bi] : lit->second) {
+                    const auto& lam = indy_lambdas_[li];
                     out << "        case " << aot_lambda_cid_name(lam.id) << ": ";
                     if (ret != "V") out << "return ";
-                    out << aot_lambda_sam_fn_name(lam.id, SIZE_MAX) << "(self";
+                    out << aot_lambda_sam_fn_name(lam.id, bi) << "(self";
                     for (size_t i = 0; i < params.size(); ++i) out << ", a" << i;
                     out << ");";
                     if (ret == "V") out << " return;";
                     out << "\n";
-                } else {
-                    bool matched_bridge = false;
-                    for (size_t bi = 0; bi < lam.bridges.size(); ++bi) {
-                        if (lam.bridges[bi].name == vk.name && lam.bridges[bi].desc == vk.desc) {
-                            out << "        case " << aot_lambda_cid_name(lam.id) << ": ";
-                            if (ret != "V") out << "return ";
-                            out << aot_lambda_sam_fn_name(lam.id, bi) << "(self";
-                            for (size_t i = 0; i < params.size(); ++i) out << ", a" << i;
-                            out << ");";
-                            if (ret == "V") out << " return;";
-                            out << "\n";
-                            matched_bridge = true;
-                            break;
-                        }
-                    }
-                    if (!matched_bridge) {
-                        // Also dispatch inherited interface default methods (e.g. IntPairOp.applyTwice, Function.andThen)
-                        std::vector<std::string> all_ifaces;
-                        if (!lam.iface_internal.empty()) all_ifaces.push_back(lam.iface_internal);
-                        for (const auto& ei : lam.extra_ifaces) all_ifaces.push_back(ei);
-                        const ParsedClass* def_impl = nullptr;
-                        for (const auto& inf : all_ifaces) {
-                            const ParsedClass* ic = find_class(inf);
-                            if (ic) {
-                                for (const auto& m : ic->methods) {
-                                    if (m.name == vk.name && m.descriptor == vk.desc &&
-                                        !(m.access_flags & (ACC_STATIC | ACC_PRIVATE | ACC_ABSTRACT)) &&
-                                        is_method_compiled(*ic, m)) {
-                                        def_impl = ic;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (!def_impl) def_impl = resolve_default_interface_method(inf, vk.name, vk.desc);
-                            if (def_impl) break;
-                        }
-                        if (def_impl) {
-                            bool compiled = false;
-                            for (const auto& m : def_impl->methods) {
-                                if (m.name == vk.name && m.descriptor == vk.desc && is_method_compiled(*def_impl, m)) {
-                                    compiled = true;
-                                    break;
-                                }
-                            }
-                            if (compiled) {
-                                out << "        case " << aot_lambda_cid_name(lam.id) << ": ";
-                                if (ret != "V") out << "return ";
-                                out << aot_fn_name(def_impl->name, vk.name, vk.desc) << "(self";
-                                for (size_t i = 0; i < params.size(); ++i) out << ", a" << i;
-                                out << ");";
-                                if (ret == "V") out << " return;";
-                                out << "\n";
-                            }
-                        }
-                    }
+                }
+            }
+            if (auto ldit = sig_indy_defaults_.find(sig_key); ldit != sig_indy_defaults_.end()) {
+                for (const auto& [li, def_impl] : ldit->second) {
+                    const auto& lam = indy_lambdas_[li];
+                    out << "        case " << aot_lambda_cid_name(lam.id) << ": ";
+                    if (ret != "V") out << "return ";
+                    out << aot_fn_name(def_impl->name, vk.name, vk.desc) << "(self";
+                    for (size_t i = 0; i < params.size(); ++i) out << ", a" << i;
+                    out << ");";
+                    if (ret == "V") out << " return;";
+                    out << "\n";
                 }
             }
         }
 
-        // Dispatch synthetic annotation proxy attribute getters & Annotation.annotationType()
+        // Dispatch synthetic annotation proxy attribute getters & Annotation.annotationType() in O(1)
         if (vk.scope_pkg.empty() && !anno_types_.empty()) {
-            for (const auto& at : anno_types_) {
-                if (vk.name == "annotationType" && vk.desc == "()Ljava/lang/Class;") {
+            if (vk.name == "annotationType" && vk.desc == "()Ljava/lang/Class;") {
+                for (const auto& at : anno_types_) {
                     out << "        case CID_anno_" << at.id
                         << ": return mcj_get_class_obj(g_anno_target_ci_" << at.id << " ? g_anno_target_ci_" << at.id
                         << " : " << class_info_expr(at.internal_name) << ");\n";
-                } else {
-                    for (const auto& attr : at.attrs) {
-                        if (vk.name == attr.name && vk.desc == "()" + attr.ret_desc) {
-                            std::string fn = "f_" + aot_mangle(attr.name);
-                            if (!attr.ret_desc.empty() && attr.ret_desc[0] == '[') {
-                                out << "        case CID_anno_" << at.id << ": { McjObj* __v = static_cast<Anno_"
-                                    << at.id << "*>(self)->" << fn << "; return __v ? __v->j_clone() : nullptr; }\n";
-                            } else {
-                                out << "        case CID_anno_" << at.id << ": return static_cast<Anno_"
-                                    << at.id << "*>(self)->" << fn << ";\n";
-                            }
-                        }
+                }
+            } else if (auto ait = sig_anno_attrs_.find(sig_key); ait != sig_anno_attrs_.end()) {
+                for (const auto& [ati, ai] : ait->second) {
+                    const auto& at = anno_types_[ati];
+                    const auto& attr = at.attrs[ai];
+                    std::string fn = "f_" + aot_mangle(attr.name);
+                    if (!attr.ret_desc.empty() && attr.ret_desc[0] == '[') {
+                        out << "        case CID_anno_" << at.id << ": { McjObj* __v = static_cast<Anno_"
+                            << at.id << "*>(self)->" << fn << "; return __v ? __v->j_clone() : nullptr; }\n";
+                    } else {
+                        out << "        case CID_anno_" << at.id << ": return static_cast<Anno_"
+                            << at.id << "*>(self)->" << fn << ";\n";
                     }
                 }
             }
@@ -2184,19 +2259,33 @@ void AotContext::emit_class_metadata(std::ostream& out, const ParsedClass& cls) 
     std::string fields_sym = "nullptr";
     if (!c->fields.empty()) {
         fields_sym = "g_fields_" + cm;
+        bool has_inst_field = false;
+        for (const auto& f : c->fields) {
+            if (!(f.access_flags & ACC_STATIC)) { has_inst_field = true; break; }
+        }
+        if (has_inst_field) {
+            out << "#pragma GCC diagnostic push\n"
+                << "#pragma GCC diagnostic ignored \"-Winvalid-offsetof\"\n";
+        }
         out << "static const McjFieldInfo " << fields_sym << "[" << c->fields.size() << "] = {\n";
         for (const auto& f : c->fields) {
             bool is_stat = (f.access_flags & ACC_STATIC) != 0;
             out << "    {" << aot_octal_str_lit(f.name) << ", " << aot_octal_str_lit(f.descriptor)
                 << ", " << f.access_flags << "u, ";
             if (is_stat) {
-                out << "0, &" << aot_sfield_name(c->name, f.name, f.descriptor);
+                out << "0u, &" << aot_sfield_name(c->name, f.name, f.descriptor);
+            } else if (!(c->access_flags & ACC_INTERFACE)) {
+                out << "__builtin_offsetof(" << aot_struct_name(c->name) << ", "
+                    << aot_field_name(c->name, f.name, f.descriptor) << "), nullptr";
             } else {
-                out << "0, nullptr";
+                out << "0u, nullptr";
             }
             out << "},\n";
         }
         out << "};\n";
+        if (has_inst_field) {
+            out << "#pragma GCC diagnostic pop\n";
+        }
     }
 
     // Reflection method metadata table (+ McjTrampolineFn invoke wrappers for compiled methods)
