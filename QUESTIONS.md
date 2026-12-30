@@ -9,7 +9,9 @@ This document tracks genuinely unresolved architectural, specification, and prod
 | **AOT compiler backend (former Q5)** | **100% pure Clang/LLVM IR (`.ll`)** — emits opaque-pointer LLVM IR directly from JVM bytecode, dispatchers, lambdas, annotations, and class metadata (`McjClassInfo`/`McjObjHooks`), compiled in parallel via `clang -c -x ir` + cached `libmcj_rt.a`. The legacy C++20 AOT backend has been deleted completely (`-3,265` LOC). |
 | **Default AOT optimization level (former Q1)** | **Keep `-O3`** as the default optimization level (maximizes execution speed of cached native tools; `d8.jar` compiles at `-O3` in ~11.4 s warm-rt / 65 MB ELF). |
 | **Auto-compiling SDK tools `d8`/`r8` (former Q2)** | **Auto-build `apksigner`, `d8`, and `r8` by default** (cached in `~/.cache/mcj/native-tools/` or `MCJ_NATIVE_TOOLS_DIR`, with `MCJ_NATIVE_TOOLS=0` escape hatch and `.fail` sidecar fallback). |
-| **On-demand third-party dependencies (former Q3)** | **Fetch and build third-party C/C++ dependencies on demand when referenced** (e.g. OpenSSL `libcrypto` for `host` if missing and for `android-arm64` cross-compilation, cached under `~/.cache/mcj/third_party/`) with **zero unnecessary CLI flags**. |
+| **On-demand third-party dependencies (former Q3)** | **Fetch and build third-party C/C++ dependencies on demand when referenced** (e.g. OpenSSL `libcrypto` for `host` if system headers are missing and for `android-arm64` cross-compilation, verified by SHA-256 and cached under `~/.cache/mcj/third_party/`) with **zero unnecessary CLI flags**. |
+| **Closed-world dynamic classloading/proxy refusal (former Q4)** | **Refuse to compile at AOT time** with a clear diagnostic naming the caller and forbidden callee whenever RTA-reachable bytecode invokes `ClassLoader.defineClass`, `SecureClassLoader.defineClass`, `MethodHandles.Lookup.defineClass`/`defineHiddenClass`, `Unsafe.defineClass`/`defineAnonymousClass`, or `Proxy.newProxyInstance`/`getProxyClass` (0 false positives across all 276 spec tests, 15 `real-jars`, `apksigner.jar`, and `d8.jar`). |
+| **Bytecode Pass 3 verification (`StackMapTable`)** | **Enforce JVMS §4.10 Pass 3 compile-time bytecode verification** (`StackMapTable` single-pass type checking for v51+, v50 fallback, and v49/≤Java 5 Kildall slot-kind/type inference including `jsr`/`ret`) at AOT compile time with 0 runtime overhead (implementation landing via `src/native/aot_verifier.{h,cpp}`). |
 | **Memory management / GC** | Selectable `--gc=stw` (default stop-the-world conservative mark-sweep GC) and `--gc=none` (lock-free TLAB + slab block allocator). |
 | **ART vs. OpenJDK discrepancies** | **Prefer modern OpenJDK (17–25) semantics** on any observable divergence. |
 | **North-star `mcj aot` target** | Execute Android SDK Java tools (`apksigner.jar`, `d8.jar` `D8`/`R8`) natively via cached `mcj aot` binaries (dogfooding `mcj aot` rather than reimplementing SDK tools in C++). |
@@ -19,28 +21,14 @@ This document tracks genuinely unresolved architectural, specification, and prod
 
 ---
 
-## 1. Closed-World Compile-Time Refusal vs. Runtime Errors for Dynamic Classloading/Proxies
-
-- **Question:** For unsupported dynamic bytecode generation APIs (`ClassLoader.defineClass`, `MethodHandles.Lookup.defineClass`/`defineHiddenClass`, `Unsafe.defineClass`, `Proxy.newProxyInstance`/`getProxyClass`), refuse to compile at AOT time when RTA-reachable rather than throwing `UnsupportedOperationException` at runtime.
-- **Status:** Auditing RTA-reachable call sites across all 276 spec tests, 15 `real-jars`, `apksigner.jar`, and `d8.jar` to wire compile-time refusal cleanly (verifying no guarded fallback branch in passing real JARs triggers a false positive).
-
----
-
-## 2. Custom JNI (`ACC_NATIVE`) & Android Framework APIs (`android.*`)
+## 1. Custom JNI (`ACC_NATIVE`) & Android Framework APIs (`android.*`)
 
 - **Question:** Should `mcj aot` add a `JNIEnv` compatibility shim (`dlopen`/`dlsym`) for third-party JNI `.so` libraries and/or NDK bindings for `android.*` APIs on `--target android-arm64`?
 - **Pragmatic Default Proceeding Now:** Emit `UnsatisfiedLinkError` for unmodeled native methods (using clean-room C++20 / OpenSSL implementations for JDK/Conscrypt primitives instead of JNI); revisit `JNIEnv` if a target JAR strictly requires a native `.so`.
 
 ---
 
-## 3. Bytecode Pass 3 Verification (`StackMapTable`) vs. Runtime Checks
-
-- **Question:** Should `mcj aot` add a full JVMS Pass 3 `StackMapTable` dataflow verifier at compile time, or continue enforcing structural checks + 100% of JVMS runtime checks?
-- **Pragmatic Default Proceeding Now:** Structural classfile/bytecode safety checks at AOT time + full JVMS runtime checks (supports Java <= 6 `jsr`/`ret` through Java 25).
-
----
-
-## 4. Android APK / `memories` & `mcj-javac` Follow-Ups
+## 2. Android APK / `memories` & `mcj-javac` Follow-Ups
 
 - **Optional warm Kotlin daemon vs. stateless one-shot K2 (`dfaa558`):** Commit `dfaa558` removed the persistent `mcjd` daemon in favor of the stateless one-shot `McjKotlinRunner` (which starts a fresh JVM on each edit, making 1-file incremental Kotlin compiles ~4.8–6.8 s vs. ~1.05 s `kt` / 2.62 s total with the old warm daemon). Should `mcj` stay strictly daemon-free, or offer an opt-in idle-expiring warm K2 daemon (or eventually AOT-compile `kotlinc`)?
 - **`memories` emulator verification & `make distribute`:** Both `mcj` debug (`46.52 MB`) and `mcj` release (`27.48 MB`) APKs have been verified end-to-end on a live Android 16 (`x86_64`) emulator (0 hard/soft/app-lock `dex2oat` errors, clean Material 3 UI render, cold start `2302–2376 ms` debug / `1586 ms` release vs Gradle debug `2495 ms`). `memories` `make distribute` still invokes debug `make apk` (`versionCode=1` without `--release` or `--bump-version`) — confirm if you want `make distribute` switched to `--release --bump-version`, and test device-only features (camera barcode scanner + `.env` API keys) on a physical device.

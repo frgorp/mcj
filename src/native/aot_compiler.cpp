@@ -24,7 +24,7 @@ namespace mcj {
 namespace {
 
 bool run_shell_cmd(const std::string& cmd, std::string& out_log) {
-    FILE* p = popen((cmd + " 2>&1").c_str(), "r");
+    FILE* p = popen(("( " + cmd + " ) 2>&1").c_str(), "r");
     if (!p) {
         out_log = "failed to spawn: " + cmd;
         return false;
@@ -34,7 +34,7 @@ bool run_shell_cmd(const std::string& cmd, std::string& out_log) {
     return pclose(p) == 0;
 }
 
-std::string find_ndk_arm64_tool(const std::string& sdk_dir, const std::string& tool_suffix, bool api_prefixed) {
+std::string find_ndk_root(const std::string& sdk_dir) {
     fs::path ndk_root = fs::path(sdk_dir) / "ndk";
     std::error_code ec;
     if (!fs::is_directory(ndk_root, ec)) return "";
@@ -44,16 +44,215 @@ std::string find_ndk_arm64_tool(const std::string& sdk_dir, const std::string& t
     }
     if (vers.empty()) return "";
     std::sort(vers.begin(), vers.end());
-    fs::path bin_dir = fs::path(vers.back()) / "toolchains/llvm/prebuilt/linux-x86_64/bin";
+    return vers.back();
+}
+
+std::string find_ndk_arm64_tool(const std::string& ndk_ver_dir, const std::string& tool_suffix,
+                                bool api_prefixed, int* api_out = nullptr) {
+    if (ndk_ver_dir.empty()) return "";
+    std::error_code ec;
+    fs::path bin_dir = fs::path(ndk_ver_dir) / "toolchains/llvm/prebuilt/linux-x86_64/bin";
     if (!api_prefixed) {
         fs::path cand = bin_dir / tool_suffix;
         return fs::is_regular_file(cand, ec) ? cand.string() : "";
     }
     for (int api : {26, 28, 30, 34, 35, 24, 21}) {
         fs::path cand = bin_dir / ("aarch64-linux-android" + std::to_string(api) + "-" + tool_suffix);
-        if (fs::is_regular_file(cand, ec)) return cand.string();
+        if (fs::is_regular_file(cand, ec)) {
+            if (api_out) *api_out = api;
+            return cand.string();
+        }
     }
     return "";
+}
+
+bool verify_file_sha256(const fs::path& file_path, const std::string& expected_hex) {
+    std::string out;
+    std::string cmd = "sha256sum \"" + file_path.string() + "\"";
+    if (!run_shell_cmd(cmd, out)) {
+        out.clear();
+        cmd = "shasum -a 256 \"" + file_path.string() + "\"";
+        if (!run_shell_cmd(cmd, out)) return false;
+    }
+    size_t sp = out.find_first_of(" \t\r\n");
+    std::string got = (sp == std::string::npos) ? out : out.substr(0, sp);
+    if (got.size() != expected_hex.size()) return false;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(got[i])) !=
+            std::tolower(static_cast<unsigned char>(expected_hex[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// On-demand fetch & build of official OpenSSL 3.5.10 static libcrypto.a (cached under ~/.cache/mcj/third_party/).
+// Used automatically when reachable code references OpenSSL-backed JCA/crypto APIs and either:
+//  - target == "android-arm64" (cross-compiled with Android NDK), or
+//  - target == "host" without system /usr/include/openssl/evp.h.
+bool ensure_openssl_static_lib(const std::string& target,
+                               const std::string& clang_bin,
+                               const std::string& ar_tool,
+                               const std::string& ndk_ver_dir,
+                               int android_api,
+                               size_t eff_jobs,
+                               std::string& inc_dir_out,
+                               std::string& lib_path_out,
+                               std::string& err_out) {
+    constexpr const char* kVer = "3.5.10";
+    constexpr const char* kSha256 = "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03";
+    constexpr const char* kUrls[2] = {
+        "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+        "https://www.openssl.org/source/openssl-3.5.10.tar.gz"
+    };
+
+    std::error_code ec;
+    fs::path tp_root = fs::path(get_cache_dir()) / "third_party";
+    std::string target_key = (target == "android-arm64")
+        ? ("android-arm64-api" + std::to_string(android_api))
+        : (
+#if defined(__aarch64__) || defined(_M_ARM64)
+            "host-aarch64"
+#else
+            "host-x86_64"
+#endif
+        );
+
+    fs::path install_dir = tp_root / (std::string("openssl-") + kVer) / target_key;
+    fs::path inc_dir = install_dir / "include";
+    fs::path lib_file = install_dir / "lib" / "libcrypto.a";
+    if (fs::is_regular_file(inc_dir / "openssl/evp.h", ec) &&
+        fs::is_regular_file(lib_file, ec) && fs::file_size(lib_file, ec) > 0) {
+        inc_dir_out = inc_dir.string();
+        lib_path_out = lib_file.string();
+        return true;
+    }
+
+    fs::path src_dir = tp_root / "src";
+    fs::create_directories(src_dir, ec);
+    fs::path tarball = src_dir / (std::string("openssl-") + kVer + ".tar.gz");
+
+    if (!fs::is_regular_file(tarball, ec) || !verify_file_sha256(tarball, kSha256)) {
+        std::cerr << "[mcj aot] Fetching OpenSSL " << kVer << " on demand for " << target << "...\n";
+        fs::path tmp_tb = tarball.string() + ".tmp." + std::to_string(::getpid());
+        bool downloaded = false;
+        std::string last_log;
+        for (const char* url : kUrls) {
+            fs::remove(tmp_tb, ec);
+            std::string log;
+            std::string cmd = "curl -fsSL --retry 2 --connect-timeout 20 -o \"" + tmp_tb.string() + "\" \"" + url + "\"";
+            if (!run_shell_cmd(cmd, log)) {
+                std::string wlog;
+                std::string wcmd = "wget -q -O \"" + tmp_tb.string() + "\" \"" + url + "\"";
+                if (!run_shell_cmd(wcmd, wlog)) {
+                    last_log = log + "\n" + wlog;
+                    continue;
+                }
+            }
+            if (verify_file_sha256(tmp_tb, kSha256)) {
+                downloaded = true;
+                break;
+            }
+            last_log = std::string("SHA-256 verification failed for ") + url;
+            fs::remove(tmp_tb, ec);
+        }
+        if (!downloaded) {
+            err_out = std::string("Failed to fetch official OpenSSL ") + kVer + " tarball:\n" + last_log;
+            return false;
+        }
+        fs::rename(tmp_tb, tarball, ec);
+        if (ec) {
+            if (!fs::is_regular_file(tarball, ec)) {
+                fs::remove(tmp_tb, ec);
+                err_out = "Failed caching OpenSSL tarball to " + tarball.string();
+                return false;
+            }
+            fs::remove(tmp_tb, ec);
+        }
+    }
+
+    std::cerr << "[mcj aot] Building static OpenSSL " << kVer << " libcrypto.a for " << target
+              << " (cached in " << install_dir.string() << ")...\n";
+
+    std::string pid_s = std::to_string(::getpid());
+    fs::path build_root = tp_root / ("build-openssl-" + target_key + "-" + pid_s);
+    fs::path stage_dir = install_dir.string() + ".tmp." + pid_s;
+    fs::remove_all(build_root, ec);
+    fs::remove_all(stage_dir, ec);
+    fs::create_directories(build_root, ec);
+
+    std::string log;
+    if (!run_shell_cmd("tar -xzf \"" + tarball.string() + "\" -C \"" + build_root.string() + "\"", log)) {
+        fs::remove_all(build_root, ec);
+        err_out = "Failed extracting OpenSSL tarball:\n" + log;
+        return false;
+    }
+
+    fs::path unpacked = build_root / (std::string("openssl-") + kVer);
+    std::string cfg_and_build;
+    if (target == "android-arm64") {
+        fs::path ndk_bin = fs::path(clang_bin).parent_path();
+        std::string env = "ANDROID_NDK_ROOT=\"" + ndk_ver_dir + "\" PATH=\"" + ndk_bin.string() + ":$PATH\"";
+        cfg_and_build = "cd \"" + unpacked.string() + "\" && " + env +
+                        " ./Configure android-arm64 -D__ANDROID_API__=" + std::to_string(android_api) +
+                        " -fPIC no-shared no-tests no-apps no-docs no-dso no-module" +
+                        " --prefix=\"" + install_dir.string() + "\" --libdir=lib && " + env +
+                        " make -j" + std::to_string(eff_jobs) + " build_generated && " + env +
+                        " make -j" + std::to_string(eff_jobs) + " libcrypto.a";
+    } else {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const char* ossl_host = "linux-aarch64";
+#else
+        const char* ossl_host = "linux-x86_64";
+#endif
+        cfg_and_build = "cd \"" + unpacked.string() + "\" && CC=\"" + clang_bin + "\" AR=\"" + ar_tool + "\"" +
+                        " ./Configure " + ossl_host +
+                        " -fPIC no-shared no-tests no-apps no-docs no-dso no-module" +
+                        " --prefix=\"" + install_dir.string() + "\" --libdir=lib && " +
+                        " make -j" + std::to_string(eff_jobs) + " build_generated && " +
+                        " make -j" + std::to_string(eff_jobs) + " libcrypto.a";
+    }
+
+    log.clear();
+    if (!run_shell_cmd(cfg_and_build, log)) {
+        fs::remove_all(build_root, ec);
+        fs::remove_all(stage_dir, ec);
+        // Trim log to last ~4KB if huge so error stays readable
+        if (log.size() > 4096) log = "...\n" + log.substr(log.size() - 4096);
+        err_out = "Failed building OpenSSL " + std::string(kVer) + " for " + target + ":\n" + log;
+        return false;
+    }
+
+    // Stage headers & libcrypto.a atomically into install_dir
+    fs::create_directories(stage_dir / "include", ec);
+    fs::create_directories(stage_dir / "lib", ec);
+    fs::copy(unpacked / "include/openssl", stage_dir / "include/openssl",
+             fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    if (!ec) {
+        fs::copy_file(unpacked / "libcrypto.a", stage_dir / "lib/libcrypto.a",
+                      fs::copy_options::overwrite_existing, ec);
+    }
+    fs::remove_all(build_root, ec);
+    if (ec || !fs::is_regular_file(stage_dir / "lib/libcrypto.a", ec)) {
+        fs::remove_all(stage_dir, ec);
+        err_out = "Failed staging OpenSSL headers/libcrypto.a for " + target;
+        return false;
+    }
+
+    fs::create_directories(install_dir.parent_path(), ec);
+    fs::rename(stage_dir, install_dir, ec);
+    if (ec) {
+        // Another process may have finished concurrently
+        fs::remove_all(stage_dir, ec);
+        if (!fs::is_regular_file(lib_file, ec)) {
+            err_out = "Failed installing cached OpenSSL to " + install_dir.string();
+            return false;
+        }
+    }
+
+    inc_dir_out = inc_dir.string();
+    lib_path_out = lib_file.string();
+    return true;
 }
 
 bool is_exec_file(const fs::path& p) {
@@ -145,13 +344,14 @@ HostClangToolchain detect_host_clang() {
         if (tc.clang.empty()) {
             // Fallback to Android NDK's bundled Clang/Clang++ (supports host x86_64 + lld out of the box!)
             std::string sdk = detect_android_sdk();
-            if (!sdk.empty()) {
-                std::string ndk_c = find_ndk_arm64_tool(sdk, "clang", false);
-                std::string ndk_cxx = find_ndk_arm64_tool(sdk, "clang++", false);
+            std::string ndk_ver_dir = sdk.empty() ? "" : find_ndk_root(sdk);
+            if (!ndk_ver_dir.empty()) {
+                std::string ndk_c = find_ndk_arm64_tool(ndk_ver_dir, "clang", false);
+                std::string ndk_cxx = find_ndk_arm64_tool(ndk_ver_dir, "clang++", false);
                 if (!ndk_c.empty() && !ndk_cxx.empty() && is_exec_file(ndk_c) && is_exec_file(ndk_cxx)) {
                     tc.clang = ndk_c;
                     tc.clangxx = ndk_cxx;
-                    std::string ndk_ar = find_ndk_arm64_tool(sdk, "llvm-ar", false);
+                    std::string ndk_ar = find_ndk_arm64_tool(ndk_ver_dir, "llvm-ar", false);
                     if (!ndk_ar.empty() && is_exec_file(ndk_ar)) tc.ar = ndk_ar;
                 }
             }
@@ -447,23 +647,49 @@ bool compile_program_to_native(
         return false;
     }
 
-    // Resolve Clang toolchain (host or Android NDK ARM64)
+    // Pass 1 (early, fail-fast): Context, Indy discovery, closed-world forbidden API refusal & dep detection
+    AotContext ctx(program);
+    aot_discover_indy_sites(ctx);
+    if (!ctx.check_forbidden_apis(err_out)) {
+        return false;
+    }
+    bool needs_openssl = ctx.uses_openssl_crypto();
+
+    size_t hw_threads = std::thread::hardware_concurrency();
+    if (hw_threads == 0) hw_threads = 4;
+    size_t eff_jobs = opts.jobs > 0 ? size_t(opts.jobs) : hw_threads;
+
+    // Resolve Clang toolchain (host or Android NDK ARM64) & on-demand OpenSSL dependency
     std::string clang_bin, clangxx_bin, ar_tool, gcc_dir_flag, target_triple, cc_extra, ld_extra, ld_name;
+    std::string ossl_inc_flag;
     bool has_openssl = false;
     if (opts.target == "android-arm64") {
         std::string sdk = detect_android_sdk();
-        clangxx_bin = find_ndk_arm64_tool(sdk, "clang++", true);
-        clang_bin = find_ndk_arm64_tool(sdk, "clang", true);
-        ar_tool = find_ndk_arm64_tool(sdk, "llvm-ar", false);
+        std::string ndk_ver_dir = find_ndk_root(sdk);
+        int api = 26;
+        clangxx_bin = find_ndk_arm64_tool(ndk_ver_dir, "clang++", true, &api);
+        clang_bin = find_ndk_arm64_tool(ndk_ver_dir, "clang", true, &api);
+        ar_tool = find_ndk_arm64_tool(ndk_ver_dir, "llvm-ar", false);
         if (ar_tool.empty()) ar_tool = "ar";
         if (clangxx_bin.empty() || clang_bin.empty()) {
             err_out = "Android NDK aarch64-linux-android*-clang(++) not found under " + sdk + "/ndk";
             return false;
         }
-        target_triple = "aarch64-unknown-linux-android26";
+        target_triple = "aarch64-unknown-linux-android" + std::to_string(api);
         cc_extra = opts.shared_lib ? " -fPIC" : " -fPIE";
         ld_extra = (opts.shared_lib ? " -shared -fPIC" : " -fPIE -pie") + std::string(" -lz");
         ld_name = "lld";
+
+        if (needs_openssl && !opts.emit_llvm_only) {
+            std::string ossl_inc, ossl_lib;
+            if (!ensure_openssl_static_lib(opts.target, clang_bin, ar_tool, ndk_ver_dir, api, eff_jobs,
+                                           ossl_inc, ossl_lib, err_out)) {
+                return false;
+            }
+            has_openssl = true;
+            ossl_inc_flag = " -I\"" + ossl_inc + "\"";
+            ld_extra += " \"" + ossl_lib + "\"";
+        }
     } else {
         auto tc = detect_host_clang();
         if (tc.clang.empty() || tc.clangxx.empty()) {
@@ -476,18 +702,30 @@ bool compile_program_to_native(
         gcc_dir_flag = tc.gcc_dir_flag;
         target_triple = tc.triple;
         cc_extra = opts.shared_lib ? " -fPIC" : " -march=native";
-        std::error_code ossl_ec;
-        has_openssl = fs::is_regular_file("/usr/include/openssl/evp.h", ossl_ec);
         ld_name = tc.ld_name;
-        ld_extra = (opts.shared_lib ? " -shared -fPIC" : " -march=native") +
-                   tc.ld_flag + " -pthread -lz" + (has_openssl ? " -lcrypto" : "");
-    }
-    std::string rt_def_flags = gc_flag + (has_openssl ? " -DMCJ_HAS_OPENSSL=1" : " -DMCJ_HAS_OPENSSL=0");
-    uint64_t rt_hdr_hash = hash_runtime_headers(rt_dir);
+        ld_extra = (opts.shared_lib ? " -shared -fPIC" : " -march=native") + tc.ld_flag + " -pthread -lz";
 
-    size_t hw_threads = std::thread::hardware_concurrency();
-    if (hw_threads == 0) hw_threads = 4;
-    size_t eff_jobs = opts.jobs > 0 ? size_t(opts.jobs) : hw_threads;
+        std::error_code ossl_ec;
+        bool sys_openssl = fs::is_regular_file("/usr/include/openssl/evp.h", ossl_ec);
+        if (sys_openssl) {
+            // Reuse system OpenSSL directly when installed (zero download & single shared host rt-lib cache).
+            has_openssl = true;
+            ld_extra += " -lcrypto";
+        } else if (needs_openssl && !opts.emit_llvm_only) {
+            // System libssl-dev missing and program uses JCA/crypto -> fetch & build static OpenSSL on demand!
+            std::string ossl_inc, ossl_lib;
+            if (!ensure_openssl_static_lib(opts.target, clang_bin, ar_tool, "", 0, eff_jobs,
+                                           ossl_inc, ossl_lib, err_out)) {
+                return false;
+            }
+            has_openssl = true;
+            ossl_inc_flag = " -I\"" + ossl_inc + "\"";
+            ld_extra += " \"" + ossl_lib + "\"";
+        }
+    }
+    std::string layout_def_flags = gc_flag + (has_openssl ? " -DMCJ_HAS_OPENSSL=1" : " -DMCJ_HAS_OPENSSL=0");
+    std::string rt_def_flags = layout_def_flags + ossl_inc_flag;
+    uint64_t rt_hdr_hash = hash_runtime_headers(rt_dir);
 
     // Run TargetLayout probe + libmcj_rt.a check/build in parallel (skip libmcj_rt.a for --emit-llvm)
     Timer t_rt;
@@ -497,11 +735,11 @@ bool compile_program_to_native(
     bool layout_ok = false, rt_ok = true;
 
     if (opts.emit_llvm_only) {
-        layout_ok = ensure_target_layout(rt_dir, clangxx_bin, gcc_dir_flag, rt_def_flags, rt_hdr_hash,
+        layout_ok = ensure_target_layout(rt_dir, clangxx_bin, gcc_dir_flag, layout_def_flags, rt_hdr_hash,
                                          opts, target_layout, layout_err);
     } else {
         std::thread lay_thr([&]() {
-            layout_ok = ensure_target_layout(rt_dir, clangxx_bin, gcc_dir_flag, rt_def_flags, rt_hdr_hash,
+            layout_ok = ensure_target_layout(rt_dir, clangxx_bin, gcc_dir_flag, layout_def_flags, rt_hdr_hash,
                                              opts, target_layout, layout_err);
         });
         rt_ok = ensure_runtime_static_lib(rt_dir, clangxx_bin, gcc_dir_flag, ar_tool, rt_def_flags,
@@ -512,10 +750,8 @@ bool compile_program_to_native(
     if (!layout_ok) { err_out = layout_err; return false; }
     if (!rt_ok) { err_out = rt_err; return false; }
 
-    // Pass 1: Context, Indy discovery, Dispatch tables & exact LLVM object layouts
-    Timer t_gen;
-    AotContext ctx(program);
-    aot_discover_indy_sites(ctx);
+    // Pass 2: Dispatch tables & exact LLVM object layouts
+    Timer t_gen2;
     ctx.build_dispatch_tables();
     LlvmLayoutTable layout_table(ctx, target_layout);
     std::string main_cls = ctx.resolve_main_class(opts.main_class);
@@ -719,7 +955,7 @@ bool compile_program_to_native(
             tus[idx].content = em.finish();
         }, eff_jobs);
     }
-    double ms_gen = t_gen.elapsed_ms();
+    double ms_gen = t_gen2.elapsed_ms();
 
     // Per-TU 128-bit FNV-1a .o disk cache (ZERO shared header invalidation!)
     std::error_code ec;

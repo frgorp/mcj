@@ -268,6 +268,14 @@ public:
     const std::vector<AnnoBindingSpec>& anno_bindings() const { return anno_bindings_; }
     const std::unordered_map<std::string, std::vector<size_t>>& anno_bindings_by_class() const { return anno_bindings_by_class_; }
 
+    // Closed-world compile-time check: reject RTA-reachable calls to unsupported
+    // runtime dynamic bytecode generation / proxy APIs with clear diagnostics.
+    bool check_forbidden_apis(std::string& err_out) const;
+
+    // Detect whether reachable program bytecode references OpenSSL-backed JCA/crypto APIs
+    // (MessageDigest, Signature, KeyFactory, KeyStore, X509Certificate, javax.crypto, etc.).
+    bool uses_openssl_crypto() const;
+
     // Main class resolution.
     std::string resolve_main_class(const std::string& explicit_main) const;
 

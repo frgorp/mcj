@@ -1444,6 +1444,156 @@ bool AotContext::needs_vdisp(const std::string& owner, const std::string& name, 
     return false;
 }
 
+bool AotContext::check_forbidden_apis(std::string& err_out) const {
+    auto is_forbidden = [&](const std::string& owner, const std::string& name, const std::string& desc) -> bool {
+        if (name == "defineClass" && ends_with(desc, ")Ljava/lang/Class;")) {
+            if (owner == "java/lang/ClassLoader" ||
+                owner == "java/security/SecureClassLoader" ||
+                owner == "java/net/URLClassLoader" ||
+                is_subclass_of(owner, "java/lang/ClassLoader") ||
+                is_subclass_of(owner, "java/security/SecureClassLoader") ||
+                is_subclass_of(owner, "java/net/URLClassLoader")) {
+                return true;
+            }
+        }
+        if (owner == "java/lang/invoke/MethodHandles$Lookup" &&
+            (name == "defineClass" || name == "defineHiddenClass" || name == "defineHiddenClassWithClassData")) {
+            return true;
+        }
+        if ((owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe") &&
+            (name == "defineClass" || name == "defineAnonymousClass")) {
+            return true;
+        }
+        if (owner == "java/lang/reflect/Proxy" &&
+            (name == "newProxyInstance" || name == "getProxyClass")) {
+            return true;
+        }
+        return false;
+    };
+
+    std::vector<std::string> hits;
+    std::unordered_set<std::string> seen;
+    constexpr size_t kMaxShown = 10;
+
+    auto record_hit = [&](const std::string& caller, const std::string& owner,
+                          const std::string& name, const std::string& desc) {
+        std::string line = slash_to_dot(caller) + " -> " + slash_to_dot(owner) + "." + name + desc;
+        if (seen.insert(line).second) {
+            hits.push_back(std::move(line));
+        }
+    };
+
+    for (const ParsedClass* c : topo_order_) {
+        for (const auto& m : c->methods) {
+            if (!is_method_compiled(*c, m) || !m.has_code || m.code.bytecode.empty()) continue;
+            const auto& bc = m.code.bytecode;
+            for (size_t pc = 0; pc < bc.size(); ) {
+                uint8_t op = bc[pc];
+                size_t len = aot_jvm_insn_len(bc, pc);
+                if (len == 0) break;
+                if ((op == 0xB6 || op == 0xB7 || op == 0xB8 || op == 0xB9) && pc + 3 <= bc.size()) {
+                    uint16_t idx = (uint16_t(bc[pc + 1]) << 8) | bc[pc + 2];
+                    CpMemberRef ref = c->cp_member_ref(idx);
+                    if (ref.valid() && is_forbidden(ref.owner, ref.name, ref.desc)) {
+                        record_hit(c->name + "." + m.name + m.descriptor, ref.owner, ref.name, ref.desc);
+                    }
+                }
+                pc += len;
+            }
+        }
+    }
+
+    for (const auto& lam : indy_lambdas_) {
+        if (is_forbidden(lam.impl_owner, lam.impl_name, lam.impl_desc)) {
+            record_hit(lam.owner_class + " (lambda)", lam.impl_owner, lam.impl_name, lam.impl_desc);
+        }
+    }
+
+    if (hits.empty()) return true;
+
+    std::ostringstream oss;
+    oss << "closed-world AOT compilation refused: reachable bytecode invokes unsupported dynamic classloading/proxy API"
+        << (hits.size() == 1 ? "" : "s") << ":\n";
+    size_t shown = std::min(hits.size(), kMaxShown);
+    for (size_t i = 0; i < shown; ++i) {
+        oss << "  - " << hits[i] << "\n";
+    }
+    if (hits.size() > shown) {
+        oss << "  ... and " << (hits.size() - shown) << " more\n";
+    }
+    oss << "Runtime bytecode generation (ClassLoader.defineClass, Lookup.defineClass, Unsafe.defineClass) "
+        << "and dynamic proxies (java.lang.reflect.Proxy) are not supported in mcj's closed-world AOT compiler.";
+    err_out = oss.str();
+    return false;
+}
+
+bool AotContext::uses_openssl_crypto() const {
+    auto is_openssl_class = [](std::string_view cls) -> bool {
+        if (starts_with(cls, "javax/crypto/")) return true;
+        if (starts_with(cls, "java/security/cert/")) return true;
+        if (starts_with(cls, "org/conscrypt/")) return true;
+        if (cls == "javax/security/auth/x500/X500Principal") return true;
+        if (starts_with(cls, "java/security/MessageDigest") ||
+            starts_with(cls, "java/security/Signature") ||
+            starts_with(cls, "java/security/KeyFactory") ||
+            starts_with(cls, "java/security/KeyStore") ||
+            starts_with(cls, "java/security/KeyPairGenerator") ||
+            cls == "java/security/SecureRandom" ||
+            cls == "java/security/Security" ||
+            cls == "java/security/Provider") {
+            return true;
+        }
+        return false;
+    };
+
+    auto is_openssl_string = [](std::string_view s) -> bool {
+        return starts_with(s, "javax.crypto.") ||
+               starts_with(s, "java.security.cert.") ||
+               starts_with(s, "org.conscrypt.") ||
+               s == "java.security.MessageDigest" ||
+               s == "java.security.Signature" ||
+               s == "java.security.KeyFactory" ||
+               s == "java.security.KeyStore" ||
+               s == "java.security.KeyPairGenerator" ||
+               s == "javax.security.auth.x500.X500Principal";
+    };
+
+    for (const ParsedClass* c : topo_order_) {
+        if (is_openssl_class(c->super_name)) return true;
+        for (const auto& iface : c->interfaces) {
+            if (is_openssl_class(iface)) return true;
+        }
+        for (const auto& m : c->methods) {
+            if (!is_method_compiled(*c, m) || !m.has_code || m.code.bytecode.empty()) continue;
+            const auto& bc = m.code.bytecode;
+            for (size_t pc = 0; pc < bc.size(); ) {
+                uint8_t op = bc[pc];
+                size_t len = aot_jvm_insn_len(bc, pc);
+                if (len == 0) break;
+                if ((op >= 0xB2 && op <= 0xB9) && pc + 3 <= bc.size()) {
+                    uint16_t idx = (uint16_t(bc[pc + 1]) << 8) | bc[pc + 2];
+                    CpMemberRef ref = c->cp_member_ref(idx);
+                    if (ref.valid() && is_openssl_class(ref.owner)) return true;
+                } else if ((op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1) && pc + 3 <= bc.size()) {
+                    uint16_t idx = (uint16_t(bc[pc + 1]) << 8) | bc[pc + 2];
+                    if (is_openssl_class(c->cp_class(idx))) return true;
+                } else if ((op == 0x12 && pc + 2 <= bc.size()) || ((op == 0x13 || op == 0x14) && pc + 3 <= bc.size())) {
+                    uint16_t idx = (op == 0x12) ? bc[pc + 1] : ((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                    if (idx < c->cp.size()) {
+                        if (c->cp[idx].tag == CP_CLASS && is_openssl_class(c->cp_class(idx))) return true;
+                        if (c->cp[idx].tag == CP_STRING && is_openssl_string(c->cp_string(idx))) return true;
+                    }
+                }
+                pc += len;
+            }
+        }
+    }
+    for (const auto& lam : indy_lambdas_) {
+        if (is_openssl_class(lam.impl_owner)) return true;
+    }
+    return false;
+}
+
 std::string AotContext::resolve_main_class(const std::string& explicit_main) const {
     if (!explicit_main.empty()) return dot_to_slash(explicit_main);
     if (!program_.main_class.empty()) return dot_to_slash(program_.main_class);
