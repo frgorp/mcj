@@ -1,5 +1,4 @@
 #include "native/aot_compiler.h"
-#include "native/aot_bytecode.h"
 #include "native/aot_dispatch.h"
 #include "native/aot_indy.h"
 #include "native/aot_llvm.h"
@@ -718,7 +717,7 @@ bool compile_program_to_native(
     // Materialize work_dir only for misses or --keep-ir
     fs::path work_dir;
     bool created_work_dir = false;
-    bool keep_ir = opts.keep_ir || opts.keep_cpp;
+    bool keep_ir = opts.keep_ir;
     if (!misses.empty() || keep_ir) {
         uint64_t build_hash = fnv1a_64(opts.output_path + "|" + main_cls + "|" + std::to_string(program.classes.size()) +
                                        "|" + std::to_string(::getpid()));

@@ -137,39 +137,24 @@ struct AnnoBindingSpec {
     int32_t inst_id = 0;
 };
 
-// Collision-free injective C++ identifier mangling and formatting helpers.
+// Collision-free injective symbol mangling & JVM bytecode length helpers.
+size_t aot_jvm_insn_len(const std::vector<uint8_t>& bc, size_t pc);
 std::string aot_mangle(std::string_view s);
 std::string aot_desc_hash(std::string_view desc);
-std::string aot_octal_str_lit(std::string_view bytes);
-std::string aot_cpp_type(std::string_view desc);
-char aot_slot_field(std::string_view desc);
 std::string aot_package_of(std::string_view internal_name);
 
 std::string aot_fn_name(const std::string& owner, const std::string& name, const std::string& desc);
 std::string aot_vdisp_name(const std::string& scope_pkg, const std::string& name, const std::string& desc);
-std::string aot_field_name(const std::string& owner, const std::string& name, const std::string& desc);
 std::string aot_sfield_name(const std::string& owner, const std::string& name, const std::string& desc);
 std::string aot_clinit_name(const std::string& owner);
 std::string aot_clinit_body_name(const std::string& owner);
 std::string aot_clinit_state_name(const std::string& owner);
-std::string aot_struct_name(const std::string& owner);
 std::string aot_ci_name(const std::string& owner);
-std::string aot_cid_name(const std::string& owner);
-std::string aot_lambda_struct_name(int32_t id);
 std::string aot_lambda_ci_name(int32_t id);
-std::string aot_lambda_cid_name(int32_t id);
 std::string aot_lambda_factory_name(int32_t id);
 std::string aot_lambda_sam_fn_name(int32_t id, size_t bridge_idx_or_max);
 
-// Emit exact C++ literal for an integer/long/float/double constant without UB/rounding.
-std::string aot_int_lit(int32_t v);
-std::string aot_long_lit(int64_t v);
-std::string aot_float_bits_expr(float f);
-std::string aot_double_bits_expr(double d);
-std::string aot_float_raw_expr(uint32_t bits);
-std::string aot_double_raw_expr(uint64_t bits);
-
-// Whole-program AOT compilation context shared across aot_compiler, aot_dispatch, aot_indy, aot_bytecode.
+// Whole-program AOT analysis & dispatch context shared across aot_compiler, aot_dispatch, aot_indy, aot_llvm*.
 class AotContext {
 public:
     explicit AotContext(const AotProgram& program);
@@ -201,10 +186,8 @@ public:
                                                                     const std::string& desc) const;
     bool is_final_builtin_class(const std::string& internal_name) const;
 
-    // Determine C++ base struct & McjClassInfo expression for a class/type name.
+    // Determine nearest runtime C++ base struct name for a user class (for McjBaseKind mapping).
     std::string cpp_base_struct_for(const ParsedClass& c) const;
-    std::string class_info_expr(const std::string& internal_or_array_name) const;
-    bool has_direct_ci_symbol(const std::string& internal_name) const;
 
     // JVMS 5.4.3.2 field resolution (searches class, superinterfaces, then superclass).
     bool resolve_field(const std::string& start_cls,
@@ -287,16 +270,6 @@ public:
 
     // Main class resolution.
     std::string resolve_main_class(const std::string& explicit_main) const;
-
-    // Code emission for headers, per-class metadata, sharded dispatchers, and hooks.
-    void emit_common_header(std::ostream& out, bool include_rt_header, bool emit_pragma_once = true) const;
-    void emit_class_metadata(std::ostream& out, const ParsedClass& c) const;
-    void emit_meta_unit(std::ostream& out, const std::string& main_cls, bool emit_exe_main,
-                        bool embed_resources, bool emit_per_class_meta = true) const;
-    void emit_dispatch_preamble(std::ostream& out) const;
-    void emit_vdisp_range(std::ostream& out, size_t begin, size_t end) const;
-    void emit_dispatch_unit(std::ostream& out) const;
-    void emit_class_clinit_and_hooks(std::ostream& out, const ParsedClass& c) const;
 
 private:
     const AotProgram& program_;

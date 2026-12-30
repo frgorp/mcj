@@ -1,5 +1,4 @@
 #include "native/aot_llvm.h"
-#include "native/aot_bytecode.h"
 #include "common/util.h"
 #include "java/sema.h"
 

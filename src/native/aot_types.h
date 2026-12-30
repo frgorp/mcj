@@ -54,8 +54,6 @@ struct AotOptions {
     bool shared_lib = false;         // emit .so instead of executable
     bool emit_llvm_only = false;     // write merged generated LLVM IR (.ll) directly to output_path
     bool keep_ir = false;            // keep intermediate generated .ll files alongside binary
-    bool emit_cpp_only = false;      // legacy (removed when C++ backend is dropped)
-    bool keep_cpp = false;           // legacy (removed when C++ backend is dropped)
     int opt_level = 3;               // -O0..-O3
     int jobs = 0;                    // parallel C++ compile jobs (0 = auto nproc)
     int max_classes_per_tu = 24;     // max classes per generated C++ translation unit
