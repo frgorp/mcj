@@ -389,10 +389,13 @@ bool mcj_supports_gc_flag(const std::string& self_exe) {
     return cached == 1;
 }
 
-// Execute an Android SDK Java tool by dogfooding `mcj aot` into a cached native ELF under
-// `~/.cache/mcj/native-tools/<name>-<hash>`, keyed by JAR + main class + gc mode + mcj binary.
-// Falls back cleanly to `jvm_cmd` (recording a `.fail` marker so subsequent builds stay fast)
-// unless `MCJ_NO_JAVA_FALLBACK=1` is set. Set `MCJ_NATIVE_TOOLS=0` to force JVM directly.
+// Execute an Android SDK Java tool (`apksigner`, `d8`, `r8`) by dogfooding `mcj aot` (using its
+// default optimization level, `-O3`) into a cached native ELF under
+// `~/.cache/mcj/native-tools/<name>-<hash>` (or `MCJ_NATIVE_TOOLS_DIR`), keyed by JAR + main class
+// + gc mode + mcj binary. Auto-compiles on demand by default; falls back cleanly to `jvm_cmd`
+// (recording a `.fail` marker so subsequent builds skip native with ~0 ms overhead) unless
+// `MCJ_NO_JAVA_FALLBACK=1` is set. Set `MCJ_NATIVE_TOOLS=0` to force JVM directly, or
+// `MCJ_NATIVE_TOOLS=1` to ignore a cached `.fail` marker and force native retry.
 bool run_sdk_tool_aot_or_jvm(
     const std::string& tool_name,
     const std::string& jar_path,
@@ -415,7 +418,7 @@ bool run_sdk_tool_aot_or_jvm(
         if (!self_exe.empty() && fs::is_regular_file(self_exe, ec)) {
             bool has_gc = mcj_supports_gc_flag(self_exe);
             std::ostringstream key_ss;
-            key_ss << "v1|" << tool_name << "|" << jar_path << "|" << file_stat_sig(jar_path)
+            key_ss << "v2|" << tool_name << "|" << jar_path << "|" << file_stat_sig(jar_path)
                    << "|" << main_class << "|" << (has_gc ? gc_mode : "default")
                    << "|" << file_stat_sig(self_exe);
             std::string key = hex64(fnv1a_64(key_ss.str()));
@@ -455,7 +458,7 @@ bool run_sdk_tool_aot_or_jvm(
                         bcmd << "timeout " << aot_timeout_sec << " ";
                     }
                     bcmd << "\"" << self_exe << "\" aot \"" << jar_path << "\""
-                         << " --main \"" << main_class << "\" -O1";
+                         << " --main \"" << main_class << "\"";
                     if (has_gc && !gc_mode.empty()) {
                         bcmd << " -j --gc=" << gc_mode;
                     }
@@ -1345,7 +1348,7 @@ bool package_standalone_apk(
         std::string r8_tool_args = "@\"" + r8_args.string() + "\"";
         std::string r8_cmd = java_env_prefix + "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.R8 " + r8_tool_args;
         if (!run_sdk_tool_aot_or_jvm("r8", d8_jar, "com.android.tools.r8.R8", "stw",
-                                     r8_tool_args, r8_cmd, 180, /*auto_compile=*/false, quiet, r8_log, r8_err)) {
+                                     r8_tool_args, r8_cmd, 180, /*auto_compile=*/true, quiet, r8_log, r8_err)) {
             err_out = "R8 release shrinking failed:\n" + r8_err;
             return false;
         }
@@ -1385,7 +1388,7 @@ bool package_standalone_apk(
             std::string d8_tool_args = "@\"" + d8_args.string() + "\"";
             std::string d8_cmd = java_env_prefix + "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.D8 " + d8_tool_args;
             if (!run_sdk_tool_aot_or_jvm("d8", d8_jar, "com.android.tools.r8.D8", "none",
-                                         d8_tool_args, d8_cmd, 180, /*auto_compile=*/false, quiet, d8_log, d8_err)) {
+                                         d8_tool_args, d8_cmd, 180, /*auto_compile=*/true, quiet, d8_log, d8_err)) {
                 err_out = "Dependency pre-dexing (d8) failed:\n" + d8_err;
                 return false;
             }
