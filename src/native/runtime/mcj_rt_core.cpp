@@ -2,13 +2,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <csetjmp>
+#include <csignal>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <mutex>
 #include <pthread.h>
@@ -18,6 +23,8 @@
 #include <unordered_set>
 
 #if defined(__linux__) || defined(__ANDROID__)
+#include <semaphore.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -115,9 +122,109 @@ McjObj* create_default_sys_err();
 McjObj* create_properties_from_map(const std::unordered_map<std::string, std::string>& m);
 McjObj* create_string_map_from_env(const std::unordered_map<std::string, std::string>& m);
 void wait_for_non_daemon_threads();
-void gc_sweep_intern_pool();
+void intern_pool_lock();
+void intern_pool_unlock();
+void gc_sweep_intern_pool_mark_dead_locked();
+void gc_sweep_intern_pool_erase_dead_locked();
+void thread_registry_lock();
+void thread_registry_unlock();
+void visit_thread_roots_locked(McjGcVisitor& v);
+bool gc_is_live(McjObj* obj);
 
 } // namespace mcj_rt_internal
+
+namespace {
+// Parsed runtime CLI options (e.g. --mcj-gc-arena=<size>), stripped before Java main(String[]).
+constexpr size_t kDefaultGcArenaSize = 100ULL * 1024ULL * 1024ULL; // 100 MiB default (#201)
+constexpr size_t kMinGcArenaSize = 64ULL * 1024ULL;
+constexpr size_t kMaxGcArenaSize = 64ULL * 1024ULL * 1024ULL * 1024ULL;
+std::atomic<size_t> g_configured_arena_size{kDefaultGcArenaSize};
+int g_init_argc = 0;
+char** g_init_argv = nullptr;
+bool g_filtered_args_valid = false;
+std::vector<const char*>& filtered_main_args() {
+    static std::vector<const char*> v;
+    return v;
+}
+
+bool parse_gc_size_arg(const char* s, size_t& out) {
+    if (!s || *s == '\0') return false;
+    while (std::isspace(static_cast<unsigned char>(*s))) ++s;
+    if (*s == '\0' || *s == '-' || *s == '+') return false;
+    if (!std::isdigit(static_cast<unsigned char>(*s))) return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long val = std::strtoull(s, &end, 10);
+    if (errno == ERANGE || end == s) return false;
+    uint64_t mult = 1;
+    if (*end != '\0') {
+        char c0 = static_cast<char>(std::toupper(static_cast<unsigned char>(end[0])));
+        char c1 = end[1] ? static_cast<char>(std::toupper(static_cast<unsigned char>(end[1]))) : '\0';
+        const char* rest = end + 1;
+        if (c0 == 'K') { mult = 1024ULL; if (c1 == 'B') rest = end + 2; }
+        else if (c0 == 'M') { mult = 1024ULL * 1024ULL; if (c1 == 'B') rest = end + 2; }
+        else if (c0 == 'G') { mult = 1024ULL * 1024ULL * 1024ULL; if (c1 == 'B') rest = end + 2; }
+        else if (c0 == 'B') { mult = 1ULL; }
+        else return false;
+        while (std::isspace(static_cast<unsigned char>(*rest))) ++rest;
+        if (*rest != '\0') return false;
+    }
+    if (val == 0 || val > kMaxGcArenaSize / mult) return false;
+    size_t bytes = static_cast<size_t>(val * mult);
+    if (bytes < kMinGcArenaSize) return false;
+    // Round up to 64 KiB slab multiple.
+    bytes = (bytes + 65535ULL) & ~size_t(65535ULL);
+    out = bytes;
+    return true;
+}
+
+void parse_mcj_rt_args(int argc, char** argv) {
+    g_init_argc = argc;
+    g_init_argv = argv;
+    auto& out = filtered_main_args();
+    out.clear();
+    if (!argv || argc <= 1) {
+        g_filtered_args_valid = true;
+        return;
+    }
+    bool saw_double_dash = false;
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i] ? argv[i] : "";
+        if (!saw_double_dash) {
+            if (std::strcmp(a, "--") == 0) {
+                saw_double_dash = true;
+                out.push_back(a);
+                continue;
+            }
+            if (std::strncmp(a, "--mcj-gc-arena=", 15) == 0) {
+                size_t sz = 0;
+                if (!parse_gc_size_arg(a + 15, sz)) {
+                    std::fprintf(stderr, "mcj: invalid --mcj-gc-arena size '%s' (expected 64K..64G, e.g. 100M, 2G)\n", a + 15);
+                    std::exit(2);
+                }
+                g_configured_arena_size.store(sz, std::memory_order_release);
+                continue;
+            }
+            if (std::strcmp(a, "--mcj-gc-arena") == 0) {
+                if (i + 1 >= argc || !argv[i + 1]) {
+                    std::fprintf(stderr, "mcj: --mcj-gc-arena requires a size argument (e.g. 100M, 2G)\n");
+                    std::exit(2);
+                }
+                const char* val = argv[++i];
+                size_t sz = 0;
+                if (!parse_gc_size_arg(val, sz)) {
+                    std::fprintf(stderr, "mcj: invalid --mcj-gc-arena size '%s' (expected 64K..64G, e.g. 100M, 2G)\n", val);
+                    std::exit(2);
+                }
+                g_configured_arena_size.store(sz, std::memory_order_release);
+                continue;
+            }
+        }
+        out.push_back(a);
+    }
+    g_filtered_args_valid = true;
+}
+} // namespace
 
 // ===========================================================================
 // 1. Memory Allocator & Stop-the-World Mark-Sweep GC
@@ -236,6 +343,12 @@ void mcj_gc_pin_object(McjObj* obj) {
 void mcj_register_static_root(McjObj** /*root_ptr*/) {}
 void mcj_gc_collect() {}
 size_t mcj_gc_live_object_count() { return 0; }
+size_t mcj_gc_arena_size() { return g_configured_arena_size.load(std::memory_order_acquire); }
+size_t mcj_gc_arena_count() { return 0; }
+size_t mcj_gc_munmap_count() { return 0; }
+size_t mcj_gc_cycle_count() { return 0; }
+void mcj_gc_record_external_bytes(size_t) {}
+namespace mcj_rt_internal { bool gc_is_live(McjObj*) { return true; } }
 size_t mcj_gc_total_allocated_bytes() {
     size_t used = arena_state().total_used_bytes.load(std::memory_order_relaxed);
     if (g_mcj_tlab.slab_start && g_mcj_tlab.cur > g_mcj_tlab.slab_start) {
@@ -255,72 +368,619 @@ void mcj_free_bytes(void* /*p*/) {}
 
 #else // MCJ_GC_MODE != 0 (stw)
 
+thread_local McjGcTlsFast g_mcj_gc_tls{};
+
 namespace {
 
-struct GcState {
-    std::mutex mu;
-    std::unordered_set<McjObj*> live_objects;
-    std::vector<McjObj**> static_roots;
-    size_t total_allocated = 0;
-    size_t live_bytes = 0;
-    size_t bytes_since_gc = 0;
-    size_t gc_threshold = 128ULL * 1024ULL * 1024ULL; // 128 MB default
-    bool enabled = true;
-    bool collecting = false;
-    uintptr_t main_stack_high = 0;
-    uintptr_t main_stack_low = 0;
-    pthread_t main_pthread{};
-    bool main_stack_known = false;
-};
+constexpr uint64_t kSlabMagic = 0x4D434A534C414231ULL;
+constexpr uint64_t kLargeMagic = 0x4D434A4C41524731ULL;
+constexpr size_t kMaxThreads = 1024;
+constexpr size_t kMaxArenas = 1024;
+constexpr size_t kRadixL1Size = 65536;    // bits 47..32 (48-bit VA)
+constexpr size_t kRadixL2Words = 1024;    // 65536 bits = 4 GiB per leaf (1 bit per 64 KiB slab)
+constexpr size_t kSlabBitmapWords = 32;   // 2048 bits (max 2008 slots at 32 B)
 
-GcState& gc_state() {
-    static GcState s;
-    return s;
+#if defined(__has_feature)
+#define MCJ_GC_ASAN __has_feature(address_sanitizer)
+#elif defined(__SANITIZE_ADDRESS__)
+#define MCJ_GC_ASAN 1
+#else
+#define MCJ_GC_ASAN 0
+#endif
+
+#if defined(SIGXCPU)
+constexpr int kGcSuspendSig = SIGXCPU;
+#else
+constexpr int kGcSuspendSig = SIGUSR1;
+#endif
+
+[[noreturn]] void gc_throw_oom() {
+    static McjThrowable oom(&MCJ_CLS_java_lang_OutOfMemoryError, nullptr, nullptr);
+    throw static_cast<McjObj*>(&oom);
 }
 
-void gc_init_stack_bounds() {
-    auto& st = gc_state();
-    if (const char* env = std::getenv("MCJ_GC_THRESHOLD_MB")) {
-        long mb = std::strtol(env, nullptr, 10);
-        if (mb <= 0) {
-            st.enabled = false;
-        } else {
-            st.gc_threshold = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
+// mmap-backed growable vector: NEVER calls glibc malloc/free, so safe during STW pauses.
+template <typename T>
+struct MmapVec {
+    T* data = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+
+    void clear() noexcept { len = 0; }
+    bool empty() const noexcept { return len == 0; }
+    T pop_back() noexcept { return data[--len]; }
+
+    void grow() {
+        size_t new_cap = (cap == 0) ? (65536u / sizeof(T) > 64u ? 65536u / sizeof(T) : 64u) : cap * 2u;
+        if (new_cap < cap || new_cap > SIZE_MAX / sizeof(T)) gc_throw_oom();
+        size_t new_bytes = (new_cap * sizeof(T) + 4095u) & ~size_t(4095u);
+        void* p = ::mmap(nullptr, new_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) gc_throw_oom();
+        if (data && len > 0) std::memcpy(p, data, len * sizeof(T));
+        if (data) {
+            size_t old_bytes = (cap * sizeof(T) + 4095u) & ~size_t(4095u);
+            ::munmap(data, old_bytes);
+        }
+        data = static_cast<T*>(p);
+        cap = new_bytes / sizeof(T);
+    }
+
+    inline void push(const T& v) {
+        if (len >= cap) [[unlikely]] grow();
+        data[len++] = v;
+    }
+};
+
+struct GcArena {
+    uint8_t* base = nullptr;
+    size_t bytes = 0;
+    uint32_t num_slabs = 0;
+    uint32_t next_virgin = 0;
+    uint32_t free_count = 0;
+    bool is_primary = false;
+    bool active = false;
+};
+
+enum GcSlabState : uint8_t {
+    SLAB_FREE = 0,
+    SLAB_ACTIVE = 1,
+    SLAB_PARTIAL = 2,
+    SLAB_FULL = 3,
+    SLAB_DRAINING = 4,
+};
+
+struct alignas(64) GcSlab {
+    uint64_t magic;
+    GcArena* arena;
+    GcSlab* list_prev;
+    GcSlab* list_next;
+    GcSlab* all_next;
+    void* free_head;
+    uint32_t slot_size;
+    uint32_t capacity;
+    uint32_t bump_idx;
+    uint16_t live_count;
+    uint8_t size_class;
+    uint8_t state;
+    uint64_t alloc_bits[kSlabBitmapWords];
+    uint64_t mark_bits[kSlabBitmapWords];
+    uint64_t dtor_bits[kSlabBitmapWords];
+    uint64_t drain_bits[kSlabBitmapWords];
+    uint32_t draining_count;
+};
+static_assert(offsetof(GcSlab, alloc_bits) == kMcjGcAllocBitsOff, "alloc_bits offset mismatch");
+static_assert(offsetof(GcSlab, mark_bits) == kMcjGcMarkBitsOff, "mark_bits offset mismatch");
+static_assert(offsetof(GcSlab, dtor_bits) == kMcjGcDtorBitsOff, "dtor_bits offset mismatch");
+static_assert(offsetof(GcSlab, drain_bits) == kMcjGcDrainBitsOff, "drain_bits offset mismatch");
+static_assert(sizeof(GcSlab) <= kMcjGcSlabDataOff, "GcSlab header exceeds kMcjGcSlabDataOff");
+
+struct GcSlabList {
+    GcSlab* head = nullptr;
+    size_t count = 0;
+
+    bool empty() const noexcept { return head == nullptr; }
+    void push_front(GcSlab* s) noexcept {
+        s->list_prev = nullptr;
+        s->list_next = head;
+        if (head) head->list_prev = s;
+        head = s;
+        ++count;
+    }
+    void remove(GcSlab* s) noexcept {
+        if (s->list_prev) s->list_prev->list_next = s->list_next;
+        else if (head == s) head = s->list_next;
+        if (s->list_next) s->list_next->list_prev = s->list_prev;
+        s->list_prev = nullptr;
+        s->list_next = nullptr;
+        if (count > 0) --count;
+    }
+    GcSlab* pop_front() noexcept {
+        GcSlab* s = head;
+        if (!s) return nullptr;
+        remove(s);
+        return s;
+    }
+};
+
+struct alignas(16) GcLargeObj {
+    uint64_t magic;
+    GcLargeObj* prev;
+    GcLargeObj* next;
+    size_t obj_size;
+    size_t map_size;
+    uint8_t published;
+    uint8_t marked;
+    uint8_t needs_dtor;
+    uint8_t draining;
+    uint32_t _pad;
+};
+static_assert(sizeof(GcLargeObj) == 48, "GcLargeObj header must be 16-byte aligned");
+
+// 2-level radix bitmap: 1 bit per 64 KiB slab across 48-bit user VA.
+struct GcRadixMap {
+    uint64_t* l1[kRadixL1Size]{};
+    uintptr_t min_addr = UINTPTR_MAX;
+    uintptr_t max_addr = 0;
+
+    inline bool test(uintptr_t addr) const noexcept {
+        uintptr_t lo = __atomic_load_n(&min_addr, __ATOMIC_ACQUIRE);
+        uintptr_t hi = __atomic_load_n(&max_addr, __ATOMIC_ACQUIRE);
+        if (addr < lo || addr >= hi) return false;
+        size_t i1 = static_cast<size_t>(addr >> 32);
+        if (i1 >= kRadixL1Size) return false;
+        uint64_t* leaf = __atomic_load_n(&l1[i1], __ATOMIC_ACQUIRE);
+        if (!leaf) return false;
+        size_t slab_idx = static_cast<size_t>((addr >> 16) & 0xFFFFu);
+        return ((leaf[slab_idx >> 6] >> (slab_idx & 63u)) & 1u) != 0;
+    }
+
+    inline bool test_stw(uintptr_t addr) const noexcept {
+        size_t i1 = static_cast<size_t>(addr >> 32);
+        if (i1 >= kRadixL1Size) return false;
+        const uint64_t* leaf = l1[i1];
+        if (!leaf) return false;
+        size_t slab_idx = static_cast<size_t>((addr >> 16) & 0xFFFFu);
+        return ((leaf[slab_idx >> 6] >> (slab_idx & 63u)) & 1u) != 0;
+    }
+
+    void set(uintptr_t addr) {
+        size_t i1 = static_cast<size_t>(addr >> 32);
+        if (i1 >= kRadixL1Size) gc_throw_oom();
+        uint64_t* leaf = l1[i1];
+        if (!leaf) {
+            void* p = ::mmap(nullptr, kRadixL2Words * sizeof(uint64_t),
+                             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) gc_throw_oom();
+            leaf = static_cast<uint64_t*>(p);
+            __atomic_store_n(&l1[i1], leaf, __ATOMIC_RELEASE);
+        }
+        size_t slab_idx = static_cast<size_t>((addr >> 16) & 0xFFFFu);
+        __atomic_fetch_or(&leaf[slab_idx >> 6], 1ULL << (slab_idx & 63u), __ATOMIC_RELEASE);
+        uintptr_t lo = __atomic_load_n(&min_addr, __ATOMIC_RELAXED);
+        if (addr < lo) __atomic_store_n(&min_addr, addr, __ATOMIC_RELEASE);
+        uintptr_t hi = __atomic_load_n(&max_addr, __ATOMIC_RELAXED);
+        if (addr + kMcjGcSlabSize > hi) __atomic_store_n(&max_addr, addr + kMcjGcSlabSize, __ATOMIC_RELEASE);
+    }
+
+    void clear(uintptr_t addr) noexcept {
+        size_t i1 = static_cast<size_t>(addr >> 32);
+        if (i1 >= kRadixL1Size) return;
+        uint64_t* leaf = l1[i1];
+        if (!leaf) return;
+        size_t slab_idx = static_cast<size_t>((addr >> 16) & 0xFFFFu);
+        __atomic_fetch_and(&leaf[slab_idx >> 6], ~(1ULL << (slab_idx & 63u)), __ATOMIC_RELEASE);
+    }
+};
+
+struct alignas(64) GcThreadSlot {
+    std::atomic<uint32_t> state{0};      // 0=FREE, 1=RUNNING, 2=STOPPED
+    std::atomic<uint64_t> stop_epoch{0};
+    std::atomic<uint64_t> deferred_epoch{0};
+    pthread_t pt{};
+    McjGcTlsFast* tls_ptr = nullptr;
+    uintptr_t stack_low = 0;
+    uintptr_t stack_high = 0;
+    uintptr_t saved_sp = 0;
+    GcSlab* cur_slab[kMcjGcNumClasses]{};
+#if defined(__linux__) || defined(__ANDROID__)
+    sem_t resume_sem{};
+#endif
+    bool sem_inited = false;
+};
+
+struct GcGlobal {
+    std::mutex stw_mu;   // serializes collectors & thread register/unregister
+    std::mutex heap_mu;  // protects arenas, slab lists, large list, roots
+
+    std::atomic<uint64_t> epoch{0}; // odd = STW stop requested, even = running
+    std::atomic<uint32_t> max_slot{0};
+#if defined(__linux__) || defined(__ANDROID__)
+    sem_t ack_sem{};
+#endif
+    bool signal_installed = false;
+    bool enabled = true;
+    bool stats_enabled = false;
+    std::atomic<bool> shutting_down{false};
+    bool threshold_pinned_by_env = false;
+
+    size_t arena_size = kDefaultGcArenaSize;
+    size_t base_threshold = (kDefaultGcArenaSize * 3ULL) / 4ULL;
+    std::atomic<size_t> gc_threshold{(kDefaultGcArenaSize * 3ULL) / 4ULL};
+    std::atomic<size_t> bytes_since_gc{0};
+    std::atomic<size_t> total_allocated{0};
+    std::atomic<size_t> live_bytes{0};
+    std::atomic<size_t> external_live_est{0};
+    std::atomic<size_t> arena_count{0};
+    std::atomic<size_t> total_mmap_arenas{0};
+    std::atomic<size_t> munmap_arenas{0};
+    std::atomic<size_t> cycle_count{0};
+    std::atomic<size_t> forced_cycles{0};
+    std::atomic<size_t> abort_count{0};
+    std::atomic<uint64_t> total_pause_us{0};
+    std::atomic<uint64_t> total_stw_us{0};
+    std::atomic<uint64_t> total_mark_us{0};
+    std::atomic<uint64_t> total_sweep_us{0};
+    std::atomic<uint64_t> total_dtor_us{0};
+
+    GcRadixMap radix;
+    GcArena arenas[kMaxArenas]{};
+    uint32_t arena_hwm = 0;
+
+    GcSlab* all_slabs = nullptr;
+    GcSlabList free_slabs;
+    GcSlabList partial_slabs[kMcjGcNumClasses]{};
+    GcSlabList full_slabs;
+    GcSlabList draining_slabs;
+
+    GcLargeObj* large_head = nullptr;
+    size_t large_count = 0;
+    size_t large_bytes = 0;
+    uintptr_t large_min = UINTPTR_MAX;
+    uintptr_t large_max = 0;
+
+    MmapVec<McjObj*> pinned_roots;
+    MmapVec<McjObj**> static_roots;
+    MmapVec<McjObj*> mark_stack;
+    MmapVec<McjObj*> marked_unmanaged;
+    MmapVec<McjObj*> marked_weaks;
+    MmapVec<McjObj*> pending_dtors;
+    MmapVec<GcLargeObj*> pending_large_dtors;
+
+    GcThreadSlot slots[kMaxThreads]{};
+};
+
+// Immortal storage so static destructors at process exit never race with daemon threads.
+GcGlobal& gc_global() {
+    static GcGlobal* g = []() {
+        void* p = ::mmap(nullptr, (sizeof(GcGlobal) + 4095u) & ~size_t(4095u),
+                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) std::abort();
+        return ::new (p) GcGlobal();
+    }();
+    return *g;
+}
+
+thread_local GcThreadSlot* g_mcj_gc_slot = nullptr;
+
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+void gc_suspend_handler(int /*sig*/) {
+    int saved_errno = errno;
+    GcGlobal& g = gc_global();
+    uint64_t ep = g.epoch.load(std::memory_order_acquire);
+    if ((ep & 1u) == 0) {
+        errno = saved_errno;
+        return;
+    }
+    pthread_t self = pthread_self();
+    uint32_t hi = g.max_slot.load(std::memory_order_acquire);
+    GcThreadSlot* slot = nullptr;
+    for (uint32_t i = 0; i < hi; ++i) {
+        if (g.slots[i].state.load(std::memory_order_acquire) == 1 &&
+            pthread_equal(g.slots[i].pt, self)) {
+            slot = &g.slots[i];
+            break;
         }
     }
-#if defined(__SANITIZE_ADDRESS__)
-    // Under ASan, conservative stack scanning can hit stack redzones.
-    st.enabled = false;
+    if (!slot || !slot->tls_ptr) {
+        errno = saved_errno;
+        return;
+    }
+    if (__atomic_load_n(&slot->tls_ptr->defer_depth, __ATOMIC_RELAXED) != 0u) {
+        slot->deferred_epoch.store(ep, std::memory_order_release);
+        errno = saved_errno;
+        return;
+    }
+    jmp_buf regs;
+    std::memset(&regs, 0, sizeof(regs));
+    (void)setjmp(regs);
+    volatile uintptr_t sp_probe = 0;
+    uintptr_t rlo = reinterpret_cast<uintptr_t>(&regs);
+    uintptr_t slo = reinterpret_cast<uintptr_t>(&sp_probe);
+    slot->saved_sp = (rlo < slo) ? rlo : slo;
+    slot->stop_epoch.store(ep, std::memory_order_relaxed);
+    slot->state.store(2, std::memory_order_release);
+    sem_post(&g.ack_sem);
+    while (g.epoch.load(std::memory_order_acquire) == ep) {
+        if (sem_wait(&slot->resume_sem) == 0) {
+            if (g.epoch.load(std::memory_order_acquire) != ep) break;
+        }
+    }
+    slot->state.store(1, std::memory_order_release);
+    errno = saved_errno;
+}
 #endif
-#if defined(__linux__)
-    st.main_pthread = pthread_self();
+
+void gc_ensure_signal_installed_locked(GcGlobal& g) {
+    if (g.signal_installed) return;
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+    sem_init(&g.ack_sem, 0, 0);
+    struct sigaction sa{};
+    sa.sa_handler = gc_suspend_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, kGcSuspendSig);
+    sa.sa_flags = SA_RESTART;
+    sigaction(kGcSuspendSig, &sa, nullptr);
+#endif
+    g.signal_installed = true;
+}
+
+void gc_query_stack_bounds(uintptr_t& low_out, uintptr_t& high_out) {
+    low_out = 0;
+    high_out = 0;
+#if defined(__linux__) || defined(__ANDROID__)
     pthread_attr_t attr;
-    if (pthread_getattr_np(st.main_pthread, &attr) == 0) {
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
         void* addr = nullptr;
         size_t sz = 0;
         if (pthread_attr_getstack(&attr, &addr, &sz) == 0 && addr && sz > 0) {
-            st.main_stack_low = reinterpret_cast<uintptr_t>(addr);
-            st.main_stack_high = st.main_stack_low + sz;
-            st.main_stack_known = true;
+            low_out = reinterpret_cast<uintptr_t>(addr);
+            high_out = low_out + sz;
         }
         pthread_attr_destroy(&attr);
     }
 #endif
 }
 
-struct MarkVisitor : McjGcVisitor {
-    std::unordered_set<McjObj*>* live;
-    std::vector<McjObj*> worklist;
-    explicit MarkVisitor(std::unordered_set<McjObj*>* l) : live(l) {}
-    void visit(McjObj* obj) override {
-        if (!obj) return;
-        if ((obj->gc_bits & MCJ_GC_MARKED) != 0) return;
-        obj->gc_bits |= MCJ_GC_MARKED;
-        worklist.push_back(obj);
+struct GcThreadAutoUnreg {
+    ~GcThreadAutoUnreg() {
+        mcj_gc_unregister_current_thread();
     }
 };
 
-#if !defined(__SANITIZE_ADDRESS__)
+void gc_flush_slot_locked(GcGlobal& g, GcThreadSlot* slot, bool to_lists) {
+    McjGcTlsFast* tls = slot->tls_ptr;
+    for (size_t sc = 0; sc < kMcjGcNumClasses; ++sc) {
+        GcSlab* s = slot->cur_slab[sc];
+        if (!s) continue;
+        uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
+        if (tls && tls->bump_cur[sc] >= data_base) {
+            uint32_t b = static_cast<uint32_t>((tls->bump_cur[sc] - data_base) / s->slot_size);
+            if (b > s->capacity) b = s->capacity;
+            s->bump_idx = b;
+            s->free_head = tls->free_head[sc];
+            tls->bump_cur[sc] = nullptr;
+            tls->bump_end[sc] = nullptr;
+            tls->free_head[sc] = nullptr;
+        }
+        slot->cur_slab[sc] = nullptr;
+        if (to_lists) {
+            if (s->bump_idx < s->capacity || s->free_head != nullptr) {
+                s->state = SLAB_PARTIAL;
+                g.partial_slabs[sc].push_front(s);
+            } else {
+                s->state = SLAB_FULL;
+                g.full_slabs.push_front(s);
+            }
+        }
+    }
+}
+
+GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
+    uint32_t idx = kMaxArenas;
+    for (uint32_t i = 0; i < kMaxArenas; ++i) {
+        if (!g.arenas[i].active) { idx = i; break; }
+    }
+    if (idx == kMaxArenas) gc_throw_oom();
+    size_t sz = g.arena_size;
+    size_t req = sz + kMcjGcSlabSize;
+    void* raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) gc_throw_oom();
+    uintptr_t r = reinterpret_cast<uintptr_t>(raw);
+    uintptr_t aligned = (r + kMcjGcSlabSize - 1u) & ~uintptr_t(kMcjGcSlabSize - 1u);
+    size_t head_trim = static_cast<size_t>(aligned - r);
+    size_t tail_trim = kMcjGcSlabSize - head_trim;
+    if (head_trim > 0) ::munmap(raw, head_trim);
+    if (tail_trim > 0) ::munmap(reinterpret_cast<void*>(aligned + sz), tail_trim);
+
+    GcArena& a = g.arenas[idx];
+    a.base = reinterpret_cast<uint8_t*>(aligned);
+    a.bytes = sz;
+    a.num_slabs = static_cast<uint32_t>(sz / kMcjGcSlabSize);
+    a.next_virgin = 0;
+    a.free_count = 0;
+    a.is_primary = is_primary;
+    a.active = true;
+    if (idx + 1u > g.arena_hwm) g.arena_hwm = idx + 1u;
+    g.arena_count.fetch_add(1, std::memory_order_relaxed);
+    g.total_mmap_arenas.fetch_add(1, std::memory_order_relaxed);
+    return &a;
+}
+
+void gc_init_slab_for_class(GcSlab* s, uint32_t sc) noexcept {
+    s->slot_size = kMcjGcClassSizes[sc];
+    s->capacity = static_cast<uint32_t>((kMcjGcSlabSize - kMcjGcSlabDataOff) / s->slot_size);
+    s->bump_idx = 0;
+    s->live_count = 0;
+    s->draining_count = 0;
+    s->size_class = static_cast<uint8_t>(sc);
+    s->free_head = nullptr;
+    s->state = SLAB_ACTIVE;
+    std::memset(s->alloc_bits, 0, sizeof(s->alloc_bits));
+    std::memset(s->mark_bits, 0, sizeof(s->mark_bits));
+    std::memset(s->dtor_bits, 0, sizeof(s->dtor_bits));
+    std::memset(s->drain_bits, 0, sizeof(s->drain_bits));
+}
+
+GcSlab* gc_carve_virgin_slab_locked(GcGlobal& g) {
+    for (uint32_t i = 0; i < g.arena_hwm; ++i) {
+        GcArena& a = g.arenas[i];
+        if (a.active && a.next_virgin < a.num_slabs) {
+            uint32_t sidx = a.next_virgin++;
+            auto* s = reinterpret_cast<GcSlab*>(a.base + static_cast<size_t>(sidx) * kMcjGcSlabSize);
+            s->magic = kSlabMagic;
+            s->arena = &a;
+            s->list_prev = nullptr;
+            s->list_next = nullptr;
+            s->all_next = g.all_slabs;
+            g.all_slabs = s;
+            g.radix.set(reinterpret_cast<uintptr_t>(s));
+            return s;
+        }
+    }
+    return nullptr;
+}
+
+void gc_rebuild_free_list(GcSlab* s) noexcept {
+    void* head = nullptr;
+    uint32_t words = (s->bump_idx + 63u) >> 6;
+    uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
+    uint32_t ss = s->slot_size;
+    for (uint32_t wi = 0; wi < words; ++wi) {
+        uint64_t avail = ~s->alloc_bits[wi];
+        uint32_t base_idx = wi << 6;
+        if (base_idx + 64u > s->bump_idx) {
+            uint32_t rem = s->bump_idx - base_idx;
+            avail &= (1ULL << rem) - 1ULL;
+        }
+        while (avail) {
+            uint32_t b = static_cast<uint32_t>(__builtin_ctzll(avail));
+            avail &= avail - 1ULL;
+            void* p = data_base + static_cast<size_t>(base_idx | b) * ss;
+            *reinterpret_cast<void**>(p) = head;
+            head = p;
+        }
+    }
+    s->free_head = head;
+}
+
+GcLargeObj* gc_find_large_locked(GcGlobal& g, uintptr_t addr) noexcept {
+    if (g.large_count == 0 || addr < g.large_min || addr > g.large_max) return nullptr;
+    for (GcLargeObj* lo = g.large_head; lo; lo = lo->next) {
+        uintptr_t obj_addr = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
+        if (obj_addr == addr && lo->magic == kLargeMagic && lo->published && !lo->draining) return lo;
+    }
+    return nullptr;
+}
+
+struct MarkVisitor : McjGcVisitor {
+    GcGlobal& g;
+    uintptr_t heap_lo;
+    uintptr_t heap_hi;
+    explicit MarkVisitor(GcGlobal& gg)
+        : g(gg), heap_lo(gg.radix.min_addr), heap_hi(gg.radix.max_addr) {}
+
+    inline void mark_slab_obj(GcSlab* s, McjObj* obj, uint32_t idx) {
+        uint64_t bit = 1ULL << (idx & 63u);
+        uint32_t wi = idx >> 6;
+        if ((s->alloc_bits[wi] & bit) == 0) return;
+        if ((s->mark_bits[wi] & bit) != 0) return;
+        s->mark_bits[wi] |= bit;
+        g.mark_stack.push(obj);
+    }
+
+    inline void visit_nonnull(McjObj* obj) {
+        uintptr_t w = reinterpret_cast<uintptr_t>(obj);
+        if ((w & 7u) != 0) return;
+        if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
+            auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+            if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+                uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
+                if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
+                    uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
+                    uint32_t idx = mcj_gc_div_class(rel, s->size_class);
+                    if (idx < s->capacity && idx * s->slot_size == rel) {
+                        mark_slab_obj(s, obj, idx);
+                    }
+                }
+            }
+            return;
+        }
+        if (GcLargeObj* lo = gc_find_large_locked(g, w)) {
+            if (!lo->marked) {
+                lo->marked = 1;
+                g.mark_stack.push(obj);
+            }
+            return;
+        }
+        // Unmanaged static / new-allocated singleton object (e.g. ForkJoinPool.commonPool, emptySet)
+        if ((obj->gc_bits & MCJ_GC_MARKED) == 0) {
+            obj->gc_bits |= MCJ_GC_MARKED;
+            g.marked_unmanaged.push(obj);
+            g.mark_stack.push(obj);
+        }
+    }
+
+    void visit(McjObj* obj) override {
+        if (obj) visit_nonnull(obj);
+    }
+
+    inline void visit_conservative(uintptr_t w) {
+        if (w >= heap_lo && w < heap_hi) {
+            if ((w & (alignof(void*) - 1u)) == 0 && g.radix.test_stw(w)) {
+                auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+                if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+                    uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
+                    if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
+                        uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
+                        uint32_t idx = mcj_gc_div_class(rel, s->size_class);
+                        if (idx < s->capacity && idx * s->slot_size == rel) {
+                            mark_slab_obj(s, reinterpret_cast<McjObj*>(w), idx);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (g.large_count != 0 && (w & (alignof(void*) - 1u)) == 0) {
+            if (GcLargeObj* lo = gc_find_large_locked(g, w)) {
+                if (!lo->marked) {
+                    lo->marked = 1;
+                    g.mark_stack.push(reinterpret_cast<McjObj*>(w));
+                }
+            }
+        }
+    }
+};
+
+inline void gc_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+struct GcLockDeferSafe {
+    std::mutex& mu;
+    explicit GcLockDeferSafe(std::mutex& m) : mu(m) {
+        if (!mu.try_lock()) {
+            uint32_t d = __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED);
+            if (d == 1u) {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+                __atomic_store_n(&g_mcj_gc_tls.defer_depth, 0u, __ATOMIC_RELAXED);
+            }
+            mu.lock();
+            if (d == 1u) {
+                __atomic_store_n(&g_mcj_gc_tls.defer_depth, 1u, __ATOMIC_RELAXED);
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
+        }
+    }
+    ~GcLockDeferSafe() { mu.unlock(); }
+};
+
 __attribute__((noinline))
 void gc_scrub_below_frame() {
     alignas(16) volatile uint64_t buf[64];
@@ -330,211 +990,967 @@ void gc_scrub_below_frame() {
 
 __attribute__((noinline))
 void gc_scan_stack_range(MarkVisitor& visitor, uintptr_t low, uintptr_t stack_high) {
-    if (low >= stack_high) return;
-    low = (low + sizeof(uintptr_t) - 1) & ~(sizeof(uintptr_t) - 1);
-    uintptr_t high = stack_high & ~(sizeof(uintptr_t) - 1);
+#if MCJ_GC_ASAN
+    (void)visitor; (void)low; (void)stack_high;
+#else
+    if (low == 0 || low >= stack_high) return;
+    low = (low + sizeof(uintptr_t) - 1u) & ~(sizeof(uintptr_t) - 1u);
+    uintptr_t high = stack_high & ~(sizeof(uintptr_t) - 1u);
     if (high - low > 16ULL * 1024ULL * 1024ULL) high = low + 16ULL * 1024ULL * 1024ULL;
     for (uintptr_t p = low; p + sizeof(uintptr_t) <= high; p += sizeof(uintptr_t)) {
         uintptr_t word = 0;
         std::memcpy(&word, reinterpret_cast<const void*>(p), sizeof(word));
-        if (word == 0 || (word & (alignof(void*) - 1)) != 0) continue;
-        auto* cand = reinterpret_cast<McjObj*>(word);
-        if (visitor.live->find(cand) != visitor.live->end()) {
-            visitor.visit(cand);
+        visitor.visit_conservative(word);
+    }
+#endif
+}
+
+void gc_release_excess_arenas_locked(GcGlobal& g, size_t live_bytes) {
+    if (g.arena_count.load(std::memory_order_relaxed) <= 1) return;
+    size_t retain = live_bytes * 2u;
+    if (retain < g.arena_size) retain = g.arena_size;
+    size_t hysteresis = g.arena_size;
+    size_t free_bytes = g.free_slabs.count * kMcjGcSlabSize;
+    if (free_bytes <= retain + hysteresis) return;
+
+    for (uint32_t i = 0; i < g.arena_hwm; ++i) {
+        GcArena& a = g.arenas[i];
+        if (!a.active || a.is_primary) continue;
+        if (a.free_count != a.next_virgin) continue;
+        size_t a_free = static_cast<size_t>(a.free_count) * kMcjGcSlabSize;
+        if (free_bytes < retain + hysteresis + a_free) break;
+        // Remove all carved slabs of this arena from free_slabs & all_slabs.
+        uintptr_t alo = reinterpret_cast<uintptr_t>(a.base);
+        uintptr_t ahi = alo + a.bytes;
+        GcSlab** pp = &g.all_slabs;
+        while (*pp) {
+            uintptr_t sw = reinterpret_cast<uintptr_t>(*pp);
+            if (sw >= alo && sw < ahi) {
+                GcSlab* s = *pp;
+                *pp = s->all_next;
+                g.free_slabs.remove(s);
+                g.radix.clear(sw);
+            } else {
+                pp = &(*pp)->all_next;
+            }
+        }
+        ::munmap(a.base, a.bytes);
+        a.base = nullptr;
+        a.bytes = 0;
+        a.num_slabs = 0;
+        a.next_virgin = 0;
+        a.free_count = 0;
+        a.active = false;
+        free_bytes -= a_free;
+        g.arena_count.fetch_sub(1, std::memory_order_relaxed);
+        g.munmap_arenas.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
+    GcGlobal& g = gc_global();
+    if (!g.enabled || g.shutting_down.load(std::memory_order_acquire)) return;
+    if (std::uncaught_exceptions() > 0) return;
+    if (__atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) != 0u) return;
+
+    mcj_gc_register_current_thread();
+    GcThreadSlot* self_slot = g_mcj_gc_slot;
+    if (!self_slot || self_slot->stack_high == 0) return;
+
+    std::unique_lock<std::mutex> stw_lk(g.stw_mu);
+    if (!g.enabled || g.shutting_down.load(std::memory_order_acquire)) return;
+    if (expected_cycle != SIZE_MAX && g.cycle_count.load(std::memory_order_acquire) != expected_cycle) {
+        return;
+    }
+    if (!forced && g.bytes_since_gc.load(std::memory_order_acquire) < g.gc_threshold.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    GcThreadSlot* targets[kMaxThreads];
+    size_t n_targets = 0;
+    bool stopped_all = false;
+    uint64_t ep = 0;
+
+    // Acquire all root-registry mutexes BEFORE stopping the world (fixed lock order).
+    // If any thread is stuck in defer_depth > 0 (e.g. waiting on malloc held by a stopped
+    // thread), abort the STW attempt quickly, resume & unlock, yield, and retry.
+    const int max_attempts = forced ? 200 : 32;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        // Ensure no thread from a prior cycle is still exiting gc_suspend_handler.
+        {
+            uint32_t hi = g.max_slot.load(std::memory_order_acquire);
+            for (uint32_t i = 0; i < hi; ++i) {
+                GcThreadSlot* sl = &g.slots[i];
+                if (sl != self_slot) {
+                    while (sl->state.load(std::memory_order_acquire) == 2) {
+                        std::this_thread::yield();
+                    }
+                }
+            }
+        }
+        mcj_rt_internal::shutdown_hooks_mu().lock();
+        mcj_rt_internal::thread_registry_lock();
+        mcj_rt_internal::intern_pool_lock();
+        g.heap_mu.lock();
+
+        n_targets = 0;
+        uint32_t hi = g.max_slot.load(std::memory_order_acquire);
+        for (uint32_t i = 0; i < hi; ++i) {
+            GcThreadSlot* sl = &g.slots[i];
+            if (sl != self_slot && sl->state.load(std::memory_order_acquire) == 1) {
+#if defined(__linux__) || defined(__ANDROID__)
+                while (sem_trywait(&sl->resume_sem) == 0) {}
+#endif
+                sl->deferred_epoch.store(0, std::memory_order_relaxed);
+                targets[n_targets++] = sl;
+            }
+        }
+#if defined(__linux__) || defined(__ANDROID__)
+        while (sem_trywait(&g.ack_sem) == 0) {}
+#endif
+        ep = g.epoch.fetch_add(1, std::memory_order_acq_rel) + 1u; // odd = stop
+
+        if (n_targets == 0) {
+            stopped_all = true;
+            break;
+        }
+#if defined(__linux__) || defined(__ANDROID__)
+        for (size_t i = 0; i < n_targets; ++i) {
+            pthread_kill(targets[i]->pt, kGcSuspendSig);
+        }
+        auto att_start = std::chrono::steady_clock::now();
+        auto last_resig = att_start;
+        auto last_safety_resig = att_start;
+        const int64_t budget_us = std::min<int64_t>(1500, 300 + static_cast<int64_t>(attempt) * 100);
+        for (int spin = 0; ; ++spin) {
+            size_t stopped = 0;
+            bool any_deferred = false;
+            for (size_t i = 0; i < n_targets; ++i) {
+                GcThreadSlot* t = targets[i];
+                if (t->state.load(std::memory_order_acquire) == 2 &&
+                    t->stop_epoch.load(std::memory_order_relaxed) == ep) {
+                    ++stopped;
+                } else if (t->deferred_epoch.load(std::memory_order_acquire) == ep) {
+                    any_deferred = true;
+                }
+            }
+            if (stopped == n_targets) {
+                stopped_all = true;
+                break;
+            }
+            if (spin < 64) {
+                gc_cpu_relax();
+            } else {
+                std::this_thread::yield();
+            }
+            if ((spin & 15) == 15) {
+                auto now = std::chrono::steady_clock::now();
+                int64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - att_start).count();
+                if (elapsed_us >= budget_us) break;
+                int64_t since_resig = std::chrono::duration_cast<std::chrono::microseconds>(now - last_resig).count();
+                int64_t since_safety = std::chrono::duration_cast<std::chrono::microseconds>(now - last_safety_resig).count();
+                if ((any_deferred && since_resig >= 15) || since_safety >= 250) {
+                    bool safety = (since_safety >= 250);
+                    for (size_t i = 0; i < n_targets; ++i) {
+                        GcThreadSlot* t = targets[i];
+                        if (t->state.load(std::memory_order_acquire) == 2 &&
+                            t->stop_epoch.load(std::memory_order_relaxed) == ep) {
+                            continue;
+                        }
+                        if (safety || t->deferred_epoch.exchange(0, std::memory_order_acq_rel) == ep) {
+                            t->deferred_epoch.store(0, std::memory_order_relaxed);
+                            pthread_kill(t->pt, kGcSuspendSig);
+                        }
+                    }
+                    last_resig = now;
+                    if (safety) last_safety_resig = now;
+                }
+            }
+        }
+#endif
+        if (stopped_all) break;
+
+        // Abort attempt: resume everyone, release locks, retry after brief pause.
+        g.abort_count.fetch_add(1, std::memory_order_relaxed);
+        g.epoch.fetch_add(1, std::memory_order_release); // even = run
+#if defined(__linux__) || defined(__ANDROID__)
+        for (size_t i = 0; i < n_targets; ++i) {
+            sem_post(&targets[i]->resume_sem);
+        }
+#endif
+        g.heap_mu.unlock();
+        mcj_rt_internal::intern_pool_unlock();
+        mcj_rt_internal::thread_registry_unlock();
+        mcj_rt_internal::shutdown_hooks_mu().unlock();
+        // Wait for any stopped thread to exit handler before retrying.
+        for (size_t i = 0; i < n_targets; ++i) {
+            while (targets[i]->state.load(std::memory_order_acquire) == 2) {
+                std::this_thread::yield();
+            }
+        }
+        if (attempt < 2) {
+            std::this_thread::yield();
+        } else {
+            struct timespec ts{0, 50000L}; // 50 us so any malloc-holding thread completes
+            nanosleep(&ts, nullptr);
+        }
+    }
+
+    if (!stopped_all) {
+        return;
+    }
+
+    // === ALL MUTATOR THREADS ARE STOPPED; ZERO MALLOC/FREE ALLOWED HERE ===
+    auto t_stopped = std::chrono::steady_clock::now();
+    g.bytes_since_gc.store(0, std::memory_order_relaxed);
+    g.mark_stack.clear();
+    g.marked_unmanaged.clear();
+    g.marked_weaks.clear();
+    g.pending_dtors.clear();
+    g.pending_large_dtors.clear();
+
+    // Flush all per-thread cur_slab bump cursors back into slab headers.
+    gc_flush_slot_locked(g, self_slot, false);
+    for (size_t i = 0; i < n_targets; ++i) {
+        gc_flush_slot_locked(g, targets[i], false);
+    }
+
+    MarkVisitor visitor(g);
+
+    // 1. Pinned roots (both managed and new-allocated singletons)
+    for (size_t i = 0; i < g.pinned_roots.len; ++i) {
+        visitor.visit(g.pinned_roots.data[i]);
+    }
+    // 2. Registered static roots
+    for (size_t i = 0; i < g.static_roots.len; ++i) {
+        McjObj** rp = g.static_roots.data[i];
+        if (rp && *rp) visitor.visit(*rp);
+    }
+    // 3. System globals & runtime subsystems (already locked)
+    if (McjObj* p = mcj_rt_internal::g_sys_in_ptr.load(std::memory_order_relaxed)) visitor.visit(p);
+    if (McjObj* p = mcj_rt_internal::g_sys_out_ptr.load(std::memory_order_relaxed)) visitor.visit(p);
+    if (McjObj* p = mcj_rt_internal::g_sys_err_ptr.load(std::memory_order_relaxed)) visitor.visit(p);
+    for (McjObj* h : mcj_rt_internal::shutdown_hooks()) visitor.visit(h);
+    mcj_rt_internal::visit_thread_roots_locked(visitor);
+    for (auto cb : mcj_rt_internal::gc_root_callbacks()) {
+        if (cb) cb(visitor);
+    }
+    // 4. Conservative stack scan of collector thread + all stopped mutator threads
+    gc_scan_stack_range(visitor, scan_low, self_slot->stack_high);
+    for (size_t i = 0; i < n_targets; ++i) {
+        gc_scan_stack_range(visitor, targets[i]->saved_sp, targets[i]->stack_high);
+    }
+
+    // 5. Mark closure
+    while (!g.mark_stack.empty()) {
+        McjObj* cur = g.mark_stack.pop_back();
+        const McjClassInfo* k = cur->klass;
+        if (!k || k == &MCJ_CLS_java_lang_String) continue;
+        int32_t cid = k->cls_id;
+        if (cid == MCJ_CID_WEAK_REFERENCE || cid == MCJ_CID_SOFT_REFERENCE || cid == MCJ_CID_PHANTOM_REFERENCE) {
+            g.marked_weaks.push(cur);
+        }
+        const McjObjHooks* h = k->hooks;
+        if (!h || h->base_kind != 0) {
+            cur->mcj_trace(visitor);
+        }
+        if (h && h->ref_offsets) {
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
+            uint32_t cnt = h->ref_offset_count;
+            const uint32_t* offs = h->ref_offsets;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                McjObj* ref = nullptr;
+                std::memcpy(&ref, base + offs[i], sizeof(ref));
+                if (ref) visitor.visit_nonnull(ref);
+            }
+        } else if (k->instance_size > sizeof(McjObj)) {
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
+            size_t sz = k->instance_size;
+            for (size_t off = sizeof(McjObj); off + sizeof(uintptr_t) <= sz; off += sizeof(uintptr_t)) {
+                uintptr_t word = 0;
+                std::memcpy(&word, base + off, sizeof(word));
+                visitor.visit_conservative(word);
+            }
+        }
+    }
+
+    auto t_marked = std::chrono::steady_clock::now();
+
+    // 6. Clear Weak/Soft/Phantom references pointing to unmarked managed objects
+    for (size_t i = 0; i < g.marked_weaks.len; ++i) {
+        McjObj* obj = g.marked_weaks.data[i];
+        auto* ref = reinterpret_cast<McjObj**>(reinterpret_cast<uint8_t*>(obj) + sizeof(McjObj));
+        McjObj* target = *ref;
+        if (target && (target->gc_bits & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
+            *ref = nullptr;
+        }
+    }
+
+    // 7. Mark dead entries in intern pool (no free() during STW!)
+    mcj_rt_internal::gc_sweep_intern_pool_mark_dead_locked();
+
+    // 8. Clear temporary MCJ_GC_MARKED on unmanaged objects
+    for (size_t i = 0; i < g.marked_unmanaged.len; ++i) {
+        g.marked_unmanaged.data[i]->gc_bits &= ~MCJ_GC_MARKED;
+    }
+
+    // 9. Sweep slabs: rebuild partial/full/draining lists in one pass
+    for (size_t sc = 0; sc < kMcjGcNumClasses; ++sc) {
+        g.partial_slabs[sc].head = nullptr;
+        g.partial_slabs[sc].count = 0;
+    }
+    g.full_slabs.head = nullptr;
+    g.full_slabs.count = 0;
+
+    size_t live_bytes = 0;
+    for (GcSlab* s = g.all_slabs; s; s = s->all_next) {
+        if (s->state == SLAB_FREE) continue;
+        s->list_prev = nullptr;
+        s->list_next = nullptr;
+        uint32_t words = (s->bump_idx + 63u) >> 6;
+        uint32_t live = 0;
+        uint32_t draining = 0;
+        uint32_t dead_total = 0;
+        uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
+        uint32_t ss = s->slot_size;
+        for (uint32_t wi = 0; wi < words; ++wi) {
+            uint64_t a = s->alloc_bits[wi];
+            uint64_t m = s->mark_bits[wi];
+            uint64_t keep = a & m;
+            uint64_t dead = a & ~m;
+            if (keep) live += static_cast<uint32_t>(__builtin_popcountll(keep));
+            if (dead) {
+                dead_total += static_cast<uint32_t>(__builtin_popcountll(dead));
+                uint64_t dt = __atomic_load_n(&s->dtor_bits[wi], __ATOMIC_RELAXED);
+                uint64_t need_d = dead & dt;
+                while (need_d) {
+                    uint32_t b = static_cast<uint32_t>(__builtin_ctzll(need_d));
+                    need_d &= need_d - 1ULL;
+                    uint32_t idx = (wi << 6) | b;
+                    auto* obj = reinterpret_cast<McjObj*>(data_base + static_cast<size_t>(idx) * ss);
+                    s->drain_bits[wi] |= (1ULL << b);
+                    g.pending_dtors.push(obj);
+                    ++draining;
+                }
+                s->alloc_bits[wi] = keep;
+            }
+            s->mark_bits[wi] = 0;
+        }
+        s->live_count = static_cast<uint16_t>(live);
+        live_bytes += static_cast<size_t>(live) * ss;
+        if (draining > 0) {
+            s->draining_count = draining;
+            s->state = SLAB_DRAINING;
+            g.draining_slabs.push_front(s);
+        } else if (live == 0) {
+            s->bump_idx = 0;
+            s->free_head = nullptr;
+            s->state = SLAB_FREE;
+            g.free_slabs.push_front(s);
+            if (s->arena) ++s->arena->free_count;
+        } else if (live < s->capacity) {
+            if (dead_total > 0) gc_rebuild_free_list(s);
+            s->state = SLAB_PARTIAL;
+            g.partial_slabs[s->size_class].push_front(s);
+        } else {
+            s->free_head = nullptr;
+            s->state = SLAB_FULL;
+            g.full_slabs.push_front(s);
+        }
+    }
+
+    // 10. Sweep large objects
+    GcLargeObj* lo = g.large_head;
+    uintptr_t new_min = UINTPTR_MAX;
+    uintptr_t new_max = 0;
+    while (lo) {
+        GcLargeObj* nxt = lo->next;
+        if (!lo->published) {
+            uintptr_t oa = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
+            if (oa < new_min) new_min = oa;
+            if (oa > new_max) new_max = oa;
+            lo = nxt;
+            continue;
+        }
+        if (lo->marked) {
+            lo->marked = 0;
+            live_bytes += lo->obj_size;
+            uintptr_t oa = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
+            if (oa < new_min) new_min = oa;
+            if (oa > new_max) new_max = oa;
+        } else {
+            if (lo->prev) lo->prev->next = lo->next;
+            else g.large_head = lo->next;
+            if (lo->next) lo->next->prev = lo->prev;
+            lo->prev = nullptr;
+            lo->next = nullptr;
+            lo->draining = 1;
+            if (g.large_count > 0) --g.large_count;
+            g.large_bytes = (g.large_bytes > lo->obj_size) ? (g.large_bytes - lo->obj_size) : 0;
+            g.pending_large_dtors.push(lo);
+        }
+        lo = nxt;
+    }
+    g.large_min = new_min;
+    g.large_max = new_max;
+    g.live_bytes.store(live_bytes, std::memory_order_release);
+
+    size_t next_thresh = live_bytes + (live_bytes / 2u);
+    if (next_thresh < g.base_threshold) next_thresh = g.base_threshold;
+    g.gc_threshold.store(next_thresh, std::memory_order_release);
+    g.cycle_count.fetch_add(1, std::memory_order_release);
+    if (forced) g.forced_cycles.fetch_add(1, std::memory_order_relaxed);
+
+    // === RESUME ALL MUTATOR THREADS ===
+    g.epoch.fetch_add(1, std::memory_order_release); // even = run
+#if defined(__linux__) || defined(__ANDROID__)
+    for (size_t i = 0; i < n_targets; ++i) {
+        sem_post(&targets[i]->resume_sem);
+    }
+#endif
+    auto t1 = std::chrono::steady_clock::now();
+    g.total_stw_us.fetch_add(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_stopped - t0).count()),
+        std::memory_order_relaxed);
+    g.total_mark_us.fetch_add(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_marked - t_stopped).count()),
+        std::memory_order_relaxed);
+    g.total_sweep_us.fetch_add(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t_marked).count()),
+        std::memory_order_relaxed);
+    g.total_pause_us.fetch_add(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()),
+        std::memory_order_relaxed);
+
+    // Unlock heap_mu first so mutators can immediately allocate while we finish intern sweep & dtors.
+    g.heap_mu.unlock();
+    mcj_rt_internal::gc_sweep_intern_pool_erase_dead_locked();
+    mcj_rt_internal::intern_pool_unlock();
+    mcj_rt_internal::thread_registry_unlock();
+    mcj_rt_internal::shutdown_hooks_mu().unlock();
+
+    // 11. Run deferred destructors outside STW & outside heap_mu (while holding stw_mu).
+    auto t_dtor0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < g.pending_dtors.len; ++i) {
+        g.pending_dtors.data[i]->~McjObj();
+    }
+    for (size_t i = 0; i < g.pending_large_dtors.len; ++i) {
+        GcLargeObj* dead_lo = g.pending_large_dtors.data[i];
+        if (dead_lo->needs_dtor) {
+            reinterpret_cast<McjObj*>(reinterpret_cast<uint8_t*>(dead_lo) + sizeof(GcLargeObj))->~McjObj();
+        }
+        ::munmap(dead_lo, dead_lo->map_size);
+    }
+    g.pending_dtors.clear();
+    g.pending_large_dtors.clear();
+    auto t_dtor1 = std::chrono::steady_clock::now();
+    g.total_dtor_us.fetch_add(
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_dtor1 - t_dtor0).count()),
+        std::memory_order_relaxed);
+
+    // 12. Recycle drained slabs, grow if post-GC free headroom is tight, & release excess arenas.
+    {
+        std::lock_guard<std::mutex> hlk(g.heap_mu);
+        while (GcSlab* s = g.draining_slabs.pop_front()) {
+            uint32_t words = (s->bump_idx + 63u) >> 6;
+            for (uint32_t wi = 0; wi < words; ++wi) {
+                uint64_t db = s->drain_bits[wi];
+                if (db) {
+                    __atomic_fetch_and(&s->dtor_bits[wi], ~db, __ATOMIC_RELAXED);
+                    s->drain_bits[wi] = 0;
+                }
+            }
+            s->draining_count = 0;
+            if (s->live_count == 0) {
+                s->bump_idx = 0;
+                s->free_head = nullptr;
+                s->state = SLAB_FREE;
+                g.free_slabs.push_front(s);
+                if (s->arena) ++s->arena->free_count;
+            } else {
+                gc_rebuild_free_list(s);
+                s->state = SLAB_PARTIAL;
+                g.partial_slabs[s->size_class].push_front(s);
+            }
+        }
+        size_t virgin_slabs = 0;
+        for (uint32_t i = 0; i < g.arena_hwm; ++i) {
+            if (g.arenas[i].active) {
+                virgin_slabs += (g.arenas[i].num_slabs - g.arenas[i].next_virgin);
+            }
+        }
+        size_t free_headroom = (g.free_slabs.count + virgin_slabs) * kMcjGcSlabSize;
+        size_t want_headroom = std::max(g.arena_size / 2u, live_bytes);
+        while (free_headroom < want_headroom && g.arena_count.load(std::memory_order_relaxed) < kMaxArenas) {
+            gc_map_arena_locked(g, /*is_primary=*/false);
+            free_headroom += g.arena_size;
+        }
+        gc_release_excess_arenas_locked(g, live_bytes);
+    }
+    // Wait for all resumed threads to exit gc_suspend_handler before releasing stw_mu.
+    for (size_t i = 0; i < n_targets; ++i) {
+        while (targets[i]->state.load(std::memory_order_acquire) == 2) {
+            std::this_thread::yield();
         }
     }
 }
 
 __attribute__((noinline))
-void mcj_gc_collect_impl(uintptr_t scan_low);
-
-__attribute__((noinline))
-void mcj_gc_collect_trampoline() {
+void gc_collect_trampoline(bool forced, size_t expected_cycle) {
     jmp_buf regs;
     std::memset(&regs, 0, sizeof(regs));
     (void)setjmp(regs);
     volatile uintptr_t sp_probe = 0;
     uintptr_t rlo = reinterpret_cast<uintptr_t>(&regs);
     uintptr_t slo = reinterpret_cast<uintptr_t>(&sp_probe);
-    uintptr_t low = rlo < slo ? rlo : slo;
-    mcj_gc_collect_impl(low);
+    uintptr_t low = (rlo < slo) ? rlo : slo;
+    gc_collect_impl(low, forced, expected_cycle);
 }
+
+__attribute__((noinline))
+void gc_collect_internal(bool forced, size_t expected_cycle = SIZE_MAX) {
+    if (!gc_global().enabled) return;
+    volatile uint64_t pad = 0;
+    (void)pad;
+    gc_scrub_below_frame();
+    gc_collect_trampoline(forced, expected_cycle);
+}
+
+void gc_init_stack_bounds() {
+    GcGlobal& g = gc_global();
+    size_t asz = g_configured_arena_size.load(std::memory_order_acquire);
+    g.arena_size = asz;
+    g.base_threshold = (asz * 3ULL) / 4ULL;
+    if (g.base_threshold < 32ULL * 1024ULL * 1024ULL && asz >= 32ULL * 1024ULL * 1024ULL) {
+        g.base_threshold = 32ULL * 1024ULL * 1024ULL;
+    }
+    if (const char* env = std::getenv("MCJ_GC_THRESHOLD_MB")) {
+        long mb = std::strtol(env, nullptr, 10);
+        if (mb <= 0) {
+            g.enabled = false;
+        } else {
+            g.base_threshold = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
+            g.threshold_pinned_by_env = true;
+        }
+    }
+    g.gc_threshold.store(g.base_threshold, std::memory_order_release);
+    if (const char* se = std::getenv("MCJ_GC_STATS")) {
+        if (se[0] == '1') g.stats_enabled = true;
+    }
+#if MCJ_GC_ASAN
+    g.enabled = false;
 #endif
+    mcj_gc_register_current_thread();
+    // Eagerly reserve the primary demand-paged arena (never munmapped; zero RSS until touched).
+    std::lock_guard<std::mutex> hlk(g.heap_mu);
+    if (g.arena_count.load(std::memory_order_relaxed) == 0) {
+        gc_map_arena_locked(g, /*is_primary=*/true);
+    }
+}
+
+void gc_print_stats_if_enabled() {
+    GcGlobal& g = gc_global();
+    if (g.shutting_down.exchange(true, std::memory_order_acq_rel)) return;
+    if (!g.stats_enabled) return;
+    double live_mb = static_cast<double>(g.live_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
+    double alloc_mb = static_cast<double>(g.total_allocated.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
+    double pause_ms = static_cast<double>(g.total_pause_us.load(std::memory_order_relaxed)) / 1000.0;
+    double stw_ms = static_cast<double>(g.total_stw_us.load(std::memory_order_relaxed)) / 1000.0;
+    double mark_ms = static_cast<double>(g.total_mark_us.load(std::memory_order_relaxed)) / 1000.0;
+    double sweep_ms = static_cast<double>(g.total_sweep_us.load(std::memory_order_relaxed)) / 1000.0;
+    double dtor_ms = static_cast<double>(g.total_dtor_us.load(std::memory_order_relaxed)) / 1000.0;
+    std::fprintf(stderr,
+                 "[mcj-gc] cycles=%zu (forced=%zu) aborts=%zu pause_ms=%.2f (stw=%.1f mark=%.1f sweep=%.1f) dtor_ms=%.1f alloc_MB=%.1f live_MB=%.1f arenas=%zu (mmap=%zu munmap=%zu) arena_MB=%.0f\n",
+                 g.cycle_count.load(std::memory_order_relaxed),
+                 g.forced_cycles.load(std::memory_order_relaxed),
+                 g.abort_count.load(std::memory_order_relaxed),
+                 pause_ms,
+                 stw_ms,
+                 mark_ms,
+                 sweep_ms,
+                 dtor_ms,
+                 alloc_mb,
+                 live_mb,
+                 g.arena_count.load(std::memory_order_relaxed),
+                 g.total_mmap_arenas.load(std::memory_order_relaxed),
+                 g.munmap_arenas.load(std::memory_order_relaxed),
+                 static_cast<double>(g.arena_size) / (1024.0 * 1024.0));
+}
 
 } // namespace
 
-void mcj_gc_register_object(McjObj* obj, size_t approx_bytes) {
-    if (!obj) return;
-    obj->gc_bits |= MCJ_GC_MANAGED;
-    auto& st = gc_state();
-    bool trigger = false;
-    {
-        std::lock_guard<std::mutex> lk(st.mu);
-        st.live_objects.insert(obj);
-        st.total_allocated += approx_bytes;
-        st.live_bytes += approx_bytes;
-        st.bytes_since_gc += approx_bytes;
-        if (st.enabled && !st.collecting && st.bytes_since_gc >= st.gc_threshold &&
-            g_active_threads.load(std::memory_order_acquire) <= 1 &&
-            std::uncaught_exceptions() == 0) {
-            trigger = true;
+namespace mcj_rt_internal {
+bool gc_is_live(McjObj* obj) {
+    if (!obj) return false;
+    if ((obj->gc_bits & MCJ_GC_PINNED) != 0) return true;
+    GcGlobal& g = gc_global();
+    uintptr_t w = reinterpret_cast<uintptr_t>(obj);
+    if (g.radix.test(w)) {
+        auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+        if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+            uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
+            if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
+                uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
+                uint32_t idx = mcj_gc_div_class(rel, s->size_class);
+                if (idx < s->capacity) {
+                    return ((s->mark_bits[idx >> 6] >> (idx & 63u)) & 1u) != 0;
+                }
+            }
+        }
+        return false;
+    }
+    if (GcLargeObj* lo = gc_find_large_locked(g, w)) {
+        return lo->marked != 0;
+    }
+    return true; // unmanaged object
+}
+} // namespace mcj_rt_internal
+
+void mcj_gc_register_current_thread() {
+    if (g_mcj_gc_slot != nullptr) return;
+    GcGlobal& g = gc_global();
+    if (g.shutting_down.load(std::memory_order_acquire)) return;
+    uintptr_t slo = 0, shi = 0;
+    gc_query_stack_bounds(slo, shi);
+    std::lock_guard<std::mutex> lk(g.stw_mu);
+    gc_ensure_signal_installed_locked(g);
+    uint32_t idx = kMaxThreads;
+    for (uint32_t i = 0; i < kMaxThreads; ++i) {
+        if (g.slots[i].state.load(std::memory_order_relaxed) == 0) {
+            idx = i;
+            break;
         }
     }
-    if (trigger) {
-        mcj_gc_collect();
+    if (idx == kMaxThreads) return;
+    GcThreadSlot* slot = &g.slots[idx];
+    slot->pt = pthread_self();
+    slot->tls_ptr = &g_mcj_gc_tls;
+    slot->stack_low = slo;
+    slot->stack_high = shi;
+    slot->saved_sp = 0;
+    slot->stop_epoch.store(0, std::memory_order_relaxed);
+    std::memset(slot->cur_slab, 0, sizeof(slot->cur_slab));
+    std::memset(g_mcj_gc_tls.bump_cur, 0, sizeof(g_mcj_gc_tls.bump_cur));
+    std::memset(g_mcj_gc_tls.bump_end, 0, sizeof(g_mcj_gc_tls.bump_end));
+    std::memset(g_mcj_gc_tls.free_head, 0, sizeof(g_mcj_gc_tls.free_head));
+#if defined(__linux__) || defined(__ANDROID__)
+    if (!slot->sem_inited) {
+        sem_init(&slot->resume_sem, 0, 0);
+        slot->sem_inited = true;
     }
+#endif
+    uint32_t cur_max = g.max_slot.load(std::memory_order_relaxed);
+    if (idx + 1u > cur_max) g.max_slot.store(idx + 1u, std::memory_order_release);
+    slot->state.store(1, std::memory_order_release);
+    g_mcj_gc_slot = slot;
+    thread_local GcThreadAutoUnreg auto_unreg;
+    (void)auto_unreg;
+}
+
+void mcj_gc_unregister_current_thread() {
+    GcThreadSlot* slot = g_mcj_gc_slot;
+    if (!slot) return;
+    GcGlobal& g = gc_global();
+    if (g.shutting_down.load(std::memory_order_acquire)) {
+        g_mcj_gc_slot = nullptr;
+        return;
+    }
+    std::lock_guard<std::mutex> slk(g.stw_mu);
+    std::lock_guard<std::mutex> hlk(g.heap_mu);
+    gc_flush_slot_locked(g, slot, true);
+    slot->tls_ptr = nullptr;
+    slot->state.store(0, std::memory_order_release);
+    g_mcj_gc_slot = nullptr;
+}
+
+void* mcj_gc_alloc_slow(size_t size) {
+    GcGlobal& g = gc_global();
+    if (g_mcj_gc_slot == nullptr) {
+        mcj_gc_register_current_thread();
+    }
+    GcThreadSlot* slot = g_mcj_gc_slot;
+
+    // Large object (> 8 KiB): direct mmap outside slab allocator.
+    if (size > kMcjGcMaxSmall) {
+        uint32_t cur_d = __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED);
+        size_t new_bsg = g.bytes_since_gc.fetch_add(size, std::memory_order_relaxed) + size;
+        g.total_allocated.fetch_add(size, std::memory_order_relaxed);
+        if (cur_d <= 1u && g.enabled && new_bsg >= g.gc_threshold.load(std::memory_order_relaxed) &&
+            std::uncaught_exceptions() == 0) {
+            if (cur_d == 1u) {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+                __atomic_store_n(&g_mcj_gc_tls.defer_depth, 0u, __ATOMIC_RELAXED);
+            }
+            gc_collect_internal(false);
+            if (cur_d == 1u) {
+                __atomic_store_n(&g_mcj_gc_tls.defer_depth, 1u, __ATOMIC_RELAXED);
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
+        }
+        if (size > SIZE_MAX - sizeof(GcLargeObj) - 4096u) gc_throw_oom();
+        size_t map_sz = (sizeof(GcLargeObj) + size + 4095u) & ~size_t(4095u);
+        void* p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) gc_throw_oom();
+        auto* lo = static_cast<GcLargeObj*>(p);
+        lo->magic = kLargeMagic;
+        lo->obj_size = size;
+        lo->map_size = map_sz;
+        lo->published = 0;
+        lo->marked = 0;
+        lo->needs_dtor = 1;
+        lo->draining = 0;
+        {
+            GcLockDeferSafe hlk(g.heap_mu);
+            lo->prev = nullptr;
+            lo->next = g.large_head;
+            if (g.large_head) g.large_head->prev = lo;
+            g.large_head = lo;
+            ++g.large_count;
+            g.large_bytes += size;
+            uintptr_t oa = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
+            if (oa < g.large_min) g.large_min = oa;
+            if (oa > g.large_max) g.large_max = oa;
+        }
+        return reinterpret_cast<uint8_t*>(lo) + sizeof(GcLargeObj);
+    }
+
+    uint32_t sc = mcj_gc_size_class(size);
+    uint32_t ss = kMcjGcClassSizes[sc];
+    bool did_gc = false;
+
+    while (true) {
+        bool need_gc = false;
+        bool forced_gc = false;
+        bool wait_drain = false;
+        size_t seen_cycle = SIZE_MAX;
+        GcSlab* s = nullptr;
+        {
+            GcLockDeferSafe hlk(g.heap_mu);
+            // Retire exhausted current slab (if any) into full_slabs.
+            if (slot && slot->cur_slab[sc]) {
+                GcSlab* old = slot->cur_slab[sc];
+                old->bump_idx = old->capacity;
+                old->free_head = nullptr;
+                old->state = SLAB_FULL;
+                g.full_slabs.push_front(old);
+                slot->cur_slab[sc] = nullptr;
+                g_mcj_gc_tls.bump_cur[sc] = nullptr;
+                g_mcj_gc_tls.bump_end[sc] = nullptr;
+                g_mcj_gc_tls.free_head[sc] = nullptr;
+            }
+            if (!did_gc && g.enabled &&
+                g.bytes_since_gc.load(std::memory_order_relaxed) >= g.gc_threshold.load(std::memory_order_relaxed) &&
+                __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u &&
+                std::uncaught_exceptions() == 0) {
+                need_gc = true;
+                seen_cycle = g.cycle_count.load(std::memory_order_acquire);
+            } else {
+                s = g.partial_slabs[sc].pop_front();
+                if (s) {
+                    s->state = SLAB_ACTIVE;
+                    size_t avail_bytes = static_cast<size_t>(s->capacity - s->live_count) * ss;
+                    g.bytes_since_gc.fetch_add(avail_bytes, std::memory_order_relaxed);
+                    g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
+                } else {
+                    s = g.free_slabs.pop_front();
+                    if (s) {
+                        if (s->arena && s->arena->free_count > 0) --s->arena->free_count;
+                    } else {
+                        s = gc_carve_virgin_slab_locked(g);
+                    }
+                    if (!s) {
+                        if (g.draining_slabs.count > 0 &&
+                            __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u) {
+                            // A GC just swept and is running deferred destructors; wait for step 12.
+                            wait_drain = true;
+                        } else if (!did_gc && g.enabled &&
+                                   __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u &&
+                                   std::uncaught_exceptions() == 0 &&
+                                   g.arena_count.load(std::memory_order_relaxed) > 0 &&
+                                   g.bytes_since_gc.load(std::memory_order_relaxed) >= (g.gc_threshold.load(std::memory_order_relaxed) / 4u)) {
+                            need_gc = true;
+                            forced_gc = true;
+                            seen_cycle = g.cycle_count.load(std::memory_order_acquire);
+                        } else {
+                            bool is_prim = (g.arena_count.load(std::memory_order_relaxed) == 0);
+                            gc_map_arena_locked(g, is_prim);
+                            s = gc_carve_virgin_slab_locked(g);
+                            if (!s) gc_throw_oom();
+                        }
+                    }
+                    if (s) {
+                        gc_init_slab_for_class(s, sc);
+                        size_t avail_bytes = static_cast<size_t>(s->capacity) * ss;
+                        g.bytes_since_gc.fetch_add(avail_bytes, std::memory_order_relaxed);
+                        g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
+                    }
+                }
+                if (s && slot) {
+                    uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
+                    g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(s->bump_idx) * ss;
+                    g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(s->capacity) * ss;
+                    g_mcj_gc_tls.free_head[sc] = s->free_head;
+                    s->free_head = nullptr;
+                    slot->cur_slab[sc] = s;
+                }
+            }
+        }
+        if (wait_drain) {
+            GcLockDeferSafe slk(g.stw_mu);
+            continue;
+        }
+        if (need_gc) {
+            did_gc = true;
+            uint32_t cur_d = __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED);
+            if (cur_d == 1u) {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+                __atomic_store_n(&g_mcj_gc_tls.defer_depth, 0u, __ATOMIC_RELAXED);
+            }
+            gc_collect_internal(forced_gc, seen_cycle);
+            if (cur_d == 1u) {
+                __atomic_store_n(&g_mcj_gc_tls.defer_depth, 1u, __ATOMIC_RELAXED);
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
+            continue;
+        }
+        if (!slot && s) {
+            // Fallback if > kMaxThreads: allocate slot 0 from standalone slab.
+            uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
+            s->bump_idx = 1;
+            return data_base;
+        }
+        uint8_t* p = g_mcj_gc_tls.bump_cur[sc];
+        if (p != nullptr && p + ss <= g_mcj_gc_tls.bump_end[sc]) {
+            g_mcj_gc_tls.bump_cur[sc] = p + ss;
+            return p;
+        }
+        void* f = g_mcj_gc_tls.free_head[sc];
+        if (f != nullptr) {
+            g_mcj_gc_tls.free_head[sc] = *reinterpret_cast<void**>(f);
+            return f;
+        }
+        // Loop if popped partial slab happened to have 0 free slots.
+    }
+}
+
+void mcj_gc_publish_large(McjObj* obj, size_t /*size*/, bool needs_dtor) {
+    auto* lo = reinterpret_cast<GcLargeObj*>(reinterpret_cast<uint8_t*>(obj) - sizeof(GcLargeObj));
+    lo->needs_dtor = needs_dtor ? 1 : 0;
+    __atomic_store_n(&lo->published, uint8_t(1), __ATOMIC_RELEASE);
+}
+
+void mcj_gc_abort_raw(void* mem, size_t size) {
+    if (!mem) return;
+    if (size > kMcjGcMaxSmall) {
+        auto* lo = reinterpret_cast<GcLargeObj*>(static_cast<uint8_t*>(mem) - sizeof(GcLargeObj));
+        GcGlobal& g = gc_global();
+        {
+            std::lock_guard<std::mutex> hlk(g.heap_mu);
+            if (lo->prev) lo->prev->next = lo->next;
+            else g.large_head = lo->next;
+            if (lo->next) lo->next->prev = lo->prev;
+            if (g.large_count > 0) --g.large_count;
+            g.large_bytes = (g.large_bytes > lo->obj_size) ? (g.large_bytes - lo->obj_size) : 0;
+        }
+        ::munmap(lo, lo->map_size);
+        return;
+    }
+    uint32_t sc = mcj_gc_size_class(size);
+    *reinterpret_cast<void**>(mem) = g_mcj_gc_tls.free_head[sc];
+    g_mcj_gc_tls.free_head[sc] = mem;
+}
+
+void mcj_gc_mark_needs_dtor(McjObj* obj) {
+    if (!obj) return;
+    GcGlobal& g = gc_global();
+    uintptr_t w = reinterpret_cast<uintptr_t>(obj);
+    if (g.radix.test(w)) {
+        auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+        if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->size_class < kMcjGcNumClasses) {
+            uint32_t rel = static_cast<uint32_t>(w - reinterpret_cast<uintptr_t>(s) - kMcjGcSlabDataOff);
+            uint32_t idx = mcj_gc_div_class(rel, s->size_class);
+            if (idx < s->capacity) {
+                __atomic_fetch_or(&s->dtor_bits[idx >> 6], 1ULL << (idx & 63u), __ATOMIC_RELAXED);
+            }
+        }
+        return;
+    }
+    std::lock_guard<std::mutex> hlk(g.heap_mu);
+    if (GcLargeObj* lo = gc_find_large_locked(g, w)) {
+        lo->needs_dtor = 1;
+    }
+}
+
+void mcj_gc_record_external_bytes(size_t bytes) {
+    GcGlobal& g = gc_global();
+    size_t n = g.bytes_since_gc.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    g.total_allocated.fetch_add(bytes, std::memory_order_relaxed);
+    if (n >= g.gc_threshold.load(std::memory_order_relaxed) &&
+        g.enabled &&
+        __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) == 0u &&
+        std::uncaught_exceptions() == 0) {
+        gc_collect_internal(false);
+    }
+}
+
+void mcj_gc_register_object(McjObj* obj, size_t /*approx_bytes*/) {
+    if (obj) obj->gc_bits |= MCJ_GC_MANAGED;
 }
 
 void mcj_gc_pin_object(McjObj* obj) {
     if (!obj) return;
-    obj->gc_bits |= MCJ_GC_PINNED;
+    uint32_t prev = __atomic_fetch_or(&obj->gc_bits, MCJ_GC_PINNED, __ATOMIC_ACQ_REL);
+    if ((prev & MCJ_GC_PINNED) == 0) {
+        GcGlobal& g = gc_global();
+        std::lock_guard<std::mutex> hlk(g.heap_mu);
+        g.pinned_roots.push(obj);
+    }
 }
 
 void mcj_register_static_root(McjObj** root_ptr) {
     if (!root_ptr) return;
-    auto& st = gc_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    st.static_roots.push_back(root_ptr);
+    GcGlobal& g = gc_global();
+    std::lock_guard<std::mutex> hlk(g.heap_mu);
+    g.static_roots.push(root_ptr);
 }
 
 __attribute__((noinline))
 void mcj_gc_collect() {
-#if defined(__SANITIZE_ADDRESS__)
-    return;
-#else
-    volatile uint64_t pad = 0;
-    (void)pad;
-    gc_scrub_below_frame();
-    mcj_gc_collect_trampoline();
-#endif
+    gc_collect_internal(/*forced=*/true);
 }
-
-#if !defined(__SANITIZE_ADDRESS__)
-namespace {
-__attribute__((noinline))
-void mcj_gc_collect_impl(uintptr_t scan_low) {
-    auto& st = gc_state();
-    if (!st.enabled || !st.main_stack_known) return;
-    if (g_active_threads.load(std::memory_order_acquire) > 1) return;
-    if (std::uncaught_exceptions() > 0) return;
-    if (!pthread_equal(pthread_self(), st.main_pthread)) return;
-
-    std::vector<McjObj*> to_delete;
-    {
-        std::lock_guard<std::mutex> lk(st.mu);
-        if (st.collecting) return;
-        st.collecting = true;
-        st.bytes_since_gc = 0;
-
-        MarkVisitor visitor(&st.live_objects);
-
-        // 1. Pinned objects
-        for (McjObj* obj : st.live_objects) {
-            if ((obj->gc_bits & MCJ_GC_PINNED) != 0) {
-                visitor.visit(obj);
-            }
-        }
-        // 2. Registered static roots
-        for (McjObj** rp : st.static_roots) {
-            if (rp && *rp) visitor.visit(*rp);
-        }
-        // 3. System globals & runtime callbacks
-        if (McjObj* p = mcj_rt_internal::g_sys_in_ptr.load()) visitor.visit(p);
-        if (McjObj* p = mcj_rt_internal::g_sys_out_ptr.load()) visitor.visit(p);
-        if (McjObj* p = mcj_rt_internal::g_sys_err_ptr.load()) visitor.visit(p);
-        for (auto cb : mcj_rt_internal::gc_root_callbacks()) {
-            if (cb) cb(visitor);
-        }
-        {
-            std::lock_guard<std::mutex> hlk(mcj_rt_internal::shutdown_hooks_mu());
-            for (McjObj* h : mcj_rt_internal::shutdown_hooks()) visitor.visit(h);
-        }
-        // 4. Conservative stack scan of main thread (starting at trampoline frame, skipping impl locals)
-        gc_scan_stack_range(visitor, scan_low, st.main_stack_high);
-
-        // 5. Mark closure: exact mcj_trace + conservative scan of user object body fields
-        while (!visitor.worklist.empty()) {
-            McjObj* cur = visitor.worklist.back();
-            visitor.worklist.pop_back();
-            cur->mcj_trace(visitor);
-            if (cur->klass && cur->klass->hooks && cur->klass->hooks->ref_offsets) {
-                const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
-                const auto* h = cur->klass->hooks;
-                for (uint32_t i = 0; i < h->ref_offset_count; ++i) {
-                    McjObj* ref = nullptr;
-                    std::memcpy(&ref, base + h->ref_offsets[i], sizeof(ref));
-                    if (ref) visitor.visit(ref);
-                }
-            } else if (cur->klass && cur->klass->instance_size > sizeof(McjObj)) {
-                const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
-                size_t sz = cur->klass->instance_size;
-                for (size_t off = sizeof(McjObj); off + sizeof(uintptr_t) <= sz; off += sizeof(uintptr_t)) {
-                    uintptr_t word = 0;
-                    std::memcpy(&word, base + off, sizeof(word));
-                    if (word == 0 || (word & (alignof(void*) - 1)) != 0) continue;
-                    auto* cand = reinterpret_cast<McjObj*>(word);
-                    if (st.live_objects.find(cand) != st.live_objects.end()) {
-                        visitor.visit(cand);
-                    }
-                }
-            }
-        }
-
-        // 6. Sweep
-        // First clear any Weak/Soft/Phantom references pointing to unmarked objects
-        for (McjObj* obj : st.live_objects) {
-            int32_t cid = obj->klass ? obj->klass->cls_id : 0;
-            if (cid == MCJ_CID_WEAK_REFERENCE || cid == MCJ_CID_SOFT_REFERENCE || cid == MCJ_CID_PHANTOM_REFERENCE) {
-                if ((obj->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) != 0) {
-                    auto* ref = reinterpret_cast<McjObj**>(reinterpret_cast<uint8_t*>(obj) + sizeof(McjObj));
-                    McjObj* target = *ref;
-                    if (target && (target->gc_bits & MCJ_GC_MANAGED) &&
-                        (target->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) == 0) {
-                        *ref = nullptr;
-                    }
-                }
-            }
-        }
-        // Sweep unmarked dynamically-interned strings (class literals stay MCJ_GC_PINNED)
-        mcj_rt_internal::gc_sweep_intern_pool();
-        for (auto it = st.live_objects.begin(); it != st.live_objects.end(); ) {
-            McjObj* obj = *it;
-            if ((obj->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) == 0) {
-                size_t sz = (obj->klass && obj->klass->instance_size > sizeof(McjObj))
-                                ? obj->klass->instance_size : sizeof(McjObj);
-                st.live_bytes = (st.live_bytes > sz) ? (st.live_bytes - sz) : 0;
-                to_delete.push_back(obj);
-                it = st.live_objects.erase(it);
-            } else {
-                obj->gc_bits &= ~MCJ_GC_MARKED;
-                ++it;
-            }
-        }
-        st.collecting = false;
-    }
-
-    for (McjObj* dead : to_delete) {
-        if ((dead->gc_bits & MCJ_GC_UNSIZED_ALLOC) != 0 || (dead->klass && dead->klass->hooks != nullptr)) {
-            dead->~McjObj();
-            ::operator delete(dead);
-        } else {
-            delete dead;
-        }
-    }
-}
-} // namespace
-#endif
 
 size_t mcj_gc_live_object_count() {
-    auto& st = gc_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    return st.live_objects.size();
+    GcGlobal& g = gc_global();
+    std::lock_guard<std::mutex> hlk(g.heap_mu);
+    size_t cnt = g.large_count;
+    for (GcSlab* s = g.all_slabs; s; s = s->all_next) {
+        if (s->state == SLAB_FREE) continue;
+        for (uint32_t wi = 0; wi < kSlabBitmapWords; ++wi) {
+            cnt += static_cast<size_t>(__builtin_popcountll(s->alloc_bits[wi]));
+        }
+    }
+    return cnt;
 }
 
 size_t mcj_gc_total_allocated_bytes() {
-    auto& st = gc_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    return st.total_allocated;
+    return gc_global().total_allocated.load(std::memory_order_relaxed);
+}
+
+size_t mcj_gc_arena_size() {
+    return gc_global().arena_size;
+}
+
+size_t mcj_gc_arena_count() {
+    return gc_global().total_mmap_arenas.load(std::memory_order_relaxed);
+}
+
+size_t mcj_gc_munmap_count() {
+    return gc_global().munmap_arenas.load(std::memory_order_relaxed);
+}
+
+size_t mcj_gc_cycle_count() {
+    return gc_global().cycle_count.load(std::memory_order_relaxed);
 }
 
 void* mcj_alloc_bytes(size_t n) {
@@ -568,6 +1984,8 @@ static McjMonitor* get_or_create_monitor(McjObj* obj) {
     if (obj->monitor.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
 #if MCJ_GC_MODE == 0
         arena_record_monitor(fresh);
+#else
+        mcj_gc_mark_needs_dtor(obj);
 #endif
         return fresh;
     }
@@ -2505,7 +3923,7 @@ void rt_Throwable_addSuppressed(McjObj* self, McjObj* ex) {
     auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
     if (ex == t) mcj_throw_iae("Self-suppression not permitted");
     if (!ex) mcj_throw_npe("Cannot suppress a null exception.");
-    t->suppressed.push_back(ex);
+    { McjGcDeferGuard _gd; t->suppressed.push_back(ex); }
 }
 McjObj* rt_Throwable_getSuppressed(McjObj* self) {
     auto* t = static_cast<McjThrowable*>(mcj_check_null(self));
@@ -2858,6 +4276,9 @@ static void run_shutdown_hooks_only() {
 void rt_System_exit(int32_t status) {
     // JLS §12.8: System.exit does NOT wait for non-daemon threads (e.g. deadlocked <clinit>).
     run_shutdown_hooks_only();
+#if MCJ_GC_MODE != 0
+    gc_print_stats_if_enabled();
+#endif
     std::fflush(stdout);
     std::fflush(stderr);
     std::_Exit(status);
@@ -3043,11 +4464,11 @@ int64_t rt_Runtime_totalMemory(McjObj* self) {
     size_t tot = (slab > used) ? slab : used;
     return static_cast<int64_t>(tot > 0 ? tot : 64u * 1024u);
 #else
-    auto& st = gc_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    size_t base = st.gc_threshold;
-    size_t need = st.live_bytes + st.gc_threshold / 2;
-    return static_cast<int64_t>(need > base ? need : base);
+    auto& g = gc_global();
+    size_t mapped = g.arena_count.load(std::memory_order_relaxed) * g.arena_size;
+    size_t live = g.live_bytes.load(std::memory_order_relaxed);
+    size_t tot = (mapped > live) ? mapped : live;
+    return static_cast<int64_t>(tot > 0 ? tot : g.arena_size);
 #endif
 }
 int64_t rt_Runtime_freeMemory(McjObj* self) {
@@ -3057,12 +4478,10 @@ int64_t rt_Runtime_freeMemory(McjObj* self) {
     size_t used = mcj_gc_total_allocated_bytes();
     return (slab > used) ? static_cast<int64_t>(slab - used) : 0LL;
 #else
-    auto& st = gc_state();
-    std::lock_guard<std::mutex> lk(st.mu);
-    size_t base = st.gc_threshold;
-    size_t need = st.live_bytes + st.gc_threshold / 2;
-    size_t tot = (need > base) ? need : base;
-    return (tot > st.live_bytes) ? static_cast<int64_t>(tot - st.live_bytes) : 0LL;
+    auto& g = gc_global();
+    size_t mapped = g.arena_count.load(std::memory_order_relaxed) * g.arena_size;
+    size_t live = g.live_bytes.load(std::memory_order_relaxed);
+    return (mapped > live) ? static_cast<int64_t>(mapped - live) : 0LL;
 #endif
 }
 int64_t rt_Runtime_maxMemory(McjObj* self) {
@@ -3092,9 +4511,10 @@ void mcj_register_resources(const McjResourceEntry* entries, size_t count) {
     }
 }
 
-void mcj_rt_init(int /*argc*/, char** /*argv*/) {
+void mcj_rt_init(int argc, char** argv) {
     static std::once_flag once;
-    std::call_once(once, [] {
+    std::call_once(once, [argc, argv] {
+        parse_mcj_rt_args(argc, argv);
         gc_init_stack_bounds();
         auto& reg = class_registry();
         std::lock_guard<std::mutex> lk(reg.mu);
@@ -3147,10 +4567,22 @@ void mcj_rt_shutdown() {
             std::free(b.ptr);
         }
     }
+#else
+    gc_print_stats_if_enabled();
+    std::fflush(stderr);
 #endif
 }
 
 McjObjArray* mcj_make_main_args(int argc, char** argv) {
+    if (g_filtered_args_valid && argc == g_init_argc && argv == g_init_argv) {
+        const auto& fa = filtered_main_args();
+        int32_t n = static_cast<int32_t>(fa.size());
+        auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_String, n);
+        for (int32_t i = 0; i < n; ++i) {
+            arr->elems[static_cast<size_t>(i)] = mcj_str_from_utf8(fa[static_cast<size_t>(i)]);
+        }
+        return arr;
+    }
     int32_t n = (argc > 1) ? (argc - 1) : 0;
     auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_String, n);
     for (int32_t i = 0; i < n; ++i) {

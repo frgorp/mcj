@@ -691,6 +691,11 @@ void mcj_register_static_root(McjObj** root_ptr);
 void mcj_gc_collect();
 size_t mcj_gc_live_object_count();
 size_t mcj_gc_total_allocated_bytes();
+size_t mcj_gc_arena_size();
+size_t mcj_gc_arena_count();
+size_t mcj_gc_munmap_count();
+size_t mcj_gc_cycle_count();
+void mcj_gc_record_external_bytes(size_t bytes);
 void* mcj_alloc_bytes(size_t n);
 void mcj_free_bytes(void* p);
 
@@ -723,6 +728,116 @@ inline void* mcj_tlab_alloc(size_t size, size_t align = 16) {
     }
     return mcj_tlab_alloc_slow(rounded, align);
 }
+
+struct [[maybe_unused]] McjGcDeferGuard {
+    constexpr McjGcDeferGuard() noexcept {}
+    ~McjGcDeferGuard() noexcept {}
+};
+#else
+// Arena-backed, segregated-size-class, lock-free thread-local allocator for --gc=stw.
+constexpr size_t kMcjGcNumClasses = 21;
+constexpr size_t kMcjGcMaxSmall = 8192;
+constexpr size_t kMcjGcSlabSize = 65536;
+constexpr size_t kMcjGcSlabDataOff = 1280;
+constexpr size_t kMcjGcAllocBitsOff = 64;
+constexpr size_t kMcjGcMarkBitsOff = 320;
+constexpr size_t kMcjGcDtorBitsOff = 576;
+constexpr size_t kMcjGcDrainBitsOff = 832;
+
+inline constexpr uint16_t kMcjGcClassSizes[kMcjGcNumClasses] = {
+    32, 48, 64, 80, 96, 112, 128, 160, 192, 256, 320,
+    384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192
+};
+inline constexpr uint32_t kMcjGcClassRecips[kMcjGcNumClasses] = {
+    0x08000000u, 0x05555556u, 0x04000000u, 0x03333334u, 0x02aaaaabu, 0x02492493u,
+    0x02000000u, 0x0199999au, 0x01555556u, 0x01000000u, 0x00cccccdu, 0x00aaaaabu,
+    0x00800000u, 0x00555556u, 0x00400000u, 0x002aaaabu, 0x00200000u, 0x00155556u,
+    0x00100000u, 0x000aaaabu, 0x00080000u
+};
+
+inline uint32_t mcj_gc_size_class(size_t sz) noexcept {
+    if (sz <= 128u) {
+        if (sz <= 32u) return 0u;
+        return static_cast<uint32_t>(((sz - 1u) >> 4) - 1u);
+    }
+    if (sz <= 256u) return (sz <= 160u) ? 7u : (sz <= 192u ? 8u : 9u);
+    if (sz <= 512u) return (sz <= 320u) ? 10u : (sz <= 384u ? 11u : 12u);
+    if (sz <= 1024u) return (sz <= 768u) ? 13u : 14u;
+    if (sz <= 2048u) return (sz <= 1536u) ? 15u : 16u;
+    if (sz <= 4096u) return (sz <= 3072u) ? 17u : 18u;
+    return (sz <= 6144u) ? 19u : 20u;
+}
+
+inline uint32_t mcj_gc_div_class(uint32_t rel, uint32_t sc) noexcept {
+    return static_cast<uint32_t>((static_cast<uint64_t>(rel) * kMcjGcClassRecips[sc]) >> 32);
+}
+
+struct McjGcTlsFast {
+    uint32_t defer_depth;
+    uint32_t _pad;
+    uint8_t* bump_cur[kMcjGcNumClasses];
+    uint8_t* bump_end[kMcjGcNumClasses];
+    void* free_head[kMcjGcNumClasses];
+};
+extern thread_local McjGcTlsFast g_mcj_gc_tls;
+
+void* mcj_gc_alloc_slow(size_t size);
+void mcj_gc_publish_large(McjObj* obj, size_t size, bool needs_dtor);
+void mcj_gc_abort_raw(void* mem, size_t size);
+void mcj_gc_mark_needs_dtor(McjObj* obj);
+void mcj_gc_register_current_thread();
+void mcj_gc_unregister_current_thread();
+
+struct McjGcDeferGuard {
+    McjGcDeferGuard() noexcept {
+        uint32_t d = __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_mcj_gc_tls.defer_depth, d + 1u, __ATOMIC_RELAXED);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    ~McjGcDeferGuard() noexcept {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        uint32_t d = __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED);
+        if (d > 0u) __atomic_store_n(&g_mcj_gc_tls.defer_depth, d - 1u, __ATOMIC_RELAXED);
+    }
+    McjGcDeferGuard(const McjGcDeferGuard&) = delete;
+    McjGcDeferGuard& operator=(const McjGcDeferGuard&) = delete;
+};
+
+inline void* mcj_gc_alloc_fast(size_t size) {
+    if (size > kMcjGcMaxSmall) [[unlikely]] return mcj_gc_alloc_slow(size);
+    uint32_t sc = mcj_gc_size_class(size);
+    uint32_t ss = kMcjGcClassSizes[sc];
+    uint8_t* p = g_mcj_gc_tls.bump_cur[sc];
+    if (p != nullptr && p + ss <= g_mcj_gc_tls.bump_end[sc]) [[likely]] {
+        g_mcj_gc_tls.bump_cur[sc] = p + ss;
+        return p;
+    }
+    void* f = g_mcj_gc_tls.free_head[sc];
+    if (f != nullptr) [[likely]] {
+        g_mcj_gc_tls.free_head[sc] = *reinterpret_cast<void**>(f);
+        return f;
+    }
+    return mcj_gc_alloc_slow(size);
+}
+
+inline void mcj_gc_publish_small(void* mem, size_t size, bool needs_dtor) noexcept {
+    uintptr_t w = reinterpret_cast<uintptr_t>(mem);
+    auto* hdr = reinterpret_cast<uint8_t*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+    uint32_t sc = mcj_gc_size_class(size);
+    uint32_t rel = static_cast<uint32_t>(w - reinterpret_cast<uintptr_t>(hdr) - kMcjGcSlabDataOff);
+    uint32_t idx = mcj_gc_div_class(rel, sc);
+    auto* alloc_bits = reinterpret_cast<uint64_t*>(hdr + kMcjGcAllocBitsOff);
+    alloc_bits[idx >> 6] |= (1ULL << (idx & 63u));
+    if (needs_dtor) {
+        auto* dtor_bits = reinterpret_cast<uint64_t*>(hdr + kMcjGcDtorBitsOff);
+        __atomic_fetch_or(&dtor_bits[idx >> 6], 1ULL << (idx & 63u), __ATOMIC_RELAXED);
+    }
+}
+
+template <typename T>
+struct McjGcTrivialPayload : std::false_type {};
+template <> struct McjGcTrivialPayload<McjObj> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjClass> : std::true_type {};
 #endif
 
 // ---------------------------------------------------------------------------
@@ -779,8 +894,23 @@ inline T* mcj_alloc(Args&&... args) {
     void* mem = mcj_tlab_alloc(sizeof(T), kAlign);
     return ::new (mem) T(std::forward<Args>(args)...);
 #else
-    T* obj = new T(std::forward<Args>(args)...);
-    mcj_gc_register_object(obj, sizeof(T));
+    static_assert(alignof(T) <= 16, "mcj_alloc<T> requires alignment <= 16");
+    McjGcDeferGuard defer_guard;
+    void* mem = mcj_gc_alloc_fast(sizeof(T));
+    T* obj = nullptr;
+    try {
+        obj = ::new (mem) T(std::forward<Args>(args)...);
+    } catch (...) {
+        mcj_gc_abort_raw(mem, sizeof(T));
+        throw;
+    }
+    obj->gc_bits |= MCJ_GC_MANAGED;
+    constexpr bool kNeedsDtor = !McjGcTrivialPayload<T>::value;
+    if constexpr (sizeof(T) <= kMcjGcMaxSmall) {
+        mcj_gc_publish_small(obj, sizeof(T), kNeedsDtor);
+    } else {
+        mcj_gc_publish_large(obj, sizeof(T), kNeedsDtor);
+    }
     return obj;
 #endif
 }

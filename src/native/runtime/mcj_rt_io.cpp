@@ -1943,7 +1943,7 @@ McjObj* rt_Files_readAllLines(McjObj* path) {
     rt_BR_init(br, sr);
     auto* list = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
     McjObj* line;
-    while ((line = rt_BR_readLine(br)) != nullptr) list->items.push_back(line);
+    while ((line = rt_BR_readLine(br)) != nullptr) { McjGcDeferGuard _gd; list->items.push_back(line); }
     return list;
 }
 McjObj* rt_Files_write(McjObj* path, McjObj* bytes, McjObj*) {

@@ -16,6 +16,7 @@
 namespace mcj_rt_internal {
 void register_gc_root_callback(void (*cb)(McjGcVisitor&));
 std::string charset_canonical_name(McjObj* cs);
+bool gc_is_live(McjObj* obj);
 } // namespace mcj_rt_internal
 
 // ===========================================================================
@@ -491,13 +492,21 @@ McjString* mcj_str_literal(const char* mutf8, size_t len) {
 }
 
 namespace mcj_rt_internal {
-void gc_sweep_intern_pool() {
+void intern_pool_lock() { intern_pool().mu.lock(); }
+void intern_pool_unlock() { intern_pool().mu.unlock(); }
+void gc_sweep_intern_pool_mark_dead_locked() {
     auto& ip = intern_pool();
-    std::lock_guard<std::mutex> lk(ip.mu);
+    for (auto& kv : ip.pool) {
+        McjString* s = kv.second;
+        if (s && (s->gc_bits & MCJ_GC_MANAGED) && !gc_is_live(s)) {
+            kv.second = nullptr;
+        }
+    }
+}
+void gc_sweep_intern_pool_erase_dead_locked() {
+    auto& ip = intern_pool();
     for (auto it = ip.pool.begin(); it != ip.pool.end(); ) {
-        McjString* s = it->second;
-        if (s && (s->gc_bits & MCJ_GC_MANAGED) &&
-            (s->gc_bits & (MCJ_GC_MARKED | MCJ_GC_PINNED)) == 0) {
+        if (it->second == nullptr) {
             it = ip.pool.erase(it);
         } else {
             ++it;

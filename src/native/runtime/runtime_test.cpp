@@ -1745,6 +1745,149 @@ static void test_phase_b_d8() {
     CHECK(mcj_unbox_int(rt_Map_get(chmA, S("cnt"))) == 800);
 }
 
+#if MCJ_GC_MODE != 0
+__attribute__((noinline)) void alloc_gc_garbage_frame(int count) {
+    for (int i = 0; i < count; ++i) {
+        volatile McjObj* o = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+        volatile McjObj* s = mcj_str_from_utf8("transient-gc-string-" + std::to_string(i));
+        (void)o;
+        (void)s;
+    }
+}
+
+__attribute__((noinline)) McjObj* make_weak_to_ephemeral() {
+    McjObj* target = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+    McjObj* wr = mcj_new_WeakReference();
+    rt_Reference_init_O(wr, target);
+    return wr;
+}
+
+__attribute__((noinline)) void alloc_large_garbage_frame() {
+    for (int i = 0; i < 64; ++i) {
+        volatile McjObj* big = mcjc_new_subobj(&MCJ_CLS_java_lang_Object, 0, 16384);
+        (void)big;
+    }
+}
+
+struct GcStressRunnable : McjObj {
+    int tid;
+    std::atomic<int>* ready;
+    std::atomic<int>* ok;
+    GcStressRunnable(int id, std::atomic<int>* r, std::atomic<int>* o)
+        : McjObj(&MCJ_CLS_java_lang_Object), tid(id), ready(r), ok(o) {}
+    void j_run() override {
+        // Keep a rooted list of sentinel objects on this thread's stack.
+        McjObj* kept = mcj_new_ArrayList();
+        rt_List_init(kept);
+        for (int i = 0; i < 64; ++i) {
+            rt_Collection_add(kept, mcj_str_from_utf8("t" + std::to_string(tid) + "-k" + std::to_string(i)));
+        }
+        ready->fetch_add(1, std::memory_order_acq_rel);
+        for (int i = 0; i < 15000; ++i) {
+            McjObj* o = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+            McjObj* s = mcj_str_from_utf8("tmp-" + std::to_string(i));
+            if ((i & 31) == 0) {
+                McjObj* m = mcj_new_HashMap();
+                rt_Map_init(m);
+                rt_Map_put(m, s, o);
+                McjObj* l = mcj_new_ArrayList();
+                rt_List_init(l);
+                rt_Collection_add(l, m);
+            }
+            if ((i & 1023) == 0) {
+                volatile McjObj* ba = mcj_new_prim_array(8, 8192);
+                (void)ba;
+            }
+        }
+        bool intact = (rt_Collection_size(kept) == 64);
+        for (int i = 0; i < 64 && intact; ++i) {
+            McjObj* e = rt_List_get(kept, i);
+            std::string exp = "t" + std::to_string(tid) + "-k" + std::to_string(i);
+            if (!e || mcj_obj_to_utf8(e) != exp) intact = false;
+        }
+        if (intact) ok->fetch_add(1, std::memory_order_acq_rel);
+    }
+};
+#endif
+
+void test_phase_b3_gc() {
+#if defined(__has_feature)
+#define MCJ_TEST_ASAN __has_feature(address_sanitizer)
+#elif defined(__SANITIZE_ADDRESS__)
+#define MCJ_TEST_ASAN 1
+#else
+#define MCJ_TEST_ASAN 0
+#endif
+
+    // Default arena size is 100 MiB (unless overridden by --mcj-gc-arena)
+    CHECK(mcj_gc_arena_size() == 100ULL * 1024ULL * 1024ULL);
+
+#if MCJ_GC_MODE != 0
+    CHECK(mcj_gc_arena_count() >= 1);
+    size_t cycles_before = mcj_gc_cycle_count();
+    mcj_gc_collect();
+#if !MCJ_TEST_ASAN
+    CHECK(mcj_gc_cycle_count() >= cycles_before + 1);
+#else
+    (void)cycles_before;
+#endif
+    size_t base_live = mcj_gc_live_object_count();
+
+    alloc_gc_garbage_frame(20000);
+    alloc_large_garbage_frame();
+    McjObj* wr = make_weak_to_ephemeral();
+    size_t peak_live = mcj_gc_live_object_count();
+    CHECK(peak_live >= base_live + 30000);
+
+    mcj_gc_collect();
+#if !MCJ_TEST_ASAN
+    size_t after_live = mcj_gc_live_object_count();
+    CHECK(after_live < base_live + 2000);
+    CHECK(rt_Reference_get(wr) == nullptr);
+#else
+    (void)wr;
+#endif
+
+    // Multi-threaded STW GC stress test: 8 worker threads allocating concurrently while
+    // main triggers repeated STW collections.
+    constexpr int kWorkers = 8;
+    std::atomic<int> ready{0};
+    std::atomic<int> ok{0};
+    McjObj* workers = mcj_new_ArrayList();
+    rt_List_init(workers);
+    for (int t = 0; t < kWorkers; ++t) {
+        McjObj* th = mcj_new_Thread();
+        rt_Thread_init_R(th, mcj_alloc<GcStressRunnable>(t, &ready, &ok));
+        rt_Collection_add(workers, th);
+        rt_Thread_start(th);
+    }
+    while (ready.load(std::memory_order_acquire) < kWorkers) {
+        std::this_thread::yield();
+    }
+    size_t mt_cycles_before = mcj_gc_cycle_count();
+    for (int c = 0; c < 12; ++c) {
+        mcj_gc_collect();
+        std::this_thread::yield();
+    }
+    for (int t = 0; t < kWorkers; ++t) {
+        rt_Thread_join(rt_List_get(workers, t));
+    }
+    CHECK(ok.load(std::memory_order_acquire) == kWorkers);
+#if !MCJ_TEST_ASAN
+    CHECK(mcj_gc_cycle_count() >= mt_cycles_before + 12);
+#else
+    (void)mt_cycles_before;
+#endif
+    // Primary arena is never munmapped.
+    CHECK(mcj_gc_arena_count() >= 1);
+#else
+    CHECK(mcj_gc_arena_count() == 0);
+    CHECK(mcj_gc_cycle_count() == 0);
+    CHECK(mcj_gc_munmap_count() == 0);
+#endif
+#undef MCJ_TEST_ASAN
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1765,6 +1908,7 @@ int main(int argc, char** argv) {
         test_phase_a_apksigner();
         test_llvm_cabi_and_hooks();
         test_phase_b_d8();
+        test_phase_b3_gc();
     } catch (McjObj* ex) {
         mcj_print_uncaught_exception(ex);
         return 2;

@@ -18,24 +18,32 @@ McjObj* alloc_subobj_impl(const McjClassInfo* ci, size_t total_size) {
     constexpr size_t kAlign = alignof(Base) > 16 ? alignof(Base) : 16;
     void* mem = mcj_tlab_alloc(sz, kAlign);
     auto* obj = ::new (mem) Base(ci);
+    if (sz > sizeof(Base)) {
+        std::memset(reinterpret_cast<uint8_t*>(mem) + sizeof(Base), 0, sz - sizeof(Base));
+    }
+    return obj;
 #else
-    void* mem = ::operator new(sz);
+    McjGcDeferGuard defer_guard;
+    void* mem = mcj_gc_alloc_fast(sz);
     Base* obj = nullptr;
     try {
         obj = ::new (mem) Base(ci);
     } catch (...) {
-        ::operator delete(mem);
+        mcj_gc_abort_raw(mem, sz);
         throw;
     }
-    obj->gc_bits |= MCJ_GC_UNSIZED_ALLOC;
-#endif
     if (sz > sizeof(Base)) {
         std::memset(reinterpret_cast<uint8_t*>(mem) + sizeof(Base), 0, sz - sizeof(Base));
     }
-#if MCJ_GC_MODE != 0
-    mcj_gc_register_object(obj, sz);
-#endif
+    obj->gc_bits |= (MCJ_GC_MANAGED | MCJ_GC_UNSIZED_ALLOC);
+    constexpr bool kNeedsDtor = !std::is_same_v<Base, McjObj>;
+    if (sz <= kMcjGcMaxSmall) {
+        mcj_gc_publish_small(obj, sz, kNeedsDtor);
+    } else {
+        mcj_gc_publish_large(obj, sz, kNeedsDtor);
+    }
     return obj;
+#endif
 }
 
 template <typename Base>
@@ -48,15 +56,15 @@ McjObj* clone_subobj_copyable(const McjObj* src) {
     void* mem = mcj_tlab_alloc(sz, kAlign);
     auto* obj = ::new (mem) Base(*sbase);
 #else
-    void* mem = ::operator new(sz);
+    McjGcDeferGuard defer_guard;
+    void* mem = mcj_gc_alloc_fast(sz);
     Base* obj = nullptr;
     try {
         obj = ::new (mem) Base(*sbase);
     } catch (...) {
-        ::operator delete(mem);
+        mcj_gc_abort_raw(mem, sz);
         throw;
     }
-    obj->gc_bits |= MCJ_GC_UNSIZED_ALLOC;
 #endif
     if (sz > sizeof(Base)) {
         std::memset(reinterpret_cast<uint8_t*>(mem) + sizeof(Base), 0, sz - sizeof(Base));
@@ -68,7 +76,13 @@ McjObj* clone_subobj_copyable(const McjObj* src) {
                     sz - tail_off);
     }
 #if MCJ_GC_MODE != 0
-    mcj_gc_register_object(obj, sz);
+    obj->gc_bits |= (MCJ_GC_MANAGED | MCJ_GC_UNSIZED_ALLOC);
+    constexpr bool kNeedsDtor = !std::is_same_v<Base, McjObj>;
+    if (sz <= kMcjGcMaxSmall) {
+        mcj_gc_publish_small(obj, sz, kNeedsDtor);
+    } else {
+        mcj_gc_publish_large(obj, sz, kNeedsDtor);
+    }
 #endif
     return obj;
 }

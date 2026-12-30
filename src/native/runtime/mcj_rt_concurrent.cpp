@@ -42,6 +42,7 @@ thread_local std::unordered_map<uint64_t, McjObj*>* tl_locals_map = nullptr;
 struct ThreadRegistry {
     std::mutex mu;
     std::unordered_set<McjObj*> live_threads;
+    std::unordered_set<McjObj*> live_executors;
     std::unordered_set<std::unordered_map<uint64_t, McjObj*>*> local_maps;
 };
 
@@ -50,19 +51,7 @@ ThreadRegistry& thread_registry() {
     return reg;
 }
 
-void ensure_thread_gc_hook() {
-    static std::once_flag once;
-    std::call_once(once, []() {
-        mcj_rt_internal::register_gc_root_callback([](McjGcVisitor& v) {
-            auto& reg = thread_registry();
-            std::lock_guard<std::mutex> lk(reg.mu);
-            for (McjObj* t : reg.live_threads) v.visit(t);
-            for (auto* m : reg.local_maps) {
-                for (const auto& kv : *m) v.visit(kv.second);
-            }
-        });
-    });
-}
+void ensure_thread_gc_hook() {}
 
 struct ThreadLocalCleaner {
     ~ThreadLocalCleaner() {
@@ -182,7 +171,6 @@ McjString* McjThread::j_toString() {
 
 void McjThread::mcj_trace(McjGcVisitor& v) {
     if (!impl) return;
-    std::lock_guard<std::mutex> lk(impl->mu);
     v.visit(impl->target);
     v.visit(impl->name);
 }
@@ -234,6 +222,9 @@ void rt_Thread_start(McjObj* self) {
     }
 
     imp->worker = std::thread([t, imp]() {
+#if MCJ_GC_MODE != 0
+        mcj_gc_register_current_thread();
+#endif
         tl_current_thread = t;
         auto* flag_ptr = mcj_rt_internal::current_thread_interrupt_flag_ptr();
         auto* cv_ptr = mcj_rt_internal::current_thread_waiting_cv_ptr();
@@ -266,6 +257,9 @@ void rt_Thread_start(McjObj* self) {
             reg.live_threads.erase(t);
         }
         mcj_rt_internal::active_threads().fetch_sub(1, std::memory_order_acq_rel);
+#if MCJ_GC_MODE != 0
+        mcj_gc_unregister_current_thread();
+#endif
     });
 }
 
@@ -463,18 +457,19 @@ McjObj* rt_ThreadLocal_get(McjObj* self) {
     auto it = m.find(tl->id);
     if (it != m.end()) return it->second;
     McjObj* init_val = tl->supplier ? tl->supplier->j_get() : nullptr;
-    m[tl->id] = init_val;
+    { McjGcDeferGuard _gd; m[tl->id] = init_val; }
     return init_val;
 }
 
 void rt_ThreadLocal_set(McjObj* self, McjObj* v) {
     auto* tl = static_cast<McjThreadLocalObj*>(mcj_check_null(self));
-    get_tl_map()[tl->id] = v;
+    auto& m = get_tl_map();
+    { McjGcDeferGuard _gd; m[tl->id] = v; }
 }
 
 void rt_ThreadLocal_remove(McjObj* self) {
     auto* tl = static_cast<McjThreadLocalObj*>(mcj_check_null(self));
-    if (tl_locals_map) tl_locals_map->erase(tl->id);
+    if (tl_locals_map) { McjGcDeferGuard _gd; tl_locals_map->erase(tl->id); }
 }
 
 McjObj* rt_ThreadLocal_withInitial(McjObj* supplier) {
@@ -862,20 +857,18 @@ struct McjLbqObj : McjObj {
     int32_t capacity = std::numeric_limits<int32_t>::max();
     explicit McjLbqObj(const McjClassInfo* k = &MCJ_CLS_java_util_concurrent_LinkedBlockingQueue) : McjObj(k) {}
     void mcj_trace(McjGcVisitor& v) override {
-        std::lock_guard<std::mutex> lk(mu);
         for (McjObj* e : q) v.visit(e);
     }
     McjObj* j_iterator() override {
-        std::vector<McjObj*> snap;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            snap.assign(q.begin(), q.end());
-        }
         if (klass && klass->cls_id == MCJ_CID_SYNCHRONOUS_QUEUE) {
             return rt_Collections_emptyIterator();
         }
         auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
-        l->items = std::move(snap);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            McjGcDeferGuard _gd;
+            l->items.assign(q.begin(), q.end());
+        }
         return l->j_iterator();
     }
     McjString* j_toString() override {
@@ -943,7 +936,7 @@ void rt_LBQ_put(McjObj* self, McjObj* e) {
         lk.unlock();
         mcj_throw_interrupted();
     }
-    lbq->q.push_back(e);
+    { McjGcDeferGuard _gd; lbq->q.push_back(e); }
     lk.unlock();
     lbq->not_empty.notify_one();
 }
@@ -961,7 +954,7 @@ McjObj* rt_LBQ_take(McjObj* self) {
         mcj_throw_interrupted();
     }
     McjObj* e = lbq->q.front();
-    lbq->q.pop_front();
+    { McjGcDeferGuard _gd; lbq->q.pop_front(); }
     lk.unlock();
     lbq->not_full.notify_one();
     return e;
@@ -986,7 +979,7 @@ bool lbq_offer(McjObj* o, McjObj* e) {
     {
         std::lock_guard<std::mutex> lk(lbq->mu);
         if (static_cast<int32_t>(lbq->q.size()) >= lbq->capacity) return false;
-        lbq->q.push_back(e);
+        { McjGcDeferGuard _gd; lbq->q.push_back(e); }
     }
     lbq->not_empty.notify_one();
     return true;
@@ -997,7 +990,7 @@ bool lbq_offer_first(McjObj* o, McjObj* e) {
     {
         std::lock_guard<std::mutex> lk(lbq->mu);
         if (static_cast<int32_t>(lbq->q.size()) >= lbq->capacity) return false;
-        lbq->q.push_front(e);
+        { McjGcDeferGuard _gd; lbq->q.push_front(e); }
     }
     lbq->not_empty.notify_one();
     return true;
@@ -1009,7 +1002,7 @@ McjObj* lbq_poll(McjObj* o) {
         std::lock_guard<std::mutex> lk(lbq->mu);
         if (lbq->q.empty()) return nullptr;
         e = lbq->q.front();
-        lbq->q.pop_front();
+        { McjGcDeferGuard _gd; lbq->q.pop_front(); }
     }
     lbq->not_full.notify_one();
     return e;
@@ -1021,7 +1014,7 @@ McjObj* lbq_poll_last(McjObj* o) {
         std::lock_guard<std::mutex> lk(lbq->mu);
         if (lbq->q.empty()) return nullptr;
         e = lbq->q.back();
-        lbq->q.pop_back();
+        { McjGcDeferGuard _gd; lbq->q.pop_back(); }
     }
     lbq->not_full.notify_one();
     return e;
@@ -1053,7 +1046,7 @@ bool lbq_remove(McjObj* o, McjObj* e) {
         std::lock_guard<std::mutex> lk(lbq->mu);
         for (auto it = lbq->q.begin(); it != lbq->q.end(); ++it) {
             if (*it == e || (*it && (*it)->j_equals(e))) {
-                lbq->q.erase(it);
+                { McjGcDeferGuard _gd; lbq->q.erase(it); }
                 removed = true;
                 break;
             }
@@ -1066,7 +1059,7 @@ void lbq_clear(McjObj* o) {
     auto* lbq = static_cast<McjLbqObj*>(o);
     {
         std::lock_guard<std::mutex> lk(lbq->mu);
-        lbq->q.clear();
+        { McjGcDeferGuard _gd; lbq->q.clear(); }
     }
     lbq->not_full.notify_all();
 }
@@ -1084,7 +1077,6 @@ struct McjFutureObj : McjObj {
     McjObj* exception = nullptr;
     McjFutureObj() : McjObj(&MCJ_CLS_java_util_concurrent_Future) {}
     void mcj_trace(McjGcVisitor& v) override {
-        std::lock_guard<std::mutex> lk(mu);
         v.visit(result);
         v.visit(exception);
     }
@@ -1124,7 +1116,6 @@ struct McjExecutorObj : McjObj {
     }
 
     void mcj_trace(McjGcVisitor& v) override {
-        std::lock_guard<std::mutex> lk(mu);
         for (const auto& t : tasks) {
             v.visit(t.runnable);
             v.visit(t.callable);
@@ -1183,9 +1174,18 @@ static void run_executor_task(const McjExecutorTask& task) {
 
 static void spawn_executor_worker(McjExecutorObj* ex) {
     mcj_rt_internal::active_threads().fetch_add(1, std::memory_order_acq_rel);
+    if (ex->active_workers == 0) {
+        auto& reg = thread_registry();
+        std::lock_guard<std::mutex> rlk(reg.mu);
+        reg.live_executors.insert(ex);
+    }
     ++ex->active_workers;
     ex->workers.emplace_back([ex]() {
+#if MCJ_GC_MODE != 0
+        mcj_gc_register_current_thread();
+#endif
         tl_cur_executor = ex;
+        bool last_worker = false;
         while (true) {
             McjExecutorTask task;
             {
@@ -1196,16 +1196,25 @@ static void spawn_executor_worker(McjExecutorObj* ex) {
                     if (ex->active_workers == 0) {
                         ex->terminated = true;
                         ex->term_cv.notify_all();
+                        last_worker = true;
                     }
                     break;
                 }
                 task = ex->tasks.front();
-                ex->tasks.pop_front();
+                { McjGcDeferGuard _gd; ex->tasks.pop_front(); }
             }
             run_executor_task(task);
         }
         tl_cur_executor = nullptr;
+        if (last_worker) {
+            auto& reg = thread_registry();
+            std::lock_guard<std::mutex> rlk(reg.mu);
+            reg.live_executors.erase(ex);
+        }
         mcj_rt_internal::active_threads().fetch_sub(1, std::memory_order_acq_rel);
+#if MCJ_GC_MODE != 0
+        mcj_gc_unregister_current_thread();
+#endif
     });
 }
 
@@ -1216,7 +1225,7 @@ static McjObj* enqueue_task(McjObj* self, McjObj* runnable, McjObj* callable, bo
     {
         std::lock_guard<std::mutex> lk(ex->mu);
         if (ex->shutdown_flag) mcj_throw_ise("ExecutorService has been shut down");
-        ex->tasks.push_back(McjExecutorTask{runnable, callable, fut});
+        { McjGcDeferGuard _gd; ex->tasks.push_back(McjExecutorTask{runnable, callable, fut}); }
         if (static_cast<int32_t>(ex->workers.size()) < ex->max_workers) {
             spawn_executor_worker(ex);
         }
@@ -1304,7 +1313,7 @@ McjObj* rt_Future_get(McjObj* self) {
                 std::lock_guard<std::mutex> elk(ex->mu);
                 if (!ex->tasks.empty()) {
                     helped = ex->tasks.back();
-                    ex->tasks.pop_back();
+                    { McjGcDeferGuard _gd; ex->tasks.pop_back(); }
                     got = true;
                 }
             }
@@ -1366,6 +1375,16 @@ void rt_Thread_dumpStack() {
 }
 
 namespace mcj_rt_internal {
+void thread_registry_lock() { thread_registry().mu.lock(); }
+void thread_registry_unlock() { thread_registry().mu.unlock(); }
+void visit_thread_roots_locked(McjGcVisitor& v) {
+    auto& reg = thread_registry();
+    for (McjObj* t : reg.live_threads) v.visit(t);
+    for (McjObj* ex : reg.live_executors) v.visit(ex);
+    for (auto* m : reg.local_maps) {
+        for (const auto& kv : *m) v.visit(kv.second);
+    }
+}
 void wait_for_non_daemon_threads() {
     while (true) {
         McjThread* target = nullptr;
@@ -1498,8 +1517,9 @@ McjObj* rt_ExecutorService_shutdownNow(McjObj* self) {
         std::lock_guard<std::mutex> lk(ex->mu);
         ex->shutdown_flag = true;
         while (!ex->tasks.empty()) {
-            if (ex->tasks.front().runnable) rt_Collection_add(drained, ex->tasks.front().runnable);
-            ex->tasks.pop_front();
+            McjObj* r = ex->tasks.front().runnable;
+            { McjGcDeferGuard _gd; ex->tasks.pop_front(); }
+            if (r) rt_Collection_add(drained, r);
         }
         if (ex->active_workers == 0) {
             ex->terminated = true;

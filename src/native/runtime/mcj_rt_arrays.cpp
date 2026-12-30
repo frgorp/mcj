@@ -19,15 +19,16 @@ McjObj* McjArrayBase::j_clone() {
 
 McjObj* mcj_new_prim_array(uint8_t atype, int32_t len) {
     if (len < 0) [[unlikely]] mcj_throw_neg_array_size(len);
+    size_t n = static_cast<size_t>(len);
     switch (atype) {
-        case 4:  return mcj_alloc<McjBoolArray>(&MCJ_CLS_ARR_Z, len);
-        case 5:  return mcj_alloc<McjCharArray>(&MCJ_CLS_ARR_C, len);
-        case 6:  return mcj_alloc<McjFloatArray>(&MCJ_CLS_ARR_F, len);
-        case 7:  return mcj_alloc<McjDoubleArray>(&MCJ_CLS_ARR_D, len);
-        case 8:  return mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, len);
-        case 9:  return mcj_alloc<McjShortArray>(&MCJ_CLS_ARR_S, len);
-        case 10: return mcj_alloc<McjIntArray>(&MCJ_CLS_ARR_I, len);
-        case 11: return mcj_alloc<McjLongArray>(&MCJ_CLS_ARR_J, len);
+        case 4:  { if (n >= 4096u) mcj_gc_record_external_bytes(n); return mcj_alloc<McjBoolArray>(&MCJ_CLS_ARR_Z, len); }
+        case 5:  { if (n >= 2048u) mcj_gc_record_external_bytes(n * 2u); return mcj_alloc<McjCharArray>(&MCJ_CLS_ARR_C, len); }
+        case 6:  { if (n >= 1024u) mcj_gc_record_external_bytes(n * 4u); return mcj_alloc<McjFloatArray>(&MCJ_CLS_ARR_F, len); }
+        case 7:  { if (n >= 512u)  mcj_gc_record_external_bytes(n * 8u); return mcj_alloc<McjDoubleArray>(&MCJ_CLS_ARR_D, len); }
+        case 8:  { if (n >= 4096u) mcj_gc_record_external_bytes(n); return mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, len); }
+        case 9:  { if (n >= 2048u) mcj_gc_record_external_bytes(n * 2u); return mcj_alloc<McjShortArray>(&MCJ_CLS_ARR_S, len); }
+        case 10: { if (n >= 1024u) mcj_gc_record_external_bytes(n * 4u); return mcj_alloc<McjIntArray>(&MCJ_CLS_ARR_I, len); }
+        case 11: { if (n >= 512u)  mcj_gc_record_external_bytes(n * 8u); return mcj_alloc<McjLongArray>(&MCJ_CLS_ARR_J, len); }
         default: mcj_throw_iae("Invalid primitive array type");
     }
 }
@@ -35,6 +36,7 @@ McjObj* mcj_new_prim_array(uint8_t atype, int32_t len) {
 McjObjArray* mcj_new_obj_array(const McjClassInfo* comp, int32_t len) {
     if (len < 0) [[unlikely]] mcj_throw_neg_array_size(len);
     const McjClassInfo* arr_cls = mcj_array_class(comp ? comp : &MCJ_CLS_java_lang_Object);
+    if (static_cast<size_t>(len) >= 512u) mcj_gc_record_external_bytes(static_cast<size_t>(len) * sizeof(McjObj*));
     return mcj_alloc<McjObjArray>(arr_cls, len);
 }
 
@@ -910,7 +912,7 @@ int32_t rt_Arrays_binarySearch_Obj_Cmp(McjObj* a, McjObj* key, McjObj* cmp) {
 McjObj* rt_Arrays_asList(McjObj* a) {
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(a));
     auto* list = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
-    list->items = arr->elems;
+    { McjGcDeferGuard _gd; list->items = arr->elems; }
     return list;
 }
 
