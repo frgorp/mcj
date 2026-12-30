@@ -17,6 +17,7 @@
 #include <set>
 #include <sstream>
 #include <unordered_set>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -42,6 +43,22 @@ std::string replace_all_str(std::string s, const std::string& from, const std::s
         pos += to.size();
     }
     return s;
+}
+
+bool has_xml_attr(const std::string& tag_text, const std::string& attr_name) {
+    std::string needle = attr_name + "=";
+    size_t pos = 0;
+    while ((pos = tag_text.find(needle, pos)) != std::string::npos) {
+        if (pos == 0 || std::isspace(static_cast<unsigned char>(tag_text[pos - 1]))) {
+            size_t q = pos + needle.size();
+            while (q < tag_text.size() && std::isspace(static_cast<unsigned char>(tag_text[q]))) ++q;
+            if (q < tag_text.size() && (tag_text[q] == '"' || tag_text[q] == '\'')) {
+                return true;
+            }
+        }
+        pos += needle.size();
+    }
+    return false;
 }
 
 std::string extract_xml_attr(const std::string& tag_text, const std::string& attr_name) {
@@ -252,7 +269,7 @@ void merge_xml_open_tag_attrs(
         i = vend + 1;
         if (aname.empty() || starts_with(aname, "tools:") || starts_with(aname, "xmlns:") || aname == "xmlns") continue;
         if (skip_attrs.count(aname)) continue;
-        if (extract_xml_attr(existing_open, aname).empty()) {
+        if (!has_xml_attr(existing_open, aname)) {
             insert_attr_into_open_tag(existing_open, aname + "=\"" + aval + "\"");
         }
     }
@@ -303,6 +320,196 @@ uint64_t hash_dir_contents(const fs::path& dir) {
         acc *= 1099511628211ULL;
     }
     return acc;
+}
+
+bool env_flag_enabled(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return false;
+    std::string s(v);
+    return s == "1" || s == "true" || s == "yes" || s == "on";
+}
+
+bool env_flag_disabled(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return false;
+    std::string s(v);
+    return s == "0" || s == "false" || s == "no" || s == "off";
+}
+
+std::string first_error_line(const std::string& log) {
+    std::istringstream iss(log);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string t = trim(line);
+        if (t.empty()) continue;
+        if (t.find("Exception") != std::string::npos || t.find("Error") != std::string::npos ||
+            t.find("error:") != std::string::npos || t.find("NoSuchMethodError") != std::string::npos) {
+            return t;
+        }
+    }
+    iss.clear();
+    iss.seekg(0);
+    while (std::getline(iss, line)) {
+        std::string t = trim(line);
+        if (!t.empty()) return t;
+    }
+    return "unknown error";
+}
+
+bool looks_like_aot_runtime_gap(const std::string& log) {
+    static const char* kMarkers[] = {
+        "NoSuchMethodError", "NoSuchFieldError", "NoClassDefFoundError",
+        "ClassNotFoundException", "UnsatisfiedLinkError", "AbstractMethodError",
+        "UnsupportedOperationException", "IncompatibleClassChangeError",
+        "ExceptionInInitializerError", "Segmentation fault", "Aborted",
+        "mcj_throw", "mcj aot:",
+    };
+    for (const char* m : kMarkers) {
+        if (log.find(m) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::string file_stat_sig(const std::string& path) {
+    std::error_code ec;
+    auto sz = fs::file_size(path, ec);
+    if (ec) return "0:0";
+    auto mt = fs::last_write_time(path, ec);
+    auto ticks = ec ? 0LL : static_cast<long long>(mt.time_since_epoch().count());
+    return std::to_string(sz) + ":" + std::to_string(ticks);
+}
+
+bool mcj_supports_gc_flag(const std::string& self_exe) {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    if (self_exe.empty()) { cached = 0; return false; }
+    std::string out;
+    run_cmd_capture("\"" + self_exe + "\" --help", out);
+    cached = (out.find("--gc") != std::string::npos) ? 1 : 0;
+    return cached == 1;
+}
+
+// Execute an Android SDK Java tool by dogfooding `mcj aot` into a cached native ELF under
+// `~/.cache/mcj/native-tools/<name>-<hash>`, keyed by JAR + main class + gc mode + mcj binary.
+// Falls back cleanly to `jvm_cmd` (recording a `.fail` marker so subsequent builds stay fast)
+// unless `MCJ_NO_JAVA_FALLBACK=1` is set. Set `MCJ_NATIVE_TOOLS=0` to force JVM directly.
+bool run_sdk_tool_aot_or_jvm(
+    const std::string& tool_name,
+    const std::string& jar_path,
+    const std::string& main_class,
+    const std::string& gc_mode,
+    const std::string& tool_args,
+    const std::string& jvm_cmd,
+    int aot_timeout_sec,
+    bool auto_compile,
+    bool quiet,
+    std::string& out_log,
+    std::string& err_out) {
+    std::error_code ec;
+    bool disable_native = env_flag_disabled("MCJ_NATIVE_TOOLS");
+    bool force_native_build = env_flag_enabled("MCJ_NATIVE_TOOLS");
+    bool no_java_fallback = env_flag_enabled("MCJ_NO_JAVA_FALLBACK");
+
+    if (!disable_native && fs::is_regular_file(jar_path, ec)) {
+        std::string self_exe = get_self_exe_path();
+        if (!self_exe.empty() && fs::is_regular_file(self_exe, ec)) {
+            bool has_gc = mcj_supports_gc_flag(self_exe);
+            std::ostringstream key_ss;
+            key_ss << "v1|" << tool_name << "|" << jar_path << "|" << file_stat_sig(jar_path)
+                   << "|" << main_class << "|" << (has_gc ? gc_mode : "default")
+                   << "|" << file_stat_sig(self_exe);
+            std::string key = hex64(fnv1a_64(key_ss.str()));
+
+            fs::path tools_dir = fs::path(get_cache_dir()) / "native-tools";
+            fs::create_directories(tools_dir, ec);
+            fs::path bin_path = tools_dir / (tool_name + "-" + key);
+            fs::path fail_path = tools_dir / (tool_name + "-" + key + ".fail");
+
+            std::string native_reason;
+            if (!force_native_build && !no_java_fallback && fs::is_regular_file(fail_path, ec)) {
+                read_file_string(fail_path.string(), native_reason);
+                native_reason = trim(native_reason);
+            } else {
+                bool have_bin = fs::is_regular_file(bin_path, ec);
+                if (!have_bin && (auto_compile || force_native_build || no_java_fallback)) {
+                    if (!quiet) {
+                        std::cout << "==> AOT-compiling SDK tool " << tool_name << " (cached in "
+                                  << tools_dir.string() << ")..." << std::endl;
+                    }
+                    fs::path tmp_bin = tools_dir / (tool_name + "-" + key + ".tmp." + std::to_string(::getpid()));
+                    std::ostringstream bcmd;
+                    if (aot_timeout_sec > 0 && fs::is_regular_file("/usr/bin/timeout", ec)) {
+                        bcmd << "timeout " << aot_timeout_sec << " ";
+                    }
+                    bcmd << "\"" << self_exe << "\" aot \"" << jar_path << "\""
+                         << " --main \"" << main_class << "\" -O1";
+                    if (has_gc && !gc_mode.empty()) {
+                        bcmd << " -j --gc=" << gc_mode;
+                    }
+                    bcmd << " -o \"" << tmp_bin.string() << "\"";
+                    std::string blog;
+                    int brc = run_cmd_capture(bcmd.str(), blog);
+                    if (brc == 0 && fs::is_regular_file(tmp_bin, ec)) {
+                        fs::rename(tmp_bin, bin_path, ec);
+                        fs::remove(fail_path, ec);
+                        have_bin = true;
+                    } else {
+                        fs::remove(tmp_bin, ec);
+                        native_reason = (brc == (124 << 8))
+                                            ? ("AOT compile timed out after " + std::to_string(aot_timeout_sec) + "s")
+                                            : ("AOT compile failed: " + first_error_line(blog));
+                        write_file_bytes(fail_path.string(),
+                                         reinterpret_cast<const uint8_t*>(native_reason.data()),
+                                         native_reason.size());
+                        if (!quiet) {
+                            std::cout << "    [mcj] native " << tool_name << " unavailable (" << native_reason << ")";
+                            if (!no_java_fallback) std::cout << "; falling back to JVM";
+                            std::cout << std::endl;
+                        }
+                    }
+                } else if (!have_bin) {
+                    native_reason = "not precompiled (set MCJ_NATIVE_TOOLS=1 to AOT-compile " + tool_name + ")";
+                }
+
+                if (have_bin) {
+                    int nrc = run_cmd_capture("\"" + bin_path.string() + "\" " + tool_args, out_log);
+                    if (nrc == 0) {
+                        return true;
+                    }
+                    native_reason = first_error_line(out_log);
+                    if (looks_like_aot_runtime_gap(out_log)) {
+                        std::string msg = "AOT runtime gap: " + native_reason;
+                        write_file_bytes(fail_path.string(),
+                                         reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+                    }
+                    if (!quiet) {
+                        std::cout << "    [mcj] native " << tool_name << " failed (" << native_reason << ")";
+                        if (!no_java_fallback) std::cout << "; falling back to JVM";
+                        std::cout << std::endl;
+                    }
+                }
+            }
+
+            if (no_java_fallback) {
+                err_out = "Native AOT " + tool_name + " failed and MCJ_NO_JAVA_FALLBACK=1 (" +
+                          (native_reason.empty() ? "unknown error" : native_reason) + ")";
+                if (!out_log.empty()) err_out += ":\n" + out_log;
+                return false;
+            }
+        }
+    }
+
+    if (no_java_fallback) {
+        err_out = "Java fallback disabled (MCJ_NO_JAVA_FALLBACK=1) and native " + tool_name + " could not be built";
+        return false;
+    }
+
+    int jrc = run_cmd_capture(jvm_cmd, out_log);
+    if (jrc != 0) {
+        err_out = tool_name + " failed:\n" + out_log;
+        return false;
+    }
+    return true;
 }
 
 std::string find_debug_keystore_path() {
@@ -981,11 +1188,18 @@ bool package_standalone_apk(
     std::string jh = detect_java_home();
     std::string java_bin = (fs::path(jh) / "bin/java").string();
     if (!fs::is_regular_file(java_bin, ec)) java_bin = "/usr/bin/java";
+    std::string java_env_prefix = "JAVA_HOME=\"" + jh + "\" PATH=\"" + jh + "/bin:$PATH\" ";
+    std::string apksigner_jar = bt_dir + "/lib/apksigner.jar";
 
     bool is_release = (variant == "release");
     fs::path stage_dex = out_base / "apk-dex-stage";
     fs::remove_all(stage_dex, ec);
     fs::create_directories(stage_dex, ec);
+
+    bool use_cached_libdex = false;
+    fs::path cached_lib_dex_dir;
+    std::string cached_lib_dex_sig;
+    std::string app_slot_name;
 
     // 1. Produce DEX files (Release R8 shrinking OR Debug cached library pre-dex + native mcj app dex)
     if (is_release && cfg.minify && fs::is_regular_file(d8_jar, ec)) {
@@ -1114,10 +1328,12 @@ bool package_standalone_apk(
             }
         }
 
-        std::string r8_log;
-        std::string r8_cmd = "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.R8 @\"" + r8_args.string() + "\"";
-        if (run_cmd_capture(r8_cmd, r8_log) != 0) {
-            err_out = "R8 release shrinking failed:\n" + r8_log;
+        std::string r8_log, r8_err;
+        std::string r8_tool_args = "@\"" + r8_args.string() + "\"";
+        std::string r8_cmd = java_env_prefix + "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.R8 " + r8_tool_args;
+        if (!run_sdk_tool_aot_or_jvm("r8", d8_jar, "com.android.tools.r8.R8", "stw",
+                                     r8_tool_args, r8_cmd, 180, /*auto_compile=*/false, quiet, r8_log, r8_err)) {
+            err_out = "R8 release shrinking failed:\n" + r8_err;
             return false;
         }
     } else {
@@ -1152,16 +1368,18 @@ bool package_standalone_apk(
                     if (fs::is_regular_file(dj, ec)) do_s << dj << "\n";
                 }
             }
-            std::string d8_log;
-            std::string d8_cmd = "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.D8 @\"" + d8_args.string() + "\"";
-            if (run_cmd_capture(d8_cmd, d8_log) != 0) {
-                err_out = "Dependency pre-dexing (d8) failed:\n" + d8_log;
+            std::string d8_log, d8_err;
+            std::string d8_tool_args = "@\"" + d8_args.string() + "\"";
+            std::string d8_cmd = java_env_prefix + "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.D8 " + d8_tool_args;
+            if (!run_sdk_tool_aot_or_jvm("d8", d8_jar, "com.android.tools.r8.D8", "none",
+                                         d8_tool_args, d8_cmd, 180, /*auto_compile=*/false, quiet, d8_log, d8_err)) {
+                err_out = "Dependency pre-dexing (d8) failed:\n" + d8_err;
                 return false;
             }
             write_file_bytes(lib_dex_sig_path.string(), reinterpret_cast<const uint8_t*>(want_sig.data()), want_sig.size());
         }
 
-        // Copy library DEXes (classes.dex .. classesN.dex) + inject native mcj app DEX as classes(N+1).dex!
+        // Determine slot for native mcj app DEX (classes(N+1).dex); lib DEXes are cached compressed below!
         int max_slot = 0;
         for (const auto& e : fs::directory_iterator(lib_dex_dir, ec)) {
             if (!e.is_regular_file()) continue;
@@ -1169,12 +1387,14 @@ bool package_standalone_apk(
             if (starts_with(fn, "classes") && ends_with(fn, ".dex")) {
                 int slot = (fn == "classes.dex") ? 1 : std::atoi(fn.c_str() + 7);
                 if (slot > max_slot) max_slot = slot;
-                fs::copy_file(e.path(), stage_dex / fn, fs::copy_options::overwrite_existing, ec);
             }
         }
-        std::string app_slot_name = (max_slot == 0) ? "classes.dex"
-                                                    : ("classes" + std::to_string(max_slot + 1) + ".dex");
+        app_slot_name = (max_slot == 0) ? "classes.dex"
+                                        : ("classes" + std::to_string(max_slot + 1) + ".dex");
         fs::copy_file(app_dex_path, stage_dex / app_slot_name, fs::copy_options::overwrite_existing, ec);
+        use_cached_libdex = (max_slot > 0);
+        cached_lib_dex_dir = lib_dex_dir;
+        cached_lib_dex_sig = want_sig;
     }
 
     // 2. Stage cached base APK payload: resources.ap_ + AAR/app assets + jni/*.so + JAR resources (META-INF/services)
@@ -1302,18 +1522,46 @@ bool package_standalone_apk(
         write_file_bytes(payload_sig_path.string(), reinterpret_cast<const uint8_t*>(want_psig.data()), want_psig.size());
     }
 
-    // 3. Inject DEX files (uncompressed -0) -> zipalign -p 4 -> apksigner
+    // 3. Inject DEX files (DEFLATE-compressed to match AGP APK size; set MCJ_UNCOMPRESSED_DEX=1 for -0)
+    //    -> zipalign -p 4 -> sign (cached AOT apksigner or JVM fallback).
     if (!quiet) {
         std::cout << "==> Packaging, zipaligning & signing " << fs::path(apk_out).filename().string() << "..." << std::endl;
     }
+    const std::string dex_zip_flag = env_flag_enabled("MCJ_UNCOMPRESSED_DEX") ? "-0" : "-6";
     fs::path unsigned_apk = out_base / "unsigned.apk";
     fs::path aligned_apk = out_base / "aligned.apk";
-    fs::copy_file(base_payload, unsigned_apk, fs::copy_options::overwrite_existing, ec);
-
     std::string zlog;
-    if (run_cmd_capture("cd \"" + stage_dex.string() + "\" && zip -q -0 \"" + unsigned_apk.string() + "\" classes*.dex", zlog) != 0) {
-        err_out = "Failed to inject DEX files into APK:\n" + zlog;
-        return false;
+
+    if (use_cached_libdex) {
+        // Pre-compress library DEXes once into base-with-libdex.apk so hot rebuilds only inject app DEX!
+        fs::path base_libdex = out_base / "base-with-libdex.apk";
+        fs::path base_libdex_sig = out_base / "base-with-libdex.sig";
+        std::string want_ldsig = hex64(fnv1a_64("v3|" + want_psig + "|" + cached_lib_dex_sig + "|" + dex_zip_flag));
+        std::string prev_ldsig;
+        if (!read_file_string(base_libdex_sig.string(), prev_ldsig) || prev_ldsig != want_ldsig ||
+            !fs::is_regular_file(base_libdex, ec)) {
+            fs::copy_file(base_payload, base_libdex, fs::copy_options::overwrite_existing, ec);
+            if (run_cmd_capture("cd \"" + cached_lib_dex_dir.string() + "\" && zip -q " + dex_zip_flag +
+                                " \"" + base_libdex.string() + "\" classes*.dex", zlog) != 0) {
+                err_out = "Failed to compress library DEX files into base APK:\n" + zlog;
+                return false;
+            }
+            write_file_bytes(base_libdex_sig.string(),
+                             reinterpret_cast<const uint8_t*>(want_ldsig.data()), want_ldsig.size());
+        }
+        fs::copy_file(base_libdex, unsigned_apk, fs::copy_options::overwrite_existing, ec);
+        if (run_cmd_capture("cd \"" + stage_dex.string() + "\" && zip -q " + dex_zip_flag +
+                            " \"" + unsigned_apk.string() + "\" \"" + app_slot_name + "\"", zlog) != 0) {
+            err_out = "Failed to inject app DEX into APK:\n" + zlog;
+            return false;
+        }
+    } else {
+        fs::copy_file(base_payload, unsigned_apk, fs::copy_options::overwrite_existing, ec);
+        if (run_cmd_capture("cd \"" + stage_dex.string() + "\" && zip -q " + dex_zip_flag +
+                            " \"" + unsigned_apk.string() + "\" classes*.dex", zlog) != 0) {
+            err_out = "Failed to inject DEX files into APK:\n" + zlog;
+            return false;
+        }
     }
 
     std::string alog;
@@ -1349,7 +1597,9 @@ bool package_standalone_apk(
         fs::path gen_ks = fs::path(get_cache_dir()) / "debug.keystore";
         if (!fs::is_regular_file(gen_ks, ec)) {
             std::string klog;
-            run_cmd_capture("keytool -genkeypair -v -keystore \"" + gen_ks.string() +
+            std::string keytool_bin = (fs::path(jh) / "bin/keytool").string();
+            if (!fs::is_regular_file(keytool_bin, ec)) keytool_bin = "keytool";
+            run_cmd_capture(java_env_prefix + "\"" + keytool_bin + "\" -genkeypair -v -keystore \"" + gen_ks.string() +
                             "\" -storepass android -alias androiddebugkey -keypass android "
                             "-keyalg RSA -keysize 2048 -validity 10000 -dname \"CN=Android Debug,O=Android,C=US\"", klog);
         }
@@ -1363,13 +1613,15 @@ bool package_standalone_apk(
     fs::path final_apk = fs::absolute(apk_out);
     if (final_apk.has_parent_path()) fs::create_directories(final_apk.parent_path(), ec);
 
-    std::string slog;
-    std::string sign_cmd = "\"" + apksigner + "\" sign --v4-signing-enabled false --ks \"" + ks_path +
-                           "\" --ks-pass \"pass:" + ks_pass + "\" --key-pass \"pass:" + key_pass +
-                           "\" --ks-key-alias \"" + key_alias + "\" --out \"" + final_apk.string() +
-                           "\" \"" + aligned_apk.string() + "\"";
-    if (run_cmd_capture(sign_cmd, slog) != 0) {
-        err_out = "apksigner failed:\n" + slog;
+    std::string slog, serr;
+    std::string sign_args = "sign --v4-signing-enabled false --ks \"" + ks_path +
+                            "\" --ks-pass \"pass:" + ks_pass + "\" --key-pass \"pass:" + key_pass +
+                            "\" --ks-key-alias \"" + key_alias + "\" --out \"" + final_apk.string() +
+                            "\" \"" + aligned_apk.string() + "\"";
+    std::string sign_cmd = java_env_prefix + "\"" + apksigner + "\" " + sign_args;
+    if (!run_sdk_tool_aot_or_jvm("apksigner", apksigner_jar, "com.android.apksigner.ApkSignerTool", "none",
+                                 sign_args, sign_cmd, 60, /*auto_compile=*/true, quiet, slog, serr)) {
+        err_out = "apksigner failed:\n" + serr;
         return false;
     }
     return true;

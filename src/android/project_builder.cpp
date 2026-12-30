@@ -354,11 +354,13 @@ bool repack_legacy_gradle_apk(
     fs::create_directories(stage_dir, ec);
     fs::copy_file(base_nodex, unsigned_apk, fs::copy_options::overwrite_existing, ec);
     fs::copy_file(dex_path, stage_dir / app_dex_name, fs::copy_options::overwrite_existing, ec);
-    if (std::system(("cd \"" + stage_dir.string() + "\" && zip -q -0 \"" + unsigned_apk.string() + "\" \"" + app_dex_name + "\"").c_str()) != 0) return false;
+    if (std::system(("cd \"" + stage_dir.string() + "\" && zip -q -6 \"" + unsigned_apk.string() + "\" \"" + app_dex_name + "\"").c_str()) != 0) return false;
     if (std::system(("\"" + zipalign + "\" -f -p 4 \"" + unsigned_apk.string() + "\" \"" + aligned_apk.string() + "\"").c_str()) != 0) return false;
     fs::path final_apk = fs::absolute(apk_out);
     if (final_apk.has_parent_path()) fs::create_directories(final_apk.parent_path(), ec);
-    return std::system(("\"" + apksigner + "\" sign --v4-signing-enabled false --ks \"" + keystore +
+    std::string jh = detect_java_home();
+    std::string env_prefix = "JAVA_HOME=\"" + jh + "\" PATH=\"" + jh + "/bin:$PATH\" ";
+    return std::system((env_prefix + "\"" + apksigner + "\" sign --v4-signing-enabled false --ks \"" + keystore +
                         "\" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey"
                         " --out \"" + final_apk.string() + "\" \"" + aligned_apk.string() + "\"").c_str()) == 0;
 }
@@ -378,7 +380,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
     auto dotenv = parse_dotenv_file(proj / ".env");
     VersionStamp ver = resolve_version_stamp(proj, cfg, dotenv, opts.bump_version, opts.version_code, opts.version_name);
 
-    std::string sdk_dir = detect_android_sdk();
+    std::string sdk_dir = detect_android_sdk(cfg.compile_sdk, proj.string());
     std::string android_jar = find_android_jar(sdk_dir, cfg.compile_sdk);
     if (android_jar.empty()) {
         std::cerr << "mcj build: cannot locate android.jar (compileSdk=" << cfg.compile_sdk << ")\n";

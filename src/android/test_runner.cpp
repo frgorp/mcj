@@ -103,7 +103,7 @@ int run_android_tests(const AndroidTestOptions& opts) {
     }
 
     McjProjectConfig cfg = load_project_config(proj);
-    std::string sdk_dir = detect_android_sdk();
+    std::string sdk_dir = detect_android_sdk(cfg.compile_sdk, proj.string());
     std::string android_jar = find_android_jar(sdk_dir, cfg.compile_sdk);
     if (android_jar.empty()) {
         std::cerr << "mcj test: cannot locate android.jar (compileSdk=" << cfg.compile_sdk << ")\n";

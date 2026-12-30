@@ -68,10 +68,12 @@ std::string replace_all(std::string s, std::string_view from, std::string_view t
 // Environment & Android SDK helpers
 std::string get_home_dir();
 std::string get_cache_dir();
-std::string detect_android_sdk();
+std::string get_self_exe_path();
+std::string detect_android_sdk(int preferred_api = 0, const std::string& project_dir = "");
 std::string find_android_jar(const std::string& sdk_dir, int preferred_api = 0);
 std::string find_build_tools_dir(const std::string& sdk_dir);
 std::string detect_java_home();
+int get_jdk_major_version(const std::string& java_home);
 
 // Parallel-for helper using std::thread pool
 void parallel_for(size_t count, const std::function<void(size_t)>& fn, size_t max_threads = 0);

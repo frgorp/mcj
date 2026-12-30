@@ -62,7 +62,8 @@ int run_android_lint(const AndroidLintOptions& opts) {
         return 1;
     }
 
-    std::string sdk_dir = detect_android_sdk();
+    McjProjectConfig cfg = load_project_config(proj);
+    std::string sdk_dir = detect_android_sdk(cfg.compile_sdk, proj.string());
     if (opts.sdk_lint) {
         std::string sdk_lint = find_sdk_lint_bin(sdk_dir);
         if (!sdk_lint.empty()) {
@@ -71,7 +72,6 @@ int run_android_lint(const AndroidLintOptions& opts) {
         }
     }
 
-    McjProjectConfig cfg = load_project_config(proj);
     std::vector<LintIssue> issues;
 
     // 1. Validate mcj.toml / SDK levels

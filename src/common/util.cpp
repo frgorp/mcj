@@ -1,6 +1,7 @@
 #include "common/util.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,7 +10,9 @@
 #include <sstream>
 #include <thread>
 #include <atomic>
+#include <unordered_set>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -196,16 +199,173 @@ std::string get_cache_dir() {
     return tmp_cache;
 }
 
-std::string detect_android_sdk() {
+std::string get_self_exe_path() {
+    char buf[4096];
+    ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return std::string(buf, static_cast<size_t>(n));
+    }
+    return "";
+}
+
+namespace {
+
+std::string to_lower_ascii(std::string_view s) {
+    std::string r;
+    r.reserve(s.size());
+    for (unsigned char c : s) r.push_back(static_cast<char>(std::tolower(c)));
+    return r;
+}
+
+std::string read_sdk_dir_from_local_properties(const std::string& project_dir) {
+    if (project_dir.empty()) return "";
+    std::string content;
+    fs::path lp = fs::path(project_dir) / "local.properties";
+    if (!read_file_string(lp.string(), content)) return "";
+    std::istringstream iss(content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string s = trim(line);
+        if (s.empty() || s[0] == '#' || s[0] == '!') continue;
+        if (!starts_with(s, "sdk.dir")) continue;
+        size_t pos = 7;
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) ++pos;
+        if (pos >= s.size() || (s[pos] != '=' && s[pos] != ':')) continue;
+        std::string raw = trim(std::string_view(s).substr(pos + 1));
+        std::string out;
+        out.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == '\\' && i + 1 < raw.size()) {
+                out.push_back(raw[++i]);
+            } else {
+                out.push_back(raw[i]);
+            }
+        }
+        return out;
+    }
+    return "";
+}
+
+int score_android_sdk(const std::string& dir, int preferred_api) {
+    std::error_code ec;
+    if (dir.empty() || !fs::is_directory(dir, ec)) return -1;
+    fs::path root(dir);
+    bool has_platforms = fs::is_directory(root / "platforms", ec);
+    bool has_bt = fs::is_directory(root / "build-tools", ec);
+    if (!has_platforms && !has_bt) return -1;
+
+    int score = 0;
+    if (preferred_api > 0 &&
+        fs::is_regular_file(root / "platforms" / ("android-" + std::to_string(preferred_api)) / "android.jar", ec)) {
+        score += 10000;
+    }
+    int max_api = 0;
+    if (has_platforms) {
+        for (const auto& entry : fs::directory_iterator(root / "platforms", ec)) {
+            if (!entry.is_directory(ec)) continue;
+            std::string name = entry.path().filename().string();
+            if (!starts_with(name, "android-")) continue;
+            if (!fs::is_regular_file(entry.path() / "android.jar", ec)) continue;
+            int api = std::atoi(name.c_str() + 8);
+            if (api > max_api) max_api = api;
+        }
+    }
+    score += max_api * 10;
+    if (has_bt) {
+        for (const auto& entry : fs::directory_iterator(root / "build-tools", ec)) {
+            if (entry.is_directory(ec) && fs::is_regular_file(entry.path() / "aapt2", ec)) {
+                score += 500;
+                break;
+            }
+        }
+    }
+    if (fs::is_directory(root / "ndk", ec)) score += 10;
+    return score;
+}
+
+std::vector<int> parse_dotted_version(const std::string& s) {
+    std::vector<int> parts;
+    size_t i = 0;
+    while (i < s.size()) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) break;
+        int v = 0;
+        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+            v = v * 10 + (s[i++] - '0');
+        }
+        parts.push_back(v);
+        if (i < s.size() && s[i] == '.') ++i;
+        else break;
+    }
+    return parts;
+}
+
+} // namespace
+
+std::string detect_android_sdk(int preferred_api, const std::string& project_dir) {
+    std::error_code ec;
+    // 1. Honor explicit environment variables first if they exist and look like an SDK.
     if (const char* env = std::getenv("ANDROID_HOME")) {
-        if (*env && fs::is_directory(env)) return env;
+        if (*env && fs::is_directory(env, ec)) return env;
     }
     if (const char* env = std::getenv("ANDROID_SDK_ROOT")) {
-        if (*env && fs::is_directory(env)) return env;
+        if (*env && fs::is_directory(env, ec)) return env;
     }
-    std::string def = get_home_dir() + "/Android/Sdk";
-    if (fs::is_directory(def)) return def;
-    return "";
+
+    // 2. Gather candidate SDK locations (local.properties, standard paths, ~/.cache/*).
+    struct Cand { std::string path; int bonus; };
+    std::vector<Cand> cands;
+    std::unordered_set<std::string> seen;
+    auto add_cand = [&](const std::string& p, int bonus) {
+        if (p.empty() || !fs::is_directory(p, ec)) return;
+        std::string canon = fs::weakly_canonical(p, ec).string();
+        if (canon.empty()) canon = p;
+        if (seen.insert(canon).second) cands.push_back({canon, bonus});
+    };
+
+    std::string lp_sdk = read_sdk_dir_from_local_properties(project_dir);
+    if (!lp_sdk.empty()) add_cand(lp_sdk, 5000);
+
+    std::string home = get_home_dir();
+    add_cand(home + "/Android/Sdk", 100);
+    add_cand(home + "/Library/Android/sdk", 100);
+    add_cand("/opt/android-sdk", 50);
+    add_cand("/usr/lib/android-sdk", 50);
+    add_cand(home + "/.cache/mcj/android-sdk", 80);
+    add_cand(home + "/.cache/classicmaclauncher-sdk", 60);
+    add_cand(home + "/.cache/mulingo-toolchain/android-sdk", 40);
+
+    fs::path cache_root = fs::path(home) / ".cache";
+    if (fs::is_directory(cache_root, ec)) {
+        for (const auto& d1 : fs::directory_iterator(cache_root, ec)) {
+            if (!d1.is_directory(ec)) continue;
+            std::string n1 = to_lower_ascii(d1.path().filename().string());
+            if (n1.find("sdk") != std::string::npos) {
+                add_cand(d1.path().string(), 20);
+            }
+            if (n1.find("toolchain") != std::string::npos || n1.find("android") != std::string::npos) {
+                for (const auto& d2 : fs::directory_iterator(d1.path(), ec)) {
+                    if (!d2.is_directory(ec)) continue;
+                    std::string n2 = to_lower_ascii(d2.path().filename().string());
+                    if (n2.find("sdk") != std::string::npos) {
+                        add_cand(d2.path().string(), 20);
+                    }
+                }
+            }
+        }
+    }
+
+    int best_score = -1;
+    std::string best_path;
+    for (const auto& c : cands) {
+        int s = score_android_sdk(c.path, preferred_api);
+        if (s < 0) continue;
+        if (s + c.bonus > best_score) {
+            best_score = s + c.bonus;
+            best_path = c.path;
+        }
+    }
+    return best_path;
 }
 
 std::string find_android_jar(const std::string& sdk_dir, int preferred_api) {
@@ -246,25 +406,110 @@ std::string find_build_tools_dir(const std::string& sdk_dir) {
         if (entry.is_directory()) versions.push_back(entry.path().filename().string());
     }
     if (versions.empty()) return "";
-    std::sort(versions.begin(), versions.end());
+    std::sort(versions.begin(), versions.end(), [](const std::string& a, const std::string& b) {
+        auto va = parse_dotted_version(a);
+        auto vb = parse_dotted_version(b);
+        if (va != vb) return va < vb;
+        return a < b;
+    });
     return (bt / versions.back()).string();
 }
 
+int get_jdk_major_version(const std::string& java_home) {
+    if (java_home.empty()) return 0;
+    std::string rel;
+    if (!read_file_string((fs::path(java_home) / "release").string(), rel)) return 0;
+    std::istringstream iss(rel);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string s = trim(line);
+        if (!starts_with(s, "JAVA_VERSION=")) continue;
+        std::string val = trim(std::string_view(s).substr(13));
+        if (val.size() >= 2 && (val.front() == '"' || val.front() == '\'')) {
+            val = val.substr(1, val.size() - 2);
+        }
+        auto parts = parse_dotted_version(val);
+        if (parts.empty()) return 0;
+        if (parts[0] == 1 && parts.size() >= 2) return parts[1]; // e.g. 1.8.0 -> 8
+        return parts[0];
+    }
+    return 0;
+}
+
 std::string detect_java_home() {
+    std::error_code ec;
     if (const char* env = std::getenv("JAVA_HOME")) {
-        if (*env && fs::is_regular_file(fs::path(env) / "bin/java")) return env;
+        if (*env && fs::is_regular_file(fs::path(env) / "bin/java", ec)) return env;
     }
-    // Prefer JDK 21/17 for Kotlin/Android compatibility, fall back to system
-    const char* candidates[] = {
-        "/usr/lib/jvm/java-21-openjdk-amd64",
-        "/usr/lib/jvm/java-17-openjdk-amd64",
-        "/usr/lib/jvm/default-java",
-        "/usr/lib/jvm/java-25-openjdk-amd64",
+
+    std::vector<std::string> cands;
+    std::unordered_set<std::string> seen;
+    auto add_cand = [&](const std::string& p) {
+        if (p.empty() || !fs::is_regular_file(fs::path(p) / "bin/java", ec)) return;
+        std::string canon = fs::weakly_canonical(p, ec).string();
+        if (canon.empty()) canon = p;
+        if (seen.insert(canon).second) cands.push_back(canon);
     };
-    for (const char* c : candidates) {
-        if (fs::is_regular_file(fs::path(c) / "bin/java")) return c;
+    auto scan_children = [&](const fs::path& dir, const char* prefix_filter) {
+        if (!fs::is_directory(dir, ec)) return;
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            if (!e.is_directory(ec)) continue;
+            if (prefix_filter && *prefix_filter) {
+                std::string name = to_lower_ascii(e.path().filename().string());
+                if (name.find(prefix_filter) == std::string::npos) continue;
+            }
+            add_cand(e.path().string());
+        }
+    };
+
+    std::string home = get_home_dir();
+    add_cand("/usr/lib/jvm/java-21-openjdk-amd64");
+    add_cand("/usr/lib/jvm/java-17-openjdk-amd64");
+    scan_children(fs::path(home) / ".cache/mcj", "jdk");
+    scan_children(fs::path(home) / ".cache/mulingo-toolchain", "jdk");
+    scan_children(fs::path(home) / ".jdks", "");
+    scan_children(fs::path(home) / ".sdkman/candidates/java", "");
+    scan_children("/usr/lib/jvm", "");
+    if (fs::is_directory("/Library/Java/JavaVirtualMachines", ec)) {
+        for (const auto& e : fs::directory_iterator("/Library/Java/JavaVirtualMachines", ec)) {
+            add_cand((e.path() / "Contents/Home").string());
+        }
     }
-    return "/usr";
+    if (const char* path_env = std::getenv("PATH")) {
+        for (const auto& part : split_string(path_env, ':')) {
+            if (part.empty()) continue;
+            fs::path jb = fs::path(part) / "java";
+            if (fs::is_regular_file(jb, ec)) {
+                fs::path real_jb = fs::canonical(jb, ec);
+                if (!ec && real_jb.has_parent_path() && real_jb.parent_path().has_parent_path()) {
+                    add_cand(real_jb.parent_path().parent_path().string());
+                }
+            }
+        }
+    }
+
+    // Prefer full JDKs (with jmods/java.base.jmod) over JRE-only dirs, and
+    // Kotlin-2.0.21-compatible JDK 17-21 over JDK 25+/27+ or older JDK 8/11.
+    int best_score = -1000000;
+    std::string best_path;
+    for (const auto& c : cands) {
+        bool has_jmod = fs::is_regular_file(fs::path(c) / "jmods/java.base.jmod", ec);
+        bool has_javac = fs::is_regular_file(fs::path(c) / "bin/javac", ec);
+        int ver = get_jdk_major_version(c);
+        int score = 0;
+        if (has_jmod) score += 10000;
+        if (has_javac) score += 1000;
+        if (ver == 21) score += 5000;
+        else if (ver >= 17 && ver <= 21) score += 4000 + ver;
+        else if (ver >= 11 && ver <= 24) score += 2000 + ver;
+        else if (ver >= 25) score += 1000 - std::min(ver, 500);
+        else if (ver == 8) score += 500;
+        if (score > best_score) {
+            best_score = score;
+            best_path = c;
+        }
+    }
+    return best_path.empty() ? "/usr" : best_path;
 }
 
 void parallel_for(size_t count, const std::function<void(size_t)>& fn, size_t max_threads) {
