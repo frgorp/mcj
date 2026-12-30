@@ -9,6 +9,8 @@
 #include "kotlin/daemon_client.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -247,6 +249,224 @@ uint64_t hash_file_fast(const std::string& path) {
     std::vector<uint8_t> b;
     if (!read_file_bytes(path, b)) return 0;
     return fnv1a_64(b.data(), b.size());
+}
+
+// Fast in-memory DEX inspector: returns true if ALL class_defs in `dex` belong to `ns_prefix`
+// (e.g. "Lcom/frgorp/memories/") and none are R / R$* resource classes.
+bool is_pure_app_dex(const std::vector<uint8_t>& dex, const std::string& ns_prefix) {
+    if (dex.size() < 112 || ns_prefix.empty()) return false;
+    if (std::memcmp(dex.data(), "dex\n", 4) != 0) return false;
+    auto rd32 = [&](size_t off) -> uint32_t {
+        return uint32_t(dex[off]) | (uint32_t(dex[off + 1]) << 8) |
+               (uint32_t(dex[off + 2]) << 16) | (uint32_t(dex[off + 3]) << 24);
+    };
+    uint32_t str_cnt = rd32(56), str_off = rd32(60);
+    uint32_t typ_cnt = rd32(64), typ_off = rd32(68);
+    uint32_t cls_cnt = rd32(96), cls_off = rd32(100);
+    if (cls_cnt == 0) return false;
+    if (cls_off + uint64_t(cls_cnt) * 32 > dex.size()) return false;
+
+    std::string r_exact = ns_prefix + "R;";
+    std::string r_inner = ns_prefix + "R$";
+
+    for (uint32_t i = 0; i < cls_cnt; ++i) {
+        uint32_t tidx = rd32(cls_off + i * 32);
+        if (tidx >= typ_cnt) return false;
+        uint32_t sidx = rd32(typ_off + tidx * 4);
+        if (sidx >= str_cnt) return false;
+        uint32_t sdata = rd32(str_off + sidx * 4);
+        if (sdata >= dex.size()) return false;
+        // Skip ULEB128 utf16_size
+        size_t p = sdata;
+        while (p < dex.size() && (dex[p] & 0x80)) ++p;
+        ++p;
+        if (p >= dex.size()) return false;
+        const char* desc = reinterpret_cast<const char*>(dex.data() + p);
+        size_t max_len = dex.size() - p;
+        size_t slen = strnlen(desc, max_len);
+        std::string_view sv(desc, slen);
+        if (!starts_with(sv, ns_prefix)) return false;
+        if (sv == r_exact || starts_with(sv, r_inner)) return false;
+    }
+    return true;
+}
+
+std::string find_debug_keystore() {
+    std::string home = get_home_dir();
+    const std::string candidates[] = {
+        home + "/.android/debug.keystore",
+        home + "/.cache/mulingo-toolchain/debug.keystore",
+    };
+    std::error_code ec;
+    for (const auto& c : candidates) {
+        if (fs::is_regular_file(c, ec)) return c;
+    }
+    return "";
+}
+
+int run_shell(const std::string& cmd) {
+    return std::system(cmd.c_str());
+}
+
+bool repack_and_sign_apk(
+    const fs::path& proj,
+    const fs::path& out_base,
+    const fs::path& dex_path,
+    const std::string& namespace_pkg,
+    const std::string& sdk_dir,
+    const std::string& apk_out) {
+    std::error_code ec;
+    fs::path base_apk = proj / "app/build/outputs/apk/debug/app-debug.apk";
+    if (!fs::is_regular_file(base_apk, ec)) {
+        base_apk = proj / "app/build/outputs/apk/release/app-release.apk";
+    }
+    if (!fs::is_regular_file(base_apk, ec)) {
+        std::cerr << "mcj build --apk: no base APK found at app/build/outputs/apk/{debug,release}/\n";
+        return false;
+    }
+
+    std::string bt_dir = find_build_tools_dir(sdk_dir);
+    if (bt_dir.empty()) {
+        std::cerr << "mcj build --apk: Android build-tools not found under " << sdk_dir << "\n";
+        return false;
+    }
+    std::string zipalign = bt_dir + "/zipalign";
+    std::string apksigner = bt_dir + "/apksigner";
+    std::string keystore = find_debug_keystore();
+    if (keystore.empty()) {
+        std::cerr << "mcj build --apk: debug.keystore not found in ~/.android or ~/.cache/mulingo-toolchain\n";
+        return false;
+    }
+
+    fs::path base_nodex = out_base / "base-nodex.apk";
+    fs::path dex_slot_file = out_base / "app-dex-slot.txt";
+    std::string base_sig = hex64(fnv1a_64(base_apk.string() + ":" + std::to_string(fs::file_size(base_apk, ec))));
+    std::string app_dex_name;
+
+    {
+        std::ifstream in(dex_slot_file);
+        std::string sig_line, name_line;
+        if (std::getline(in, sig_line) && std::getline(in, name_line) &&
+            sig_line == base_sig && fs::is_regular_file(base_nodex, ec)) {
+            app_dex_name = name_line;
+        }
+    }
+
+    // Build cached base-nodex.apk once (strip old app dexes + META-INF signatures, renumber kept library dexes contiguously!)
+    if (app_dex_name.empty()) {
+        ZipArchive apk_zip;
+        if (!apk_zip.open_file(base_apk.string())) {
+            std::cerr << "mcj build --apk: failed to open base APK: " << base_apk.string() << "\n";
+            return false;
+        }
+        std::string ns_prefix = namespace_pkg.empty() ? "" : ("L" + dot_to_slash(namespace_pkg) + "/");
+
+        std::vector<std::pair<int, const ZipEntry*>> dex_entries;
+        std::vector<std::string> to_delete;
+        for (const auto& e : apk_zip.entries()) {
+            if (starts_with(e.name, "META-INF/") &&
+                (ends_with(e.name, ".SF") || ends_with(e.name, ".RSA") ||
+                 ends_with(e.name, ".DSA") || ends_with(e.name, ".EC") || ends_with(e.name, "/MANIFEST.MF"))) {
+                to_delete.push_back(e.name);
+            } else if (starts_with(e.name, "classes") && ends_with(e.name, ".dex") && e.name.find('/') == std::string::npos) {
+                int num = 1;
+                if (e.name != "classes.dex") num = std::atoi(e.name.c_str() + 7);
+                dex_entries.push_back({num, &e});
+            }
+        }
+        std::sort(dex_entries.begin(), dex_entries.end());
+
+        std::vector<const ZipEntry*> kept_dexes;
+        std::vector<bool> is_app(dex_entries.size(), false);
+        parallel_for(dex_entries.size(), [&](size_t i) {
+            std::vector<uint8_t> raw;
+            if (apk_zip.extract_entry(*dex_entries[i].second, raw)) {
+                is_app[i] = is_pure_app_dex(raw, ns_prefix);
+            }
+        });
+
+        int first_removed_idx = -1;
+        for (size_t i = 0; i < dex_entries.size(); ++i) {
+            if (is_app[i]) {
+                if (first_removed_idx < 0) first_removed_idx = int(i);
+                to_delete.push_back(dex_entries[i].second->name);
+            } else {
+                kept_dexes.push_back(dex_entries[i].second);
+            }
+        }
+
+        fs::copy_file(base_apk, base_nodex, fs::copy_options::overwrite_existing, ec);
+
+        // Renumber any kept dexes that sat after the first removed dex shard
+        fs::path renum_dir = out_base / "renum-dex";
+        fs::remove_all(renum_dir, ec);
+        fs::create_directories(renum_dir, ec);
+
+        std::vector<std::string> renum_add;
+        for (size_t k = 0; k < kept_dexes.size(); ++k) {
+            std::string want_name = (k == 0) ? "classes.dex" : ("classes" + std::to_string(k + 1) + ".dex");
+            if (kept_dexes[k]->name != want_name) {
+                to_delete.push_back(kept_dexes[k]->name);
+                std::vector<uint8_t> raw;
+                apk_zip.extract_entry(*kept_dexes[k], raw);
+                write_file_bytes((renum_dir / want_name).string(), raw);
+                renum_add.push_back(want_name);
+            }
+        }
+
+        if (!to_delete.empty()) {
+            std::string cmd = "zip -q -d \"" + base_nodex.string() + "\"";
+            for (const auto& d : to_delete) cmd += " \"" + d + "\"";
+            run_shell(cmd);
+        }
+        if (!renum_add.empty()) {
+            std::string cmd = "cd \"" + renum_dir.string() + "\" && zip -q -0 \"" + base_nodex.string() + "\"";
+            for (const auto& a : renum_add) cmd += " \"" + a + "\"";
+            if (run_shell(cmd) != 0) {
+                std::cerr << "mcj build --apk: failed to renumber library dexes\n";
+                return false;
+            }
+        }
+        fs::remove_all(renum_dir, ec);
+
+        size_t next_slot = kept_dexes.size() + 1;
+        app_dex_name = (next_slot == 1) ? "classes.dex" : ("classes" + std::to_string(next_slot) + ".dex");
+        std::ofstream out(dex_slot_file);
+        out << base_sig << "\n" << app_dex_name << "\n";
+    }
+
+    // Patch fresh app DEX into base-nodex.apk -> zipalign -> apksigner
+    fs::path unsigned_apk = out_base / "unsigned.apk";
+    fs::path aligned_apk = out_base / "aligned.apk";
+    fs::path stage_dir = out_base / "dex-stage";
+    fs::create_directories(stage_dir, ec);
+
+    fs::copy_file(base_nodex, unsigned_apk, fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(dex_path, stage_dir / app_dex_name, fs::copy_options::overwrite_existing, ec);
+
+    std::string zip_cmd = "cd \"" + stage_dir.string() + "\" && zip -q -0 \"" + unsigned_apk.string() + "\" \"" + app_dex_name + "\"";
+    if (run_shell(zip_cmd) != 0) {
+        std::cerr << "mcj build --apk: failed to inject " << app_dex_name << "\n";
+        return false;
+    }
+
+    std::string align_cmd = "\"" + zipalign + "\" -f -p 4 \"" + unsigned_apk.string() + "\" \"" + aligned_apk.string() + "\"";
+    if (run_shell(align_cmd) != 0) {
+        std::cerr << "mcj build --apk: zipalign failed\n";
+        return false;
+    }
+
+    fs::path final_apk = fs::absolute(apk_out);
+    if (final_apk.has_parent_path()) fs::create_directories(final_apk.parent_path(), ec);
+
+    std::string sign_cmd = "\"" + apksigner + "\" sign --v4-signing-enabled false --ks \"" + keystore +
+                           "\" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey"
+                           " --out \"" + final_apk.string() + "\" \"" + aligned_apk.string() + "\"";
+    if (run_shell(sign_cmd) != 0) {
+        std::cerr << "mcj build --apk: apksigner failed\n";
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -536,19 +756,35 @@ int build_android_project(const AndroidBuildOptions& opts) {
         ms_dex = t_dex.elapsed_ms();
     }
 
+    // 6. Optional fast APK repack + zipalign + apksigner!
+    double ms_apk = 0.0;
+    if (!opts.apk_out.empty()) {
+        Timer t_apk;
+        if (!repack_and_sign_apk(proj, out_base, dex_path, meta.namespace_pkg, sdk_dir, opts.apk_out)) {
+            return 1;
+        }
+        ms_apk = t_apk.elapsed_ms();
+    }
+
     if (opts.stats || true) {
         std::cout << "[mcj build] " << proj.filename().string() << " (" << opts.variant << "): ";
-        if (!any_compiled) {
+        if (!any_compiled && opts.apk_out.empty()) {
             std::cout << "UP-TO-DATE in " << total_t.elapsed_ms() << " ms "
                       << "(cp=" << ms_cp_resolve << "ms, scan=" << ms_scan << "ms)\n";
         } else {
             std::cout << kt_files.size() << " .kt + " << java_files.size() << " .java";
-            if (opts.emit_dex) std::cout << " -> " << class_count << " classes, " << dex_size << " B dex";
-            else std::cout << " -> compiled (.class)";
+            if (opts.emit_dex) {
+                if (class_count > 0) std::cout << " -> " << class_count << " classes, " << dex_size << " B dex";
+                else std::cout << " -> cached dex";
+            } else {
+                std::cout << " -> compiled (.class)";
+            }
+            if (!opts.apk_out.empty()) std::cout << " -> " << opts.apk_out;
             std::cout << " in " << total_t.elapsed_ms() << " ms "
                       << "(cp=" << ms_cp_resolve << "ms [" << cp_jars.size() << " jars], "
                       << "scan=" << ms_scan << "ms, java=" << ms_java << "ms, kt=" << ms_kt << "ms";
             if (opts.emit_dex) std::cout << ", dex=" << ms_dex << "ms";
+            if (!opts.apk_out.empty()) std::cout << ", apk=" << ms_apk << "ms";
             std::cout << ")\n";
         }
     }

@@ -34,6 +34,22 @@ std::string find_gradle_artifact_jar(const std::string& group, const std::string
     return "";
 }
 
+std::string find_daemon_jar() {
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        fs::path exe_dir = fs::path(buf).parent_path();
+        fs::path c1 = exe_dir / "../daemon/mcjd.jar";
+        if (fs::is_regular_file(c1)) return fs::canonical(c1).string();
+        fs::path c2 = exe_dir / "daemon/mcjd.jar";
+        if (fs::is_regular_file(c2)) return fs::canonical(c2).string();
+    }
+    fs::path c3 = fs::current_path() / "daemon/mcjd.jar";
+    if (fs::is_regular_file(c3)) return c3.string();
+    return "";
+}
+
 std::string find_daemon_source() {
     // 1. Check relative to /proc/self/exe
     char buf[4096];
@@ -173,49 +189,51 @@ bool ensure_daemon_started(const KotlinToolchain& tc, std::string& err_out) {
         return false;
     }
 
-    std::string daemon_src = find_daemon_source();
-    if (daemon_src.empty()) {
-        err_out = "Cannot locate daemon/McjKotlinDaemon.java";
-        return false;
-    }
-
-    std::string daemon_dir = get_cache_dir() + "/mcjd-" + tc.version;
-    fs::create_directories(daemon_dir);
-    std::string daemon_cls = daemon_dir + "/McjKotlinDaemon.class";
-
-    // Compile McjKotlinDaemon.java if missing or older than source
-    bool need_compile = !fs::is_regular_file(daemon_cls);
-    if (!need_compile) {
-        std::error_code ec;
-        if (fs::last_write_time(daemon_src, ec) > fs::last_write_time(daemon_cls, ec)) {
-            need_compile = true;
-        }
-    }
-
     std::string jh = detect_java_home();
     std::string java_bin = (fs::path(jh) / "bin/java").string();
-    std::string javac_bin = (fs::path(jh) / "bin/javac").string();
-    if (!fs::is_regular_file(javac_bin)) javac_bin = "/usr/bin/javac";
     if (!fs::is_regular_file(java_bin)) java_bin = "/usr/bin/java";
 
-    if (need_compile) {
-        std::string cmd = "\"" + javac_bin + "\" --release 17 -cp \"" + tc.build_tools_api + ":" + tc.stdlib +
-                          "\" -d \"" + daemon_dir + "\" \"" + daemon_src + "\" 2>&1";
-        FILE* p = popen(cmd.c_str(), "r");
-        std::string out;
-        if (p) {
-            char b[512];
-            while (fgets(b, sizeof(b), p)) out += b;
-            int rc = pclose(p);
-            if (rc != 0) {
-                err_out = "Failed to compile McjKotlinDaemon.java:\n" + out;
-                return false;
+    // Prefer prebuilt daemon/mcjd.jar (requires zero JDK/javac on target machine!)
+    std::string daemon_cp_entry = find_daemon_jar();
+    if (daemon_cp_entry.empty()) {
+        std::string daemon_src = find_daemon_source();
+        if (daemon_src.empty()) {
+            err_out = "Cannot locate daemon/mcjd.jar or daemon/McjKotlinDaemon.java";
+            return false;
+        }
+        std::string daemon_dir = get_cache_dir() + "/mcjd-" + tc.version;
+        fs::create_directories(daemon_dir);
+        std::string daemon_cls = daemon_dir + "/McjKotlinDaemon.class";
+
+        bool need_compile = !fs::is_regular_file(daemon_cls);
+        if (!need_compile) {
+            std::error_code ec;
+            if (fs::last_write_time(daemon_src, ec) > fs::last_write_time(daemon_cls, ec)) {
+                need_compile = true;
             }
         }
+        if (need_compile) {
+            std::string javac_bin = (fs::path(jh) / "bin/javac").string();
+            if (!fs::is_regular_file(javac_bin)) javac_bin = "/usr/bin/javac";
+            std::string cmd = "\"" + javac_bin + "\" --release 17 -cp \"" + tc.build_tools_api + ":" + tc.stdlib +
+                              "\" -d \"" + daemon_dir + "\" \"" + daemon_src + "\" 2>&1";
+            FILE* p = popen(cmd.c_str(), "r");
+            std::string out;
+            if (p) {
+                char b[512];
+                while (fgets(b, sizeof(b), p)) out += b;
+                int rc = pclose(p);
+                if (rc != 0) {
+                    err_out = "Failed to compile McjKotlinDaemon.java:\n" + out;
+                    return false;
+                }
+            }
+        }
+        daemon_cp_entry = daemon_dir;
     }
 
     // Build daemon classpath
-    std::string dcp = daemon_dir + ":" + tc.build_tools_api + ":" + tc.build_tools_impl + ":" +
+    std::string dcp = daemon_cp_entry + ":" + tc.build_tools_api + ":" + tc.build_tools_impl + ":" +
                       tc.compiler_embeddable + ":" + tc.stdlib;
     if (!tc.reflect.empty()) dcp += ":" + tc.reflect;
     if (!tc.daemon_embeddable.empty()) dcp += ":" + tc.daemon_embeddable;

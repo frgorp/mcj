@@ -9,6 +9,7 @@ struct AndroidBuildOptions {
     std::string project_dir;
     std::string variant = "debug"; // "debug" or "release"
     std::string out_dir;           // defaults to <project>/app/build/mcj/<variant>
+    std::string apk_out;           // if non-empty, repackage & sign sideloadable APK here
     bool emit_dex = true;
     bool clean = false;
     bool stats = false;

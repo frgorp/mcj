@@ -17,24 +17,30 @@ Working right now:
 - **Native Java Frontend & Type Checker (`src/java/`)**: Multi-threaded lexer, recursive-descent parser, semantic analyzer, generics erasure, overload & varargs resolution, constant folding, inner/nested/anonymous classes (with `this$0` & captured `val$...`), enums, records, and **lambda/method-reference desugaring into synthetic classes** (Android DEX-ready without `LambdaMetafactory`).
 - **JVM `.class` Bytecode Emitter (`src/java/codegen.cpp`)**: Constant pool deduplication, full JVM instruction emission, `LineNumberTable`, `SourceFile`, `ConstantValue`, exception tables, classfile v49.0 (passes `java -Xverify:all` and `d8`).
 - **Multi-Threaded Native Android `.dex` Emitter (`src/dex/`)**: Parallel JVM-bytecode-to-Dalvik-register translator (tight `max_stack_seen` register sizing, `tableswitch`, `lookupswitch`, `wide`, `dup*`) + canonical DEX v035 writer (exact unsigned MUTF-8/UTF-16 sorted `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, topologically sorted `class_defs`, `static_values_off` `encoded_array_item`s, full class/field/method/parameter `annotations_directory_item`s, disjoint `try_item` splitting, SHA-1 signature, Adler-32 checksum). Passes Android's official `dexdump -d` across all 1,703 classes of `memories`.
-- **Android Kotlin+Compose Project Builder (`src/android/project_builder.cpp`) & Persistent Hot K2 Daemon (`daemon/McjKotlinDaemon.java`, `src/kotlin/daemon_client.cpp`)**:
+- **Native C++ Kotlin Frontend (`src/kotlin/kt_frontend.cpp`)**: Parses plain `.kt` files directly in C++ (`data class`, `object`, `enum class`, `interface`, primary constructors, `when`, ranges `1..5`/`until`, string templates `"$x=${a+b}"`, Elvis `?:`, safe calls `?.`, top-level `fun main()`) and lowers into `mcj`'s AST for **~20 ms zero-JVM** `.class` + `.dex` compilation (including mixed `.kt` + `.java` batches). Automatically hands off to `mcjd` K2 if a `.kt` file uses `@Composable`, `@Serializable`, `suspend`, `sealed`, `by`, etc.
+- **Android Kotlin+Compose Project Builder (`src/android/project_builder.cpp`) & Persistent Hot K2 Daemon (`daemon/McjKotlinDaemon.java`, `daemon/mcjd.jar`)**:
+  - Bundles pre-compiled `daemon/mcjd.jar` so zero `javac`/JDK is required on target machines.
+  - Supports `--apk <out.apk>` to strip old app DEX shards, renumber library DEXes, inject freshly compiled `mcj` `classes.dex`, `zipalign`, and sign via `apksigner` (~0.83 s APK repack; ~2.6 s hot 1-file edit → signed `./memories.apk`).
   - Parses AGP's `dependencies.pb` natively in C++ to resolve the full JAR/AAR compile classpath in ~1 ms without invoking Gradle.
   - Compiles `.java` files (`BuildConfig.java`, etc.) natively in C++.
   - Runs a persistent Unix-socket Kotlin 2.0.21 K2 daemon (`mcjd`) embedding `kotlin-build-tools-api` (`CompilationService`) + Compose + Serialization plugins with `keepIncrementalCompilationCachesInMemory(true)`, `assureNoClasspathSnapshotsChanges(true)`, and `-Xstring-concat=inline -Xlambdas=class -Xsam-conversions=class` (zero `invokedynamic` -> direct native `mcj dex`!).
   - Uses native parallel FNV-1a file hashing to feed exact `SourcesChanges.Known(modified, removed)` deltas in ~3 ms.
 - **CLI (`src/main.cpp`)**: `javac`-compatible flags (`-d`, `-cp`, `@argfile`), `--dex`, `--dex-only`, `--stats`, `mcj dex`, `mcj build <android-project-dir>`, and `mcj daemon [status|start|stop]`.
 
-### Measured Benchmarks (v0.2)
+### Measured Benchmarks (v0.3)
 
 1. **Pure Android Java** — 11 files (SDL2 Android + `memories`/`classicmaclauncher` `BuildConfig.java`, 5,702 LOC -> 53 classes -> `classes.dex`, `dexdump` verified):
    - `javac -source 17 -target 17` (1,297 ms) + `d8` (1,496 ms) = **2,793 ms**
-   - **`mcj`** (`.class` + `.dex`, warm `.mcjidx` cache) = **44.8 ms** (**62× faster**)
-2. **`memories`** (Android Kotlin + Jetpack Compose + `kotlinx.serialization` + Coroutines, 53 `.kt` + 1 `.java`, 46k LOC -> **1,702 classes**, 3.02 MB `classes.dex`, `dexdump` verified):
-   - No-op incremental check: **7.8 ms**
-   - Hot 1-file incremental edit (`--no-dex`, AI agent compile-check): **1.13 s**
-   - Hot 1-file incremental edit (with full 1,702-class `classes.dex`): **1.78 s** (native `dex` step: **310 ms**)
-3. **`classicmaclauncher`** (Android Kotlin + Compose, 20 `.kt` + 1 `.java` -> **366 classes**, 574 KB `classes.dex`, `dexdump` verified):
-   - Clean build: **11.3 s** (native `dex` step: **63.6 ms**)
+   - **`mcj`** (`.class` + `.dex`, warm `.mcjidx` cache) = **44.8–59.7 ms** (**~50–62× faster**)
+2. **Native C++ Plain Kotlin (`.kt`)** — `KotlinCoreTest.kt` (`data class`, `object`, `enum class`, `when`, ranges, string templates, Elvis `?:` -> 4 classes + `classes.dex`, `java -Xverify:all` + `dexdump -d` verified):
+   - **`mcj`** (zero JVM!) = **20.3 ms** (`parse=0.14 ms, sema=0.09 ms, emit=0.95 ms, dex=0.57 ms`)
+3. **`memories`** (Android Kotlin + Jetpack Compose + `kotlinx.serialization` + Coroutines, 53 `.kt` + 1 `.java`, 46k LOC -> **1,703 classes**, 3.0 MB `classes.dex`, `dexdump -d` + `apksigner verify` OK):
+   - No-op incremental check: **4.1 ms**
+   - Hot 1-file incremental edit (`--no-dex`): **1.05 s**
+   - Hot 1-file incremental edit (+ full 1,703-class `classes.dex`): **1.96 s** (native DEX: **464 ms**, smaller than `d8`'s 3.2 MB / 6,813 ms!)
+   - Hot 1-file incremental edit → signed sideloadable `./memories.apk` (`make apk` / `mcj build --apk`): **2.62 s** (vs Gradle `make apk`: **2m 01s** — **46× faster**)
+4. **`classicmaclauncher`** (Android Kotlin + Compose, 20 `.kt` + 1 `.java` -> **366 classes**, 574 KB `classes.dex`, `dexdump` verified):
+   - Clean build: **11.3 s** (native DEX: **63.6 ms**)
 
 ---
 

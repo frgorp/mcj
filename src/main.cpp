@@ -7,6 +7,7 @@
 #include "java/parser.h"
 #include "java/sema.h"
 #include "kotlin/daemon_client.h"
+#include "kotlin/kt_frontend.h"
 
 #include <filesystem>
 #include <iostream>
@@ -22,8 +23,8 @@ void print_usage() {
         "mcj (my crappy javac) v0.2 — ultra-fast native Android Java/Kotlin -> .class & .dex compiler\n"
         "\n"
         "Usage:\n"
-        "  mcj [options] <source.java ...>\n"
-        "  mcj build <android-project-dir> [--debug|--release] [--no-dex] [--clean] [--check] [-o <dir>]\n"
+        "  mcj [options] <source.java|source.kt ...>\n"
+        "  mcj build <android-project-dir> [--debug|--release] [--no-dex] [--apk <out.apk>] [--clean] [--check] [-o <dir>]\n"
         "  mcj dex <input.class|dir|jar ...> -o <classes.dex>\n"
         "  mcj daemon [status|start|stop]\n"
         "\n"
@@ -33,6 +34,7 @@ void print_usage() {
         "  --android-sdk <path>   Android SDK path (auto-detected from $ANDROID_HOME)\n"
         "  --api <level>          Android API level for android.jar (default: latest)\n"
         "  --no-android           Do not auto-load android.jar (use JDK stdlib)\n"
+        "  --k2                   Force Kotlin .kt files through hot mcjd K2 daemon\n"
         "  --dex <out.dex>        Emit Android classes.dex directly (skips d8!)\n"
         "  --dex-only <out.dex>   Emit only classes.dex (do not write .class files)\n"
         "  --stats                Print phase timing breakdown\n"
@@ -118,6 +120,7 @@ int run_build_subcommand(int argc, char** argv) {
         else if (a == "--clean") opts.clean = true;
         else if (a == "--check") opts.check_only = true;
         else if (a == "--stats") opts.stats = true;
+        else if (a == "--apk" && i + 1 < argc) { opts.apk_out = argv[++i]; opts.emit_dex = true; }
         else if ((a == "-o" || a == "-d") && i + 1 < argc) opts.out_dir = argv[++i];
         else if (a == "-h" || a == "--help") { print_usage(); return 0; }
         else if (!got_dir) { opts.project_dir = a; got_dir = true; }
@@ -193,6 +196,7 @@ int main(int argc, char** argv) {
     bool write_classes = true;
     bool use_android = true;
     bool show_stats = false;
+    bool force_k2 = false;
     int api_level = 0;
     std::string android_sdk = mcj::detect_android_sdk();
     std::vector<std::string> cp_entries;
@@ -212,6 +216,7 @@ int main(int argc, char** argv) {
         } else if (a == "--android-sdk" && i + 1 < args.size()) { android_sdk = args[++i]; }
         else if (a == "--api" && i + 1 < args.size()) { api_level = std::atoi(args[++i].c_str()); }
         else if (a == "--no-android") { use_android = false; }
+        else if (a == "--k2") { force_k2 = true; }
         else if (a == "--dex" && i + 1 < args.size()) { dex_out = args[++i]; }
         else if (a == "--dex-only" && i + 1 < args.size()) { dex_out = args[++i]; write_classes = false; }
         else if (a == "--stats") { show_stats = true; }
@@ -241,14 +246,75 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!kt_files.empty()) {
-        std::cerr << "mcj: Kotlin (.kt) frontend is planned for v0.2 (see AGENTS.md); "
-                  << kt_files.size() << " .kt file(s) skipped.\n";
-        if (java_files.empty()) return 1;
-    }
-    if (java_files.empty()) {
+    if (java_files.empty() && kt_files.empty()) {
         std::cerr << "mcj: no source files specified\n";
         return 1;
+    }
+
+    // Check if any .kt file requires full Kotlin K2 / Compose / Serialization / Coroutines daemon
+    bool need_k2 = force_k2 && !kt_files.empty();
+    std::vector<std::string> kt_sources(kt_files.size());
+    if (!kt_files.empty()) {
+        mcj::parallel_for(kt_files.size(), [&](size_t i) {
+            mcj::read_file_string(kt_files[i], kt_sources[i]);
+        });
+        if (!need_k2) {
+            for (const auto& s : kt_sources) {
+                if (mcj::kt_needs_k2_daemon(s)) { need_k2 = true; break; }
+            }
+        }
+    }
+
+    if (need_k2) {
+        auto tc = mcj::locate_kotlin_toolchain();
+        if (!tc.valid()) {
+            std::cerr << "mcj: .kt file uses advanced Kotlin/Compose features requiring Kotlin K2 jars in ~/.gradle/caches\n";
+            return 1;
+        }
+        mcj::KotlinCompileRequest req;
+        req.project_id = "cli:" + fs::current_path().string();
+        req.project_root = fs::current_path().string();
+        req.build_dir = mcj::get_cache_dir() + "/cli-k2";
+        req.output_dir = out_dir;
+        req.kotlin_version = tc.version;
+        req.incremental = false;
+        for (const auto& cpe : cp_entries) {
+            for (const auto& p : mcj::split_string(cpe, ':')) if (!p.empty()) req.classpath.push_back(p);
+        }
+        req.classpath.push_back(tc.stdlib);
+        if (use_android) {
+            std::string ajar = mcj::find_android_jar(android_sdk, api_level);
+            if (!ajar.empty()) req.classpath.push_back(ajar);
+        }
+        if (!tc.compose_plugin.empty()) req.plugin_jars.push_back(tc.compose_plugin);
+        if (!tc.serialization_plugin.empty()) req.plugin_jars.push_back(tc.serialization_plugin);
+        req.all_sources = kt_files;
+        req.all_sources.insert(req.all_sources.end(), java_files.begin(), java_files.end());
+
+        auto resp = mcj::daemon_compile_kotlin(tc, req);
+        if (!resp.output.empty()) std::cerr << resp.output;
+        if (!resp.ok) return 1;
+
+        if (!dex_out.empty()) {
+            std::vector<std::vector<uint8_t>> bufs;
+            std::error_code ec;
+            for (const auto& entry : fs::recursive_directory_iterator(out_dir, ec)) {
+                if (entry.is_regular_file() && mcj::ends_with(entry.path().string(), ".class")) {
+                    std::vector<uint8_t> b;
+                    if (mcj::read_file_bytes(entry.path().string(), b)) bufs.push_back(std::move(b));
+                }
+            }
+            std::vector<uint8_t> dex_bytes;
+            if (!mcj::compile_classes_to_dex(bufs, dex_bytes) || !mcj::write_file_bytes(dex_out, dex_bytes)) {
+                std::cerr << "mcj: failed to write DEX output: " << dex_out << "\n";
+                return 1;
+            }
+        }
+        if (show_stats) {
+            std::cerr << "[mcj/k2] compiled " << kt_files.size() << " .kt + " << java_files.size()
+                      << " .java in " << total_timer.elapsed_ms() << " ms\n";
+        }
+        return 0;
     }
 
     mcj::Diagnostics diag;
@@ -264,18 +330,24 @@ int main(int argc, char** argv) {
     cp.add_jdk_stdlib();
     double ms_cp = t_cp.elapsed_ms();
 
-    // 2. Read & Parse all Java files in parallel!
+    // 2. Read & Parse all Java AND plain Kotlin files in parallel natively in C++!
     mcj::Timer t_parse;
-    std::vector<std::unique_ptr<mcj::CompilationUnit>> units(java_files.size());
-    std::vector<mcj::Diagnostics> per_file_diag(java_files.size());
+    size_t total_files = java_files.size() + kt_files.size();
+    std::vector<std::unique_ptr<mcj::CompilationUnit>> units(total_files);
+    std::vector<mcj::Diagnostics> per_file_diag(total_files);
 
-    mcj::parallel_for(java_files.size(), [&](size_t i) {
-        std::string src;
-        if (!mcj::read_file_string(java_files[i], src)) {
-            per_file_diag[i].error(java_files[i], 0, 0, "failed to read source file");
-            return;
+    mcj::parallel_for(total_files, [&](size_t i) {
+        if (i < java_files.size()) {
+            std::string src;
+            if (!mcj::read_file_string(java_files[i], src)) {
+                per_file_diag[i].error(java_files[i], 0, 0, "failed to read source file");
+                return;
+            }
+            units[i] = mcj::parse_java(java_files[i], src, per_file_diag[i]);
+        } else {
+            size_t ki = i - java_files.size();
+            units[i] = mcj::parse_kotlin_to_ast(kt_files[ki], kt_sources[ki], per_file_diag[i]);
         }
-        units[i] = mcj::parse_java(java_files[i], src, per_file_diag[i]);
     });
     for (auto& d : per_file_diag) {
         for (auto& item : d.items) diag.items.push_back(std::move(item));
@@ -335,7 +407,7 @@ int main(int argc, char** argv) {
     }
 
     if (show_stats) {
-        std::cerr << "[mcj] compiled " << java_files.size() << " file(s) -> " << emitted.size()
+        std::cerr << "[mcj] compiled " << total_files << " file(s) -> " << emitted.size()
                   << " class(es) in " << total_timer.elapsed_ms() << " ms "
                   << "(cp=" << ms_cp << "ms [" << cp.class_count() << " cls], "
                   << "parse=" << ms_parse << "ms, sema=" << ms_sema << "ms, emit=" << ms_emit << "ms";

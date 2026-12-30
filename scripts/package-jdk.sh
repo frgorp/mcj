@@ -121,6 +121,7 @@ done
 cp "$ROOT_DIR/build/mcj" "$OUT_DIR/bin/mcj"
 chmod 755 "$OUT_DIR/bin/mcj"
 cp "$ROOT_DIR/daemon/McjKotlinDaemon.java" "$OUT_DIR/daemon/McjKotlinDaemon.java"
+[[ -f "$ROOT_DIR/daemon/mcjd.jar" ]] && cp "$ROOT_DIR/daemon/mcjd.jar" "$OUT_DIR/daemon/mcjd.jar"
 
 # 4. Install drop-in `javac` wrapper backed by native `mcj`
 cat > "$OUT_DIR/bin/javac" <<'SHIM_EOF'
@@ -284,7 +285,17 @@ fi
 SHIM_EOF
 chmod 755 "$OUT_DIR/bin/javac"
 
-# 5. Install `mcj-d8` drop-in helper (accepts d8 --output <dir> <classes...>)
+# 5. Install `kotlinc` drop-in wrapper backed by native `mcj` (+ automatic mcjd K2 handoff)
+cat > "$OUT_DIR/bin/kotlinc" <<'KT_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export JAVA_HOME="$(cd "$BIN_DIR/.." && pwd)"
+exec "$BIN_DIR/mcj" --no-android "$@"
+KT_EOF
+chmod 755 "$OUT_DIR/bin/kotlinc"
+
+# 6. Install `mcj-d8` drop-in helper (accepts d8 --output <dir> <classes...>)
 cat > "$OUT_DIR/bin/mcj-d8" <<'D8_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
