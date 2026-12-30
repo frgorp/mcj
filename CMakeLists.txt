@@ -49,3 +49,15 @@ target_compile_options(mcj PRIVATE
   $<$<CONFIG:Release>:-O3 -march=native -DNDEBUG>
   $<$<CONFIG:Debug>:-O0 -g>
 )
+
+# mcj-nos: "New Old Stock" / N2O. Linux x86-64 kernel and glibc ABIs only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
+  add_executable(mcj-nos src/nos/main.cpp src/nos/checkpoint.cpp src/nos/blob.cpp)
+  target_compile_options(mcj-nos PRIVATE -Wall -Wextra)
+  # The restorer runs after libc and the original executable are unmapped.
+  set_source_files_properties(src/nos/blob.cpp PROPERTIES COMPILE_OPTIONS
+    "-O2;-ffreestanding;-fPIC;-fno-stack-protector;-fno-builtin;-fno-exceptions;-fno-rtti;-fno-lto;-fno-sanitize=all;-mgeneral-regs-only")
+  set(nos_script "${CMAKE_CURRENT_SOURCE_DIR}/src/nos/blob.ld")
+  target_link_options(mcj-nos PRIVATE "-Wl,-T,${nos_script}")
+  set_property(TARGET mcj-nos APPEND PROPERTY LINK_DEPENDS "${nos_script}")
+endif()

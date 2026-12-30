@@ -1,0 +1,37 @@
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import jdk.crac.Core;
+
+public final class Hello {
+    public static void main(String[] args) throws Exception {
+        var release = new CountDownLatch(1);
+        var ready = new CountDownLatch(3);
+        var ran = new AtomicInteger();
+        Thread[] threads = new Thread[3];
+        for (int i = 0; i < threads.length; ++i) {
+            threads[i] = new Thread(() -> {
+                ready.countDown();
+                try { release.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
+                ran.incrementAndGet();
+            });
+            threads[i].start();
+        }
+        ready.await();
+        long old = Long.parseLong(Files.readSymbolicLink(Path.of("/proc/self")).toString());
+        System.gc();
+        Core.checkpointRestore();
+        release.countDown();
+        for (Thread t : threads) t.join();
+        byte[] data = new byte[50 << 20];
+        for (int i = 0; i < data.length; i += 4096) data[i] = 1;
+        System.gc();
+        long pid = ProcessHandle.current().pid();
+        String env = System.getenv("ZREQ");
+        System.out.printf("Hello pid=%d old=%d env=%s threads=%d bytes=%d%n",
+                          pid, old, env, ran.get(), data.length);
+        if (pid == old || !Long.toString(pid).equals(Files.readSymbolicLink(Path.of("/proc/self")).toString())
+                || env == null || ran.get() != 3 || data[data.length - 4096] != 1) throw new AssertionError();
+    }
+}
