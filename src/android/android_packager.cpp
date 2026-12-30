@@ -420,10 +420,23 @@ bool run_sdk_tool_aot_or_jvm(
                    << "|" << file_stat_sig(self_exe);
             std::string key = hex64(fnv1a_64(key_ss.str()));
 
-            fs::path tools_dir = fs::path(get_cache_dir()) / "native-tools";
+            fs::path tools_dir;
+            bool custom_tools_dir = false;
+            if (const char* env_dir = std::getenv("MCJ_NATIVE_TOOLS_DIR"); env_dir && *env_dir) {
+                tools_dir = fs::path(env_dir);
+                custom_tools_dir = true;
+            } else {
+                tools_dir = fs::path(get_cache_dir()) / "native-tools";
+            }
             fs::create_directories(tools_dir, ec);
-            fs::path bin_path = tools_dir / (tool_name + "-" + key);
-            fs::path fail_path = tools_dir / (tool_name + "-" + key + ".fail");
+
+            fs::path local_named_bin = custom_tools_dir ? (tools_dir / tool_name) : fs::path();
+            bool use_named_bin = custom_tools_dir && fs::is_regular_file(local_named_bin, ec);
+            fs::path bin_path = use_named_bin ? local_named_bin : (tools_dir / (tool_name + "-" + key));
+            std::string fail_key = use_named_bin
+                                       ? hex64(fnv1a_64(key + "|" + file_stat_sig(local_named_bin.string())))
+                                       : key;
+            fs::path fail_path = tools_dir / (tool_name + "-" + fail_key + ".fail");
 
             std::string native_reason;
             if (!force_native_build && !no_java_fallback && fs::is_regular_file(fail_path, ec)) {
