@@ -234,9 +234,13 @@ bool nos_enabled() {
     return !(env && std::string_view(env) == "0");
 }
 
-bool nos_project_enabled() {
-    const char* env = std::getenv("MCJ_NOS_PROJECT");
-    return env && std::string_view(env) == "1";
+bool use_project_zygote(const std::string& project_id) {
+    if (const char* env = std::getenv("MCJ_NOS_PROJECT")) {
+        std::string_view sv(env);
+        if (sv == "0") return false;
+        if (sv == "1") return true;
+    }
+    return !project_id.empty() && !starts_with(project_id, "cli:");
 }
 
 std::string dir_classes_sig(const std::string& dir) {
@@ -649,7 +653,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
     for (const auto& s : req.all_sources) {
         if (ends_with(s, ".kt")) { has_kt = true; break; }
     }
-    bool project_mode = nos_project_enabled() && has_kt;
+    bool project_mode = has_kt && use_project_zygote(req.project_id);
 
     std::error_code ec;
     std::string nos_dir = cache_dir + (project_mode ? "/nos-proj" : "/nos");
