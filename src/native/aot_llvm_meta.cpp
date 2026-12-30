@@ -403,6 +403,26 @@ void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const Ll
         em.decl_fn(fn, llvm_type_for_desc(rt), llvm_params_sig(ps, true));
         hook_slots[hk.slot] = "@" + fn;
     }
+    if (hook_slots[HK_GET].empty() && ctx.class_has_superiface(c->name, "java/util/concurrent/Callable") &&
+        ctx.has_defining_class_for_sig("call", "()Ljava/lang/Object;")) {
+        const ParsedClass* impl = ctx.resolve_virtual_impl(c->name, c->name, "call", "()Ljava/lang/Object;");
+        if (impl && ctx.is_sig_compiled(impl, "call", "()Ljava/lang/Object;")) {
+            std::string fn = aot_fn_name(impl->name, "call", "()Ljava/lang/Object;");
+            em.decl_fn(fn, "ptr", "ptr");
+            hook_slots[HK_GET] = "@" + fn;
+        }
+    }
+    if (hook_slots[HK_GET].empty() &&
+        (ctx.class_has_superiface(c->name, "java/security/PrivilegedAction") ||
+         ctx.class_has_superiface(c->name, "java/security/PrivilegedExceptionAction")) &&
+        ctx.has_defining_class_for_sig("run", "()Ljava/lang/Object;")) {
+        const ParsedClass* impl = ctx.resolve_virtual_impl(c->name, c->name, "run", "()Ljava/lang/Object;");
+        if (impl && ctx.is_sig_compiled(impl, "run", "()Ljava/lang/Object;")) {
+            std::string fn = aot_fn_name(impl->name, "run", "()Ljava/lang/Object;");
+            em.decl_fn(fn, "ptr", "ptr");
+            hook_slots[HK_GET] = "@" + fn;
+        }
+    }
     for (const auto& pa : kPrimAdapters) {
         if (!hook_slots[pa.slot].empty()) continue; // boxed override wins
         if (!ctx.has_defining_class_for_sig(pa.jname, pa.jdesc)) continue;
@@ -781,6 +801,14 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
         if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;)V"); !f.empty()) lslots[HK_ACCEPT] = "@" + f;
         if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"); !f.empty()) lslots[HK_BI_ACCEPT] = "@" + f;
         if (auto f = lam_hook_fn("get", "()Ljava/lang/Object;"); !f.empty()) lslots[HK_GET] = "@" + f;
+        if (lslots[HK_GET].empty()) {
+            if (auto f = lam_hook_fn("call", "()Ljava/lang/Object;"); !f.empty()) lslots[HK_GET] = "@" + f;
+        }
+        if (lslots[HK_GET].empty() &&
+            (lam.iface_internal == "java/security/PrivilegedAction" ||
+             lam.iface_internal == "java/security/PrivilegedExceptionAction")) {
+            if (auto f = lam_hook_fn("run", "()Ljava/lang/Object;"); !f.empty()) lslots[HK_GET] = "@" + f;
+        }
         for (const auto& pa : kPrimAdapters) {
             if (!lslots[pa.slot].empty()) continue;
             if (auto f = lam_hook_fn(pa.jname, pa.jdesc); !f.empty()) {
