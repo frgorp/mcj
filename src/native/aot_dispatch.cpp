@@ -1239,6 +1239,7 @@ void AotContext::build_dispatch_tables() {
             }
         }
     }
+    vdisp_list_.assign(vdisp_keys_.begin(), vdisp_keys_.end());
 }
 
 namespace {
@@ -1276,6 +1277,7 @@ void AotContext::collect_annotations() {
     anno_instances_.clear();
     anno_inst_map_.clear();
     anno_bindings_.clear();
+    anno_bindings_by_class_.clear();
 
     std::function<int32_t(const std::string&)> ensure_type;
     std::function<int32_t(const ParsedAnnotation*)> register_inst;
@@ -1374,6 +1376,9 @@ void AotContext::collect_annotations() {
                 if (iid >= 0) anno_bindings_.push_back({c->name, 2, mi, iid});
             }
         }
+    }
+    for (size_t bi = 0; bi < anno_bindings_.size(); ++bi) {
+        anno_bindings_by_class_[anno_bindings_[bi].owner_class].push_back(bi);
     }
 }
 
@@ -1577,6 +1582,7 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
         out << "extern McjClassInfo " << aot_ci_name(c->name) << ";\n";
         out << "extern McjClinitState " << aot_clinit_state_name(c->name) << ";\n";
         out << "void " << aot_clinit_name(c->name) << "();\n";
+        out << "void mcj_init_cls_" << aot_mangle(c->name) << "();\n";
     }
     out << "\n";
 
@@ -1705,6 +1711,9 @@ void AotContext::emit_common_header(std::ostream& out, bool include_rt_header, b
                 out << "    }\n";
             }
             out << "};\n";
+        }
+        for (const auto& inst : anno_instances_) {
+            out << "McjObj* anno_inst_" << inst.id << "();\n";
         }
         out << "\n";
     }
@@ -1875,7 +1884,7 @@ void AotContext::emit_class_clinit_and_hooks(std::ostream& out, const ParsedClas
         << "}\n\n";
 }
 
-void AotContext::emit_dispatch_unit(std::ostream& out) const {
+void AotContext::emit_dispatch_preamble(std::ostream& out) const {
     // 1. Synthetic IndyLambda implementations
     aot_emit_indy_lambda_defs(out, *this);
 
@@ -1914,9 +1923,13 @@ void AotContext::emit_dispatch_unit(std::ostream& out) const {
         }
         out << "    return true;\n}\n";
     }
+}
 
-    // 2. Virtual dispatchers
-    for (const auto& vk : vdisp_keys_) {
+void AotContext::emit_vdisp_range(std::ostream& out, size_t begin, size_t end) const {
+    // Virtual dispatchers [begin, end)
+    size_t lim = std::min(end, vdisp_list_.size());
+    for (size_t vi = begin; vi < lim; ++vi) {
+        const auto& vk = vdisp_list_[vi];
         std::string ret = parse_method_return_desc(vk.desc);
         auto params = parse_method_param_descs(vk.desc);
         out << aot_cpp_type(ret) << " " << aot_vdisp_name(vk.scope_pkg, vk.name, vk.desc) << "(McjObj* self";
@@ -2094,185 +2107,221 @@ void AotContext::emit_dispatch_unit(std::ostream& out) const {
     }
 }
 
+void AotContext::emit_dispatch_unit(std::ostream& out) const {
+    emit_dispatch_preamble(out);
+    emit_vdisp_range(out, 0, vdisp_list_.size());
+}
+
+void AotContext::emit_class_metadata(std::ostream& out, const ParsedClass& cls) const {
+    const ParsedClass* c = &cls;
+    std::string cm = aot_mangle(c->name);
+    std::vector<std::string> cls_init_stmts;
+
+    // Static fields
+    for (const auto& f : c->fields) {
+        if (!(f.access_flags & ACC_STATIC)) continue;
+        std::string sf = aot_sfield_name(c->name, f.name, f.descriptor);
+        out << aot_cpp_type(f.descriptor) << " " << sf << " = ";
+        if (f.const_value.kind == ConstValue::INT) {
+            out << aot_int_lit(static_cast<int32_t>(f.const_value.i));
+        } else if (f.const_value.kind == ConstValue::LONG) {
+            out << aot_long_lit(f.const_value.i);
+        } else if (f.const_value.kind == ConstValue::FLOAT) {
+            out << aot_float_raw_expr(static_cast<uint32_t>(f.const_value.raw_bits));
+        } else if (f.const_value.kind == ConstValue::DOUBLE) {
+            out << aot_double_raw_expr(f.const_value.raw_bits);
+        } else {
+            out << "{}";
+        }
+        out << ";\n";
+        if (f.const_value.kind == ConstValue::STRING) {
+            cls_init_stmts.push_back(sf + " = mcj_str_literal(" +
+                                     aot_octal_str_lit(f.const_value.s) + ", " +
+                                     std::to_string(f.const_value.s.size()) + ");");
+        }
+        if (is_ref_desc(f.descriptor)) {
+            cls_init_stmts.push_back("mcj_register_static_root(&" + sf + ");");
+        }
+    }
+
+    // Shallow clone & newInstance helpers for concrete classes
+    bool is_concrete = !(c->access_flags & (ACC_INTERFACE | ACC_ABSTRACT));
+    std::string clone_fn_sym = "nullptr";
+    std::string new_fn_sym = "nullptr";
+    if (is_concrete) {
+        clone_fn_sym = "clone_" + cm;
+        new_fn_sym = "newinst_" + cm;
+        out << "static McjObj* " << clone_fn_sym << "(const McjObj* o) {\n"
+            << "    if constexpr (std::is_copy_constructible_v<" << aot_struct_name(c->name) << ">) {\n"
+            << "        return mcj_alloc<" << aot_struct_name(c->name) << ">(*static_cast<const "
+            << aot_struct_name(c->name) << "*>(o));\n"
+            << "    } else {\n"
+            << "        mcj_throw_clone_not_supported(" << aot_octal_str_lit(c->name) << ");\n"
+            << "    }\n}\n";
+        out << "static McjObj* " << new_fn_sym << "() {\n"
+            << "    " << aot_clinit_name(c->name) << "();\n"
+            << "    return mcj_alloc<" << aot_struct_name(c->name) << ">();\n}\n";
+    }
+
+    // Interfaces pointer array
+    std::string ifaces_sym = "nullptr";
+    if (!c->interfaces.empty()) {
+        ifaces_sym = "g_ifaces_" + cm;
+        out << "static const McjClassInfo* " << ifaces_sym << "[" << c->interfaces.size() << "] = {\n";
+        for (size_t i = 0; i < c->interfaces.size(); ++i) {
+            if (has_direct_ci_symbol(c->interfaces[i])) {
+                out << "    " << class_info_expr(c->interfaces[i]) << ",\n";
+            } else {
+                out << "    nullptr,\n";
+                cls_init_stmts.push_back(ifaces_sym + "[" + std::to_string(i) + "] = " +
+                                         class_info_expr(c->interfaces[i]) + ";");
+            }
+        }
+        out << "};\n";
+    }
+
+    // Reflection field metadata table
+    std::string fields_sym = "nullptr";
+    if (!c->fields.empty()) {
+        fields_sym = "g_fields_" + cm;
+        out << "static const McjFieldInfo " << fields_sym << "[" << c->fields.size() << "] = {\n";
+        for (const auto& f : c->fields) {
+            bool is_stat = (f.access_flags & ACC_STATIC) != 0;
+            out << "    {" << aot_octal_str_lit(f.name) << ", " << aot_octal_str_lit(f.descriptor)
+                << ", " << f.access_flags << "u, ";
+            if (is_stat) {
+                out << "0, &" << aot_sfield_name(c->name, f.name, f.descriptor);
+            } else {
+                out << "0, nullptr";
+            }
+            out << "},\n";
+        }
+        out << "};\n";
+    }
+
+    // Reflection method metadata table (+ McjTrampolineFn invoke wrappers for compiled methods)
+    std::string methods_sym = "nullptr";
+    if (!c->methods.empty()) {
+        std::vector<std::string> tr_syms(c->methods.size(), "nullptr");
+        for (size_t mi = 0; mi < c->methods.size(); ++mi) {
+            const auto& m = c->methods[mi];
+            if (!is_method_compiled(*c, m)) continue;
+            bool is_stat = (m.access_flags & ACC_STATIC) != 0;
+            std::string tsym = "tr_" + cm + "_" + std::to_string(mi);
+            tr_syms[mi] = tsym;
+            out << "static McjSlot " << tsym << "(McjObj* self, const McjSlot* args, int32_t argc) {\n"
+                << "    (void)self; (void)args; (void)argc; McjSlot r{};\n";
+            if (is_stat && m.name == "<clinit>" && m.descriptor == "()V") {
+                out << "    " << aot_clinit_name(c->name) << "();\n";
+            } else {
+                if (is_stat) out << "    " << aot_clinit_name(c->name) << "();\n";
+                auto params = parse_method_param_descs(m.descriptor);
+                std::string ret = parse_method_return_desc(m.descriptor);
+                out << "    ";
+                if (ret != "V") out << "r." << aot_slot_field(ret) << " = ";
+                out << aot_fn_name(c->name, m.name, m.descriptor) << "(";
+                bool first = true;
+                if (!is_stat) { out << "self"; first = false; }
+                for (size_t pi = 0; pi < params.size(); ++pi) {
+                    if (!first) out << ", ";
+                    out << "args[" << pi << "]." << aot_slot_field(params[pi]);
+                    first = false;
+                }
+                out << ");\n";
+            }
+            out << "    return r;\n}\n";
+        }
+        methods_sym = "g_methods_" + cm;
+        out << "static const McjMethodInfo " << methods_sym << "[" << c->methods.size() << "] = {\n";
+        for (size_t mi = 0; mi < c->methods.size(); ++mi) {
+            const auto& m = c->methods[mi];
+            out << "    {" << aot_octal_str_lit(m.name) << ", " << aot_octal_str_lit(m.descriptor)
+                << ", " << m.access_flags << "u, " << tr_syms[mi] << "},\n";
+        }
+        out << "};\n";
+    }
+
+    // McjClassInfo definition
+    std::string super_init = "nullptr";
+    if (!c->super_name.empty()) {
+        if (has_direct_ci_symbol(c->super_name)) {
+            super_init = class_info_expr(c->super_name);
+        } else {
+            cls_init_stmts.push_back(aot_ci_name(c->name) + ".super_class = " +
+                                     class_info_expr(c->super_name) + ";");
+        }
+    } else if (c->name != "java/lang/Object") {
+        super_init = "&g_rt_cls_Object";
+    }
+
+    uint32_t cls_flags = c->access_flags & ~0x0020u; // strip ACC_SUPER per Class.getModifiers()
+    for (const auto& ic : c->inner_classes) {
+        if (ic.inner_class == c->name) {
+            // JVMS: nested-class visibility & ACC_STATIC live in InnerClasses.inner_class_access_flags
+            cls_flags = (ic.access_flags & 0x761Fu) | (c->access_flags & 0x7600u);
+            break;
+        }
+    }
+    std::string dot = slash_to_dot(c->name);
+    out << "McjClassInfo " << aot_ci_name(c->name) << " = {\n"
+        << "    " << aot_cid_name(c->name) << ", "
+        << aot_octal_str_lit(c->name) << ", "
+        << aot_octal_str_lit(dot) << ", "
+        << cls_flags << "u,\n"
+        << "    " << super_init << ", "
+        << ifaces_sym << ", " << c->interfaces.size() << "u,\n"
+        << "    nullptr, nullptr, 0, 0,\n"
+        << "    sizeof(" << aot_struct_name(c->name) << "), "
+        << clone_fn_sym << ", " << new_fn_sym << ",\n"
+        << "    " << fields_sym << ", " << c->fields.size() << "u,\n"
+        << "    " << methods_sym << ", " << c->methods.size() << "u,\n"
+        << "    nullptr\n"
+        << "};\n";
+
+    cls_init_stmts.push_back("mcj_register_class(&" + aot_ci_name(c->name) + ");");
+
+    out << "void mcj_init_cls_" << cm << "() {\n";
+    for (const auto& st : cls_init_stmts) {
+        out << "    " << st << "\n";
+    }
+    auto bit = anno_bindings_by_class_.find(c->name);
+    if (bit != anno_bindings_by_class_.end() && !bit->second.empty()) {
+        out << "#ifdef MCJ_RT_HAS_ANNOTATION_REGISTRY\n";
+        for (size_t bi : bit->second) {
+            const auto& b = anno_bindings_[bi];
+            std::string tkey;
+            if (b.kind == 0) tkey = "&" + aot_ci_name(b.owner_class);
+            else if (b.kind == 1) tkey = "&g_fields_" + cm + "[" + std::to_string(b.member_idx) + "]";
+            else tkey = "&g_methods_" + cm + "[" + std::to_string(b.member_idx) + "]";
+            int32_t tid = anno_instances_[b.inst_id].type_id;
+            out << "    mcj_register_annotation(" << tkey << ", g_anno_target_ci_" << tid
+                << ", anno_inst_" << b.inst_id << ");\n";
+        }
+        out << "#endif\n";
+    }
+    out << "}\n\n";
+}
+
 void AotContext::emit_meta_unit(std::ostream& out,
                                 const std::string& main_cls,
                                 bool emit_exe_main,
-                                bool embed_resources) const {
-    // 1. Define static fields & clone/new_instance factories & McjClassInfo tables for every user class
+                                bool embed_resources,
+                                bool emit_per_class_meta) const {
     std::vector<std::string> init_stmts;
 
-    for (const auto* c : topo_order_) {
-        // Static fields
-        for (const auto& f : c->fields) {
-            if (!(f.access_flags & ACC_STATIC)) continue;
-            std::string sf = aot_sfield_name(c->name, f.name, f.descriptor);
-            out << aot_cpp_type(f.descriptor) << " " << sf << " = ";
-            if (f.const_value.kind == ConstValue::INT) {
-                out << aot_int_lit(static_cast<int32_t>(f.const_value.i));
-            } else if (f.const_value.kind == ConstValue::LONG) {
-                out << aot_long_lit(f.const_value.i);
-            } else if (f.const_value.kind == ConstValue::FLOAT) {
-                out << aot_float_raw_expr(static_cast<uint32_t>(f.const_value.raw_bits));
-            } else if (f.const_value.kind == ConstValue::DOUBLE) {
-                out << aot_double_raw_expr(f.const_value.raw_bits);
-            } else {
-                out << "{}";
-            }
-            out << ";\n";
-            if (f.const_value.kind == ConstValue::STRING) {
-                init_stmts.push_back(sf + " = mcj_str_literal(" +
-                                     aot_octal_str_lit(f.const_value.s) + ", " +
-                                     std::to_string(f.const_value.s.size()) + ");");
-            }
-            if (is_ref_desc(f.descriptor)) {
-                init_stmts.push_back("mcj_register_static_root(&" + sf + ");");
-            }
+    if (emit_per_class_meta) {
+        for (const auto* c : topo_order_) {
+            emit_class_metadata(out, *c);
         }
-
-        // Shallow clone & newInstance helpers for concrete classes
-        bool is_concrete = !(c->access_flags & (ACC_INTERFACE | ACC_ABSTRACT));
-        std::string clone_fn_sym = "nullptr";
-        std::string new_fn_sym = "nullptr";
-        if (is_concrete) {
-            clone_fn_sym = "clone_" + aot_mangle(c->name);
-            new_fn_sym = "newinst_" + aot_mangle(c->name);
-            out << "static McjObj* " << clone_fn_sym << "(const McjObj* o) {\n"
-                << "    if constexpr (std::is_copy_constructible_v<" << aot_struct_name(c->name) << ">) {\n"
-                << "        return mcj_alloc<" << aot_struct_name(c->name) << ">(*static_cast<const "
-                << aot_struct_name(c->name) << "*>(o));\n"
-                << "    } else {\n"
-                << "        mcj_throw_clone_not_supported(" << aot_octal_str_lit(c->name) << ");\n"
-                << "    }\n}\n";
-            out << "static McjObj* " << new_fn_sym << "() {\n"
-                << "    " << aot_clinit_name(c->name) << "();\n"
-                << "    return mcj_alloc<" << aot_struct_name(c->name) << ">();\n}\n";
-        }
-
-        // Interfaces pointer array
-        std::string ifaces_sym = "nullptr";
-        if (!c->interfaces.empty()) {
-            ifaces_sym = "g_ifaces_" + aot_mangle(c->name);
-            out << "static const McjClassInfo* " << ifaces_sym << "[" << c->interfaces.size() << "] = {\n";
-            for (size_t i = 0; i < c->interfaces.size(); ++i) {
-                if (has_direct_ci_symbol(c->interfaces[i])) {
-                    out << "    " << class_info_expr(c->interfaces[i]) << ",\n";
-                } else {
-                    out << "    nullptr,\n";
-                    init_stmts.push_back(ifaces_sym + "[" + std::to_string(i) + "] = " +
-                                         class_info_expr(c->interfaces[i]) + ";");
-                }
-            }
-            out << "};\n";
-        }
-
-        // Reflection field metadata table
-        std::string fields_sym = "nullptr";
-        if (!c->fields.empty()) {
-            fields_sym = "g_fields_" + aot_mangle(c->name);
-            out << "static const McjFieldInfo " << fields_sym << "[" << c->fields.size() << "] = {\n";
-            for (const auto& f : c->fields) {
-                bool is_stat = (f.access_flags & ACC_STATIC) != 0;
-                out << "    {" << aot_octal_str_lit(f.name) << ", " << aot_octal_str_lit(f.descriptor)
-                    << ", " << f.access_flags << "u, ";
-                if (is_stat) {
-                    out << "0, &" << aot_sfield_name(c->name, f.name, f.descriptor);
-                } else {
-                    out << "0, nullptr";
-                }
-                out << "},\n";
-            }
-            out << "};\n";
-        }
-
-        // Reflection method metadata table (+ McjTrampolineFn invoke wrappers for compiled methods)
-        std::string methods_sym = "nullptr";
-        if (!c->methods.empty()) {
-            std::string cm = aot_mangle(c->name);
-            std::vector<std::string> tr_syms(c->methods.size(), "nullptr");
-            for (size_t mi = 0; mi < c->methods.size(); ++mi) {
-                const auto& m = c->methods[mi];
-                if (!is_method_compiled(*c, m)) continue;
-                bool is_stat = (m.access_flags & ACC_STATIC) != 0;
-                std::string tsym = "tr_" + cm + "_" + std::to_string(mi);
-                tr_syms[mi] = tsym;
-                out << "static McjSlot " << tsym << "(McjObj* self, const McjSlot* args, int32_t argc) {\n"
-                    << "    (void)self; (void)args; (void)argc; McjSlot r{};\n";
-                if (is_stat && m.name == "<clinit>" && m.descriptor == "()V") {
-                    out << "    " << aot_clinit_name(c->name) << "();\n";
-                } else {
-                    if (is_stat) out << "    " << aot_clinit_name(c->name) << "();\n";
-                    auto params = parse_method_param_descs(m.descriptor);
-                    std::string ret = parse_method_return_desc(m.descriptor);
-                    out << "    ";
-                    if (ret != "V") out << "r." << aot_slot_field(ret) << " = ";
-                    out << aot_fn_name(c->name, m.name, m.descriptor) << "(";
-                    bool first = true;
-                    if (!is_stat) { out << "self"; first = false; }
-                    for (size_t pi = 0; pi < params.size(); ++pi) {
-                        if (!first) out << ", ";
-                        out << "args[" << pi << "]." << aot_slot_field(params[pi]);
-                        first = false;
-                    }
-                    out << ");\n";
-                }
-                out << "    return r;\n}\n";
-            }
-            methods_sym = "g_methods_" + cm;
-            out << "static const McjMethodInfo " << methods_sym << "[" << c->methods.size() << "] = {\n";
-            for (size_t mi = 0; mi < c->methods.size(); ++mi) {
-                const auto& m = c->methods[mi];
-                out << "    {" << aot_octal_str_lit(m.name) << ", " << aot_octal_str_lit(m.descriptor)
-                    << ", " << m.access_flags << "u, " << tr_syms[mi] << "},\n";
-            }
-            out << "};\n";
-        }
-
-        // McjClassInfo definition
-        std::string super_init = "nullptr";
-        if (!c->super_name.empty()) {
-            if (has_direct_ci_symbol(c->super_name)) {
-                super_init = class_info_expr(c->super_name);
-            } else {
-                init_stmts.push_back(aot_ci_name(c->name) + ".super_class = " +
-                                     class_info_expr(c->super_name) + ";");
-            }
-        } else if (c->name != "java/lang/Object") {
-            super_init = "&g_rt_cls_Object";
-        }
-
-        uint32_t cls_flags = c->access_flags & ~0x0020u; // strip ACC_SUPER per Class.getModifiers()
-        for (const auto& ic : c->inner_classes) {
-            if (ic.inner_class == c->name) {
-                // JVMS: nested-class visibility & ACC_STATIC live in InnerClasses.inner_class_access_flags
-                cls_flags = (ic.access_flags & 0x761Fu) | (c->access_flags & 0x7600u);
-                break;
-            }
-        }
-        std::string dot = slash_to_dot(c->name);
-        out << "McjClassInfo " << aot_ci_name(c->name) << " = {\n"
-            << "    " << aot_cid_name(c->name) << ", "
-            << aot_octal_str_lit(c->name) << ", "
-            << aot_octal_str_lit(dot) << ", "
-            << cls_flags << "u,\n"
-            << "    " << super_init << ", "
-            << ifaces_sym << ", " << c->interfaces.size() << "u,\n"
-            << "    nullptr, nullptr, 0, 0,\n"
-            << "    sizeof(" << aot_struct_name(c->name) << "), "
-            << clone_fn_sym << ", " << new_fn_sym << ",\n"
-            << "    " << fields_sym << ", " << c->fields.size() << "u,\n"
-            << "    " << methods_sym << ", " << c->methods.size() << "u,\n"
-            << "    nullptr\n"
-            << "};\n\n";
-
-        init_stmts.push_back("mcj_register_class(&" + aot_ci_name(c->name) + ");");
     }
 
-    // Register synthetic IndyLambda classes as well
+    // Register synthetic IndyLambda classes
     for (const auto& lam : indy_lambdas_) {
         init_stmts.push_back("mcj_register_class(&" + aot_lambda_ci_name(lam.id) + ");");
     }
 
-    // 1b. Synthetic @Retention(RUNTIME) annotation proxy factories & registrations
+    // 1b. Synthetic @Retention(RUNTIME) annotation proxy factories & type registrations
+    // (must run BEFORE per-class mcj_init_cls_* so g_anno_target_ci_* are initialized!)
     if (!anno_types_.empty()) {
         for (const auto& at : anno_types_) {
             init_stmts.push_back("g_anno_target_ci_" + std::to_string(at.id) + " = " +
@@ -2282,9 +2331,6 @@ void AotContext::emit_meta_unit(std::ostream& out,
             init_stmts.push_back("g_anno_ifaces_" + std::to_string(at.id) + "[1] = " +
                                  class_info_expr("java/lang/annotation/Annotation") + ";");
             init_stmts.push_back("mcj_register_class(&g_ci_anno_" + std::to_string(at.id) + ");");
-        }
-        for (const auto& inst : anno_instances_) {
-            out << "static McjObj* anno_inst_" << inst.id << "();\n";
         }
         size_t tmp_id = 0;
         std::function<void(const ParsedAnnoValue&, const std::string&, const std::string&, const char*)> emit_val;
@@ -2381,7 +2427,7 @@ void AotContext::emit_meta_unit(std::ostream& out,
         };
         for (const auto& inst : anno_instances_) {
             const auto& at = anno_types_[inst.type_id];
-            out << "static McjObj* anno_inst_" << inst.id << "() {\n"
+            out << "McjObj* anno_inst_" << inst.id << "() {\n"
                 << "    auto* __a = mcj_alloc<Anno_" << at.id << ">(&g_ci_anno_" << at.id << ");\n";
             for (const auto& attr : at.attrs) {
                 const ParsedAnnoValue* val = attr.default_val;
@@ -2433,17 +2479,11 @@ void AotContext::emit_meta_unit(std::ostream& out,
                 }
             }
         }
-        for (const auto& b : anno_bindings_) {
-            std::string cm = aot_mangle(b.owner_class);
-            std::string tkey;
-            if (b.kind == 0) tkey = "&" + aot_ci_name(b.owner_class);
-            else if (b.kind == 1) tkey = "&g_fields_" + cm + "[" + std::to_string(b.member_idx) + "]";
-            else tkey = "&g_methods_" + cm + "[" + std::to_string(b.member_idx) + "]";
-            int32_t tid = anno_instances_[b.inst_id].type_id;
-            init_stmts.push_back("    mcj_register_annotation(" + tkey + ", g_anno_target_ci_" +
-                                 std::to_string(tid) + ", anno_inst_" + std::to_string(b.inst_id) + ");");
-        }
         init_stmts.push_back("#endif");
+    }
+
+    for (const auto* c : topo_order_) {
+        init_stmts.push_back("mcj_init_cls_" + aot_mangle(c->name) + "();");
     }
 
     // 2. Embedded JAR resources

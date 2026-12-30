@@ -254,13 +254,18 @@ public:
                      std::string& scope_pkg_out) const;
 
     const std::set<ScopedVdispKey>& vdisp_keys() const { return vdisp_keys_; }
+    size_t vdisp_count() const { return vdisp_list_.size(); }
 
     // Main class resolution.
     std::string resolve_main_class(const std::string& explicit_main) const;
 
-    // Code emission for headers, metadata, dispatchers, and virtual hooks.
+    // Code emission for headers, per-class metadata, sharded dispatchers, and hooks.
     void emit_common_header(std::ostream& out, bool include_rt_header, bool emit_pragma_once = true) const;
-    void emit_meta_unit(std::ostream& out, const std::string& main_cls, bool emit_exe_main, bool embed_resources) const;
+    void emit_class_metadata(std::ostream& out, const ParsedClass& c) const;
+    void emit_meta_unit(std::ostream& out, const std::string& main_cls, bool emit_exe_main,
+                        bool embed_resources, bool emit_per_class_meta = true) const;
+    void emit_dispatch_preamble(std::ostream& out) const;
+    void emit_vdisp_range(std::ostream& out, size_t begin, size_t end) const;
     void emit_dispatch_unit(std::ostream& out) const;
     void emit_class_clinit_and_hooks(std::ostream& out, const ParsedClass& c) const;
 
@@ -286,6 +291,7 @@ private:
     std::vector<AnnoInstanceSpec> anno_instances_;
     std::unordered_map<const ParsedAnnotation*, int32_t> anno_inst_map_;
     std::vector<AnnoBindingSpec> anno_bindings_;
+    std::unordered_map<std::string, std::vector<size_t>> anno_bindings_by_class_;
 
     void collect_annotations();
 
@@ -293,6 +299,7 @@ private:
     std::set<MethodSigKey> user_virtual_sigs_;
     std::set<MethodSigKey> pkg_private_sigs_;
     std::set<ScopedVdispKey> vdisp_keys_;
+    std::vector<ScopedVdispKey> vdisp_list_;
     std::map<ScopedVdispKey, std::string> vdisp_declared_owner_; // representative owner for package-private scope
 
     void init_builtins();

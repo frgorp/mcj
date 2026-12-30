@@ -753,14 +753,14 @@ void aot_emit_method_body(std::ostream& out,
             case 0x66: out << "    S[" << (sp - 2) << "].f = S[" << (sp - 2) << "].f - S[" << (sp - 1) << "].f;\n"; break;
             case 0x6A: out << "    S[" << (sp - 2) << "].f = S[" << (sp - 2) << "].f * S[" << (sp - 1) << "].f;\n"; break;
             case 0x6E: out << "    S[" << (sp - 2) << "].f = S[" << (sp - 2) << "].f / S[" << (sp - 1) << "].f;\n"; break;
-            case 0x72: out << "    S[" << (sp - 2) << "].f = std::fmod(S[" << (sp - 2) << "].f, S[" << (sp - 1) << "].f);\n"; break;
+            case 0x72: out << "    S[" << (sp - 2) << "].f = mcj_frem(S[" << (sp - 2) << "].f, S[" << (sp - 1) << "].f);\n"; break;
             case 0x76: out << "    S[" << (sp - 1) << "].f = -S[" << (sp - 1) << "].f;\n"; break;
 
             case 0x63: out << "    S[" << (sp - 4) << "].d = S[" << (sp - 4) << "].d + S[" << (sp - 2) << "].d;\n"; break;
             case 0x67: out << "    S[" << (sp - 4) << "].d = S[" << (sp - 4) << "].d - S[" << (sp - 2) << "].d;\n"; break;
             case 0x6B: out << "    S[" << (sp - 4) << "].d = S[" << (sp - 4) << "].d * S[" << (sp - 2) << "].d;\n"; break;
             case 0x6F: out << "    S[" << (sp - 4) << "].d = S[" << (sp - 4) << "].d / S[" << (sp - 2) << "].d;\n"; break;
-            case 0x73: out << "    S[" << (sp - 4) << "].d = std::fmod(S[" << (sp - 4) << "].d, S[" << (sp - 2) << "].d);\n"; break;
+            case 0x73: out << "    S[" << (sp - 4) << "].d = mcj_drem(S[" << (sp - 4) << "].d, S[" << (sp - 2) << "].d);\n"; break;
             case 0x77: out << "    S[" << (sp - 2) << "].d = -S[" << (sp - 2) << "].d;\n"; break;
 
             // Conversions (with exact JVMS float/double -> int/long NaN->0 & saturation!)

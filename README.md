@@ -2,6 +2,10 @@
 
 An ultra-fast native C++20 Android-targeted Java & Kotlin compiler that emits JVM `.class` files, Android `.dex` (`classes.dex`), and **ahead-of-time (AOT) native machine code** (Linux `x86_64` & Android `arm64` ELF / `.so`) — bypassing Gradle, `javac`, and `d8`.
 
+> **Design Philosophy — Direct Third-Party Compilation & Speed Over Deduplication**
+>
+> `mcj` intentionally grabs official third-party Java JARs and native C/C++ libraries (cached locally under `~/.cache/mcj/`, never committed as blobs) and compiles them **directly into self-contained native binaries**. **Code duplication across binaries is explicitly preferred over shared-library indirection or deduplication** whenever it improves execution speed, startup latency, or zero-dependency simplicity. For Android builds, `mcj`'s north star is dogfooding `mcj aot` to compile the Android SDK's own Java tools (`apksigner.jar`, `d8.jar` `D8`/`R8`) into cached native executables. Where Android ART and modern OpenJDK (17–25) diverge, `mcj aot` follows **OpenJDK semantics**.
+
 ## Quick Start
 
 ```bash
@@ -36,13 +40,13 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 # Build a standalone Gradle-free Android project (mcj.toml -> Maven/AARs -> aapt2 -> R.jar -> BuildConfig -> DEX -> signed APK)
 ./build/mcj build /path/to/memories --no-dex                                  # fast incremental edit-check
 ./build/mcj build /path/to/memories                                           # fast incremental + classes.dex
-./build/mcj build /path/to/memories --apk /path/to/memories.apk               # standalone fresh debug APK
-./build/mcj build /path/to/memories --release --apk /path/to/memories-rel.apk # R8-minified release APK
+./build/mcj build /path/to/memories --apk /path/to/memories.apk               # standalone fresh debug APK (46.5 MB)
+./build/mcj build /path/to/memories --release --apk /path/to/memories-rel.apk # R8-minified release APK (27.5 MB)
 ./build/mcj build /path/to/memories --bump-version --apk ./memories.apk       # monotonic versionCode stamp
 
 # Run JUnit 4, Robolectric 4.x, Jetpack Compose UI & Roborazzi tests (zero Gradle!)
 ./build/mcj test /path/to/memories                                            # full suite (245/245 in 17.6s!)
-./build/mcj test /path/to/memories --filter ModelContractTest                 # filtered test run (249 ms)
+./build/mcj test /path/to/memories --filter ModelContractTest                 # filtered test run (340 ms)
 ./build/mcj test /path/to/memories --filter ReadmeScreenshotTest -Dmemories.recordScreenshots=true
 
 # Fast native static Android lint checks
@@ -55,15 +59,24 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 ./build/mcj dex out/ -o classes.dex
 
 # Ahead-of-time (AOT) compile Java, Kotlin, .class, or .jar -> native machine code (like ART dex2oat!)
-./build/mcj aot MyApp.java -o ./myapp                              # standalone Linux x86_64 ELF (~29 KB)
-./build/mcj aot MyApp.kt -o ./myktapp                              # standalone Kotlin -> native ELF
-./build/mcj aot app.jar -o ./myapp                                 # bytecode .class/.jar -> native ELF
-./build/mcj aot MyApp.java --target android-arm64 -o ./myapp_arm64 # Android ARM64 PIE executable (NDK)
-./build/mcj aot MyApp.java --target android-arm64 --shared -o ./libmyapp.so  # Android ARM64 .so
-./build/mcj --no-android --native ./myapp MyApp.java               # single-command native build
+./build/mcj aot MyApp.java -o ./myapp                                          # standalone Linux x86_64 ELF (default --gc=stw)
+./build/mcj aot app.jar -j --gc=none -o ./myapp                                # max-speed parallel build + lock-free TLAB block allocator
+./build/mcj aot MyApp.kt -o ./myktapp                                          # standalone Kotlin -> native ELF
+./build/mcj aot MyApp.java --target android-arm64 -o ./myapp_arm64             # Android ARM64 PIE executable (NDK r27d)
+./build/mcj aot MyApp.java --target android-arm64 --shared -o ./libmyapp.so    # Android ARM64 .so
+./build/mcj aot app.jar --max-loc-per-tu=3000 --no-obj-cache --stats -o ./app  # tune TU sharding / bypass .o cache
+./build/mcj --no-android --native ./myapp MyApp.java                           # single-command native build
 ```
 
-## Benchmarks (v0.3)
+## Conformance & Benchmarks
+
+### Conformance Suites
+
+| Suite | Result | Details |
+|---|---:|---|
+| **`mcj aot` Spec Suite** (`tests/aot_spec/run_spec_tests.py`) | **260 / 276 (94.2%)** | `art-core` 56/57 (98.2%), `art-opcodes` 27/28 (96.4%), `openjdk-hotspot` 51/54 (94.4%), `openjdk-lang` 62/64 (96.9%), `openjdk-util` 49/58 (84.5%), **`real-jars` 15/15 (100.0%)** (`gson`, `okio-kotlin`, `asm`, `commons-codec`, `commons-lang3`, `re2j`, `snakeyaml`, `junit4`, Kotlin JAR, modern Java 17–25 `invokedynamic`/records/switches). **0 compile failures, 0 timeouts, 0 SIGSEGVs.** |
+| **`mcj-javac` Differential Suite** (`tests/javac/run_javac_tests.py`) | **254 / 261 (97.3%)** | `art-core` 57/57, `art-opcodes` 28/28, `openjdk-lang` 64/64, `openjdk-util` 58/58, `openjdk-hotspot` 47/54 + 14/14 positive & 8/8 negative diagnostic fixtures. |
+| **AOT Runtime Unit Suite** (`src/native/runtime/runtime_test.cpp`) | **343 / 343 (`stw`) & 353 / 353 (`none`)** | 0 warnings on host GCC 15.2 (`-O2` + ASan/UBSan) and Android NDK ARM64 Clang. |
 
 ### Pure Android Java (11 files, 5,702 LOC -> 53 classes -> verified `classes.dex`)
 
@@ -72,20 +85,48 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 | `javac` (17) + `d8` | 1,297 ms | 1,496 ms | **2,793 ms** |
 | **`mcj`** (warm `.mcjidx` cache) | 33.9 ms | 10.9 ms | **44.8 ms (62× faster)** |
 
-### AOT Native Compilation (`mcj aot -O3` vs OpenJDK JVM)
+### AOT Compile Speed (`mcj aot -O3 -j 16`, LOC-sharded TUs + cached PCH + `.o` cache + `gold`)
 
-| Workload | OpenJDK JVM | `mcj aot` Native ELF | Speedup / Size |
+| Target | Classes (TUs) | Cold `.o` (warm rt+PCH) | Warm `.o` Cache |
 |---|---:|---:|---:|
-| Cold startup (`CoreTest`, 20-run avg) | 33.32 ms | **2.18 ms** | **15.3× faster** (29 KB ELF) |
-| Compute (`fib(40)` + 200M-iter loop) | 590 ms (0.62s wall) | **387 ms** (0.39s wall) | **1.52× faster** (zero JVM) |
+| `CoreTest` | 1 (1 TU) | ~315 ms | **64.6 ms** |
+| `commons-lang3` | 17 (6 TUs) | ~685 ms | **94.5 ms** |
+| `gson` | 69 (12 TUs) | ~750 ms | **108.7 ms** |
+| `okio-kotlin` | 118 (26 TUs) | ~1,210 ms | **179.8 ms** |
+| `junit4` | 183 (16 TUs) | ~1,196 ms | **195.1 ms** |
 
-### `memories` (46k LOC Kotlin + Jetpack Compose + `kotlinx.serialization` -> 1,703 classes -> 3.0 MB `classes.dex`)
+### AOT Runtime Execution & GC Modes (`-O3`, OpenJDK vs `--gc=stw` vs `--gc=none` TLAB block allocator)
 
-| Mode | Wall Time |
-|---|---:|
-| No-op check (`UP-TO-DATE`) | **4.1 ms** |
-| Hot 1-file incremental edit (`--no-dex`) | **1.05 s** |
-| Hot 1-file incremental edit (+ full 1,703-class `classes.dex`) | **1.96 s** (native DEX: **464 ms**) |
-| Hot 1-file incremental edit -> signed `./memories.apk` (`--apk`) | **2.62 s** (vs Gradle 2m 01s — **46× faster**) |
+| Workload | OpenJDK JVM | `mcj aot --gc=stw` | `mcj aot --gc=none` |
+|---|---:|---:|---:|
+| Cold startup (`CoreTest`, 20-run avg) | 33.32 ms | **2.18 ms (15.3× faster)** | **~2 ms** |
+| Compute (`fib(40)` + 200M-iter loop) | 590 ms | **387 ms (1.52× faster)** | **387 ms** |
+| `GcAllocBench` short (2M objects) | 58.7 ms (65.9 MB) | 594.1 ms (332.8 MB) | **99.4 ms (6.0× vs `stw`, 188.1 MB)** |
+| `GcAllocBench` medium (500k objects) | 60.1 ms (82.9 MB) | 290.7 ms (193.9 MB) | **68.6 ms (4.2× vs `stw`, 157.9 MB)** |
+| `GcAllocBench` stress (100k arrays) | 102.4 ms (308.5 MB) | 315.6 ms (409.5 MB) | **156.6 ms (2.0× vs `stw`, 402.2 MB)** |
 
-See [AGENTS.md](AGENTS.md) for architecture details and [MIGRATE_FROM_GRADLE.md](MIGRATE_FROM_GRADLE.md) for migrating existing Gradle Android projects to `mcj.toml`.
+### `memories` Android App (46k LOC Kotlin + Jetpack Compose + `kotlinx.serialization` -> 1,703 classes)
+
+| Metric | Gradle Debug | `mcj` Debug | `mcj` Release (R8) |
+|---|---:|---:|---:|
+| **APK Size** (`zipalign -c -P 16 4` + `apksigner verify` OK) | 48.04 MB (15 DEX) | **46.52 MB** (6 DEX, **-1.52 MB**) | **27.48 MB** (1 DEX) |
+| No-op check (`UP-TO-DATE`) | ~3–5 s | **23.8 ms** | — |
+| Hot APK repack | ~15–30 s | **1.30–1.42 s** | — |
+| 1-file incremental edit -> signed APK | 2m 01s | **~2.6–6.5 s** | — |
+
+## Known Compatibility Issues
+
+### `mcj aot` (16 / 276 remaining spec gaps)
+- **Conservative stack-scanning GC (`--gc=stw`)**: Dead stack/register references can keep a `WeakReference` alive across `System.gc()` (`art-core/072-reachability-fence`). Under `--gc=none`, memory is reclaimed only at process exit (`System.gc()` is a no-op).
+- **StrictMath 1-ULP difference**: `StrictMath.atan2` delegates to host glibc `libm` rather than bit-exact `fdlibm` (`art-opcodes/123-inline-execute2`).
+- **Closed-world / dynamic bytecode generation**: `ClassLoader.defineClass`, dynamic `java.lang.reflect.Proxy`, custom third-party JNI `.so` libraries (`ACC_NATIVE` outside modeled JDK APIs), and runtime `MethodHandles.Lookup.findVirtual` / direct `StringConcatFactory.makeConcat*` invocation (`openjdk-hotspot/indy/{FinalVirtualCallFromInterface,StringConcatBasic,StringConcatFactoryRepeatedConstants}`) are not supported (compile-time `invokedynamic` lambdas, string concat, record `ObjectMethods`, and Java 21 `SwitchBootstraps` work natively).
+- **Unimplemented JDK APIs in the remaining 11 spec tests**: Java serialization (`ObjectOutputStream.writeObject`), `BigDecimal.add(BigDecimal, MathContext)`, `LongStream.range`, `RandomGenerator$JumpableGenerator.of`, and minor collection edge cases (`BitSet/StickySize`, `Collections/NCopies` Java 21 `List.reversed()`, `HashMap/NullKeyAtResize`, `PriorityQueue/{ForgetMeNot,NoNulls}`).
+- **Android SDK Java tools (`apksigner.jar`, `d8.jar` `D8`/`R8`)**: `apksigner.jar` compiles natively with `mcj aot` (`--version` & `--help` run natively), while `verify`/`sign` and `d8.jar`/`R8` currently fall back transparently to the JVM (`MCJ_NO_JAVA_FALLBACK=1` disables fallback) pending `java.security.*` (OpenSSL `libcrypto`), `java.nio.file.*`, `java.util.jar.*`, and `java.util.logging.*` runtime additions.
+
+### `mcj-javac` (`src/java/`, 7 / 261 remaining spec gaps)
+- **Java 21 JEP 440/441 record/guarded switch patterns** (`Guards`, `NestedDeconstructionPattern`, `NullSwitch`, `Switches` — 4/261).
+- **DEX-ready lowering**: Lambdas and string concatenation emit synthetic `$$Lambda$N` classes and `StringBuilder` rather than `invokedynamic` (trading off 3 `indy`-reflection tests in `openjdk-hotspot`).
+- **Classfile version**: Defaults to **v49.0** (auto-bumping to v52/v55 with `StackMapTable` for interface `default`/`static`/`private` methods); reflective `Class.isRecord()` / `Class.isSealed()` on HotSpot require v60/v61.
+- **External `@Retention`**: Uses a curated lookup table for classpath annotations (same-file `@interface`s read `@Retention` directly).
+
+See [AGENTS.md](AGENTS.md) for architecture details, [QUESTIONS.md](QUESTIONS.md) for open design questions, and [MIGRATE_FROM_GRADLE.md](MIGRATE_FROM_GRADLE.md) for migrating existing Gradle Android projects to `mcj.toml`.

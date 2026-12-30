@@ -14,7 +14,9 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <numeric>
 #include <sstream>
+#include <thread>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -821,6 +823,8 @@ inline int32_t mcj_dcmpg(double a, double b) {
     if (std::isnan(a) || std::isnan(b)) return 1;
     return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
+inline float mcj_frem(float a, float b) { return std::fmod(a, b); }
+inline double mcj_drem(double a, double b) { return std::fmod(a, b); }
 
 // Typed Arrays
 struct McjArrayBase : McjObj {
@@ -1515,33 +1519,81 @@ bool run_shell_cmd(const std::string& cmd, std::string& out_log) {
     return pclose(p) == 0;
 }
 
-// Compile & cache src/native/runtime/*.cpp -> libmcj_rt_<target>_<hash>.a
+// Detect a fast parallel linker on host (mold > lld > gold > default bfd).
+std::pair<std::string, std::string> detect_fast_linker_host() {
+    static const std::pair<std::string, std::string> cached = []() -> std::pair<std::string, std::string> {
+        auto find_exe = [](const char* name) -> bool {
+            std::error_code ec;
+            if (::access((std::string("/usr/bin/") + name).c_str(), X_OK) == 0) return true;
+            if (::access((std::string("/usr/local/bin/") + name).c_str(), X_OK) == 0) return true;
+            if (const char* path_env = std::getenv("PATH")) {
+                std::string p(path_env);
+                size_t start = 0;
+                while (start <= p.size()) {
+                    size_t colon = p.find(':', start);
+                    std::string dir = (colon == std::string::npos) ? p.substr(start) : p.substr(start, colon - start);
+                    if (!dir.empty() && ::access((dir + "/" + name).c_str(), X_OK) == 0) return true;
+                    if (colon == std::string::npos) break;
+                    start = colon + 1;
+                }
+            }
+            return false;
+        };
+        if (find_exe("mold") || find_exe("ld.mold")) return {" -fuse-ld=mold", "mold"};
+        if (find_exe("ld.lld")) return {" -fuse-ld=lld", "lld"};
+        if (find_exe("ld.gold")) return {" -fuse-ld=gold", "gold"};
+        return {"", "ld"};
+    }();
+    return cached;
+}
+
+uint64_t hash_runtime_headers(const std::string& rt_dir) {
+    std::vector<fs::path> hdrs;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(rt_dir, ec)) {
+        if (!e.is_regular_file()) continue;
+        std::string p = e.path().string();
+        if (ends_with(p, ".h") || ends_with(p, ".def") || ends_with(p, ".hpp")) {
+            hdrs.push_back(e.path());
+        }
+    }
+    std::sort(hdrs.begin(), hdrs.end());
+    uint64_t h = 14695981039346656037ULL;
+    for (const auto& f : hdrs) {
+        std::string content;
+        read_file_string(f.string(), content);
+        h = fnv1a_64(f.filename().string(), h);
+        h = fnv1a_64(content, h);
+    }
+    return h;
+}
+
+// Compile & cache src/native/runtime/*.cpp -> libmcj_rt_<target>_O<opt>_gc<gc>_<hash>.a
 bool ensure_runtime_static_lib(const std::string& rt_dir,
                                const std::string& cxx,
                                const std::string& ar_tool,
+                               const std::string& rt_def_flags,
+                               uint64_t rt_hdr_hash,
                                const AotOptions& opts,
                                std::string& lib_path_out,
-                               std::string& err_out) {
+                               std::string& err_out,
+                               bool* was_cached_out = nullptr) {
     std::vector<fs::path> rt_cpps;
-    std::vector<fs::path> all_files;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(rt_dir, ec)) {
         if (!e.is_regular_file()) continue;
         std::string p = e.path().string();
         if (ends_with(p, ".cpp") && !ends_with(p, "_test.cpp")) {
             rt_cpps.push_back(e.path());
-            all_files.push_back(e.path());
-        } else if (ends_with(p, ".h") || ends_with(p, ".def") || ends_with(p, ".hpp")) {
-            all_files.push_back(e.path());
         }
     }
     std::sort(rt_cpps.begin(), rt_cpps.end());
-    std::sort(all_files.begin(), all_files.end());
 
-    // Hash all runtime sources + compiler/target flags for deterministic cache key
+    // Hash all runtime sources + compiler/target/gc/openssl flags for deterministic cache key
     uint64_t h = fnv1a_64(opts.target + "|" + cxx + "|O" + std::to_string(opts.opt_level) +
-                          (opts.shared_lib ? "|pic" : "|nopic"));
-    for (const auto& f : all_files) {
+                          "|gc=" + opts.gc_mode + "|" + rt_def_flags +
+                          (opts.shared_lib ? "|pic|" : "|nopic|") + hex64(rt_hdr_hash));
+    for (const auto& f : rt_cpps) {
         std::string content;
         read_file_string(f.string(), content);
         h = fnv1a_64(f.filename().string(), h);
@@ -1550,11 +1602,14 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
 
     fs::path cache_dir = fs::path(get_cache_dir()) / "aot-rt";
     fs::create_directories(cache_dir, ec);
-    fs::path lib_p = cache_dir / ("libmcj_rt_" + opts.target + "_" + hex64(h) + ".a");
+    fs::path lib_p = cache_dir / ("libmcj_rt_" + opts.target + "_O" + std::to_string(opts.opt_level) +
+                                  "_gc" + opts.gc_mode + "_" + hex64(h) + ".a");
     if (fs::is_regular_file(lib_p, ec) && fs::file_size(lib_p, ec) > 0) {
         lib_path_out = lib_p.string();
+        if (was_cached_out) *was_cached_out = true;
         return true;
     }
+    if (was_cached_out) *was_cached_out = false;
 
     fs::path obj_dir = cache_dir / ("obj_" + hex64(h) + "_" + std::to_string(::getpid()));
     fs::create_directories(obj_dir, ec);
@@ -1563,17 +1618,26 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
         ? (opts.shared_lib ? " -fPIC" : " -fPIE")
         : (opts.shared_lib ? " -fPIC" : " -march=native");
 
+    // Sort runtime .cpp files largest-first (LPT) so heavy mcj_rt_util.cpp starts immediately
+    std::vector<size_t> order(rt_cpps.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        std::error_code ec1, ec2;
+        return fs::file_size(rt_cpps[a], ec1) > fs::file_size(rt_cpps[b], ec2);
+    });
+
     std::vector<std::string> objs(rt_cpps.size());
     std::atomic<bool> failed{false};
     std::mutex err_mtx;
     std::string first_err;
 
-    parallel_for(rt_cpps.size(), [&](size_t i) {
+    parallel_for(rt_cpps.size(), [&](size_t k) {
         if (failed.load(std::memory_order_relaxed)) return;
+        size_t i = order[k];
         std::string obj = (obj_dir / (rt_cpps[i].stem().string() + ".o")).string();
         objs[i] = obj;
         std::string cmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
-                          extra_c + " -I\"" + rt_dir + "\" -c \"" + rt_cpps[i].string() + "\" -o \"" + obj + "\"";
+                          rt_def_flags + extra_c + " -I\"" + rt_dir + "\" -c \"" + rt_cpps[i].string() + "\" -o \"" + obj + "\"";
         std::string log;
         if (!run_shell_cmd(cmd, log)) {
             failed.store(true, std::memory_order_relaxed);
@@ -1583,6 +1647,7 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
     }, opts.jobs > 0 ? size_t(opts.jobs) : 0);
 
     if (failed.load()) {
+        fs::remove_all(obj_dir, ec);
         err_out = first_err;
         return false;
     }
@@ -1593,6 +1658,7 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
     for (const auto& o : objs) ar_cmd << " \"" << o << "\"";
     std::string ar_log;
     if (!run_shell_cmd(ar_cmd.str(), ar_log)) {
+        fs::remove_all(obj_dir, ec);
         err_out = "Failed archiving libmcj_rt.a:\n" + ar_log;
         return false;
     }
@@ -1601,6 +1667,82 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
     lib_path_out = lib_p.string();
     return true;
 }
+
+// Build & cache precompiled header for mcj_rt.h so generated TUs skip re-parsing runtime/STL headers.
+std::string ensure_runtime_pch(const std::string& rt_dir,
+                               const std::string& cxx,
+                               const std::string& rt_def_flags,
+                               const std::string& cc_extra,
+                               const std::string& warn_flags,
+                               uint64_t rt_hdr_hash,
+                               const AotOptions& opts,
+                               bool build_if_missing = true) {
+    bool is_clang = cxx.find("clang") != std::string::npos;
+    uint64_t h = fnv1a_64("pch|" + cxx + "|" + opts.target + "|O" + std::to_string(opts.opt_level) +
+                          "|gc=" + opts.gc_mode + "|" + rt_def_flags + "|" + cc_extra + "|" + warn_flags +
+                          "|" + hex64(rt_hdr_hash));
+
+    std::error_code ec;
+    fs::path cache_dir = fs::path(get_cache_dir()) / "aot-pch";
+    fs::create_directories(cache_dir, ec);
+
+    std::string base = "mcj_rt_" + opts.target + "_O" + std::to_string(opts.opt_level) +
+                       "_gc" + opts.gc_mode + "_" + hex64(h);
+    fs::path pch_h = cache_dir / (base + ".h");
+    fs::path pch_bin = cache_dir / (base + (is_clang ? ".h.pch" : ".h.gch"));
+
+    // Fast path: cached PCH already exists
+    if (fs::is_regular_file(pch_h, ec) && fs::is_regular_file(pch_bin, ec) && fs::file_size(pch_bin, ec) > 0) {
+        return is_clang ? (" -include-pch \"" + pch_bin.string() + "\"")
+                        : (" -include \"" + pch_h.string() + "\"");
+    }
+    if (!build_if_missing) return "";
+
+    // Create wrapper header once using link() so an existing pch_h's mtime is NEVER bumped
+    if (!fs::is_regular_file(pch_h, ec)) {
+        fs::path tmp_h = cache_dir / (base + ".h.tmp." + std::to_string(::getpid()));
+        const char* hdr_body = "#include \"mcj_rt.h\"\n";
+        if (write_file_bytes(tmp_h.string(), reinterpret_cast<const uint8_t*>(hdr_body), std::strlen(hdr_body))) {
+            if (::link(tmp_h.c_str(), pch_h.c_str()) != 0) {
+                // Another process created pch_h first; that's fine
+            }
+            fs::remove(tmp_h, ec);
+        }
+    }
+    if (!fs::is_regular_file(pch_h, ec)) return "";
+
+    fs::path tmp_bin = cache_dir / (base + ".tmp." + std::to_string(::getpid()) + (is_clang ? ".pch" : ".gch"));
+    std::string cmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
+                      rt_def_flags + cc_extra + " -I\"" + rt_dir + "\"" + warn_flags +
+                      " -x c++-header \"" + pch_h.string() + "\" -o \"" + tmp_bin.string() + "\"";
+    std::string log;
+    if (!run_shell_cmd(cmd, log)) {
+        fs::remove(tmp_bin, ec);
+        return ""; // gracefully fall back to non-PCH if host compiler rejects PCH
+    }
+    fs::rename(tmp_bin, pch_bin, ec);
+    if (ec) {
+        fs::remove(tmp_bin, ec);
+        if (!fs::is_regular_file(pch_bin, ec)) return "";
+    }
+    return is_clang ? (" -include-pch \"" + pch_bin.string() + "\"")
+                    : (" -include \"" + pch_h.string() + "\"");
+}
+
+struct GeneratedTu {
+    std::string name;
+    std::string content;
+    std::string obj_path;
+    std::string tmp_obj_path; // non-empty only if cache rename failed or --no-obj-cache
+    bool cache_hit = false;
+    double cc_ms = 0.0;
+};
+
+struct ClassMethodSlice {
+    const ParsedClass* cls = nullptr;
+    bool emit_meta_and_hooks = false;
+    std::vector<size_t> method_indices;
+};
 
 } // namespace
 
@@ -1613,6 +1755,17 @@ bool compile_program_to_native(
         err_out = "no classes provided for AOT compilation";
         return false;
     }
+
+    int gc_mode_val = 1;
+    if (opts.gc_mode.empty() || opts.gc_mode == "stw") {
+        gc_mode_val = 1;
+    } else if (opts.gc_mode == "none") {
+        gc_mode_val = 0;
+    } else {
+        err_out = "invalid --gc mode '" + opts.gc_mode + "' (expected 'stw' or 'none')";
+        return false;
+    }
+    std::string gc_flag = " -DMCJ_GC_MODE=" + std::to_string(gc_mode_val);
 
     // Pass 1: Context, Indy discovery, and Dispatch table construction
     Timer t_gen;
@@ -1642,7 +1795,7 @@ bool compile_program_to_native(
             }
             ctx.emit_class_clinit_and_hooks(out, *c);
         }
-        ctx.emit_meta_unit(out, main_cls, !opts.shared_lib, opts.embed_resources);
+        ctx.emit_meta_unit(out, main_cls, !opts.shared_lib, opts.embed_resources, /*emit_per_class_meta=*/true);
         std::string cpp_src = out.str();
         if (!write_file_bytes(opts.output_path, reinterpret_cast<const uint8_t*>(cpp_src.data()), cpp_src.size())) {
             err_out = "failed to write C++ output: " + opts.output_path;
@@ -1651,8 +1804,9 @@ bool compile_program_to_native(
         return true;
     }
 
-    // Choose compiler & archiver
-    std::string cxx, ar_tool, cc_extra, ld_extra;
+    // Choose compiler, archiver, OpenSSL, & fast linker
+    std::string cxx, ar_tool, cc_extra, ld_extra, ld_name;
+    bool has_openssl = false;
     if (opts.target == "android-arm64") {
         std::string sdk = detect_android_sdk();
         cxx = find_ndk_arm64_tool(sdk, "clang++", true);
@@ -1664,50 +1818,54 @@ bool compile_program_to_native(
         }
         cc_extra = opts.shared_lib ? " -fPIC" : " -fPIE";
         ld_extra = (opts.shared_lib ? " -shared -fPIC" : " -fPIE -pie") + std::string(use_precompiled_rt ? " -lz" : "");
+        ld_name = "lld";
     } else {
         cxx = "g++";
         ar_tool = "ar";
         cc_extra = opts.shared_lib ? " -fPIC" : " -march=native";
+        std::error_code ossl_ec;
+        has_openssl = use_precompiled_rt && fs::is_regular_file("/usr/include/openssl/evp.h", ossl_ec);
+        auto [ld_flag, lname] = detect_fast_linker_host();
+        ld_name = lname;
         ld_extra = (opts.shared_lib ? " -shared -fPIC" : " -march=native") +
-                   std::string(" -pthread") + std::string(use_precompiled_rt ? " -lz" : "");
+                   ld_flag + std::string(" -pthread") +
+                   std::string(use_precompiled_rt ? " -lz" : "") +
+                   std::string(has_openssl ? " -lcrypto" : "");
     }
+    std::string rt_def_flags = gc_flag + (has_openssl ? " -DMCJ_HAS_OPENSSL=1" : " -DMCJ_HAS_OPENSSL=0");
 
-    // Ensure cached libmcj_rt.a if src/native/runtime/ is available
-    std::string rt_lib_path;
-    if (use_precompiled_rt) {
-        if (!ensure_runtime_static_lib(rt_dir, cxx, ar_tool, opts, rt_lib_path, err_out)) {
-            return false;
-        }
-    }
+    const std::string warn_flags = " -DMCJ_RT_NO_CMATH -Wno-unused-label -Wno-unused-variable -Wno-unused-parameter";
+    size_t hw_threads = std::thread::hardware_concurrency();
+    if (hw_threads == 0) hw_threads = 4;
+    size_t eff_jobs = opts.jobs > 0 ? size_t(opts.jobs) : hw_threads;
 
-    // Prepare temp build directory (or keep directory alongside output_path)
-    uint64_t build_hash = fnv1a_64(opts.output_path + "|" + main_cls + "|" + std::to_string(program.classes.size()) +
-                                   "|" + std::to_string(::getpid()));
-    fs::path work_dir = opts.keep_cpp
-        ? fs::path(opts.output_path + ".mcj_cpp")
-        : (fs::path(get_cache_dir()) / ("aot-build-" + hex64(build_hash)));
-    std::error_code ec;
-    fs::create_directories(work_dir, ec);
-
-    std::string inc_flag;
-    if (use_precompiled_rt) {
-        inc_flag = " -I\"" + rt_dir + "\" -I\"" + work_dir.string() + "\"";
-    } else {
-        std::string fb_rt = (work_dir / "mcj_rt.h").string();
-        if (!write_file_bytes(fb_rt, reinterpret_cast<const uint8_t*>(MCJ_FALLBACK_RT_HEADER),
-                              std::strlen(MCJ_FALLBACK_RT_HEADER))) {
-            err_out = "failed to write fallback mcj_rt.h";
-            return false;
-        }
-        inc_flag = " -I\"" + work_dir.string() + "\"";
-    }
-
-    // Decide single-TU vs multi-TU
+    // Decide single-TU vs LOC-budgeted multi-TU sharding
     size_t nclasses = ctx.topo_order().size();
     size_t max_per_tu = opts.max_classes_per_tu > 0 ? size_t(opts.max_classes_per_tu) : 24;
-    bool multi_tu = nclasses > max_per_tu;
+    size_t loc_budget = opts.max_loc_per_tu > 0 ? size_t(opts.max_loc_per_tu) : 0;
 
-    std::vector<std::string> tu_cpps;
+    auto est_method_loc = [](const ParsedMethod& m) -> size_t {
+        return 16 + m.code.bytecode.size();
+    };
+    auto est_meta_loc = [](const ParsedClass& c) -> size_t {
+        return 28 + 5 * c.methods.size() + 3 * c.fields.size();
+    };
+
+    size_t total_cls_loc = 0;
+    for (const auto* c : ctx.topo_order()) {
+        total_cls_loc += est_meta_loc(*c);
+        for (const auto& m : c->methods) {
+            if (ctx.is_method_compiled(*c, m)) total_cls_loc += est_method_loc(m);
+        }
+    }
+    size_t est_vdisp_loc = ctx.vdisp_count() * 14 + ctx.indy_lambdas().size() * 30;
+    bool multi_tu = (nclasses > max_per_tu) ||
+                    (loc_budget > 0 && (total_cls_loc + est_vdisp_loc) > loc_budget &&
+                     (nclasses > 1 || total_cls_loc > loc_budget));
+
+    std::string common_h_str;
+    std::vector<GeneratedTu> tus;
+
     if (!multi_tu) {
         std::ostringstream out;
         ctx.emit_common_header(out, /*include_rt_header=*/true, /*emit_pragma_once=*/false);
@@ -1719,135 +1877,344 @@ bool compile_program_to_native(
             }
             ctx.emit_class_clinit_and_hooks(out, *c);
         }
-        ctx.emit_meta_unit(out, main_cls, !opts.shared_lib, opts.embed_resources);
-        std::string cpp_path = (work_dir / "aot_all.cpp").string();
-        std::string src = out.str();
-        if (!write_file_bytes(cpp_path, reinterpret_cast<const uint8_t*>(src.data()), src.size())) {
-            err_out = "failed to write " + cpp_path;
-            return false;
-        }
-        tu_cpps.push_back(cpp_path);
+        ctx.emit_meta_unit(out, main_cls, !opts.shared_lib, opts.embed_resources, /*emit_per_class_meta=*/true);
+        GeneratedTu tu;
+        tu.name = "aot_all.cpp";
+        tu.content = out.str();
+        tus.push_back(std::move(tu));
     } else {
-        // Multi-TU emission: aot_common.h + aot_meta.cpp + aot_dispatch.cpp + aot_unit_k.cpp
+        // Emit shared header once
         {
             std::ostringstream hdr;
-            ctx.emit_common_header(hdr, /*include_rt_header=*/true);
-            std::string s = hdr.str();
+            ctx.emit_common_header(hdr, /*include_rt_header=*/true, /*emit_pragma_once=*/true);
+            common_h_str = hdr.str();
+        }
+
+        // Plan class/method units respecting loc_budget (even sharding giant single classes across TUs!)
+        std::vector<std::vector<ClassMethodSlice>> unit_specs;
+        std::vector<ClassMethodSlice> cur_unit;
+        size_t cur_loc = 0;
+        size_t cur_cls_cnt = 0;
+
+        auto flush_unit = [&]() {
+            if (!cur_unit.empty()) {
+                unit_specs.push_back(std::move(cur_unit));
+                cur_unit.clear();
+                cur_loc = 0;
+                cur_cls_cnt = 0;
+            }
+        };
+
+        for (const auto* c : ctx.topo_order()) {
+            size_t mloc = est_meta_loc(*c);
+            if (!cur_unit.empty() &&
+                ((loc_budget > 0 && cur_loc + mloc > loc_budget) ||
+                 (loc_budget == 0 && cur_cls_cnt >= max_per_tu))) {
+                flush_unit();
+            }
+            cur_unit.push_back({c, /*emit_meta_and_hooks=*/true, {}});
+            cur_loc += mloc;
+            ++cur_cls_cnt;
+
+            for (size_t mi = 0; mi < c->methods.size(); ++mi) {
+                const auto& m = c->methods[mi];
+                if (!ctx.is_method_compiled(*c, m)) continue;
+                size_t ml = est_method_loc(m);
+                if (loc_budget > 0 && cur_loc > 0 && cur_loc + ml > loc_budget) {
+                    // Spill remaining methods of giant class into the next TU
+                    flush_unit();
+                    cur_unit.push_back({c, /*emit_meta_and_hooks=*/false, {}});
+                    cur_cls_cnt = 1;
+                }
+                cur_unit.back().method_indices.push_back(mi);
+                cur_loc += ml;
+            }
+        }
+        flush_unit();
+
+        // Plan sharded dispatch TUs (preamble + vdisp chunks)
+        struct DispatchRange { bool preamble; size_t begin; size_t end; };
+        std::vector<DispatchRange> disp_ranges;
+        size_t total_vd = ctx.vdisp_count();
+        size_t vd_per_tu = loc_budget > 0 ? std::max<size_t>(64, loc_budget / 14) : std::max<size_t>(total_vd, 1);
+        size_t preamble_est = ctx.indy_lambdas().size() * 30;
+        if (total_vd == 0) {
+            disp_ranges.push_back({true, 0, 0});
+        } else if (loc_budget > 0 && preamble_est >= loc_budget / 2) {
+            disp_ranges.push_back({true, 0, 0});
+            for (size_t b = 0; b < total_vd; b += vd_per_tu) {
+                disp_ranges.push_back({false, b, std::min(b + vd_per_tu, total_vd)});
+            }
+        } else {
+            size_t first_end = std::min(vd_per_tu, total_vd);
+            disp_ranges.push_back({true, 0, first_end});
+            for (size_t b = first_end; b < total_vd; b += vd_per_tu) {
+                disp_ranges.push_back({false, b, std::min(b + vd_per_tu, total_vd)});
+            }
+        }
+
+        size_t n_disp = disp_ranges.size();
+        size_t n_units = unit_specs.size();
+        tus.resize(1 + n_disp + n_units);
+
+        // Emit all TUs in parallel (meta + dispatch shards + class/method units)
+        parallel_for(tus.size(), [&](size_t idx) {
+            std::ostringstream out;
+            out << "#include \"aot_common.h\"\n\n";
+            if (idx == 0) {
+                tus[idx].name = "aot_meta.cpp";
+                ctx.emit_meta_unit(out, main_cls, !opts.shared_lib, opts.embed_resources, /*emit_per_class_meta=*/false);
+            } else if (idx <= n_disp) {
+                size_t di = idx - 1;
+                tus[idx].name = (n_disp == 1) ? "aot_dispatch.cpp" : ("aot_dispatch_" + std::to_string(di) + ".cpp");
+                if (disp_ranges[di].preamble) ctx.emit_dispatch_preamble(out);
+                if (disp_ranges[di].begin < disp_ranges[di].end) {
+                    ctx.emit_vdisp_range(out, disp_ranges[di].begin, disp_ranges[di].end);
+                }
+            } else {
+                size_t ui = idx - 1 - n_disp;
+                tus[idx].name = "aot_unit_" + std::to_string(ui) + ".cpp";
+                for (const auto& sl : unit_specs[ui]) {
+                    for (size_t mi : sl.method_indices) {
+                        aot_emit_method_body(out, ctx, *sl.cls, sl.cls->methods[mi]);
+                    }
+                    if (sl.emit_meta_and_hooks) {
+                        ctx.emit_class_clinit_and_hooks(out, *sl.cls);
+                        ctx.emit_class_metadata(out, *sl.cls);
+                    }
+                }
+            }
+            tus[idx].content = out.str();
+        }, eff_jobs);
+    }
+    double ms_gen = t_gen.elapsed_ms();
+
+    // Ensure cached libmcj_rt.a and PCH if src/native/runtime/ is available
+    std::string rt_lib_path;
+    std::string pch_flag;
+    uint64_t rt_hdr_hash = 0;
+    double ms_rt = 0.0;
+    double ms_pch = 0.0;
+    if (use_precompiled_rt) {
+        rt_hdr_hash = hash_runtime_headers(rt_dir);
+    }
+
+    // Check per-TU .o disk cache (128-bit FNV-1a key) before deciding whether to build PCH or write work_dir
+    std::error_code ec;
+    fs::path obj_cache_root = fs::path(get_cache_dir()) / "aot-obj" /
+        (opts.target + "_O" + std::to_string(opts.opt_level) + "_gc" + opts.gc_mode);
+    uint64_t common_h1 = fnv1a_64(common_h_str, 14695981039346656037ULL);
+    uint64_t common_h2 = fnv1a_64(common_h_str, 0x9e3779b97f4a7c15ULL);
+    std::string key_prefix = cxx + "|" + opts.target + "|O" + std::to_string(opts.opt_level) +
+                             "|gc=" + opts.gc_mode + "|" + rt_def_flags +
+                             (opts.shared_lib ? "|pic|" : "|nopic|") +
+                             cc_extra + "|" + hex64(rt_hdr_hash) + "|" + hex64(common_h1) + hex64(common_h2) + "|";
+
+    std::vector<size_t> misses;
+    size_t cache_hits = 0;
+    if (!opts.no_obj_cache) {
+        for (size_t i = 0; i < tus.size(); ++i) {
+            uint64_t h1 = fnv1a_64(tus[i].content, fnv1a_64(key_prefix, 14695981039346656037ULL));
+            uint64_t h2 = fnv1a_64(tus[i].content, fnv1a_64(key_prefix, 0x9e3779b97f4a7c15ULL));
+            std::string key = hex64(h1) + hex64(h2);
+            fs::path shard_dir = obj_cache_root / key.substr(0, 2);
+            fs::path cached_o = shard_dir / (key + ".o");
+            tus[i].obj_path = cached_o.string();
+            if (fs::is_regular_file(cached_o, ec) && fs::file_size(cached_o, ec) > 0) {
+                tus[i].cache_hit = true;
+                ++cache_hits;
+            } else {
+                misses.push_back(i);
+            }
+        }
+    } else {
+        misses.resize(tus.size());
+        std::iota(misses.begin(), misses.end(), 0);
+    }
+
+    // Build/load libmcj_rt.a and PCH (overlap cold PCH build with cold libmcj_rt.a when eff_jobs >= 2!)
+    if (use_precompiled_rt) {
+        bool want_pch_build = !misses.empty() && (!opts.no_obj_cache || misses.size() >= 3);
+        bool run_pch_parallel = !misses.empty() && eff_jobs >= 2 && want_pch_build;
+        std::thread pch_thr;
+        if (run_pch_parallel) {
+            pch_thr = std::thread([&]() {
+                Timer t_p;
+                pch_flag = ensure_runtime_pch(rt_dir, cxx, rt_def_flags, cc_extra, warn_flags,
+                                              rt_hdr_hash, opts, /*build_if_missing=*/true);
+                ms_pch = t_p.elapsed_ms();
+            });
+        }
+        Timer t_rt;
+        bool rt_ok = ensure_runtime_static_lib(rt_dir, cxx, ar_tool, rt_def_flags, rt_hdr_hash, opts, rt_lib_path, err_out);
+        ms_rt = t_rt.elapsed_ms();
+        if (pch_thr.joinable()) pch_thr.join();
+        if (!rt_ok) return false;
+        if (!run_pch_parallel && !misses.empty()) {
+            Timer t_p;
+            pch_flag = ensure_runtime_pch(rt_dir, cxx, rt_def_flags, cc_extra, warn_flags,
+                                          rt_hdr_hash, opts, /*build_if_missing=*/want_pch_build);
+            ms_pch = t_p.elapsed_ms();
+        }
+    }
+
+    // Materialize work_dir only when needed (cache misses or --keep-cpp)
+    fs::path work_dir;
+    bool created_work_dir = false;
+    std::string inc_flag;
+    if (!misses.empty() || opts.keep_cpp) {
+        uint64_t build_hash = fnv1a_64(opts.output_path + "|" + main_cls + "|" + std::to_string(program.classes.size()) +
+                                       "|" + std::to_string(::getpid()));
+        work_dir = opts.keep_cpp
+            ? fs::path(opts.output_path + ".mcj_cpp")
+            : (fs::path(get_cache_dir()) / ("aot-build-" + hex64(build_hash)));
+        fs::create_directories(work_dir, ec);
+        created_work_dir = true;
+
+        if (use_precompiled_rt) {
+            inc_flag = " -I\"" + rt_dir + "\" -I\"" + work_dir.string() + "\"";
+        } else {
+            std::string fb_rt = (work_dir / "mcj_rt.h").string();
+            if (!write_file_bytes(fb_rt, reinterpret_cast<const uint8_t*>(MCJ_FALLBACK_RT_HEADER),
+                                  std::strlen(MCJ_FALLBACK_RT_HEADER))) {
+                err_out = "failed to write fallback mcj_rt.h";
+                return false;
+            }
+            inc_flag = " -I\"" + work_dir.string() + "\"";
+        }
+
+        if (multi_tu) {
             if (!write_file_bytes((work_dir / "aot_common.h").string(),
-                                  reinterpret_cast<const uint8_t*>(s.data()), s.size())) {
+                                  reinterpret_cast<const uint8_t*>(common_h_str.data()), common_h_str.size())) {
                 err_out = "failed to write aot_common.h";
                 return false;
             }
         }
-        {
-            std::ostringstream meta;
-            meta << "#include \"aot_common.h\"\n\n";
-            ctx.emit_meta_unit(meta, main_cls, !opts.shared_lib, opts.embed_resources);
-            std::string p = (work_dir / "aot_meta.cpp").string();
-            std::string s = meta.str();
-            write_file_bytes(p, reinterpret_cast<const uint8_t*>(s.data()), s.size());
-            tu_cpps.push_back(p);
-        }
-        {
-            std::ostringstream disp;
-            disp << "#include \"aot_common.h\"\n\n";
-            ctx.emit_dispatch_unit(disp);
-            std::string p = (work_dir / "aot_dispatch.cpp").string();
-            std::string s = disp.str();
-            write_file_bytes(p, reinterpret_cast<const uint8_t*>(s.data()), s.size());
-            tu_cpps.push_back(p);
-        }
-
-        size_t num_units = (nclasses + max_per_tu - 1) / max_per_tu;
-        std::vector<std::string> unit_paths(num_units);
-        parallel_for(num_units, [&](size_t u) {
-            size_t begin = u * max_per_tu;
-            size_t end = std::min(begin + max_per_tu, nclasses);
-            std::ostringstream out;
-            out << "#include \"aot_common.h\"\n\n";
-            for (size_t i = begin; i < end; ++i) {
-                const ParsedClass* c = ctx.topo_order()[i];
-                for (const auto& m : c->methods) {
-                    if (ctx.is_method_compiled(*c, m)) aot_emit_method_body(out, ctx, *c, m);
+        // Write .cpp files for misses (and all TUs if --keep-cpp)
+        for (size_t i = 0; i < tus.size(); ++i) {
+            if (opts.keep_cpp || !tus[i].cache_hit) {
+                std::string p = (work_dir / tus[i].name).string();
+                if (!write_file_bytes(p, reinterpret_cast<const uint8_t*>(tus[i].content.data()),
+                                      tus[i].content.size())) {
+                    err_out = "failed to write " + p;
+                    return false;
                 }
-                ctx.emit_class_clinit_and_hooks(out, *c);
             }
-            std::string p = (work_dir / ("aot_unit_" + std::to_string(u) + ".cpp")).string();
-            std::string s = out.str();
-            write_file_bytes(p, reinterpret_cast<const uint8_t*>(s.data()), s.size());
-            unit_paths[u] = std::move(p);
-        }, opts.jobs > 0 ? size_t(opts.jobs) : 0);
-
-        for (auto& up : unit_paths) tu_cpps.push_back(std::move(up));
+        }
     }
-    double ms_gen = t_gen.elapsed_ms();
 
+    // Parallel compile all cache-miss TUs -> .o (sorted largest-first for optimal LPT scheduling!)
+    Timer t_cc;
+    double straggler_ms = 0.0;
+    std::string straggler_name;
+    if (!misses.empty()) {
+        std::sort(misses.begin(), misses.end(), [&](size_t a, size_t b) {
+            return tus[a].content.size() > tus[b].content.size();
+        });
+
+        std::atomic<bool> failed{false};
+        std::mutex err_mtx;
+        std::string first_err;
+        pid_t pid = ::getpid();
+
+        parallel_for(misses.size(), [&](size_t k) {
+            if (failed.load(std::memory_order_relaxed)) return;
+            size_t i = misses[k];
+            Timer t_one;
+            std::string cpp_path = (work_dir / tus[i].name).string();
+            std::string out_obj;
+            if (opts.no_obj_cache) {
+                out_obj = (work_dir / (tus[i].name + ".o")).string();
+                tus[i].obj_path = out_obj;
+            } else {
+                fs::path cached_p(tus[i].obj_path);
+                std::error_code dir_ec;
+                fs::create_directories(cached_p.parent_path(), dir_ec);
+                out_obj = cached_p.string() + ".tmp." + std::to_string(pid) + "_" + std::to_string(i);
+                tus[i].tmp_obj_path = out_obj;
+            }
+
+            std::string cmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
+                              rt_def_flags + cc_extra + inc_flag + pch_flag + warn_flags +
+                              " -c \"" + cpp_path + "\" -o \"" + out_obj + "\"";
+            std::string log;
+            if (!run_shell_cmd(cmd, log)) {
+                std::error_code rm_ec;
+                if (!tus[i].tmp_obj_path.empty()) fs::remove(tus[i].tmp_obj_path, rm_ec);
+                failed.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(err_mtx);
+                if (first_err.empty()) first_err = "Native TU compilation failed (" + tus[i].name + "):\n" + log;
+                return;
+            }
+            if (!opts.no_obj_cache) {
+                std::error_code ren_ec;
+                fs::rename(out_obj, tus[i].obj_path, ren_ec);
+                if (!ren_ec) {
+                    tus[i].tmp_obj_path.clear();
+                } else {
+                    // Rename failed (e.g. EXDEV); link directly from tmp_obj_path and clean up afterward
+                    tus[i].obj_path = out_obj;
+                }
+            }
+            tus[i].cc_ms = t_one.elapsed_ms();
+        }, eff_jobs);
+
+        if (failed.load()) {
+            for (const auto& tu : tus) {
+                if (!tu.tmp_obj_path.empty()) fs::remove(tu.tmp_obj_path, ec);
+            }
+            if (created_work_dir && !opts.keep_cpp) fs::remove_all(work_dir, ec);
+            err_out = first_err;
+            return false;
+        }
+        for (size_t i : misses) {
+            if (tus[i].cc_ms > straggler_ms) {
+                straggler_ms = tus[i].cc_ms;
+                straggler_name = tus[i].name;
+            }
+        }
+    }
+    double ms_cc = t_cc.elapsed_ms();
+
+    // Link all .o files + libmcj_rt.a once using fast linker
     fs::path out_p(opts.output_path);
     if (out_p.has_parent_path()) {
         fs::create_directories(out_p.parent_path(), ec);
     }
 
-    Timer t_cc;
-    const std::string warn_flags = " -Wno-unused-label -Wno-unused-variable -Wno-unused-parameter";
-    if (tu_cpps.size() == 1) {
-        std::string cmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
-                          inc_flag + warn_flags + " \"" + tu_cpps[0] + "\"";
-        if (use_precompiled_rt) cmd += " \"" + rt_lib_path + "\"";
-        cmd += ld_extra + " -o \"" + opts.output_path + "\"";
-        std::string cc_out;
-        bool ok = run_shell_cmd(cmd, cc_out);
-        if (!opts.keep_cpp) fs::remove_all(work_dir, ec);
-        if (!ok) {
-            err_out = "Native backend compilation failed:\n" + cc_out;
-            return false;
-        }
-    } else {
-        // Parallel compile every TU -> .o, then link once
-        std::vector<std::string> objs(tu_cpps.size());
-        std::atomic<bool> failed{false};
-        std::mutex err_mtx;
-        std::string first_err;
+    Timer t_link;
+    std::ostringstream ld_cmd;
+    ld_cmd << "\"" << cxx << "\"";
+    for (const auto& tu : tus) ld_cmd << " \"" << tu.obj_path << "\"";
+    if (use_precompiled_rt) ld_cmd << " \"" << rt_lib_path << "\"";
+    ld_cmd << ld_extra << " -o \"" << opts.output_path << "\"";
+    std::string ld_out;
+    bool ok = run_shell_cmd(ld_cmd.str(), ld_out);
+    double ms_link = t_link.elapsed_ms();
 
-        parallel_for(tu_cpps.size(), [&](size_t i) {
-            if (failed.load(std::memory_order_relaxed)) return;
-            std::string obj = tu_cpps[i] + ".o";
-            objs[i] = obj;
-            std::string cmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
-                              cc_extra + inc_flag + warn_flags + " -c \"" + tu_cpps[i] + "\" -o \"" + obj + "\"";
-            std::string log;
-            if (!run_shell_cmd(cmd, log)) {
-                failed.store(true, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lk(err_mtx);
-                if (first_err.empty()) first_err = "Native TU compilation failed (" + tu_cpps[i] + "):\n" + log;
-            }
-        }, opts.jobs > 0 ? size_t(opts.jobs) : 0);
-
-        if (failed.load()) {
-            if (!opts.keep_cpp) fs::remove_all(work_dir, ec);
-            err_out = first_err;
-            return false;
-        }
-
-        std::ostringstream ld_cmd;
-        ld_cmd << "\"" << cxx << "\"";
-        for (const auto& o : objs) ld_cmd << " \"" << o << "\"";
-        if (use_precompiled_rt) ld_cmd << " \"" << rt_lib_path << "\"";
-        ld_cmd << ld_extra << " -o \"" << opts.output_path << "\"";
-        std::string ld_out;
-        bool ok = run_shell_cmd(ld_cmd.str(), ld_out);
-        if (!opts.keep_cpp) fs::remove_all(work_dir, ec);
-        if (!ok) {
-            err_out = "Native backend linking failed:\n" + ld_out;
-            return false;
-        }
+    for (const auto& tu : tus) {
+        if (!tu.tmp_obj_path.empty()) fs::remove(tu.tmp_obj_path, ec);
     }
-    double ms_cc = t_cc.elapsed_ms();
+    if (created_work_dir && !opts.keep_cpp) fs::remove_all(work_dir, ec);
+    if (!ok) {
+        err_out = "Native backend linking failed:\n" + ld_out;
+        return false;
+    }
 
     if (opts.stats) {
         std::cerr << "[mcj aot] " << nclasses << " class(es)"
-                  << (tu_cpps.size() > 1 ? (" [" + std::to_string(tu_cpps.size()) + " TUs]") : "")
-                  << " -> " << opts.output_path << " (" << opts.target << (opts.shared_lib ? " .so" : " elf")
-                  << ") in " << t_total.elapsed_ms() << " ms (ir-gen=" << ms_gen << "ms, native-cc=" << ms_cc << "ms)\n";
+                  << " [" << tus.size() << " TU" << (tus.size() == 1 ? "" : "s")
+                  << ", cache=" << cache_hits << "/" << tus.size()
+                  << ", jobs=" << eff_jobs << "]"
+                  << " -> " << opts.output_path << " (" << opts.target
+                  << (opts.shared_lib ? " .so" : " elf") << ", gc=" << opts.gc_mode << ")"
+                  << " in " << t_total.elapsed_ms() << " ms"
+                  << " (ir-gen=" << ms_gen << "ms, rt-lib=" << ms_rt << "ms, pch=" << ms_pch << "ms"
+                  << ", tu-cc=" << ms_cc << "ms";
+        if (!straggler_name.empty()) {
+            std::cerr << " [straggler=" << straggler_name << ":" << straggler_ms << "ms]";
+        }
+        std::cerr << ", link=" << ms_link << "ms [" << ld_name << "])\n";
     }
     return true;
 }
