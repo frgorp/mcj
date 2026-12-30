@@ -1141,6 +1141,57 @@ struct LoaderState {
                 for (const auto& a : rc.annotations) for_each_anno_class(a, mark_class);
             }
 
+            // Trace RuntimeVisibleAnnotations (visibility == 1) on fields/methods and
+            // AnnotationDefault values on @interface methods; retain reflectively-annotated
+            // methods (e.g. JUnit @Test/@Before, TestFMA) and public no-arg constructors.
+            auto is_reflective_runtime_anno = [](const ParsedAnnotation& a) -> bool {
+                if (a.visibility != 1) return false;
+                const std::string& d = a.type_desc;
+                if (d == "Ljava/lang/Deprecated;" || d == "Ljava/lang/SafeVarargs;" ||
+                    d == "Lkotlin/Deprecated;" || d == "Lkotlin/DeprecatedSinceKotlin;" ||
+                    d == "Lkotlin/PublishedApi;" || d == "Lkotlin/SinceKotlin;" ||
+                    starts_with(d, "Lkotlin/jvm/Jvm")) {
+                    return false;
+                }
+                return true;
+            };
+
+            bool has_reflective_member_anno = false;
+            for (const auto& f : pc->fields) {
+                for (const auto& a : f.annotations) {
+                    if (a.visibility == 1) {
+                        for_each_anno_class(a, mark_class);
+                        if (is_reflective_runtime_anno(a)) has_reflective_member_anno = true;
+                    }
+                }
+            }
+            bool is_anno_type = (pc->access_flags & ACC_ANNOTATION) != 0;
+            for (const auto& m : pc->methods) {
+                bool keep_m = false;
+                for (const auto& a : m.annotations) {
+                    if (a.visibility == 1) {
+                        for_each_anno_class(a, mark_class);
+                        if (is_reflective_runtime_anno(a)) {
+                            keep_m = true;
+                            has_reflective_member_anno = true;
+                        }
+                    }
+                }
+                if (is_anno_type && m.has_annotation_default) {
+                    for_each_anno_value_class(m.annotation_default, mark_class);
+                }
+                if (keep_m) {
+                    mark_method(pc->name, m.name, m.descriptor);
+                }
+            }
+            if (has_reflective_member_anno && !(pc->access_flags & (ACC_ABSTRACT | ACC_INTERFACE))) {
+                const ParsedMethod* ctor = find_declared_method(pc, "<init>", "()V");
+                if (ctor && (ctor->access_flags & ACC_PUBLIC)) {
+                    mark_instantiated(pc->name);
+                    mark_method(pc->name, "<init>", "()V");
+                }
+            }
+
             // Trigger ServiceLoader providers for this class/interface
             auto sit = out.service_providers.find(cls_name);
             if (sit != out.service_providers.end()) {
