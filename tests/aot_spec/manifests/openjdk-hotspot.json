@@ -44,7 +44,14 @@
     {"id": "openjdk-hotspot/indy/LambdaMultiCatchTest", "path": "test/langtools/tools/javac/lambda/LambdaMultiCatchTest.java", "main_class": "LambdaMultiCatchTest", "tags": ["indy", "lambda", "exceptions"]},
     {"id": "openjdk-hotspot/indy/MethodRef1", "path": "test/langtools/tools/javac/lambda/methodReference/MethodRef1.java", "main_class": "MethodRef1", "tags": ["indy", "methodref"]},
     {"id": "openjdk-hotspot/indy/MethodRef2", "path": "test/langtools/tools/javac/lambda/methodReference/MethodRef2.java", "main_class": "MethodRef2", "tags": ["indy", "methodref"]},
-    {"id": "openjdk-hotspot/indy/MethodRef4", "path": "test/langtools/tools/javac/lambda/methodReference/MethodRef4.java", "main_class": "MethodRef4", "tags": ["indy", "methodref"]},
+    {
+      "id": "openjdk-hotspot/indy/MethodRef4",
+      "path": "test/langtools/tools/javac/lambda/methodReference/MethodRef4.java",
+      "main_class": "MethodRef4",
+      "tags": ["indy", "methodref"],
+      "normalize_patterns": [["(MethodRef4\\$Fee)@[0-9a-f]+", "\\1@<HASH>"]],
+      "note": "Fee inherits Object.toString(), whose @<hex identityHashCode> is non-deterministic across runtimes."
+    },
     {"id": "openjdk-hotspot/indy/MethodRef7", "path": "test/langtools/tools/javac/lambda/methodReference/MethodRef7.java", "main_class": "MethodRef7", "tags": ["indy", "methodref"]},
     {"id": "openjdk-hotspot/indy/MethodReference01", "path": "test/langtools/tools/javac/lambda/MethodReference01.java", "main_class": "MethodReference01", "tags": ["indy", "methodref"]},
     {"id": "openjdk-hotspot/indy/MethodReferenceArrayClone", "path": "test/langtools/tools/javac/lambda/MethodReferenceArrayClone.java", "main_class": "MethodReferenceArrayClone", "tags": ["indy", "methodref", "arrays"]},

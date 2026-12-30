@@ -472,7 +472,13 @@ class SpecRunner:
                 )
             aot_ms = (time.perf_counter() - t1) * 1000.0
 
-            if nr.returncode == ref_rc and nr.stdout == ref_out:
+            cmp_ref_out = ref_out
+            cmp_aot_out = nr.stdout
+            for pattern, repl in spec.get("normalize_patterns", []):
+                cmp_ref_out = re.sub(pattern, repl, cmp_ref_out)
+                cmp_aot_out = re.sub(pattern, repl, cmp_aot_out)
+
+            if nr.returncode == ref_rc and cmp_aot_out == cmp_ref_out:
                 return TestResult(
                     test_id=test_id, suite=suite, status="PASS",
                     ref_rc=ref_rc, aot_rc=nr.returncode,
@@ -480,7 +486,7 @@ class SpecRunner:
                     aot_run_ms=round(aot_ms, 2), tags=tags,
                 )
 
-            bucket, cause = classify_runtime_failure(ref_rc, ref_out, nr.returncode, nr.stdout, nr.stderr)
+            bucket, cause = classify_runtime_failure(ref_rc, cmp_ref_out, nr.returncode, cmp_aot_out, nr.stderr)
             detail = f"{cause}\nstderr: {strip_java_opts_noise(nr.stderr)[:300]}" if nr.stderr.strip() else cause
             self._maybe_save_artifacts(test_id, workdir, nr.stderr, ref_out, nr.stdout)
             return TestResult(
