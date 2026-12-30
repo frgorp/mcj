@@ -26,11 +26,11 @@ This document tracks genuinely unresolved architectural, specification, and prod
 
 ## 2. Native Android SDK Tool Auto-Compilation (`d8.jar` / `R8`) & `--no-java-fallback`
 
-- **Question:** Once `d8.jar` (`D8` / `R8`) compiles cleanly and runs natively via `mcj aot`, should `mcj build` auto-compile `d8`/`r8` on first run (one-time compile cost cached in `~/.cache/mcj/native-tools/`) or keep it opt-in via `MCJ_NATIVE_TOOLS=1`?
+- **Question:** `apksigner.jar` now compiles in **1.56 s** and runs **100% natively** in `mcj build --apk` (898 ms hot repack + zipalign + native sign with `--no-java-fallback`, 2–7× faster than JVM). Once `d8.jar` (`D8` / `R8`) runtime stdlib (Phase B) is also complete, should `mcj build` auto-compile `d8`/`r8` on first run (one-time ~37 s compile cached in `~/.cache/mcj/native-tools/`) or keep it opt-in via `MCJ_NATIVE_TOOLS=1`?
 - **Context:**
-  - `apksigner.jar` (265 classes) compiles in seconds and is auto-compiled by default (falling back cleanly to JVM on runtime gaps unless `MCJ_NO_JAVA_FALLBACK=1` / `--no-java-fallback` is set).
-  - `d8.jar` (`D8` = 5,506 classes, ~163 MB generated C++) is much larger; caching it once per SDK version amortizes across all future builds.
-- **Pragmatic Default Proceeding Now:** Auto-compile `apksigner` by default; keep `d8`/`r8` auto-compile gated behind `MCJ_NATIVE_TOOLS=1` until `d8.jar` cold AOT compile time is fast and its 116 missing JDK methods are implemented.
+  - `apksigner.jar` (265/628 classes, 5.7 MB ELF) is auto-compiled and cached by default (legacy v1-only native *verify* still needs `Field.getGenericType()` `ParameterizedType` metadata; v1/v2/v3/v4 signing and v2/v3/v4 verification all run natively).
+  - `d8.jar` (`D8` = 5,506/6,591 classes, 156 MB generated C++, 177 MB ELF) already compiles & links cleanly in **36.8 s** cold (`-O0 -j --gc=none`), and enters `D8.main -> D8Command.parse`, with Phase B runtime stdlib (`java.nio.file.*`, streams, etc.) remaining before native DEX/R8 execution succeeds end-to-end.
+- **Pragmatic Default Proceeding Now:** Auto-compile and run native `apksigner` by default; keep `d8`/`r8` auto-compile gated behind `MCJ_NATIVE_TOOLS=1` until Phase B stdlib lands and native `D8`/`R8` output is bit-verified against the SDK JVM.
 
 ---
 
@@ -52,8 +52,8 @@ This document tracks genuinely unresolved architectural, specification, and prod
 
 ## 5. Multi-TU C++20 Backend vs. Direct LLVM / Cranelift for Huge JARs
 
-- **Question:** For very large JARs like `d8.jar` (5,506 classes / 163 MB generated C++), should `mcj aot` stick with parallel multi-TU C++20 + PCH + `.o` caching, or eventually add a direct LLVM / Cranelift backend?
-- **Pragmatic Default Proceeding Now:** Parallel multi-TU C++20 with LOC-budgeted sharding (including single-class method sharding & sharded dispatchers), cached PCH, per-TU `.o` disk cache, and fast linkers (`mold`/`lld`/`gold`). Re-evaluate LLVM only if `d8.jar` cold C++ compilation remains prohibitive after full `-j` parallelization.
+- **Question:** Now that `d8.jar` (5,506 classes / 156 MB generated C++) compiles & links cold in **36.8 s** (`load=329 ms`, `ir-gen=753 ms`, `aot_common.h` PCH `13.3 s`, 253 TUs `19.3 s`, `gold` link `2.46 s`), should `mcj aot` stick with parallel multi-TU C++20 + PCH + `.o` caching, or eventually add a direct LLVM / Cranelift backend?
+- **Pragmatic Default Proceeding Now:** Stay on parallel multi-TU C++20 with LOC-budgeted sharding, adaptive `aot_common.h` PCH, per-TU `.o` disk cache, and fast linkers (`mold`/`lld`/`gold`), which now scales comfortably through 5,500+ class JARs.
 
 ---
 
@@ -73,9 +73,9 @@ This document tracks genuinely unresolved architectural, specification, and prod
 
 ## 8. Android APK / `memories` & `mcj-javac` Follow-Ups
 
-- **`memories` on-device smoke test:** No `adb` device/emulator is attached on this host (and no `.env` is present in `../memories`), so please verify `make apk` launch and barcode scanner on-device.
-- **`memories` `make distribute` target:** Currently invokes `make apk` (debug, `versionCode=1` without `--release` or `--bump-version`). Confirm if you want `make distribute` switched to `--release --bump-version`.
-- **Minor `mcj dex` parity gaps (0 hits in `memories`):** `mcj dex` does not yet emit `dalvik.annotation.{InnerClass,EnclosingClass,EnclosingMethod,Signature,MemberClasses}`, explicit `monitor-enter`/`exit` for non-native `ACC_SYNCHRONIZED` methods, or `boolean[]` `aget-boolean`/`aput-boolean`.
+- **Optional warm Kotlin daemon vs. stateless one-shot K2 (`dfaa558`):** Commit `dfaa558` removed the persistent `mcjd` daemon in favor of the stateless one-shot `McjKotlinRunner` (which starts a fresh JVM on each edit, making 1-file incremental Kotlin compiles ~4.8–6.8 s vs. ~1.05 s `kt` / 2.62 s total with the old warm daemon). Should `mcj` stay strictly daemon-free, or offer an opt-in idle-expiring warm K2 daemon (or eventually AOT-compile `kotlinc`)?
+- **`memories` emulator verification & `make distribute`:** Both `mcj` debug (`46.52 MB`) and `mcj` release (`27.48 MB`) APKs have been verified end-to-end on a live Android 16 (`x86_64`) emulator (0 hard/soft/app-lock `dex2oat` errors, clean Material 3 UI render, cold start `2302–2376 ms` debug / `1586 ms` release vs Gradle debug `2495 ms`). `memories` `make distribute` still invokes debug `make apk` (`versionCode=1` without `--release` or `--bump-version`) — confirm if you want `make distribute` switched to `--release --bump-version`, and test device-only features (camera barcode scanner + `.env` API keys) on a physical device.
+- **Minor `mcj dex` parity gaps (0 hits in `memories`):** `mcj dex` does not yet emit `dalvik.annotation.{InnerClass,EnclosingClass,EnclosingMethod,Signature,MemberClasses}`, explicit `monitor-enter`/`exit` for non-native `ACC_SYNCHRONIZED` methods, or `boolean[]` `aget-boolean`/`aput-boolean`. (Note: ART lock-verification warnings on `monitor-enter`/`exit` are now fixed: 23 -> 0.)
 - **`mcj-javac` (`src/java/`) tradeoffs:**
   - Defaults to classfile **v49.0** (auto-bumping to v52/v55 with `StackMapTable` for interface `default`/`static`/`private` methods) for speed & DEX simplicity; reflective `Class.isRecord()`/`isSealed()` on HotSpot would require bumping to v60/v61 (or an opt-in `--release`/`-target`).
   - Lambdas & string concatenation stay DEX-ready (synthetic `$$Lambda$N` + `StringBuilder`, no `invokedynamic`), trading off 3 `indy`-reflection spec tests.
