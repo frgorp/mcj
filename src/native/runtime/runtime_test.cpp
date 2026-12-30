@@ -1,0 +1,612 @@
+#include "mcj_rt.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+void check_impl(bool cond, const char* expr, int line) {
+    if (cond) {
+        ++g_passed;
+    } else {
+        ++g_failed;
+        std::fprintf(stderr, "FAIL [line %d]: %s\n", line, expr);
+    }
+}
+
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
+#define CHECK_EQ_STR(obj, expected)                                                      \
+    do {                                                                                 \
+        McjObj* _o = (obj);                                                              \
+        std::string _got = _o ? static_cast<McjString*>(_o)->to_utf8() : "<null>";       \
+        std::string _exp = (expected);                                                   \
+        if (_got == _exp) {                                                              \
+            ++g_passed;                                                                  \
+        } else {                                                                         \
+            ++g_failed;                                                                  \
+            std::fprintf(stderr, "FAIL [line %d]: %s => \"%s\", expected \"%s\"\n",      \
+                         __LINE__, #obj, _got.c_str(), _exp.c_str());                    \
+        }                                                                                \
+    } while (0)
+
+#define CHECK_THROWS(cid, stmt)                                                          \
+    do {                                                                                 \
+        bool _caught = false;                                                            \
+        int32_t _got_cid = -1;                                                           \
+        try {                                                                            \
+            stmt;                                                                        \
+        } catch (McjObj* _ex) {                                                          \
+            _caught = true;                                                              \
+            _got_cid = _ex && _ex->klass ? _ex->klass->cls_id : -1;                      \
+        }                                                                                \
+        if (_caught && _got_cid == (cid)) {                                              \
+            ++g_passed;                                                                  \
+        } else {                                                                         \
+            ++g_failed;                                                                  \
+            std::fprintf(stderr, "FAIL [line %d]: expected cid=%d, caught=%d cid=%d\n",  \
+                         __LINE__, (int)(cid), (int)_caught, (int)_got_cid);             \
+        }                                                                                \
+    } while (0)
+
+static McjString* S(const char* s) { return mcj_str_from_utf8(s); }
+
+void test_arithmetic_and_slots() {
+    CHECK(sizeof(McjSlot) == 8);
+    CHECK(mcj_idiv(INT32_MIN, -1) == INT32_MIN);
+    CHECK(mcj_irem(INT32_MIN, -1) == 0);
+    CHECK(mcj_ldiv(INT64_MIN, -1) == INT64_MIN);
+    CHECK(mcj_lrem(INT64_MIN, -1) == 0);
+    CHECK_THROWS(MCJ_CID_ARITHMETIC_EXCEPTION, (void)mcj_idiv(1, 0));
+    CHECK_THROWS(MCJ_CID_ARITHMETIC_EXCEPTION, (void)mcj_lrem(1, 0));
+    CHECK(mcj_f2i(NAN) == 0);
+    CHECK(mcj_f2i(INFINITY) == INT32_MAX);
+    CHECK(mcj_f2i(-INFINITY) == INT32_MIN);
+    CHECK(mcj_d2l(NAN) == 0);
+    CHECK(mcj_d2l(INFINITY) == INT64_MAX);
+    CHECK(mcj_d2l(-INFINITY) == INT64_MIN);
+    CHECK(mcj_fcmpl(NAN, 1.0f) == -1);
+    CHECK(mcj_fcmpg(NAN, 1.0f) == 1);
+    CHECK(mcj_dcmpl(1.0, NAN) == -1);
+    CHECK(mcj_dcmpg(1.0, NAN) == 1);
+}
+
+void test_strings_and_builders() {
+    // True UTF-16 length & surrogate pairs (😀 = U+1F600 -> D83D DE00)
+    McjString* emoji = mcj_str_from_utf8("A\xF0\x9F\x98\x80Z");
+    CHECK(rt_String_length(emoji) == 4);
+    CHECK(rt_String_charAt(emoji, 0) == 'A');
+    CHECK(rt_String_charAt(emoji, 1) == 0xD83D);
+    CHECK(rt_String_charAt(emoji, 2) == 0xDE00);
+    CHECK(rt_String_charAt(emoji, 3) == 'Z');
+    CHECK(rt_String_codePointAt(emoji, 1) == 0x1F600);
+    CHECK(rt_String_codePointCount(emoji, 0, 4) == 3);
+
+    // JLS String.hashCode
+    CHECK(rt_String_hashCode(S("hello")) == 99162322);
+    CHECK(rt_String_hashCode(S("")) == 0);
+
+    // Interning
+    McjString* s1 = S("intern-me-42");
+    McjString* s2 = S("intern-me-42");
+    CHECK(s1 != s2);
+    CHECK(rt_String_intern(s1) == rt_String_intern(s2));
+
+    // Methods
+    CHECK_EQ_STR(rt_String_substring_II(S("abcdef"), 1, 4), "bcd");
+    CHECK_THROWS(MCJ_CID_STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION, rt_String_charAt(S("hi"), 2));
+    CHECK(rt_String_equalsIgnoreCase(S("AbC"), S("aBc")) == 1);
+    CHECK_EQ_STR(rt_String_replace_CC(S("banana"), 'a', 'o'), "bonono");
+    CHECK_EQ_STR(rt_String_replace_CS(S("foo bar foo"), S("foo"), S("baz")), "baz bar baz");
+    CHECK_EQ_STR(rt_String_repeat(S("ab"), 3), "ababab");
+    CHECK(rt_String_isBlank(S("  \t\n ")) == 1);
+    CHECK(rt_String_isBlank(S(" x ")) == 0);
+
+    // String.format
+    McjObjArray* fargs = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, 3);
+    mcj_aastore(fargs, 0, S("pi"));
+    mcj_aastore(fargs, 1, rt_Integer_valueOf_I(42));
+    mcj_aastore(fargs, 2, rt_Double_valueOf_D(3.14159));
+    CHECK_EQ_STR(rt_String_format(S("%s=%04d %.2f"), fargs), "pi=0042 3.14");
+
+    // StringBuilder surrogate-preserving reverse
+    McjObj* sb = mcj_new_StringBuilder();
+    rt_SB_init(sb);
+    rt_SB_append_S(sb, emoji);
+    rt_SB_reverse(sb);
+    McjString* rev = static_cast<McjString*>(rt_SB_toString(sb));
+    CHECK(rt_String_length(rev) == 4);
+    CHECK(rt_String_charAt(rev, 0) == 'Z');
+    CHECK(rt_String_charAt(rev, 1) == 0xD83D);
+    CHECK(rt_String_charAt(rev, 2) == 0xDE00);
+    CHECK(rt_String_charAt(rev, 3) == 'A');
+}
+
+void test_arrays_and_types() {
+    McjObjArray* sa = mcj_new_obj_array(&MCJ_CLS_java_lang_String, 3);
+    const McjClassInfo* oa_cls = mcj_array_class(&MCJ_CLS_java_lang_Object);
+    CHECK(mcj_instanceof(sa, oa_cls) == 1);
+    CHECK(mcj_instanceof(sa, &MCJ_CLS_java_lang_Cloneable) == 1);
+    CHECK(mcj_instanceof(sa, &MCJ_CLS_java_io_Serializable) == 1);
+    mcj_aastore(sa, 0, S("ok"));
+    mcj_aastore(sa, 1, nullptr);
+    CHECK_THROWS(MCJ_CID_ARRAY_STORE_EXCEPTION, mcj_aastore(sa, 2, rt_Integer_valueOf_I(7)));
+    CHECK_THROWS(MCJ_CID_NEGATIVE_ARRAY_SIZE_EXCEPTION, mcj_new_prim_array(10, -1));
+    CHECK_THROWS(MCJ_CID_ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, mcj_aaload(sa, 3));
+
+    // boolean[] masking
+    McjObj* za = mcj_new_prim_array(4, 2);
+    mcj_bastore(za, 0, 5);
+    mcj_bastore(za, 1, 2);
+    CHECK(mcj_baload(za, 0) == 1);
+    CHECK(mcj_baload(za, 1) == 0);
+
+    // multianewarray validates all dims before allocating
+    int32_t bad_dims[2] = {2, -3};
+    const McjClassInfo* ii_cls = mcj_array_class(&MCJ_CLS_ARR_I);
+    CHECK_THROWS(MCJ_CID_NEGATIVE_ARRAY_SIZE_EXCEPTION, mcj_multianewarray(ii_cls, bad_dims, 2));
+
+    int32_t dims[2] = {2, 3};
+    McjObj* mat = mcj_multianewarray(ii_cls, dims, 2);
+    CHECK(mcj_array_length(mat) == 2);
+    McjObj* row1 = mcj_aaload(mat, 1);
+    CHECK(mcj_array_length(row1) == 3);
+    mcj_iastore(row1, 2, 99);
+    CHECK(mcj_iaload(row1, 2) == 99);
+
+    // Overlapping arraycopy
+    McjObj* ia = mcj_new_prim_array(10, 5);
+    for (int i = 0; i < 5; ++i) mcj_iastore(ia, i, i + 1);
+    rt_System_arraycopy(ia, 0, ia, 2, 3);
+    CHECK(mcj_iaload(ia, 0) == 1 && mcj_iaload(ia, 1) == 2 && mcj_iaload(ia, 2) == 1 &&
+          mcj_iaload(ia, 3) == 2 && mcj_iaload(ia, 4) == 3);
+
+    // Arrays.sort & binarySearch & float NaN/-0.0
+    McjObj* da = mcj_new_prim_array(7, 4);
+    mcj_dastore(da, 0, NAN);
+    mcj_dastore(da, 1, 0.0);
+    mcj_dastore(da, 2, -0.0);
+    mcj_dastore(da, 3, -1.0);
+    rt_Arrays_sort_D(da);
+    CHECK(mcj_daload(da, 0) == -1.0);
+    CHECK(std::signbit(mcj_daload(da, 1)) == true);
+    CHECK(std::signbit(mcj_daload(da, 2)) == false);
+    CHECK(std::isnan(mcj_daload(da, 3)) == true);
+}
+
+void test_primitives_and_math() {
+    // Integer cache -128..127
+    CHECK(rt_Integer_valueOf_I(127) == rt_Integer_valueOf_I(127));
+    CHECK(rt_Integer_valueOf_I(-128) == rt_Integer_valueOf_I(-128));
+    CHECK(rt_Integer_valueOf_I(128) != rt_Integer_valueOf_I(128));
+    CHECK(rt_Integer_parseInt_I(S("ff"), 16) == 255);
+    CHECK_EQ_STR(rt_Integer_toHexString(-1), "ffffffff");
+    CHECK(rt_Integer_bitCount(0b101101) == 4);
+    CHECK(rt_Integer_numberOfLeadingZeros(1) == 31);
+    CHECK(rt_Integer_numberOfTrailingZeros(8) == 3);
+    CHECK(rt_Integer_rotateLeft(1, 31) == INT32_MIN);
+
+    // Float/Double MIN_VALUE exact Java formatting
+    CHECK_EQ_STR(rt_Float_toString_F(std::numeric_limits<float>::denorm_min()), "1.4E-45");
+    CHECK_EQ_STR(rt_Double_toString_D(std::numeric_limits<double>::denorm_min()), "4.9E-324");
+    CHECK_EQ_STR(rt_Double_toString_D(1.0), "1.0");
+    CHECK_EQ_STR(rt_Double_toString_D(-0.0), "-0.0");
+    CHECK(rt_Double_compare(-0.0, 0.0) < 0);
+    CHECK(rt_Double_compare(NAN, NAN) == 0);
+    CHECK(rt_Double_compare(NAN, INFINITY) > 0);
+
+    // Math
+    CHECK(rt_Math_floorDiv_I(-3, 2) == -2);
+    CHECK(rt_Math_floorMod_I(-3, 2) == 1);
+    CHECK_THROWS(MCJ_CID_ARITHMETIC_EXCEPTION, rt_Math_addExact_I(INT32_MAX, 1));
+    CHECK_THROWS(MCJ_CID_ARITHMETIC_EXCEPTION, rt_Math_multiplyExact_I(100000, 100000));
+    CHECK(rt_Math_round_D(-1.5) == -1);
+    CHECK(rt_Math_round_D(2.5) == 3);
+    CHECK(rt_Math_round_D(0.5) == 1);
+    CHECK(rt_Math_round_D(-0.5) == 0);
+    CHECK(rt_Math_round_D(0.49999999999999994) == 0);
+    CHECK(rt_Math_round_F(0.49999997f) == 0);
+    CHECK(rt_Math_round_F(0.5f) == 1);
+    CHECK(rt_Math_round_F(-0.5f) == 0);
+    CHECK(rt_Math_round_F(-0.5000001f) == -1);
+    CHECK(std::signbit(rt_Math_max_D(-0.0, 0.0)) == false);
+    CHECK(std::signbit(rt_Math_min_D(-0.0, 0.0)) == true);
+}
+
+static McjClinitState g_test_clinit_ok;
+static int g_test_clinit_runs = 0;
+static void test_clinit_ok_body() {
+    ++g_test_clinit_runs;
+    // Re-entrant call from same thread must not deadlock
+    mcj_clinit_exec(&g_test_clinit_ok, &MCJ_CLS_java_lang_Object, test_clinit_ok_body);
+}
+
+static McjClinitState g_test_clinit_fail;
+static void test_clinit_fail_body() {
+    mcj_throw_iae("boom");
+}
+
+static void recurse_stack_frames(int depth) {
+    static const McjMethodMeta meta{"Test", "recurse", "Test.java", nullptr, 0};
+    McjStackFrame frame(&meta, nullptr);
+    if (depth > 0) recurse_stack_frames(depth - 1);
+}
+
+void test_monitors_clinit_stack() {
+    McjObj* lock = mcj_new_Object();
+    // wait without monitor -> IllegalMonitorStateException("current thread is not owner")
+    try {
+        rt_Object_wait(lock);
+        CHECK(false);
+    } catch (McjObj* ex) {
+        CHECK(ex->klass->cls_id == MCJ_CID_ILLEGAL_MONITOR_STATE_EXCEPTION);
+        CHECK_EQ_STR(rt_Throwable_getMessage(ex), "current thread is not owner");
+    }
+
+    // Reentrant monitor + wait/notify across threads
+    bool signaled = false;
+    std::thread notifier([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        McjMonitorGuard g(lock);
+        signaled = true;
+        rt_Object_notify(lock);
+    });
+    {
+        McjMonitorGuard g1(lock);
+        McjMonitorGuard g2(lock);
+        CHECK(rt_Thread_holdsLock(lock) == 1);
+        while (!signaled) rt_Object_wait_J(lock, 1000);
+        CHECK(rt_Thread_holdsLock(lock) == 1);
+    }
+    CHECK(rt_Thread_holdsLock(lock) == 0);
+    notifier.join();
+
+    // <clinit>
+    mcj_clinit_exec(&g_test_clinit_ok, &MCJ_CLS_java_lang_Object, test_clinit_ok_body);
+    mcj_clinit_exec(&g_test_clinit_ok, &MCJ_CLS_java_lang_Object, test_clinit_ok_body);
+    CHECK(g_test_clinit_runs == 1);
+    CHECK_THROWS(MCJ_CID_EXCEPTION_IN_INITIALIZER_ERROR,
+                 mcj_clinit_exec(&g_test_clinit_fail, &MCJ_CLS_java_lang_Object, test_clinit_fail_body));
+    CHECK_THROWS(MCJ_CID_NO_CLASS_DEF_FOUND_ERROR,
+                 mcj_clinit_exec(&g_test_clinit_fail, &MCJ_CLS_java_lang_Object, test_clinit_fail_body));
+
+    // StackOverflowError guard
+    CHECK_THROWS(MCJ_CID_STACK_OVERFLOW_ERROR, recurse_stack_frames(5000));
+}
+
+void test_collections_and_utils() {
+    // ArrayList + sort
+    McjObj* list = mcj_new_ArrayList();
+    rt_List_init(list);
+    rt_Collection_add(list, rt_Integer_valueOf_I(30));
+    rt_Collection_add(list, rt_Integer_valueOf_I(10));
+    rt_Collection_add(list, rt_Integer_valueOf_I(20));
+    rt_Collections_sort(list);
+    CHECK(rt_Number_intValue(rt_List_get(list, 0)) == 10);
+    CHECK(rt_Number_intValue(rt_List_get(list, 2)) == 30);
+
+    // Unmodifiable wrapper
+    McjObj* ulist = rt_Collections_unmodifiableList(list);
+    CHECK_THROWS(MCJ_CID_UNSUPPORTED_OPERATION_EXCEPTION, rt_Collection_add(ulist, rt_Integer_valueOf_I(40)));
+
+    // LinkedHashMap accessOrder
+    McjObj* lhm = mcj_new_LinkedHashMap();
+    rt_Map_init_IFZ(lhm, 16, 0.75f, 1);
+    rt_Map_put(lhm, S("a"), rt_Integer_valueOf_I(1));
+    rt_Map_put(lhm, S("b"), rt_Integer_valueOf_I(2));
+    rt_Map_put(lhm, S("c"), rt_Integer_valueOf_I(3));
+    (void)rt_Map_get(lhm, S("a")); // moves 'a' to end
+    McjObj* ks = rt_Map_keySet(lhm);
+    McjObj* it = rt_Iterable_iterator(ks);
+    CHECK_EQ_STR(rt_Iterator_next(it), "b");
+    CHECK_EQ_STR(rt_Iterator_next(it), "c");
+    CHECK_EQ_STR(rt_Iterator_next(it), "a");
+
+    // TreeMap
+    McjObj* tm = mcj_new_TreeMap();
+    rt_Map_init(tm);
+    rt_Map_put(tm, S("c"), rt_Integer_valueOf_I(3));
+    rt_Map_put(tm, S("a"), rt_Integer_valueOf_I(1));
+    rt_Map_put(tm, S("b"), rt_Integer_valueOf_I(2));
+    CHECK_EQ_STR(rt_Map_firstKey(tm), "a");
+    CHECK_EQ_STR(rt_Map_lastKey(tm), "c");
+
+    // PriorityQueue
+    McjObj* pq = mcj_new_PriorityQueue();
+    rt_List_init(pq);
+    rt_Collection_add(pq, rt_Integer_valueOf_I(5));
+    rt_Collection_add(pq, rt_Integer_valueOf_I(1));
+    rt_Collection_add(pq, rt_Integer_valueOf_I(3));
+    CHECK(rt_Number_intValue(rt_Deque_poll(pq)) == 1);
+    CHECK(rt_Number_intValue(rt_Deque_poll(pq)) == 3);
+    CHECK(rt_Number_intValue(rt_Deque_poll(pq)) == 5);
+
+    // WeakHashMap
+    McjObj* whm = mcj_new_WeakHashMap();
+    rt_Map_init(whm);
+    McjObj* wk = S("wk");
+    rt_Map_put(whm, wk, rt_Integer_valueOf_I(77));
+    CHECK(rt_Number_intValue(rt_Map_get(whm, wk)) == 77);
+
+    // Exact OpenJDK java.util.Random(42) sequence
+    McjObj* rnd = mcj_new_Random();
+    rt_Random_init_J(rnd, 42);
+    CHECK(rt_Random_nextInt(rnd) == -1170105035);
+    CHECK(rt_Random_nextInt_I(rnd, 100) == 63);
+
+    // Base64
+    McjObj* raw = rt_String_getBytes(S("Hello, mcj!"));
+    McjObj* enc = rt_Base64Encoder_encodeToString(rt_Base64_getEncoder(), raw);
+    CHECK_EQ_STR(enc, "SGVsbG8sIG1jaiE=");
+    McjObj* dec = rt_Base64Decoder_decode_S(rt_Base64_getDecoder(), enc);
+    McjObj* dec_s = mcj_new_String();
+    rt_String_init_B(dec_s, dec);
+    CHECK_EQ_STR(dec_s, "Hello, mcj!");
+
+    // Pattern / Matcher
+    McjObj* pat = rt_Pattern_compile(S("(\\w+)=(\\d+)"));
+    McjObj* mat = rt_Pattern_matcher(pat, S("x=12 y=34"));
+    CHECK(rt_Matcher_find(mat) == 1);
+    CHECK_EQ_STR(rt_Matcher_group_I(mat, 1), "x");
+    CHECK_EQ_STR(rt_Matcher_group_I(mat, 2), "12");
+    CHECK(rt_Matcher_find(mat) == 1);
+    CHECK_EQ_STR(rt_Matcher_group_I(mat, 1), "y");
+    CHECK_EQ_STR(rt_Matcher_group_I(mat, 2), "34");
+}
+
+void test_io_and_nio() {
+    // DataOutputStream / DataInputStream + skipBytes
+    McjObj* baos = mcj_new_ByteArrayOutputStream();
+    rt_BAOS_init(baos);
+    McjObj* dos = mcj_new_DataOutputStream();
+    rt_DOS_init(dos, baos);
+    rt_DOS_writeInt(dos, 0x12345678);
+    rt_DOS_writeLong(dos, 0x0102030405060708LL);
+    rt_DOS_writeUTF(dos, S("hi-utf"));
+    McjObj* bytes = rt_BAOS_toByteArray(baos);
+
+    McjObj* bais = mcj_new_ByteArrayInputStream();
+    rt_BAIS_init_B(bais, bytes);
+    McjObj* dis = mcj_new_DataInputStream();
+    rt_DIS_init(dis, bais);
+    CHECK(rt_DIS_readInt(dis) == 0x12345678);
+    CHECK(rt_DIS_skipBytes(dis, 8) == 8);
+    CHECK_EQ_STR(rt_DIS_readUTF(dis), "hi-utf");
+
+    // ByteBuffer direct hasArray == false (OpenJDK parity) & endianness
+    McjObj* dbb = rt_ByteBuffer_allocateDirect(16);
+    CHECK(rt_Buffer_hasArray(dbb) == 0);
+    McjObj* bb = rt_ByteBuffer_allocate(16);
+    CHECK(rt_Buffer_hasArray(bb) == 1);
+    rt_ByteBuffer_order_BO(bb, mcj_byte_order_little());
+    rt_ByteBuffer_putInt(bb, 0x01020304);
+    rt_Buffer_flip(bb);
+    CHECK(rt_ByteBuffer_get(bb) == 0x04);
+    CHECK(rt_ByteBuffer_get(bb) == 0x03);
+
+    // Charset exceptions
+    CHECK_THROWS(MCJ_CID_UNSUPPORTED_CHARSET_EXCEPTION, rt_Charset_forName(S("NO-SUCH-CHARSET-XYZ")));
+}
+
+struct CounterRunnable : McjObj {
+    std::atomic<int>* counter;
+    McjObj* latch;
+    CounterRunnable(std::atomic<int>* c, McjObj* l)
+        : McjObj(&MCJ_CLS_java_lang_Object), counter(c), latch(l) {}
+    void j_run() override {
+        for (int i = 0; i < 1000; ++i) counter->fetch_add(1, std::memory_order_relaxed);
+        rt_CountDownLatch_countDown(latch);
+    }
+};
+
+void test_concurrency() {
+    McjObj* ai = mcj_new_AtomicInteger();
+    rt_AtomicInteger_init_I(ai, 10);
+    CHECK(rt_AtomicInteger_compareAndSet(ai, 10, 20) == 1);
+    CHECK(rt_AtomicInteger_addAndGet(ai, 5) == 25);
+    CHECK(rt_Number_intValue(ai) == 25);
+
+    std::atomic<int> counter{0};
+    McjObj* latch = mcj_new_CountDownLatch();
+    rt_CountDownLatch_init(latch, 4);
+    std::vector<McjObj*> threads;
+    for (int i = 0; i < 4; ++i) {
+        McjObj* t = mcj_new_Thread();
+        rt_Thread_init_R(t, mcj_alloc<CounterRunnable>(&counter, latch));
+        threads.push_back(t);
+        rt_Thread_start(t);
+    }
+    CHECK(rt_CountDownLatch_await_JTU(latch, 5, mcj_time_unit(3)) == 1);
+    for (McjObj* t : threads) rt_Thread_join(t);
+    CHECK(counter.load() == 4000);
+
+    // ThreadLocal
+    McjObj* tl = mcj_new_ThreadLocal();
+    rt_ThreadLocal_init(tl);
+    CHECK(rt_ThreadLocal_get(tl) == nullptr);
+    rt_ThreadLocal_set(tl, S("main-val"));
+    CHECK_EQ_STR(rt_ThreadLocal_get(tl), "main-val");
+
+    // LinkedBlockingQueue
+    McjObj* lbq = mcj_new_LinkedBlockingQueue();
+    rt_LBQ_init_I(lbq, 2);
+    CHECK(rt_Deque_offer(lbq, S("one")) == 1);
+    CHECK(rt_Deque_offer(lbq, S("two")) == 1);
+    CHECK(rt_Deque_offer(lbq, S("three")) == 0);
+    CHECK(rt_Collection_size(lbq) == 2);
+    CHECK_EQ_STR(rt_LBQ_take(lbq), "one");
+    CHECK_EQ_STR(rt_Deque_poll(lbq), "two");
+
+    // ExecutorService
+    McjObj* pool = rt_Executors_newFixedThreadPool(2);
+    std::atomic<int> ec{0};
+    McjObj* elatch = mcj_new_CountDownLatch();
+    rt_CountDownLatch_init(elatch, 2);
+    McjObj* f1 = rt_ExecutorService_submit_R(pool, mcj_alloc<CounterRunnable>(&ec, elatch));
+    McjObj* f2 = rt_ExecutorService_submit_R(pool, mcj_alloc<CounterRunnable>(&ec, elatch));
+    rt_Future_get(f1);
+    rt_Future_get(f2);
+    CHECK(ec.load() == 2000);
+    rt_ExecutorService_shutdown(pool);
+    CHECK(rt_ExecutorService_awaitTermination(pool, 5, mcj_time_unit(3)) == 1);
+}
+
+void test_math_and_zip() {
+    // BigInteger
+    McjObj* a = mcj_new_BigInteger();
+    rt_BigInteger_init_S(a, S("123456789012345678901234567890"));
+    McjObj* b = mcj_new_BigInteger();
+    rt_BigInteger_init_S(b, S("987654321098765432109876543210"));
+    CHECK_EQ_STR(rt_BigInteger_toString(rt_BigInteger_add(a, b)), "1111111110111111111011111111100");
+    CHECK_EQ_STR(rt_BigInteger_toString(rt_BigInteger_divide(b, a)), "8");
+    CHECK_EQ_STR(rt_BigInteger_toString(rt_BigInteger_remainder(b, a)), "9000000000900000000090");
+
+    // Negative two's complement bitLength / bitCount / shiftRight / mod
+    McjObj* m1 = rt_BigInteger_valueOf(-1);
+    McjObj* m4 = rt_BigInteger_valueOf(-4);
+    McjObj* m5 = rt_BigInteger_valueOf(-5);
+    CHECK(rt_BigInteger_bitLength(m1) == 0);
+    CHECK(rt_BigInteger_bitCount(m1) == 0);
+    CHECK(rt_BigInteger_bitLength(m4) == 2);
+    CHECK(rt_BigInteger_bitLength(m5) == 3);
+    CHECK(rt_BigInteger_intValueExact(rt_BigInteger_shiftRight(m5, 1)) == -3);
+    CHECK(rt_BigInteger_intValueExact(rt_BigInteger_mod(m5, rt_BigInteger_valueOf(3))) == 1);
+
+    // Prime & modPow & modInverse
+    McjObj* p = rt_BigInteger_valueOf(1000000007LL);
+    CHECK(rt_BigInteger_isProbablePrime(p, 20) == 1);
+    CHECK(rt_BigInteger_isProbablePrime(rt_BigInteger_valueOf(1000000009LL), 20) == 1);
+    CHECK(rt_BigInteger_isProbablePrime(rt_BigInteger_valueOf(1000000005LL), 20) == 0);
+    McjObj* inv = rt_BigInteger_modInverse(rt_BigInteger_valueOf(3), rt_BigInteger_valueOf(11));
+    CHECK(rt_BigInteger_intValueExact(inv) == 4);
+
+    // BigDecimal
+    McjObj* d1 = rt_BigDecimal_valueOf_D(0.1);
+    McjObj* d2 = rt_BigDecimal_valueOf_D(0.2);
+    CHECK_EQ_STR(rt_BigDecimal_toPlainString(rt_BigDecimal_add(d1, d2)), "0.3");
+    McjObj* exact = mcj_new_BigDecimal();
+    rt_BigDecimal_init_D(exact, 0.5);
+    CHECK_EQ_STR(rt_BigDecimal_toPlainString(exact), "0.5");
+    CHECK_EQ_STR(rt_BigDecimal_toPlainString(rt_BigDecimal_divide_IRM(
+                     rt_BigDecimal_valueOf_J(1), rt_BigDecimal_valueOf_J(3), 4, mcj_rounding_mode(4))),
+                 "0.3333");
+    CHECK_THROWS(MCJ_CID_ARITHMETIC_EXCEPTION,
+                 rt_BigDecimal_divide(rt_BigDecimal_valueOf_J(1), rt_BigDecimal_valueOf_J(3)));
+
+    // CRC32 / Adler32
+    McjObj* crc = mcj_new_CRC32();
+    rt_CRC32_update_B(crc, rt_String_getBytes(S("123456789")));
+    CHECK(rt_CRC32_getValue(crc) == 0xCBF43926LL);
+
+    // GZIP round-trip
+    const char* payload = "The quick brown fox jumps over the lazy dog! The quick brown fox!";
+    McjObj* gbaos = mcj_new_ByteArrayOutputStream();
+    rt_BAOS_init(gbaos);
+    McjObj* gos = mcj_new_GZIPOutputStream();
+    rt_GZIPOS_init(gos, gbaos);
+    rt_OutputStream_write_B(gos, rt_String_getBytes(S(payload)));
+    rt_OutputStream_close(gos);
+
+    McjObj* gbais = mcj_new_ByteArrayInputStream();
+    rt_BAIS_init_B(gbais, rt_BAOS_toByteArray(gbaos));
+    McjObj* gis = mcj_new_GZIPInputStream();
+    rt_GZIPIS_init(gis, gbais);
+    McjObj* gout = rt_InputStream_readAllBytes(gis);
+    rt_InputStream_close(gis);
+    McjObj* gout_s = mcj_new_String();
+    rt_String_init_B(gout_s, gout);
+    CHECK_EQ_STR(gout_s, payload);
+
+    // ZIP round-trip
+    McjObj* zbaos = mcj_new_ByteArrayOutputStream();
+    rt_BAOS_init(zbaos);
+    McjObj* zos = mcj_new_ZipOutputStream();
+    rt_ZipOS_init(zos, zbaos);
+    McjObj* ze1 = mcj_new_ZipEntry();
+    rt_ZipEntry_init_S(ze1, S("a.txt"));
+    rt_ZipOS_putNextEntry(zos, ze1);
+    rt_OutputStream_write_B(zos, rt_String_getBytes(S("alpha")));
+    rt_ZipOS_closeEntry(zos);
+    McjObj* ze2 = mcj_new_ZipEntry();
+    rt_ZipEntry_init_S(ze2, S("b.txt"));
+    rt_ZipEntry_setMethod(ze2, 0); // STORED
+    rt_ZipOS_putNextEntry(zos, ze2);
+    rt_OutputStream_write_B(zos, rt_String_getBytes(S("beta")));
+    rt_ZipOS_closeEntry(zos);
+    rt_OutputStream_close(zos);
+
+    McjObj* zbais = mcj_new_ByteArrayInputStream();
+    rt_BAIS_init_B(zbais, rt_BAOS_toByteArray(zbaos));
+    McjObj* zis = mcj_new_ZipInputStream();
+    rt_ZipIS_init(zis, zbais);
+    McjObj* r1 = rt_ZipIS_getNextEntry(zis);
+    CHECK(r1 != nullptr);
+    CHECK_EQ_STR(rt_ZipEntry_getName(r1), "a.txt");
+    McjObj* r1_s = mcj_new_String();
+    rt_String_init_B(r1_s, rt_InputStream_readAllBytes(zis));
+    CHECK_EQ_STR(r1_s, "alpha");
+    McjObj* r2 = rt_ZipIS_getNextEntry(zis);
+    CHECK(r2 != nullptr);
+    CHECK_EQ_STR(rt_ZipEntry_getName(r2), "b.txt");
+    McjObj* r2_s = mcj_new_String();
+    rt_String_init_B(r2_s, rt_InputStream_readAllBytes(zis));
+    CHECK_EQ_STR(r2_s, "beta");
+    CHECK(rt_ZipIS_getNextEntry(zis) == nullptr);
+}
+
+void test_reflection_and_resources() {
+    McjObj* s_cls = rt_Class_forName(S("java.lang.String"));
+    CHECK(s_cls == mcj_get_class_obj(&MCJ_CLS_java_lang_String));
+    CHECK_EQ_STR(rt_Object_toString(s_cls), "class java.lang.String");
+    CHECK_EQ_STR(rt_Class_getSimpleName(s_cls), "String");
+    CHECK_EQ_STR(rt_Object_toString(mcj_get_class_obj(&MCJ_CLS_PRIM_I)), "int");
+    CHECK_THROWS(MCJ_CID_CLASS_NOT_FOUND_EXCEPTION, rt_Class_forName(S("no.such.Class")));
+
+    // Embedded resource
+    static const uint8_t res_bytes[] = "hello-resource";
+    static const McjResourceEntry res_entries[] = {
+        {"com/example/msg.txt", res_bytes, sizeof(res_bytes) - 1}
+    };
+    mcj_register_resources(res_entries, 1);
+    McjObj* is = rt_ClassLoader_getSystemResourceAsStream(S("com/example/msg.txt"));
+    CHECK(is != nullptr);
+    McjObj* rs = mcj_new_String();
+    rt_String_init_B(rs, rt_InputStream_readAllBytes(is));
+    CHECK_EQ_STR(rs, "hello-resource");
+    CHECK(rt_Class_getResourceAsStream(s_cls, S("/com/example/msg.txt")) != nullptr);
+    CHECK(rt_Class_getResourceAsStream(s_cls, S("/missing.txt")) == nullptr);
+
+    // Reflect Array
+    McjObj* arr = rt_ReflectArray_newInstance_I(mcj_get_class_obj(&MCJ_CLS_PRIM_I), 3);
+    rt_ReflectArray_setInt(arr, 1, 123);
+    CHECK(rt_Number_intValue(rt_ReflectArray_get(arr, 1)) == 123);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    mcj_rt_init(argc, argv);
+    test_arithmetic_and_slots();
+    test_strings_and_builders();
+    test_arrays_and_types();
+    test_primitives_and_math();
+    test_monitors_clinit_stack();
+    test_collections_and_utils();
+    test_io_and_nio();
+    test_concurrency();
+    test_math_and_zip();
+    test_reflection_and_resources();
+    mcj_rt_shutdown();
+
+    std::printf("runtime_test: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}
