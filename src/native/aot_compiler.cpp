@@ -1,21 +1,21 @@
 #include "native/aot_compiler.h"
+#include "native/aot_bytecode.h"
+#include "native/aot_dispatch.h"
+#include "native/aot_indy.h"
 #include "classpath/class_reader.h"
 #include "common/util.h"
-#include "java/sema.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <map>
-#include <queue>
-#include <set>
+#include <mutex>
 #include <sstream>
-#include <unordered_map>
-#include <unordered_set>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -23,1264 +23,1424 @@ namespace mcj {
 
 namespace {
 
-static inline uint16_t rd_u2(const std::vector<uint8_t>& bc, size_t pc) {
-    return (uint16_t(bc[pc]) << 8) | bc[pc + 1];
-}
-static inline int16_t rd_i2(const std::vector<uint8_t>& bc, size_t pc) {
-    return static_cast<int16_t>(rd_u2(bc, pc));
-}
-static inline int32_t rd_i4(const std::vector<uint8_t>& bc, size_t pc) {
-    return (int32_t(bc[pc]) << 24) | (int32_t(bc[pc + 1]) << 16) |
-           (int32_t(bc[pc + 2]) << 8) | int32_t(bc[pc + 3]);
-}
-
-size_t jvm_len(const std::vector<uint8_t>& bc, size_t pc) {
-    uint8_t op = bc[pc];
-    switch (op) {
-        case 0x10: case 0x12: case 0x15: case 0x16: case 0x17: case 0x18: case 0x19:
-        case 0x36: case 0x37: case 0x38: case 0x39: case 0x3A: case 0xA9: case 0xBC:
-            return 2;
-        case 0x11: case 0x13: case 0x14: case 0x84:
-        case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E:
-        case 0x9F: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4:
-        case 0xA5: case 0xA6: case 0xA7: case 0xA8:
-        case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7: case 0xB8:
-        case 0xBB: case 0xBD: case 0xC0: case 0xC1: case 0xC6: case 0xC7:
-            return 3;
-        case 0xC5: return 4;
-        case 0xB9: case 0xBA: case 0xC8: case 0xC9: return 5;
-        case 0xAA: {
-            size_t p = (pc + 4) & ~size_t(3);
-            int32_t lo = rd_i4(bc, p + 4), hi = rd_i4(bc, p + 8);
-            return (p - pc) + 12 + size_t(hi - lo + 1) * 4;
-        }
-        case 0xAB: {
-            size_t p = (pc + 4) & ~size_t(3);
-            int32_t np = rd_i4(bc, p + 4);
-            return (p - pc) + 8 + size_t(np) * 8;
-        }
-        case 0xC4: return (bc[pc + 1] == 0x84) ? 6 : 4;
-        default: return 1;
-    }
-}
-
-std::string mangle(std::string_view s) {
-    std::string r;
-    r.reserve(s.size() + 8);
-    for (char c : s) {
-        if (std::isalnum(static_cast<unsigned char>(c))) r.push_back(c);
-        else if (c == '/') r += "_";
-        else if (c == '$') r += "_D_";
-        else if (c == '<') r += "_L_";
-        else if (c == '>') r += "_G_";
-        else if (c == '[') r += "_A_";
-        else if (c == ';') r += "_S_";
-        else if (c == '(') r += "_P_";
-        else if (c == ')') r += "_R_";
-        else { char b[8]; std::snprintf(b, sizeof(b), "_%02x_", uint8_t(c)); r += b; }
-    }
-    return r;
-}
-
-std::string cpp_str_lit(const std::string& s) {
-    std::string out = "\"";
-    for (unsigned char c : s) {
-        if (c == '\\') out += "\\\\";
-        else if (c == '"') out += "\\\"";
-        else if (c == '\n') out += "\\n";
-        else if (c == '\r') out += "\\r";
-        else if (c == '\t') out += "\\t";
-        else if (c < 32 || c >= 127) {
-            char b[8]; std::snprintf(b, sizeof(b), "\\x%02x", c); out += b;
-        } else out.push_back(char(c));
-    }
-    out += "\"";
-    return out;
-}
-
-std::string cpp_type(std::string_view desc) {
-    if (desc == "V") return "void";
-    if (desc == "J") return "int64_t";
-    if (desc == "F") return "float";
-    if (desc == "D") return "double";
-    if (is_ref_desc(desc)) return "McjObj*";
-    return "int32_t";
-}
-
-char slot_field(std::string_view desc) {
-    if (desc == "J") return 'j';
-    if (desc == "F") return 'f';
-    if (desc == "D") return 'd';
-    if (is_ref_desc(desc)) return 'r';
-    return 'i';
-}
-
-std::string fn_name(const std::string& owner, const std::string& name, const std::string& desc) {
-    return "fn_" + mangle(owner) + "__" + mangle(name) + "__" + hex64(fnv1a_64(desc)).substr(0, 10);
-}
-
-std::string vdisp_name(const std::string& name, const std::string& desc) {
-    return "vdisp__" + mangle(name) + "__" + hex64(fnv1a_64(desc)).substr(0, 10);
-}
-
-std::string field_cpp_name(const std::string& owner, const std::string& name) {
-    return "f_" + mangle(owner) + "__" + mangle(name);
-}
-
-std::string sfield_cpp_name(const std::string& owner, const std::string& name) {
-    return "sf_" + mangle(owner) + "__" + mangle(name);
-}
-
-std::string clinit_name(const std::string& owner) {
-    return "clinit_" + mangle(owner);
-}
-
-std::string cls_struct_name(const std::string& owner) {
-    return "Cls_" + mangle(owner);
-}
-
-std::string cls_id_name(const std::string& owner) {
-    return "CID_" + mangle(owner);
-}
-
-// Built-in native runtime header embedded directly in generated C++
-const char* MCJ_RUNTIME_HEADER = R"MCJRT(
+// Self-contained fallback mcj_rt.h matching the exact locked src/native/runtime/mcj_rt.h ABI.
+// Used automatically ONLY when src/native/runtime/mcj_rt.h + .cpp are not yet present on disk.
+const char* MCJ_FALLBACK_RT_HEADER = R"MCJRT(
+#pragma once
 #include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <chrono>
 #include <iostream>
+#include <limits>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
-struct McjObj {
-    int32_t cls_id = 0;
-    explicit McjObj(int32_t id = 0) : cls_id(id) {}
-    virtual ~McjObj() = default;
-    virtual std::string to_std_string() const {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "Obj@%p", static_cast<const void*>(this));
-        return buf;
-    }
-    virtual bool mcj_equals(McjObj* other) const { return this == other; }
-    virtual int32_t mcj_hash() const { return static_cast<int32_t>(reinterpret_cast<uintptr_t>(this)); }
-};
+struct McjObj;
+struct McjString;
+struct McjClass;
+struct McjClassInfo;
+struct McjMonitor;
 
-struct McjSlot {
-    int32_t i = 0;
+union McjSlot {
     int64_t j = 0;
-    float f = 0.0f;
-    double d = 0.0;
-    McjObj* r = nullptr;
+    int32_t i;
+    float f;
+    double d;
+    McjObj* r;
+};
+static_assert(sizeof(McjSlot) == 8, "McjSlot must be 8 bytes");
+static_assert(std::is_trivially_copyable_v<McjSlot>, "McjSlot must be trivially copyable");
+
+using McjTrampolineFn = McjSlot (*)(McjObj* self, const McjSlot* args, int32_t argc);
+
+struct McjFieldInfo {
+    const char* name;
+    const char* desc;
+    uint32_t flags;
+    size_t offset;
+    void* static_addr;
 };
 
-enum BuiltinCid : int32_t {
-    CID_OBJECT = 1,
-    CID_STRING = 2,
-    CID_STRINGBUILDER = 3,
-    CID_ARRAY_INT = 4,
-    CID_ARRAY_LONG = 5,
-    CID_ARRAY_FLOAT = 6,
-    CID_ARRAY_DOUBLE = 7,
-    CID_ARRAY_BYTE = 8,
-    CID_ARRAY_CHAR = 9,
-    CID_ARRAY_SHORT = 10,
-    CID_ARRAY_BOOL = 11,
-    CID_ARRAY_OBJ = 12,
-    CID_THROWABLE = 13,
-    CID_EXCEPTION = 14,
-    CID_RUNTIME_EXCEPTION = 15,
-    CID_ILLEGAL_STATE = 16,
-    CID_ILLEGAL_ARG = 17,
-    CID_NPE = 18,
-    CID_ASSERTION_ERROR = 19,
-    CID_INTEGER = 20,
-    CID_LONG = 21,
-    CID_FLOAT = 22,
-    CID_DOUBLE = 23,
-    CID_BOOLEAN = 24,
-    CID_CHARACTER = 25,
-    CID_ARRAYLIST = 26,
-    CID_ITERATOR = 27,
-    CID_CLASS = 28,
-    CID_ENUM = 29,
-    CID_PRINTSTREAM = 30,
-    CID_USER_BASE = 100,
+struct McjMethodInfo {
+    const char* name;
+    const char* desc;
+    uint32_t flags;
+    McjTrampolineFn invoke;
 };
 
+struct McjLineEntry {
+    uint16_t start_pc;
+    uint16_t line;
+};
+
+struct McjMethodMeta {
+    const char* class_dot_name;
+    const char* method_name;
+    const char* source_file;
+    const McjLineEntry* lines;
+    uint32_t line_count;
+};
+
+struct McjResourceEntry {
+    const char* path;
+    const uint8_t* data;
+    size_t size;
+};
+
+struct McjGcVisitor {
+    virtual ~McjGcVisitor() = default;
+    virtual void visit(McjObj* obj) { (void)obj; }
+};
+
+struct McjClassInfo {
+    int32_t cls_id;
+    const char* name;
+    const char* dot_name;
+    uint32_t flags;
+    const McjClassInfo* super_class;
+    const McjClassInfo* const* interfaces;
+    uint32_t interface_count;
+    const McjClassInfo* component_type;
+    const McjClassInfo* element_type;
+    uint8_t array_dims;
+    uint8_t prim_kind; // 0=ref,1=Z,2=B,3=C,4=S,5=I,6=J,7=F,8=D,9=V
+    size_t instance_size;
+    McjObj* (*clone_fn)(const McjObj*);
+    McjObj* (*new_instance_fn)();
+    const McjFieldInfo* fields;
+    uint32_t field_count;
+    const McjMethodInfo* methods;
+    uint32_t method_count;
+    mutable McjClass* java_class_obj;
+};
+
+struct McjClinitState {
+    std::atomic<int32_t> state{0}; // 0=UNINIT, 1=IN_PROGRESS, 2=DONE, 3=ERROR
+    std::atomic<uint64_t> owner_tid{0};
+};
+
+inline uint64_t mcj_current_tid() {
+    static std::atomic<uint64_t> next_tid{1};
+    thread_local uint64_t tid = next_tid.fetch_add(1, std::memory_order_relaxed);
+    return tid;
+}
+
+template <typename T, typename... Args>
+inline T* mcj_alloc(Args&&... args) {
+    return new T(std::forward<Args>(args)...);
+}
+
+inline void mcj_register_static_root(McjObj** slot) { (void)slot; }
+
+// Stack frame tracking for stack traces + StackOverflowError protection
+[[noreturn]] inline void mcj_throw_stack_overflow();
+struct McjStackFrame {
+    const McjMethodMeta* meta;
+    const int32_t* pc_ptr;
+    McjStackFrame* prev;
+    inline static thread_local McjStackFrame* tls_top = nullptr;
+    inline static thread_local int32_t tls_depth = 0;
+    explicit McjStackFrame(const McjMethodMeta* m, const int32_t* pc = nullptr)
+        : meta(m), pc_ptr(pc), prev(tls_top) {
+        if (++tls_depth > 4096) {
+            --tls_depth;
+            mcj_throw_stack_overflow();
+        }
+        tls_top = this;
+    }
+    ~McjStackFrame() { tls_top = prev; --tls_depth; }
+};
+
+// Builtin ClassInfo declarations
+inline McjClassInfo g_rt_cls_Z{1, "Z", "boolean", 0x0411, nullptr, nullptr, 0, nullptr, nullptr, 0, 1, 1, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_B{2, "B", "byte",    0x0411, nullptr, nullptr, 0, nullptr, nullptr, 0, 2, 1, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_C{3, "C", "char",    0x0411, nullptr, nullptr, 0, nullptr, nullptr, 0, 3, 2, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_S{4, "S", "short",   0x0411, nullptr, nullptr, 0, nullptr, nullptr, 0, 4, 2, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_I{5, "I", "int",     0x0411, nullptr, nullptr, 0, nullptr, nullptr, 0, 5, 4, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_J{6, "J", "long",    0x0411, nullptr, nullptr, 0, nullptr, nullptr, 0, 6, 8, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_F{7, "F", "float",   0x0411, nullptr, nullptr, 0, nullptr, nullptr, 0, 7, 4, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_D{8, "D", "double",  0x0411, nullptr, nullptr, 0, nullptr, nullptr, 0, 8, 8, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_V{9, "V", "void",    0x0411, nullptr, nullptr, 0, nullptr, nullptr, 0, 9, 0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+
+inline McjClassInfo g_rt_cls_Object{10, "java/lang/Object", "java.lang.Object", 0x0001, nullptr, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Cloneable{11, "java/lang/Cloneable", "java.lang.Cloneable", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Serializable{12, "java/io/Serializable", "java.io.Serializable", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline const McjClassInfo* g_rt_arr_ifaces[2] = {&g_rt_cls_Cloneable, &g_rt_cls_Serializable};
+
+inline McjClassInfo g_rt_cls_arr_Z{21, "[Z", "[Z", 0x0411, &g_rt_cls_Object, g_rt_arr_ifaces, 2, &g_rt_cls_Z, &g_rt_cls_Z, 1, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_arr_B{22, "[B", "[B", 0x0411, &g_rt_cls_Object, g_rt_arr_ifaces, 2, &g_rt_cls_B, &g_rt_cls_B, 1, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_arr_C{23, "[C", "[C", 0x0411, &g_rt_cls_Object, g_rt_arr_ifaces, 2, &g_rt_cls_C, &g_rt_cls_C, 1, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_arr_S{24, "[S", "[S", 0x0411, &g_rt_cls_Object, g_rt_arr_ifaces, 2, &g_rt_cls_S, &g_rt_cls_S, 1, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_arr_I{25, "[I", "[I", 0x0411, &g_rt_cls_Object, g_rt_arr_ifaces, 2, &g_rt_cls_I, &g_rt_cls_I, 1, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_arr_J{26, "[J", "[J", 0x0411, &g_rt_cls_Object, g_rt_arr_ifaces, 2, &g_rt_cls_J, &g_rt_cls_J, 1, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_arr_F{27, "[F", "[F", 0x0411, &g_rt_cls_Object, g_rt_arr_ifaces, 2, &g_rt_cls_F, &g_rt_cls_F, 1, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_arr_D{28, "[D", "[D", 0x0411, &g_rt_cls_Object, g_rt_arr_ifaces, 2, &g_rt_cls_D, &g_rt_cls_D, 1, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+
+inline McjClassInfo g_rt_cls_Comparable{30, "java/lang/Comparable", "java.lang.Comparable", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_CharSequence{31, "java/lang/CharSequence", "java.lang.CharSequence", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Runnable{32, "java/lang/Runnable", "java.lang.Runnable", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_AutoCloseable{33, "java/lang/AutoCloseable", "java.lang.AutoCloseable", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Iterable{34, "java/lang/Iterable", "java.lang.Iterable", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Iterator{35, "java/util/Iterator", "java.util.Iterator", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Comparator{36, "java/util/Comparator", "java.util.Comparator", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Class{37, "java/lang/Class", "java.lang.Class", 0x0011, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline const McjClassInfo* g_rt_str_ifaces[3] = {&g_rt_cls_Serializable, &g_rt_cls_Comparable, &g_rt_cls_CharSequence};
+inline McjClassInfo g_rt_cls_String{38, "java/lang/String", "java.lang.String", 0x0011, &g_rt_cls_Object, g_rt_str_ifaces, 3, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline const McjClassInfo* g_rt_sb_ifaces[1] = {&g_rt_cls_CharSequence};
+inline McjClassInfo g_rt_cls_StringBuilder{39, "java/lang/StringBuilder", "java.lang.StringBuilder", 0x0011, &g_rt_cls_Object, g_rt_sb_ifaces, 1, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_StringBuffer{40, "java/lang/StringBuffer", "java.lang.StringBuffer", 0x0011, &g_rt_cls_Object, g_rt_sb_ifaces, 1, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline const McjClassInfo* g_rt_enum_ifaces[2] = {&g_rt_cls_Comparable, &g_rt_cls_Serializable};
+inline McjClassInfo g_rt_cls_Enum{41, "java/lang/Enum", "java.lang.Enum", 0x0401, &g_rt_cls_Object, g_rt_enum_ifaces, 2, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Number{42, "java/lang/Number", "java.lang.Number", 0x0401, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Boolean{43, "java/lang/Boolean", "java.lang.Boolean", 0x0011, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Byte{44, "java/lang/Byte", "java.lang.Byte", 0x0011, &g_rt_cls_Number, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Short{45, "java/lang/Short", "java.lang.Short", 0x0011, &g_rt_cls_Number, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Character{46, "java/lang/Character", "java.lang.Character", 0x0011, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Integer{47, "java/lang/Integer", "java.lang.Integer", 0x0011, &g_rt_cls_Number, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Long{48, "java/lang/Long", "java.lang.Long", 0x0011, &g_rt_cls_Number, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Float{49, "java/lang/Float", "java.lang.Float", 0x0011, &g_rt_cls_Number, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Double{50, "java/lang/Double", "java.lang.Double", 0x0011, &g_rt_cls_Number, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_System{51, "java/lang/System", "java.lang.System", 0x0011, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Math{52, "java/lang/Math", "java.lang.Math", 0x0011, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_PrintStream{53, "java/io/PrintStream", "java.io.PrintStream", 0x0001, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline const McjClassInfo* g_rt_coll_ifaces[1] = {&g_rt_cls_Iterable};
+inline McjClassInfo g_rt_cls_Collection{54, "java/util/Collection", "java.util.Collection", 0x0601, &g_rt_cls_Object, g_rt_coll_ifaces, 1, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline const McjClassInfo* g_rt_list_ifaces[1] = {&g_rt_cls_Collection};
+inline McjClassInfo g_rt_cls_List{55, "java/util/List", "java.util.List", 0x0601, &g_rt_cls_Object, g_rt_list_ifaces, 1, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline const McjClassInfo* g_rt_al_ifaces[1] = {&g_rt_cls_List};
+inline McjClassInfo g_rt_cls_ArrayList{56, "java/util/ArrayList", "java.util.ArrayList", 0x0001, &g_rt_cls_Object, g_rt_al_ifaces, 1, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Map{57, "java/util/Map", "java.util.Map", 0x0601, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline const McjClassInfo* g_rt_hm_ifaces[1] = {&g_rt_cls_Map};
+inline McjClassInfo g_rt_cls_HashMap{58, "java/util/HashMap", "java.util.HashMap", 0x0001, &g_rt_cls_Object, g_rt_hm_ifaces, 1, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Arrays{59, "java/util/Arrays", "java.util.Arrays", 0x0001, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Objects{60, "java/util/Objects", "java.util.Objects", 0x0011, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline const McjClassInfo* g_rt_th_ifaces[1] = {&g_rt_cls_Runnable};
+inline McjClassInfo g_rt_cls_Thread{61, "java/lang/Thread", "java.lang.Thread", 0x0001, &g_rt_cls_Object, g_rt_th_ifaces, 1, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Record{62, "java/lang/Record", "java.lang.Record", 0x0401, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_MethodType{63, "java/lang/invoke/MethodType", "java.lang.invoke.MethodType", 0x0011, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_MethodHandle{64, "java/lang/invoke/MethodHandle", "java.lang.invoke.MethodHandle", 0x0401, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+
+inline McjClassInfo g_rt_cls_Throwable{100, "java/lang/Throwable", "java.lang.Throwable", 0x0001, &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Error{101, "java/lang/Error", "java.lang.Error", 0x0001, &g_rt_cls_Throwable, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_AssertionError{102, "java/lang/AssertionError", "java.lang.AssertionError", 0x0001, &g_rt_cls_Error, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_LinkageError{103, "java/lang/LinkageError", "java.lang.LinkageError", 0x0001, &g_rt_cls_Error, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_ExceptionInInitializerError{104, "java/lang/ExceptionInInitializerError", "java.lang.ExceptionInInitializerError", 0x0001, &g_rt_cls_LinkageError, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_NoClassDefFoundError{105, "java/lang/NoClassDefFoundError", "java.lang.NoClassDefFoundError", 0x0001, &g_rt_cls_LinkageError, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_IncompatibleClassChangeError{106, "java/lang/IncompatibleClassChangeError", "java.lang.IncompatibleClassChangeError", 0x0001, &g_rt_cls_LinkageError, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_AbstractMethodError{107, "java/lang/AbstractMethodError", "java.lang.AbstractMethodError", 0x0001, &g_rt_cls_IncompatibleClassChangeError, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_NoSuchMethodError{108, "java/lang/NoSuchMethodError", "java.lang.NoSuchMethodError", 0x0001, &g_rt_cls_IncompatibleClassChangeError, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_StackOverflowError{109, "java/lang/StackOverflowError", "java.lang.StackOverflowError", 0x0001, &g_rt_cls_Error, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_OutOfMemoryError{110, "java/lang/OutOfMemoryError", "java.lang.OutOfMemoryError", 0x0001, &g_rt_cls_Error, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_Exception{120, "java/lang/Exception", "java.lang.Exception", 0x0001, &g_rt_cls_Throwable, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_CloneNotSupportedException{121, "java/lang/CloneNotSupportedException", "java.lang.CloneNotSupportedException", 0x0001, &g_rt_cls_Exception, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_InterruptedException{122, "java/lang/InterruptedException", "java.lang.InterruptedException", 0x0001, &g_rt_cls_Exception, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_IOException{123, "java/io/IOException", "java.io.IOException", 0x0001, &g_rt_cls_Exception, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_RuntimeException{130, "java/lang/RuntimeException", "java.lang.RuntimeException", 0x0001, &g_rt_cls_Exception, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_NullPointerException{131, "java/lang/NullPointerException", "java.lang.NullPointerException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_ArithmeticException{132, "java/lang/ArithmeticException", "java.lang.ArithmeticException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_ClassCastException{133, "java/lang/ClassCastException", "java.lang.ClassCastException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_IndexOutOfBoundsException{134, "java/lang/IndexOutOfBoundsException", "java.lang.IndexOutOfBoundsException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_ArrayIndexOutOfBoundsException{135, "java/lang/ArrayIndexOutOfBoundsException", "java.lang.ArrayIndexOutOfBoundsException", 0x0001, &g_rt_cls_IndexOutOfBoundsException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_StringIndexOutOfBoundsException{136, "java/lang/StringIndexOutOfBoundsException", "java.lang.StringIndexOutOfBoundsException", 0x0001, &g_rt_cls_IndexOutOfBoundsException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_ArrayStoreException{137, "java/lang/ArrayStoreException", "java.lang.ArrayStoreException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_NegativeArraySizeException{138, "java/lang/NegativeArraySizeException", "java.lang.NegativeArraySizeException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_IllegalArgumentException{139, "java/lang/IllegalArgumentException", "java.lang.IllegalArgumentException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_NumberFormatException{140, "java/lang/NumberFormatException", "java.lang.NumberFormatException", 0x0001, &g_rt_cls_IllegalArgumentException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_IllegalStateException{141, "java/lang/IllegalStateException", "java.lang.IllegalStateException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_IllegalMonitorStateException{142, "java/lang/IllegalMonitorStateException", "java.lang.IllegalMonitorStateException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+inline McjClassInfo g_rt_cls_UnsupportedOperationException{143, "java/lang/UnsupportedOperationException", "java.lang.UnsupportedOperationException", 0x0001, &g_rt_cls_RuntimeException, nullptr, 0, nullptr, nullptr, 0, 0, 48, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
+
+// Monitor
+struct McjMonitor {
+    std::mutex mtx;
+    std::condition_variable cv;
+    uint64_t owner = 0;
+    int32_t count = 0;
+};
+
+struct McjObj {
+    const McjClassInfo* klass = &g_rt_cls_Object;
+    std::atomic<McjMonitor*> monitor{nullptr};
+    uint32_t identity_hash = 0;
+    uint32_t gc_bits = 0;
+
+    explicit McjObj(const McjClassInfo* c = &g_rt_cls_Object) : klass(c ? c : &g_rt_cls_Object) {}
+    McjObj(const McjObj& o) : klass(o.klass), monitor(nullptr), identity_hash(0), gc_bits(0) {}
+    McjObj& operator=(const McjObj& o) { klass = o.klass; return *this; }
+    virtual ~McjObj() { delete monitor.load(std::memory_order_relaxed); }
+
+    virtual McjString* j_toString();
+    virtual bool j_equals(McjObj* other) { return this == other; }
+    virtual int32_t j_hashCode();
+    virtual McjObj* j_clone();
+    virtual int32_t j_compareTo(McjObj* other);
+    virtual int32_t j_compare(McjObj* a, McjObj* b);
+    virtual void j_run() {}
+    virtual void j_close() {}
+    virtual McjObj* j_iterator() { return nullptr; }
+    virtual bool j_hasNext() { return false; }
+    virtual McjObj* j_next() { return nullptr; }
+    virtual int32_t j_charSequenceLength() { return 0; }
+    virtual uint16_t j_charSequenceCharAt(int32_t) { return 0; }
+    virtual void mcj_trace(McjGcVisitor&) {}
+};
+
+// Forward declarations of core throwing & string functions
+[[noreturn]] inline void mcj_throw(McjObj* ex);
+[[noreturn]] inline void mcj_throw_npe(const char* msg = nullptr);
+[[noreturn]] inline void mcj_throw_arith(const char* msg = "/ by zero");
+[[noreturn]] inline void mcj_throw_aioobe(int32_t idx, int32_t len);
+[[noreturn]] inline void mcj_throw_neg_array_size(int32_t size);
+[[noreturn]] inline void mcj_throw_array_store(const McjClassInfo* from, const McjClassInfo* expected);
+[[noreturn]] inline void mcj_throw_class_cast(const McjClassInfo* from, const McjClassInfo* to);
+[[noreturn]] inline void mcj_throw_abstract_method(const char* msg = nullptr);
+[[noreturn]] inline void mcj_throw_no_such_method(const char* msg = nullptr);
+[[noreturn]] inline void mcj_throw_no_class_def(const char* msg = nullptr);
+[[noreturn]] inline void mcj_throw_icce(const char* msg = nullptr);
+[[noreturn]] inline void mcj_throw_illegal_monitor_state(const char* msg = nullptr);
+[[noreturn]] inline void mcj_throw_clone_not_supported(const char* msg = nullptr);
+inline McjString* mcj_str_from_utf8(const char* s, size_t len);
+inline McjString* mcj_str_from_utf8_cstr(const char* s);
+inline McjString* mcj_str_literal(const char* mutf8, size_t len);
+
+// Assignability & array class interning
+inline bool mcj_is_assignable_from(const McjClassInfo* target, const McjClassInfo* src) {
+    if (!target || !src) return false;
+    if (target == src) return true;
+    if (target == &g_rt_cls_Object && src->prim_kind == 0) return true;
+    if (src->array_dims > 0) {
+        if (target == &g_rt_cls_Cloneable || target == &g_rt_cls_Serializable) return true;
+        if (target->array_dims > 0 && src->component_type && target->component_type) {
+            if (src->component_type->prim_kind != 0 || target->component_type->prim_kind != 0) {
+                return src->component_type == target->component_type;
+            }
+            return mcj_is_assignable_from(target->component_type, src->component_type);
+        }
+        return false;
+    }
+    if (src->super_class && mcj_is_assignable_from(target, src->super_class)) return true;
+    for (uint32_t i = 0; i < src->interface_count; ++i) {
+        if (src->interfaces && src->interfaces[i] && mcj_is_assignable_from(target, src->interfaces[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline int32_t mcj_instanceof(McjObj* obj, const McjClassInfo* target) {
+    return (obj && mcj_is_assignable_from(target, obj->klass)) ? 1 : 0;
+}
+
+inline McjObj* mcj_checkcast(McjObj* obj, const McjClassInfo* target) {
+    if (obj && !mcj_is_assignable_from(target, obj->klass)) {
+        mcj_throw_class_cast(obj->klass, target);
+    }
+    return obj;
+}
+
+template <typename T>
+inline T* mcj_check_null(T* p) {
+    if (!p) mcj_throw_npe();
+    return p;
+}
+
+inline std::mutex& mcj_class_registry_mtx() { static std::mutex m; return m; }
+inline std::unordered_map<std::string, const McjClassInfo*>& mcj_class_registry() {
+    static std::unordered_map<std::string, const McjClassInfo*> reg;
+    return reg;
+}
+inline std::unordered_map<const McjClassInfo*, const McjClassInfo*>& mcj_array_class_cache() {
+    static std::unordered_map<const McjClassInfo*, const McjClassInfo*> cache;
+    return cache;
+}
+inline std::atomic<int32_t>& mcj_dyn_cid_counter() { static std::atomic<int32_t> c{900000}; return c; }
+
+inline void mcj_register_class(const McjClassInfo* ci) {
+    if (!ci || !ci->name) return;
+    std::lock_guard<std::mutex> lk(mcj_class_registry_mtx());
+    mcj_class_registry()[ci->name] = ci;
+}
+
+inline const McjClassInfo* mcj_array_class(const McjClassInfo* comp) {
+    if (!comp) comp = &g_rt_cls_Object;
+    if (comp == &g_rt_cls_Z) return &g_rt_cls_arr_Z;
+    if (comp == &g_rt_cls_B) return &g_rt_cls_arr_B;
+    if (comp == &g_rt_cls_C) return &g_rt_cls_arr_C;
+    if (comp == &g_rt_cls_S) return &g_rt_cls_arr_S;
+    if (comp == &g_rt_cls_I) return &g_rt_cls_arr_I;
+    if (comp == &g_rt_cls_J) return &g_rt_cls_arr_J;
+    if (comp == &g_rt_cls_F) return &g_rt_cls_arr_F;
+    if (comp == &g_rt_cls_D) return &g_rt_cls_arr_D;
+
+    std::lock_guard<std::mutex> lk(mcj_class_registry_mtx());
+    auto it = mcj_array_class_cache().find(comp);
+    if (it != mcj_array_class_cache().end()) return it->second;
+
+    std::string iname = "[";
+    std::string dname = "[";
+    if (comp->array_dims > 0 || comp->prim_kind != 0) {
+        iname += comp->name;
+        dname += comp->dot_name;
+    } else {
+        iname += "L"; iname += comp->name; iname += ";";
+        dname += "L"; dname += comp->dot_name; dname += ";";
+    }
+    auto* s_in = new std::string(iname);
+    auto* s_dn = new std::string(dname);
+    const McjClassInfo* elem = (comp->array_dims > 0 && comp->element_type) ? comp->element_type : comp;
+    auto* ci = new McjClassInfo{
+        mcj_dyn_cid_counter().fetch_add(1), s_in->c_str(), s_dn->c_str(), 0x0411,
+        &g_rt_cls_Object, g_rt_arr_ifaces, 2, comp, elem, uint8_t(comp->array_dims + 1), 0,
+        32, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr
+    };
+    mcj_array_class_cache()[comp] = ci;
+    mcj_class_registry()[*s_in] = ci;
+    return ci;
+}
+
+inline const McjClassInfo* mcj_find_class_info(const char* name) {
+    if (!name || !*name) return &g_rt_cls_Object;
+    std::string s(name);
+    if (s == "Z") return &g_rt_cls_Z;
+    if (s == "B") return &g_rt_cls_B;
+    if (s == "C") return &g_rt_cls_C;
+    if (s == "S") return &g_rt_cls_S;
+    if (s == "I") return &g_rt_cls_I;
+    if (s == "J") return &g_rt_cls_J;
+    if (s == "F") return &g_rt_cls_F;
+    if (s == "D") return &g_rt_cls_D;
+    if (s == "V") return &g_rt_cls_V;
+    if (s[0] == '[') {
+        std::string rem = s.substr(1);
+        if (rem.size() >= 2 && rem.front() == 'L' && rem.back() == ';') rem = rem.substr(1, rem.size() - 2);
+        return mcj_array_class(mcj_find_class_info(rem.c_str()));
+    }
+    std::lock_guard<std::mutex> lk(mcj_class_registry_mtx());
+    auto it = mcj_class_registry().find(s);
+    if (it != mcj_class_registry().end()) return it->second;
+    std::string dot = s;
+    for (char& ch : dot) if (ch == '/') ch = '.';
+    auto* s_in = new std::string(s);
+    auto* s_dn = new std::string(dot);
+    auto* ci = new McjClassInfo{
+        mcj_dyn_cid_counter().fetch_add(1), s_in->c_str(), s_dn->c_str(), 0x0001,
+        &g_rt_cls_Object, nullptr, 0, nullptr, nullptr, 0, 0, 32,
+        nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr
+    };
+    mcj_class_registry()[*s_in] = ci;
+    return ci;
+}
+
+// UTF-16 String & interning
 struct McjString : McjObj {
-    std::string val;
-    explicit McjString(std::string s = "") : McjObj(CID_STRING), val(std::move(s)) {}
-    std::string to_std_string() const override { return val; }
-    bool mcj_equals(McjObj* o) const override {
-        if (!o || o->cls_id != CID_STRING) return false;
-        return val == static_cast<McjString*>(o)->val;
+    std::u16string chars;
+    mutable int32_t cached_hash = 0;
+    mutable bool hash_computed = false;
+
+    explicit McjString(std::u16string s = {}) : McjObj(&g_rt_cls_String), chars(std::move(s)) {}
+    std::string to_utf8() const {
+        std::string out;
+        out.reserve(chars.size());
+        for (size_t i = 0; i < chars.size(); ++i) {
+            uint32_t cp = chars[i];
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < chars.size() &&
+                chars[i + 1] >= 0xDC00 && chars[i + 1] <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (chars[++i] - 0xDC00);
+            }
+            if (cp < 0x80) out.push_back(char(cp));
+            else if (cp < 0x800) {
+                out.push_back(char(0xC0 | (cp >> 6)));
+                out.push_back(char(0x80 | (cp & 0x3F)));
+            } else if (cp < 0x10000) {
+                out.push_back(char(0xE0 | (cp >> 12)));
+                out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(char(0x80 | (cp & 0x3F)));
+            } else {
+                out.push_back(char(0xF0 | (cp >> 18)));
+                out.push_back(char(0x80 | ((cp >> 12) & 0x3F)));
+                out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+                out.push_back(char(0x80 | (cp & 0x3F)));
+            }
+        }
+        return out;
     }
-    int32_t mcj_hash() const override {
-        int32_t h = 0;
-        for (unsigned char c : val) h = 31 * h + c;
-        return h;
+    McjString* j_toString() override { return this; }
+    bool j_equals(McjObj* o) override {
+        if (this == o) return true;
+        if (!o || o->klass != &g_rt_cls_String) return false;
+        return chars == static_cast<McjString*>(o)->chars;
+    }
+    int32_t j_hashCode() override {
+        if (!hash_computed) {
+            uint32_t h = 0;
+            for (char16_t c : chars) h = h * 31u + uint32_t(c);
+            cached_hash = static_cast<int32_t>(h);
+            hash_computed = true;
+        }
+        return cached_hash;
+    }
+    int32_t j_compareTo(McjObj* o) override {
+        auto* other = static_cast<McjString*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_String));
+        size_t n = std::min(chars.size(), other->chars.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (chars[i] != other->chars[i]) return int32_t(chars[i]) - int32_t(other->chars[i]);
+        }
+        return int32_t(chars.size()) - int32_t(other->chars.size());
+    }
+    int32_t j_charSequenceLength() override { return int32_t(chars.size()); }
+    uint16_t j_charSequenceCharAt(int32_t idx) override {
+        if (idx < 0 || idx >= int32_t(chars.size())) mcj_throw_aioobe(idx, int32_t(chars.size()));
+        return uint16_t(chars[size_t(idx)]);
     }
 };
 
-static inline McjString* mcj_str(const char* s) { return new McjString(s ? s : ""); }
-static inline McjString* mcj_str(std::string s) { return new McjString(std::move(s)); }
-static inline std::string mcj_to_str(McjObj* o) { return o ? o->to_std_string() : "null"; }
+inline std::u16string mcj_decode_mutf8(const char* data, size_t len) {
+    std::u16string out;
+    out.reserve(len);
+    const auto* p = reinterpret_cast<const uint8_t*>(data);
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = p[i];
+        if ((c & 0x80) == 0) {
+            out.push_back(char16_t(c));
+            ++i;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            uint16_t ch = uint16_t(((c & 0x1F) << 6) | (p[i + 1] & 0x3F));
+            out.push_back(char16_t(ch));
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            uint16_t ch = uint16_t(((c & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F));
+            out.push_back(char16_t(ch));
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            uint32_t cp = ((uint32_t(c & 0x07) << 18) | (uint32_t(p[i + 1] & 0x3F) << 12) |
+                           (uint32_t(p[i + 2] & 0x3F) << 6) | uint32_t(p[i + 3] & 0x3F)) - 0x10000;
+            out.push_back(char16_t(0xD800 + (cp >> 10)));
+            out.push_back(char16_t(0xDC00 + (cp & 0x3FF)));
+            i += 4;
+        } else {
+            out.push_back(char16_t(c));
+            ++i;
+        }
+    }
+    return out;
+}
 
-struct McjStringBuilder : McjObj {
-    std::string buf;
-    McjStringBuilder() : McjObj(CID_STRINGBUILDER) {}
-    std::string to_std_string() const override { return buf; }
+inline McjString* mcj_str_from_utf16(std::u16string s) { return mcj_alloc<McjString>(std::move(s)); }
+inline McjString* mcj_str_from_utf8(const char* s, size_t len) {
+    return mcj_alloc<McjString>(mcj_decode_mutf8(s ? s : "", s ? len : 0));
+}
+inline McjString* mcj_str_from_utf8_cstr(const char* s) {
+    return mcj_str_from_utf8(s ? s : "", s ? std::strlen(s) : 0);
+}
+inline McjString* mcj_str_intern(McjString* s) {
+    if (!s) return nullptr;
+    static std::mutex m;
+    static std::unordered_map<std::u16string, McjString*> pool;
+    std::lock_guard<std::mutex> lk(m);
+    auto it = pool.find(s->chars);
+    if (it != pool.end()) return it->second;
+    pool.emplace(s->chars, s);
+    return s;
+}
+inline McjString* mcj_str_literal(const char* mutf8, size_t len) {
+    return mcj_str_intern(mcj_str_from_utf8(mutf8, len));
+}
+
+inline int32_t mcj_identity_hash(McjObj* o) {
+    if (!o) return 0;
+    if (o->identity_hash == 0) {
+        static std::atomic<uint32_t> seq{0x1234567u};
+        uint32_t h = seq.fetch_add(0x9e3779b9u, std::memory_order_relaxed) & 0x7fffffffu;
+        o->identity_hash = h ? h : 1u;
+    }
+    return static_cast<int32_t>(o->identity_hash);
+}
+inline int32_t McjObj::j_hashCode() { return mcj_identity_hash(this); }
+inline McjString* McjObj::j_toString() {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "@%x", unsigned(j_hashCode()));
+    std::string s = (klass && klass->dot_name) ? klass->dot_name : "java.lang.Object";
+    s += buf;
+    return mcj_str_from_utf8(s.data(), s.size());
+}
+
+// Throwable
+struct McjThrowable : McjObj {
+    McjString* message = nullptr;
+    McjThrowable* cause = nullptr;
+    std::vector<McjThrowable*> suppressed;
+    std::vector<std::string> trace;
+
+    explicit McjThrowable(const McjClassInfo* ci = &g_rt_cls_Throwable, McjString* msg = nullptr, McjThrowable* c = nullptr)
+        : McjObj(ci), message(msg), cause(c) { fill_trace(); }
+
+    void fill_trace() {
+        trace.clear();
+        for (McjStackFrame* f = McjStackFrame::tls_top; f; f = f->prev) {
+            if (!f->meta) continue;
+            std::string entry = std::string(f->meta->class_dot_name) + "." + f->meta->method_name + "(";
+            if (f->meta->source_file) {
+                entry += f->meta->source_file;
+                if (f->pc_ptr && f->meta->lines && f->meta->line_count > 0) {
+                    int32_t pc = *f->pc_ptr;
+                    uint16_t line = 0;
+                    for (uint32_t i = 0; i < f->meta->line_count; ++i) {
+                        if (int32_t(f->meta->lines[i].start_pc) <= pc) line = f->meta->lines[i].line;
+                    }
+                    if (line) entry += ":" + std::to_string(line);
+                }
+            } else {
+                entry += "Unknown Source";
+            }
+            entry += ")";
+            trace.push_back(std::move(entry));
+        }
+    }
+    McjString* j_toString() override {
+        std::string s = (klass && klass->dot_name) ? klass->dot_name : "java.lang.Throwable";
+        if (message) { s += ": "; s += message->to_utf8(); }
+        return mcj_str_from_utf8(s.data(), s.size());
+    }
 };
 
-template <typename T, int32_t CID>
-struct McjArray : McjObj {
+[[noreturn]] inline void mcj_throw(McjObj* ex) {
+    if (!ex) mcj_throw_npe("Cannot throw null exception");
+    throw ex;
+}
+[[noreturn]] inline void mcj_throw_npe(const char* msg) {
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_NullPointerException, msg ? mcj_str_from_utf8_cstr(msg) : nullptr));
+}
+[[noreturn]] inline void mcj_throw_arith(const char* msg) {
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_ArithmeticException, msg ? mcj_str_from_utf8_cstr(msg) : nullptr));
+}
+[[noreturn]] inline void mcj_throw_aioobe(int32_t idx, int32_t len) {
+    std::string m = "Index " + std::to_string(idx) + " out of bounds for length " + std::to_string(len);
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_ArrayIndexOutOfBoundsException, mcj_str_from_utf8(m.data(), m.size())));
+}
+[[noreturn]] inline void mcj_throw_neg_array_size(int32_t size) {
+    std::string m = std::to_string(size);
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_NegativeArraySizeException, mcj_str_from_utf8(m.data(), m.size())));
+}
+[[noreturn]] inline void mcj_throw_array_store(const McjClassInfo* from, const McjClassInfo* expected) {
+    std::string m = std::string(from && from->dot_name ? from->dot_name : "?") + " cannot be stored in array of " +
+                    (expected && expected->dot_name ? expected->dot_name : "?");
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_ArrayStoreException, mcj_str_from_utf8(m.data(), m.size())));
+}
+[[noreturn]] inline void mcj_throw_class_cast(const McjClassInfo* from, const McjClassInfo* to) {
+    std::string m = std::string(from && from->dot_name ? from->dot_name : "?") + " cannot be cast to " +
+                    (to && to->dot_name ? to->dot_name : "?");
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_ClassCastException, mcj_str_from_utf8(m.data(), m.size())));
+}
+[[noreturn]] inline void mcj_throw_abstract_method(const char* msg) {
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_AbstractMethodError, msg ? mcj_str_from_utf8_cstr(msg) : nullptr));
+}
+[[noreturn]] inline void mcj_throw_no_such_method(const char* msg) {
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_NoSuchMethodError, msg ? mcj_str_from_utf8_cstr(msg) : nullptr));
+}
+[[noreturn]] inline void mcj_throw_no_class_def(const char* msg) {
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_NoClassDefFoundError, msg ? mcj_str_from_utf8_cstr(msg) : nullptr));
+}
+[[noreturn]] inline void mcj_throw_icce(const char* msg) {
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_IncompatibleClassChangeError, msg ? mcj_str_from_utf8_cstr(msg) : nullptr));
+}
+[[noreturn]] inline void mcj_throw_illegal_monitor_state(const char* msg) {
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_IllegalMonitorStateException, msg ? mcj_str_from_utf8_cstr(msg) : nullptr));
+}
+[[noreturn]] inline void mcj_throw_clone_not_supported(const char* msg) {
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_CloneNotSupportedException, msg ? mcj_str_from_utf8_cstr(msg) : nullptr));
+}
+[[noreturn]] inline void mcj_throw_stack_overflow() {
+    throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_StackOverflowError, nullptr));
+}
+
+inline int32_t McjObj::j_compareTo(McjObj*) { mcj_throw_class_cast(klass, &g_rt_cls_Comparable); }
+inline int32_t McjObj::j_compare(McjObj*, McjObj*) { mcj_throw_class_cast(klass, &g_rt_cls_Comparator); }
+inline McjObj* McjObj::j_clone() {
+    if (!mcj_is_assignable_from(&g_rt_cls_Cloneable, klass)) mcj_throw_clone_not_supported(klass ? klass->dot_name : nullptr);
+    if (klass && klass->clone_fn) return klass->clone_fn(this);
+    mcj_throw_clone_not_supported(klass ? klass->dot_name : nullptr);
+}
+
+// Monitors
+inline McjMonitor* mcj_get_monitor(McjObj* o) {
+    McjMonitor* m = o->monitor.load(std::memory_order_acquire);
+    if (!m) {
+        auto* nm = new McjMonitor();
+        if (o->monitor.compare_exchange_strong(m, nm, std::memory_order_acq_rel)) m = nm;
+        else delete nm;
+    }
+    return m;
+}
+inline void mcj_monitorenter(McjObj* o) {
+    if (!o) mcj_throw_npe("monitorenter on null");
+    McjMonitor* m = mcj_get_monitor(o);
+    uint64_t tid = mcj_current_tid();
+    std::unique_lock<std::mutex> lk(m->mtx);
+    while (m->owner != 0 && m->owner != tid) m->cv.wait(lk);
+    m->owner = tid;
+    ++m->count;
+}
+inline void mcj_monitorexit(McjObj* o) {
+    if (!o) mcj_throw_npe("monitorexit on null");
+    McjMonitor* m = o->monitor.load(std::memory_order_acquire);
+    if (!m) mcj_throw_illegal_monitor_state("Monitor not held");
+    uint64_t tid = mcj_current_tid();
+    std::unique_lock<std::mutex> lk(m->mtx);
+    if (m->owner != tid || m->count <= 0) mcj_throw_illegal_monitor_state("Monitor not held by current thread");
+    if (--m->count == 0) { m->owner = 0; m->cv.notify_one(); }
+}
+struct McjMonitorGuard {
+    McjObj* obj;
+    explicit McjMonitorGuard(McjObj* o) : obj(o) { mcj_monitorenter(obj); }
+    ~McjMonitorGuard() { if (obj) mcj_monitorexit(obj); }
+};
+
+// JVMS 5.5 thread-safe <clinit>
+inline void mcj_clinit_exec(McjClinitState* st, const McjClassInfo* cls, void (*body)()) {
+    if (st->state.load(std::memory_order_acquire) == 2) return;
+    static std::mutex g_cmtx;
+    static std::condition_variable g_ccv;
+    uint64_t tid = mcj_current_tid();
+    {
+        std::unique_lock<std::mutex> lk(g_cmtx);
+        while (true) {
+            int32_t s = st->state.load(std::memory_order_acquire);
+            if (s == 2) return;
+            if (s == 3) mcj_throw_no_class_def(cls ? cls->dot_name : "clinit failed");
+            if (s == 1) {
+                if (st->owner_tid.load(std::memory_order_relaxed) == tid) return;
+                g_ccv.wait(lk);
+                continue;
+            }
+            st->owner_tid.store(tid, std::memory_order_relaxed);
+            st->state.store(1, std::memory_order_release);
+            break;
+        }
+    }
+    try {
+        if (body) body();
+        std::lock_guard<std::mutex> lk(g_cmtx);
+        st->state.store(2, std::memory_order_release);
+        g_ccv.notify_all();
+    } catch (McjObj* ex) {
+        {
+            std::lock_guard<std::mutex> lk(g_cmtx);
+            st->state.store(3, std::memory_order_release);
+            g_ccv.notify_all();
+        }
+        if (!mcj_instanceof(ex, &g_rt_cls_Error)) {
+            auto* err = mcj_alloc<McjThrowable>(&g_rt_cls_ExceptionInInitializerError, nullptr,
+                mcj_instanceof(ex, &g_rt_cls_Throwable) ? static_cast<McjThrowable*>(ex) : nullptr);
+            throw static_cast<McjObj*>(err);
+        }
+        throw;
+    }
+}
+
+// Exact JVMS arithmetic & float/double conversions
+inline float mcj_bits_to_float(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+inline double mcj_bits_to_double(uint64_t u) { double d; std::memcpy(&d, &u, 8); return d; }
+
+inline int32_t mcj_idiv(int32_t a, int32_t b) {
+    if (b == 0) mcj_throw_arith("/ by zero");
+    if (a == INT32_MIN && b == -1) return INT32_MIN;
+    return a / b;
+}
+inline int32_t mcj_irem(int32_t a, int32_t b) {
+    if (b == 0) mcj_throw_arith("/ by zero");
+    if (a == INT32_MIN && b == -1) return 0;
+    return a % b;
+}
+inline int64_t mcj_ldiv(int64_t a, int64_t b) {
+    if (b == 0) mcj_throw_arith("/ by zero");
+    if (a == INT64_MIN && b == -1LL) return INT64_MIN;
+    return a / b;
+}
+inline int64_t mcj_lrem(int64_t a, int64_t b) {
+    if (b == 0) mcj_throw_arith("/ by zero");
+    if (a == INT64_MIN && b == -1LL) return 0;
+    return a % b;
+}
+inline int32_t mcj_f2i(float x) {
+    if (std::isnan(x)) return 0;
+    if (x >= 2147483648.0f) return INT32_MAX;
+    if (x <= -2147483648.0f) return INT32_MIN;
+    return static_cast<int32_t>(x);
+}
+inline int64_t mcj_f2l(float x) {
+    if (std::isnan(x)) return 0;
+    if (x >= 9223372036854775808.0f) return INT64_MAX;
+    if (x <= -9223372036854775808.0f) return INT64_MIN;
+    return static_cast<int64_t>(x);
+}
+inline int32_t mcj_d2i(double x) {
+    if (std::isnan(x)) return 0;
+    if (x >= 2147483647.0) return INT32_MAX;
+    if (x <= -2147483648.0) return INT32_MIN;
+    return static_cast<int32_t>(x);
+}
+inline int64_t mcj_d2l(double x) {
+    if (std::isnan(x)) return 0;
+    if (x >= 9223372036854775808.0) return INT64_MAX;
+    if (x <= -9223372036854775808.0) return INT64_MIN;
+    return static_cast<int64_t>(x);
+}
+inline int32_t mcj_fcmpl(float a, float b) {
+    if (std::isnan(a) || std::isnan(b)) return -1;
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+inline int32_t mcj_fcmpg(float a, float b) {
+    if (std::isnan(a) || std::isnan(b)) return 1;
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+inline int32_t mcj_dcmpl(double a, double b) {
+    if (std::isnan(a) || std::isnan(b)) return -1;
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+inline int32_t mcj_dcmpg(double a, double b) {
+    if (std::isnan(a) || std::isnan(b)) return 1;
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+
+// Typed Arrays
+struct McjArrayBase : McjObj {
+    int32_t length = 0;
+    McjArrayBase(const McjClassInfo* ci, int32_t len) : McjObj(ci), length(len) {}
+};
+template <typename T>
+struct McjPrimArray : McjArrayBase {
     std::vector<T> elems;
-    explicit McjArray(int32_t n = 0) : McjObj(CID), elems(n > 0 ? size_t(n) : 0) {}
-    int32_t length() const { return static_cast<int32_t>(elems.size()); }
-    McjArray* clone_arr() const {
-        auto* c = new McjArray(0);
+    McjPrimArray(const McjClassInfo* ci, int32_t len) : McjArrayBase(ci, len), elems(size_t(len)) {}
+    McjObj* j_clone() override {
+        auto* c = mcj_alloc<McjPrimArray<T>>(klass, length);
+        c->elems = elems;
+        return c;
+    }
+};
+using McjBoolArray = McjPrimArray<uint8_t>;
+using McjByteArray = McjPrimArray<int8_t>;
+using McjCharArray = McjPrimArray<uint16_t>;
+using McjShortArray = McjPrimArray<int16_t>;
+using McjIntArray = McjPrimArray<int32_t>;
+using McjLongArray = McjPrimArray<int64_t>;
+using McjFloatArray = McjPrimArray<float>;
+using McjDoubleArray = McjPrimArray<double>;
+
+struct McjObjArray : McjArrayBase {
+    std::vector<McjObj*> elems;
+    McjObjArray(const McjClassInfo* ci, int32_t len) : McjArrayBase(ci, len), elems(size_t(len), nullptr) {}
+    McjObj* j_clone() override {
+        auto* c = mcj_alloc<McjObjArray>(klass, length);
         c->elems = elems;
         return c;
     }
 };
 
-using McjIntArray = McjArray<int32_t, CID_ARRAY_INT>;
-using McjLongArray = McjArray<int64_t, CID_ARRAY_LONG>;
-using McjFloatArray = McjArray<float, CID_ARRAY_FLOAT>;
-using McjDoubleArray = McjArray<double, CID_ARRAY_DOUBLE>;
-using McjByteArray = McjArray<int8_t, CID_ARRAY_BYTE>;
-using McjCharArray = McjArray<uint16_t, CID_ARRAY_CHAR>;
-using McjShortArray = McjArray<int16_t, CID_ARRAY_SHORT>;
-using McjBoolArray = McjArray<int8_t, CID_ARRAY_BOOL>;
-using McjObjArray = McjArray<McjObj*, CID_ARRAY_OBJ>;
+inline McjObj* mcj_new_prim_array(uint8_t atype, int32_t len) {
+    if (len < 0) mcj_throw_neg_array_size(len);
+    switch (atype) {
+        case 4: return mcj_alloc<McjBoolArray>(&g_rt_cls_arr_Z, len);
+        case 5: return mcj_alloc<McjCharArray>(&g_rt_cls_arr_C, len);
+        case 6: return mcj_alloc<McjFloatArray>(&g_rt_cls_arr_F, len);
+        case 7: return mcj_alloc<McjDoubleArray>(&g_rt_cls_arr_D, len);
+        case 8: return mcj_alloc<McjByteArray>(&g_rt_cls_arr_B, len);
+        case 9: return mcj_alloc<McjShortArray>(&g_rt_cls_arr_S, len);
+        case 10: return mcj_alloc<McjIntArray>(&g_rt_cls_arr_I, len);
+        case 11: return mcj_alloc<McjLongArray>(&g_rt_cls_arr_J, len);
+        default: mcj_throw_icce("Invalid newarray atype");
+    }
+}
+inline McjObj* mcj_new_obj_array(const McjClassInfo* comp, int32_t len) {
+    if (len < 0) mcj_throw_neg_array_size(len);
+    return mcj_alloc<McjObjArray>(mcj_array_class(comp), len);
+}
+inline McjObj* mcj_multianewarray_rec(const McjClassInfo* arr_cls, const int32_t* dims, int32_t ndims) {
+    int32_t n = dims[0];
+    if (ndims == 1) {
+        if (arr_cls == &g_rt_cls_arr_Z) return mcj_new_prim_array(4, n);
+        if (arr_cls == &g_rt_cls_arr_C) return mcj_new_prim_array(5, n);
+        if (arr_cls == &g_rt_cls_arr_F) return mcj_new_prim_array(6, n);
+        if (arr_cls == &g_rt_cls_arr_D) return mcj_new_prim_array(7, n);
+        if (arr_cls == &g_rt_cls_arr_B) return mcj_new_prim_array(8, n);
+        if (arr_cls == &g_rt_cls_arr_S) return mcj_new_prim_array(9, n);
+        if (arr_cls == &g_rt_cls_arr_I) return mcj_new_prim_array(10, n);
+        if (arr_cls == &g_rt_cls_arr_J) return mcj_new_prim_array(11, n);
+        return mcj_alloc<McjObjArray>(arr_cls, n);
+    }
+    auto* arr = mcj_alloc<McjObjArray>(arr_cls, n);
+    for (int32_t i = 0; i < n; ++i) {
+        arr->elems[size_t(i)] = mcj_multianewarray_rec(arr_cls->component_type, dims + 1, ndims - 1);
+    }
+    return arr;
+}
+inline McjObj* mcj_multianewarray(const McjClassInfo* arr_cls, const int32_t* dims, int32_t ndims) {
+    for (int32_t i = 0; i < ndims; ++i) {
+        if (dims[i] < 0) mcj_throw_neg_array_size(dims[i]);
+    }
+    return mcj_multianewarray_rec(arr_cls, dims, ndims);
+}
+inline int32_t mcj_array_length(McjObj* o) {
+    if (!o) mcj_throw_npe("arraylength on null");
+    return static_cast<McjArrayBase*>(o)->length;
+}
+inline McjObj* mcj_array_clone(McjObj* o) {
+    if (!o) mcj_throw_npe("array clone on null");
+    return o->j_clone();
+}
 
-struct McjThrowable : McjObj {
-    McjString* message = nullptr;
-    McjThrowable(int32_t cid = CID_THROWABLE, McjString* msg = nullptr) : McjObj(cid), message(msg) {}
-    std::string to_std_string() const override { return message ? message->val : "Throwable"; }
+#define MCJ_ARR_CHECK(arr, idx) do { if (!(arr)) mcj_throw_npe(); auto* __ab = static_cast<McjArrayBase*>(arr); if ((idx) < 0 || (idx) >= __ab->length) mcj_throw_aioobe((idx), __ab->length); } while (0)
+inline int32_t mcj_iaload(McjObj* a, int32_t i) { MCJ_ARR_CHECK(a, i); return static_cast<McjIntArray*>(a)->elems[size_t(i)]; }
+inline void mcj_iastore(McjObj* a, int32_t i, int32_t v) { MCJ_ARR_CHECK(a, i); static_cast<McjIntArray*>(a)->elems[size_t(i)] = v; }
+inline int64_t mcj_laload(McjObj* a, int32_t i) { MCJ_ARR_CHECK(a, i); return static_cast<McjLongArray*>(a)->elems[size_t(i)]; }
+inline void mcj_lastore(McjObj* a, int32_t i, int64_t v) { MCJ_ARR_CHECK(a, i); static_cast<McjLongArray*>(a)->elems[size_t(i)] = v; }
+inline float mcj_faload(McjObj* a, int32_t i) { MCJ_ARR_CHECK(a, i); return static_cast<McjFloatArray*>(a)->elems[size_t(i)]; }
+inline void mcj_fastore(McjObj* a, int32_t i, float v) { MCJ_ARR_CHECK(a, i); static_cast<McjFloatArray*>(a)->elems[size_t(i)] = v; }
+inline double mcj_daload(McjObj* a, int32_t i) { MCJ_ARR_CHECK(a, i); return static_cast<McjDoubleArray*>(a)->elems[size_t(i)]; }
+inline void mcj_dastore(McjObj* a, int32_t i, double v) { MCJ_ARR_CHECK(a, i); static_cast<McjDoubleArray*>(a)->elems[size_t(i)] = v; }
+inline McjObj* mcj_aaload(McjObj* a, int32_t i) { MCJ_ARR_CHECK(a, i); return static_cast<McjObjArray*>(a)->elems[size_t(i)]; }
+inline void mcj_aastore(McjObj* a, int32_t i, McjObj* v) {
+    MCJ_ARR_CHECK(a, i);
+    auto* oa = static_cast<McjObjArray*>(a);
+    if (v && oa->klass->component_type && !mcj_is_assignable_from(oa->klass->component_type, v->klass)) {
+        mcj_throw_array_store(v->klass, oa->klass->component_type);
+    }
+    oa->elems[size_t(i)] = v;
+}
+inline int32_t mcj_baload(McjObj* a, int32_t i) {
+    MCJ_ARR_CHECK(a, i);
+    if (a->klass == &g_rt_cls_arr_Z) return int32_t(static_cast<McjBoolArray*>(a)->elems[size_t(i)]);
+    return int32_t(static_cast<McjByteArray*>(a)->elems[size_t(i)]);
+}
+inline void mcj_bastore(McjObj* a, int32_t i, int32_t v) {
+    MCJ_ARR_CHECK(a, i);
+    if (a->klass == &g_rt_cls_arr_Z) static_cast<McjBoolArray*>(a)->elems[size_t(i)] = uint8_t(v & 1);
+    else static_cast<McjByteArray*>(a)->elems[size_t(i)] = int8_t(v);
+}
+inline int32_t mcj_caload(McjObj* a, int32_t i) { MCJ_ARR_CHECK(a, i); return int32_t(static_cast<McjCharArray*>(a)->elems[size_t(i)]); }
+inline void mcj_castore(McjObj* a, int32_t i, int32_t v) { MCJ_ARR_CHECK(a, i); static_cast<McjCharArray*>(a)->elems[size_t(i)] = uint16_t(v); }
+inline int32_t mcj_saload(McjObj* a, int32_t i) { MCJ_ARR_CHECK(a, i); return int32_t(static_cast<McjShortArray*>(a)->elems[size_t(i)]); }
+inline void mcj_sastore(McjObj* a, int32_t i, int32_t v) { MCJ_ARR_CHECK(a, i); static_cast<McjShortArray*>(a)->elems[size_t(i)] = int16_t(v); }
+#undef MCJ_ARR_CHECK
+
+// String formatting & concat
+inline McjString* mcj_val_str_i(int32_t v) { auto s = std::to_string(v); return mcj_str_from_utf8(s.data(), s.size()); }
+inline McjString* mcj_val_str_j(int64_t v) { auto s = std::to_string(v); return mcj_str_from_utf8(s.data(), s.size()); }
+inline McjString* mcj_val_str_z(int32_t v) { return mcj_str_literal(v ? "true" : "false", v ? 4 : 5); }
+inline McjString* mcj_val_str_c(int32_t v) { std::u16string u(1, char16_t(v)); return mcj_str_from_utf16(std::move(u)); }
+inline McjString* mcj_val_str_b(int32_t v) { return mcj_val_str_i(int8_t(v)); }
+inline McjString* mcj_val_str_s(int32_t v) { return mcj_val_str_i(int16_t(v)); }
+inline std::string mcj_format_java_fp(double v, bool is_float) {
+    if (std::isnan(v)) return "NaN";
+    if (std::isinf(v)) return v < 0 ? "-Infinity" : "Infinity";
+    if (v == 0.0) return std::signbit(v) ? "-0.0" : "0.0";
+    char buf[64];
+    bool neg = std::signbit(v);
+    double av = std::fabs(v);
+    std::to_chars_result r;
+    if (av >= 1e-3 && av < 1e7) {
+        r = is_float ? std::to_chars(buf, buf + sizeof(buf), float(av), std::chars_format::fixed)
+                     : std::to_chars(buf, buf + sizeof(buf), av, std::chars_format::fixed);
+        std::string s(buf, r.ptr);
+        if (s.find('.') == std::string::npos) {
+            s += ".0";
+        } else {
+            while (s.size() > 2 && s.back() == '0' && s[s.size() - 2] != '.') s.pop_back();
+        }
+        return neg ? ("-" + s) : s;
+    } else {
+        r = is_float ? std::to_chars(buf, buf + sizeof(buf), float(av), std::chars_format::scientific)
+                     : std::to_chars(buf, buf + sizeof(buf), av, std::chars_format::scientific);
+        std::string s(buf, r.ptr);
+        auto ep = s.find('e');
+        if (ep != std::string::npos) {
+            std::string mant = s.substr(0, ep);
+            std::string exp_s = s.substr(ep + 1);
+            if (mant.find('.') == std::string::npos) mant += ".0";
+            int exp_v = std::atoi(exp_s.c_str());
+            s = mant + "E" + std::to_string(exp_v);
+        }
+        return neg ? ("-" + s) : s;
+    }
+}
+inline McjString* mcj_val_str_f(float v) {
+    auto s = mcj_format_java_fp(double(v), true);
+    return mcj_str_from_utf8(s.data(), s.size());
+}
+inline McjString* mcj_val_str_d(double v) {
+    auto s = mcj_format_java_fp(v, false);
+    return mcj_str_from_utf8(s.data(), s.size());
+}
+inline McjString* mcj_val_str_r(McjObj* o) {
+    if (!o) return mcj_str_literal("null", 4);
+    McjString* s = o->j_toString();
+    return s ? s : mcj_str_literal("null", 4);
+}
+inline McjString* mcj_str_concat(McjString* const* parts, int32_t n) {
+    size_t total = 0;
+    for (int32_t i = 0; i < n; ++i) total += parts[i] ? parts[i]->chars.size() : 4;
+    std::u16string out;
+    out.reserve(total);
+    for (int32_t i = 0; i < n; ++i) {
+        if (parts[i]) out.append(parts[i]->chars);
+        else out.append(u"null");
+    }
+    return mcj_str_from_utf16(std::move(out));
+}
+
+// Builtin structs & core stdlib functions
+struct McjClass : McjObj {
+    const McjClassInfo* target = nullptr;
+    explicit McjClass(const McjClassInfo* t) : McjObj(&g_rt_cls_Class), target(t) {}
+    McjString* j_toString() override {
+        std::string p = (target && (target->flags & 0x0200)) ? "interface " :
+                        (target && target->prim_kind != 0) ? "" : "class ";
+        p += (target && target->dot_name) ? target->dot_name : "?";
+        return mcj_str_from_utf8(p.data(), p.size());
+    }
 };
-
-struct McjBoxInt : McjObj { int32_t v; explicit McjBoxInt(int32_t x) : McjObj(CID_INTEGER), v(x) {} std::string to_std_string() const override { return std::to_string(v); } };
-struct McjBoxLong : McjObj { int64_t v; explicit McjBoxLong(int64_t x) : McjObj(CID_LONG), v(x) {} std::string to_std_string() const override { return std::to_string(v); } };
-struct McjBoxFloat : McjObj { float v; explicit McjBoxFloat(float x) : McjObj(CID_FLOAT), v(x) {} std::string to_std_string() const override { return std::to_string(v); } };
-struct McjBoxDouble : McjObj { double v; explicit McjBoxDouble(double x) : McjObj(CID_DOUBLE), v(x) {} std::string to_std_string() const override { return std::to_string(v); } };
-struct McjBoxBool : McjObj { int32_t v; explicit McjBoxBool(int32_t x) : McjObj(CID_BOOLEAN), v(x) {} std::string to_std_string() const override { return v ? "true" : "false"; } };
-struct McjBoxChar : McjObj { int32_t v; explicit McjBoxChar(int32_t x) : McjObj(CID_CHARACTER), v(x) {} std::string to_std_string() const override { return std::string(1, char(v)); } };
-
-struct McjArrayList : McjObj {
-    std::vector<McjObj*> items;
-    McjArrayList() : McjObj(CID_ARRAYLIST) {}
-};
-
-struct McjIterator : McjObj {
-    McjArrayList* list = nullptr;
-    size_t idx = 0;
-    explicit McjIterator(McjArrayList* l) : McjObj(CID_ITERATOR), list(l) {}
-};
-
-struct McjClassObj : McjObj {
-    int32_t target_cid = 0;
-    std::string name;
-    McjClassObj(int32_t tid, std::string n) : McjObj(CID_CLASS), target_cid(tid), name(std::move(n)) {}
-};
+inline McjClass* mcj_get_class_obj(const McjClassInfo* ci) {
+    if (!ci) ci = &g_rt_cls_Object;
+    if (!ci->java_class_obj) ci->java_class_obj = mcj_alloc<McjClass>(ci);
+    return ci->java_class_obj;
+}
 
 struct McjEnumBase : McjObj {
     McjString* enum_name = nullptr;
     int32_t enum_ordinal = 0;
-    explicit McjEnumBase(int32_t cid) : McjObj(cid) {}
-    std::string to_std_string() const override { return enum_name ? enum_name->val : "Enum"; }
+    explicit McjEnumBase(const McjClassInfo* ci = &g_rt_cls_Enum) : McjObj(ci) {}
+    McjString* j_toString() override { return enum_name ? enum_name : mcj_str_literal("Enum", 4); }
+    int32_t j_compareTo(McjObj* o) override {
+        auto* other = static_cast<McjEnumBase*>(mcj_check_null(o));
+        return enum_ordinal - other->enum_ordinal;
+    }
+};
+
+struct McjStringBuilder : McjObj {
+    std::u16string buf;
+    explicit McjStringBuilder(const McjClassInfo* ci = &g_rt_cls_StringBuilder) : McjObj(ci) {}
+    McjString* j_toString() override { return mcj_str_from_utf16(buf); }
+    int32_t j_charSequenceLength() override { return int32_t(buf.size()); }
+    uint16_t j_charSequenceCharAt(int32_t i) override {
+        if (i < 0 || i >= int32_t(buf.size())) mcj_throw_aioobe(i, int32_t(buf.size()));
+        return uint16_t(buf[size_t(i)]);
+    }
 };
 
 struct McjPrintStream : McjObj {
     bool is_err = false;
-    explicit McjPrintStream(bool e = false) : McjObj(CID_PRINTSTREAM), is_err(e) {}
+    explicit McjPrintStream(bool e = false) : McjObj(&g_rt_cls_PrintStream), is_err(e) {}
+};
+inline McjObj* mcj_sys_out() { static McjPrintStream s(false); return &s; }
+inline McjObj* mcj_sys_err() { static McjPrintStream s(true); return &s; }
+
+struct McjBoxBool : McjObj { int32_t v; explicit McjBoxBool(int32_t x) : McjObj(&g_rt_cls_Boolean), v(x ? 1 : 0) {} McjString* j_toString() override { return mcj_val_str_z(v); } bool j_equals(McjObj* o) override { return o && o->klass == &g_rt_cls_Boolean && static_cast<McjBoxBool*>(o)->v == v; } int32_t j_hashCode() override { return v ? 1231 : 1237; } };
+struct McjBoxByte : McjObj { int32_t v; explicit McjBoxByte(int32_t x) : McjObj(&g_rt_cls_Byte), v(int8_t(x)) {} McjString* j_toString() override { return mcj_val_str_i(v); } bool j_equals(McjObj* o) override { return o && o->klass == &g_rt_cls_Byte && static_cast<McjBoxByte*>(o)->v == v; } int32_t j_hashCode() override { return v; } };
+struct McjBoxShort : McjObj { int32_t v; explicit McjBoxShort(int32_t x) : McjObj(&g_rt_cls_Short), v(int16_t(x)) {} McjString* j_toString() override { return mcj_val_str_i(v); } bool j_equals(McjObj* o) override { return o && o->klass == &g_rt_cls_Short && static_cast<McjBoxShort*>(o)->v == v; } int32_t j_hashCode() override { return v; } };
+struct McjBoxChar : McjObj { int32_t v; explicit McjBoxChar(int32_t x) : McjObj(&g_rt_cls_Character), v(uint16_t(x)) {} McjString* j_toString() override { return mcj_val_str_c(v); } bool j_equals(McjObj* o) override { return o && o->klass == &g_rt_cls_Character && static_cast<McjBoxChar*>(o)->v == v; } int32_t j_hashCode() override { return v; } };
+struct McjBoxInt : McjObj { int32_t v; explicit McjBoxInt(int32_t x) : McjObj(&g_rt_cls_Integer), v(x) {} McjString* j_toString() override { return mcj_val_str_i(v); } bool j_equals(McjObj* o) override { return o && o->klass == &g_rt_cls_Integer && static_cast<McjBoxInt*>(o)->v == v; } int32_t j_hashCode() override { return v; } int32_t j_compareTo(McjObj* o) override { auto b = static_cast<McjBoxInt*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_Integer))->v; return (v < b) ? -1 : ((v > b) ? 1 : 0); } };
+struct McjBoxLong : McjObj { int64_t v; explicit McjBoxLong(int64_t x) : McjObj(&g_rt_cls_Long), v(x) {} McjString* j_toString() override { return mcj_val_str_j(v); } bool j_equals(McjObj* o) override { return o && o->klass == &g_rt_cls_Long && static_cast<McjBoxLong*>(o)->v == v; } int32_t j_hashCode() override { return int32_t(uint64_t(v) ^ (uint64_t(v) >> 32)); } };
+struct McjBoxFloat : McjObj { float v; explicit McjBoxFloat(float x) : McjObj(&g_rt_cls_Float), v(x) {} McjString* j_toString() override { return mcj_val_str_f(v); } };
+struct McjBoxDouble : McjObj { double v; explicit McjBoxDouble(double x) : McjObj(&g_rt_cls_Double), v(x) {} McjString* j_toString() override { return mcj_val_str_d(v); } };
+
+struct McjArrayList : McjObj {
+    std::vector<McjObj*> items;
+    explicit McjArrayList(const McjClassInfo* ci = &g_rt_cls_ArrayList) : McjObj(ci) {}
+    McjObj* j_iterator() override;
+};
+struct McjListIter : McjObj {
+    McjArrayList* list;
+    size_t idx = 0;
+    explicit McjListIter(McjArrayList* l) : McjObj(&g_rt_cls_Iterator), list(l) {}
+    bool j_hasNext() override { return list && idx < list->items.size(); }
+    McjObj* j_next() override { return list->items[idx++]; }
+};
+inline McjObj* McjArrayList::j_iterator() { return mcj_alloc<McjListIter>(this); }
+
+struct McjHashMap : McjObj {
+    std::vector<std::pair<McjObj*, McjObj*>> entries;
+    explicit McjHashMap(const McjClassInfo* ci = &g_rt_cls_HashMap) : McjObj(ci) {}
 };
 
-static McjPrintStream g_sys_out(false);
-static McjPrintStream g_sys_err(true);
+struct McjThread : McjObj {
+    McjObj* target = nullptr;
+    std::thread th;
+    explicit McjThread(const McjClassInfo* ci = &g_rt_cls_Thread) : McjObj(ci) {}
+    ~McjThread() override { if (th.joinable()) th.detach(); }
+};
 
-static inline int32_t mcj_array_len(McjObj* o) {
-    if (!o) return 0;
-    switch (o->cls_id) {
-        case CID_ARRAY_INT: return static_cast<McjIntArray*>(o)->length();
-        case CID_ARRAY_LONG: return static_cast<McjLongArray*>(o)->length();
-        case CID_ARRAY_FLOAT: return static_cast<McjFloatArray*>(o)->length();
-        case CID_ARRAY_DOUBLE: return static_cast<McjDoubleArray*>(o)->length();
-        case CID_ARRAY_BYTE: return static_cast<McjByteArray*>(o)->length();
-        case CID_ARRAY_CHAR: return static_cast<McjCharArray*>(o)->length();
-        case CID_ARRAY_SHORT: return static_cast<McjShortArray*>(o)->length();
-        case CID_ARRAY_BOOL: return static_cast<McjBoolArray*>(o)->length();
-        case CID_ARRAY_OBJ: return static_cast<McjObjArray*>(o)->length();
-        default: return 0;
+struct McjMethodTypeObj : McjObj {
+    std::string desc;
+    explicit McjMethodTypeObj(std::string d) : McjObj(&g_rt_cls_MethodType), desc(std::move(d)) {}
+};
+struct McjMethodHandleObj : McjObj {
+    uint8_t ref_kind;
+    std::string owner, name, desc;
+    McjTrampolineFn fn;
+    McjMethodHandleObj(uint8_t rk, std::string o, std::string n, std::string d, McjTrampolineFn f)
+        : McjObj(&g_rt_cls_MethodHandle), ref_kind(rk), owner(std::move(o)), name(std::move(n)), desc(std::move(d)), fn(f) {}
+};
+inline McjObj* mcj_make_method_type(const char* d) { return mcj_alloc<McjMethodTypeObj>(d ? d : ""); }
+inline McjObj* mcj_make_method_handle(uint8_t rk, const char* o, const char* n, const char* d, McjTrampolineFn f) {
+    return mcj_alloc<McjMethodHandleObj>(rk, o ? o : "", n ? n : "", d ? d : "", f);
+}
+
+// Allocators
+inline McjObj* mcj_new_Boolean() { return mcj_alloc<McjBoxBool>(0); }
+inline McjObj* mcj_new_Byte() { return mcj_alloc<McjBoxByte>(0); }
+inline McjObj* mcj_new_Short() { return mcj_alloc<McjBoxShort>(0); }
+inline McjObj* mcj_new_Character() { return mcj_alloc<McjBoxChar>(0); }
+inline McjObj* mcj_new_Integer() { return mcj_alloc<McjBoxInt>(0); }
+inline McjObj* mcj_new_Long() { return mcj_alloc<McjBoxLong>(0); }
+inline McjObj* mcj_new_Float() { return mcj_alloc<McjBoxFloat>(0.0f); }
+inline McjObj* mcj_new_Double() { return mcj_alloc<McjBoxDouble>(0.0); }
+inline void mcj_Boolean_init_Z(McjObj* s, int32_t v) { static_cast<McjBoxBool*>(mcj_check_null(s))->v = v ? 1 : 0; }
+inline void mcj_Byte_init_B(McjObj* s, int32_t v) { static_cast<McjBoxByte*>(mcj_check_null(s))->v = int8_t(v); }
+inline void mcj_Short_init_S(McjObj* s, int32_t v) { static_cast<McjBoxShort*>(mcj_check_null(s))->v = int16_t(v); }
+inline void mcj_Character_init_C(McjObj* s, int32_t v) { static_cast<McjBoxChar*>(mcj_check_null(s))->v = uint16_t(v); }
+inline void mcj_Integer_init_I(McjObj* s, int32_t v) { static_cast<McjBoxInt*>(mcj_check_null(s))->v = v; }
+inline void mcj_Long_init_J(McjObj* s, int64_t v) { static_cast<McjBoxLong*>(mcj_check_null(s))->v = v; }
+inline void mcj_Float_init_F(McjObj* s, float v) { static_cast<McjBoxFloat*>(mcj_check_null(s))->v = v; }
+inline void mcj_Double_init_D(McjObj* s, double v) { static_cast<McjBoxDouble*>(mcj_check_null(s))->v = v; }
+
+inline McjObj* mcj_new_Object() { return mcj_alloc<McjObj>(&g_rt_cls_Object); }
+inline McjObj* mcj_new_String() { return mcj_alloc<McjString>(); }
+inline McjObj* mcj_new_StringBuilder() { return mcj_alloc<McjStringBuilder>(&g_rt_cls_StringBuilder); }
+inline McjObj* mcj_new_StringBuffer() { return mcj_alloc<McjStringBuilder>(&g_rt_cls_StringBuffer); }
+inline McjObj* mcj_new_ArrayList() { return mcj_alloc<McjArrayList>(&g_rt_cls_ArrayList); }
+inline McjObj* mcj_new_HashMap() { return mcj_alloc<McjHashMap>(&g_rt_cls_HashMap); }
+inline McjObj* mcj_new_Thread() { return mcj_alloc<McjThread>(&g_rt_cls_Thread); }
+#define MCJ_EX_ALLOC(N) inline McjObj* mcj_new_##N() { return mcj_alloc<McjThrowable>(&g_rt_cls_##N); }
+MCJ_EX_ALLOC(Throwable) MCJ_EX_ALLOC(Error) MCJ_EX_ALLOC(AssertionError) MCJ_EX_ALLOC(LinkageError)
+MCJ_EX_ALLOC(ExceptionInInitializerError) MCJ_EX_ALLOC(NoClassDefFoundError) MCJ_EX_ALLOC(IncompatibleClassChangeError)
+MCJ_EX_ALLOC(AbstractMethodError) MCJ_EX_ALLOC(NoSuchMethodError) MCJ_EX_ALLOC(StackOverflowError)
+MCJ_EX_ALLOC(OutOfMemoryError) MCJ_EX_ALLOC(Exception) MCJ_EX_ALLOC(CloneNotSupportedException)
+MCJ_EX_ALLOC(InterruptedException) MCJ_EX_ALLOC(IOException) MCJ_EX_ALLOC(RuntimeException)
+MCJ_EX_ALLOC(NullPointerException) MCJ_EX_ALLOC(ArithmeticException) MCJ_EX_ALLOC(ClassCastException)
+MCJ_EX_ALLOC(IndexOutOfBoundsException) MCJ_EX_ALLOC(ArrayIndexOutOfBoundsException)
+MCJ_EX_ALLOC(StringIndexOutOfBoundsException) MCJ_EX_ALLOC(ArrayStoreException)
+MCJ_EX_ALLOC(NegativeArraySizeException) MCJ_EX_ALLOC(IllegalArgumentException)
+MCJ_EX_ALLOC(NumberFormatException) MCJ_EX_ALLOC(IllegalStateException)
+MCJ_EX_ALLOC(IllegalMonitorStateException) MCJ_EX_ALLOC(UnsupportedOperationException)
+#undef MCJ_EX_ALLOC
+
+// Core stdlib methods
+inline void mcj_Object_init(McjObj*) {}
+inline McjObj* mcj_Object_toString(McjObj* s) { return mcj_check_null(s)->j_toString(); }
+inline int32_t mcj_Object_equals(McjObj* s, McjObj* o) { return mcj_check_null(s)->j_equals(o) ? 1 : 0; }
+inline int32_t mcj_Object_hashCode(McjObj* s) { return mcj_check_null(s)->j_hashCode(); }
+inline McjObj* mcj_Object_getClass(McjObj* s) { return mcj_get_class_obj(mcj_check_null(s)->klass); }
+inline McjObj* mcj_Object_clone(McjObj* s) { return mcj_check_null(s)->j_clone(); }
+inline void mcj_Object_notify(McjObj* s) {
+    McjMonitor* m = mcj_check_null(s)->monitor.load(std::memory_order_acquire);
+    if (!m) mcj_throw_illegal_monitor_state();
+    std::lock_guard<std::mutex> lk(m->mtx);
+    if (m->owner != mcj_current_tid()) mcj_throw_illegal_monitor_state();
+    m->cv.notify_one();
+}
+inline void mcj_Object_notifyAll(McjObj* s) {
+    McjMonitor* m = mcj_check_null(s)->monitor.load(std::memory_order_acquire);
+    if (!m) mcj_throw_illegal_monitor_state();
+    std::lock_guard<std::mutex> lk(m->mtx);
+    if (m->owner != mcj_current_tid()) mcj_throw_illegal_monitor_state();
+    m->cv.notify_all();
+}
+inline void mcj_Object_wait_J(McjObj* s, int64_t ms) {
+    McjMonitor* m = mcj_check_null(s)->monitor.load(std::memory_order_acquire);
+    if (!m) mcj_throw_illegal_monitor_state();
+    uint64_t tid = mcj_current_tid();
+    std::unique_lock<std::mutex> lk(m->mtx);
+    if (m->owner != tid) mcj_throw_illegal_monitor_state();
+    int32_t saved = m->count;
+    m->count = 0; m->owner = 0; m->cv.notify_all();
+    if (ms > 0) m->cv.wait_for(lk, std::chrono::milliseconds(ms));
+    else m->cv.wait(lk);
+    while (m->owner != 0 && m->owner != tid) m->cv.wait(lk);
+    m->owner = tid; m->count = saved;
+}
+inline void mcj_Object_wait(McjObj* s) { mcj_Object_wait_J(s, 0); }
+
+inline McjObj* mcj_Class_getName(McjObj* s) { auto* c = static_cast<McjClass*>(mcj_check_null(s)); return mcj_str_from_utf8_cstr(c->target->dot_name); }
+inline McjObj* mcj_Class_getSimpleName(McjObj* s) {
+    auto* c = static_cast<McjClass*>(mcj_check_null(s));
+    std::string n = c->target->dot_name ? c->target->dot_name : "";
+    auto p = n.rfind('.'); if (p != std::string::npos) n = n.substr(p + 1);
+    auto d = n.rfind('$'); if (d != std::string::npos) n = n.substr(d + 1);
+    return mcj_str_from_utf8(n.data(), n.size());
+}
+inline int32_t mcj_Class_isArray(McjObj* s) { return static_cast<McjClass*>(mcj_check_null(s))->target->array_dims > 0 ? 1 : 0; }
+inline int32_t mcj_Class_isInterface(McjObj* s) { return (static_cast<McjClass*>(mcj_check_null(s))->target->flags & 0x0200) ? 1 : 0; }
+inline int32_t mcj_Class_isPrimitive(McjObj* s) { return static_cast<McjClass*>(mcj_check_null(s))->target->prim_kind != 0 ? 1 : 0; }
+inline McjObj* mcj_Class_getComponentType(McjObj* s) { auto* ct = static_cast<McjClass*>(mcj_check_null(s))->target->component_type; return ct ? mcj_get_class_obj(ct) : nullptr; }
+inline McjObj* mcj_Class_getSuperclass(McjObj* s) { auto* sc = static_cast<McjClass*>(mcj_check_null(s))->target->super_class; return sc ? mcj_get_class_obj(sc) : nullptr; }
+inline int32_t mcj_Class_isInstance(McjObj* s, McjObj* o) { return mcj_instanceof(o, static_cast<McjClass*>(mcj_check_null(s))->target); }
+inline int32_t mcj_Class_isAssignableFrom(McjObj* s, McjObj* o) { return mcj_is_assignable_from(static_cast<McjClass*>(mcj_check_null(s))->target, static_cast<McjClass*>(mcj_check_null(o))->target) ? 1 : 0; }
+inline int32_t mcj_Class_desiredAssertionStatus(McjObj*) { return 1; }
+
+inline void mcj_Enum_init(McjObj* s, McjObj* n, int32_t ord) { auto* e = static_cast<McjEnumBase*>(mcj_check_null(s)); e->enum_name = static_cast<McjString*>(n); e->enum_ordinal = ord; }
+inline McjObj* mcj_Enum_name(McjObj* s) { return static_cast<McjEnumBase*>(mcj_check_null(s))->enum_name; }
+inline int32_t mcj_Enum_ordinal(McjObj* s) { return static_cast<McjEnumBase*>(mcj_check_null(s))->enum_ordinal; }
+inline int32_t mcj_Enum_compareTo(McjObj* s, McjObj* o) { return mcj_check_null(s)->j_compareTo(o); }
+
+inline void mcj_Throwable_init(McjObj*) {}
+inline void mcj_Throwable_init_S(McjObj* s, McjObj* msg) { static_cast<McjThrowable*>(mcj_check_null(s))->message = static_cast<McjString*>(msg); }
+inline void mcj_Throwable_init_T(McjObj* s, McjObj* c) { auto* t = static_cast<McjThrowable*>(mcj_check_null(s)); t->cause = static_cast<McjThrowable*>(c); if (c) t->message = c->j_toString(); }
+inline void mcj_Throwable_init_ST(McjObj* s, McjObj* msg, McjObj* c) { auto* t = static_cast<McjThrowable*>(mcj_check_null(s)); t->message = static_cast<McjString*>(msg); t->cause = static_cast<McjThrowable*>(c); }
+inline McjObj* mcj_Throwable_getMessage(McjObj* s) { return static_cast<McjThrowable*>(mcj_check_null(s))->message; }
+inline McjObj* mcj_Throwable_getCause(McjObj* s) { return static_cast<McjThrowable*>(mcj_check_null(s))->cause; }
+inline McjObj* mcj_Throwable_initCause(McjObj* s, McjObj* c) { static_cast<McjThrowable*>(mcj_check_null(s))->cause = static_cast<McjThrowable*>(c); return s; }
+inline void mcj_Throwable_addSuppressed(McjObj* s, McjObj* sup) { if (sup) static_cast<McjThrowable*>(mcj_check_null(s))->suppressed.push_back(static_cast<McjThrowable*>(sup)); }
+inline void mcj_Throwable_printStackTrace(McjObj* s) {
+    auto* t = static_cast<McjThrowable*>(mcj_check_null(s));
+    std::cerr << t->j_toString()->to_utf8() << "\n";
+    for (const auto& f : t->trace) std::cerr << "\tat " << f << "\n";
+}
+inline void mcj_AssertionError_init_O(McjObj* s, McjObj* o) { static_cast<McjThrowable*>(mcj_check_null(s))->message = mcj_val_str_r(o); }
+inline void mcj_AssertionError_init_I(McjObj* s, int32_t v) { static_cast<McjThrowable*>(mcj_check_null(s))->message = mcj_val_str_i(v); }
+inline void mcj_AssertionError_init_J(McjObj* s, int64_t v) { static_cast<McjThrowable*>(mcj_check_null(s))->message = mcj_val_str_j(v); }
+inline void mcj_AssertionError_init_Z(McjObj* s, int32_t v) { static_cast<McjThrowable*>(mcj_check_null(s))->message = mcj_val_str_z(v); }
+
+inline void mcj_String_init(McjObj*) {}
+inline void mcj_String_init_S(McjObj* s, McjObj* o) { static_cast<McjString*>(s)->chars = static_cast<McjString*>(mcj_check_null(o))->chars; }
+inline void mcj_String_init_C(McjObj* s, McjObj* arr) { auto* ca = static_cast<McjCharArray*>(mcj_check_null(arr)); static_cast<McjString*>(s)->chars.assign(ca->elems.begin(), ca->elems.end()); }
+inline void mcj_String_init_CII(McjObj* s, McjObj* arr, int32_t off, int32_t cnt) { auto* ca = static_cast<McjCharArray*>(mcj_check_null(arr)); static_cast<McjString*>(s)->chars.assign(ca->elems.begin() + off, ca->elems.begin() + off + cnt); }
+inline int32_t mcj_String_length(McjObj* s) { return int32_t(static_cast<McjString*>(mcj_check_null(s))->chars.size()); }
+inline int32_t mcj_String_isEmpty(McjObj* s) { return static_cast<McjString*>(mcj_check_null(s))->chars.empty() ? 1 : 0; }
+inline int32_t mcj_String_charAt(McjObj* s, int32_t idx) { return static_cast<McjString*>(mcj_check_null(s))->j_charSequenceCharAt(idx); }
+inline McjObj* mcj_String_substring_I(McjObj* s, int32_t b) { auto& c = static_cast<McjString*>(mcj_check_null(s))->chars; return mcj_str_from_utf16(c.substr(size_t(b))); }
+inline McjObj* mcj_String_substring_II(McjObj* s, int32_t b, int32_t e) { auto& c = static_cast<McjString*>(mcj_check_null(s))->chars; return mcj_str_from_utf16(c.substr(size_t(b), size_t(e - b))); }
+inline int32_t mcj_String_equals(McjObj* s, McjObj* o) { return mcj_check_null(s)->j_equals(o) ? 1 : 0; }
+inline int32_t mcj_String_equalsIgnoreCase(McjObj* s, McjObj* o) {
+    if (!o || o->klass != &g_rt_cls_String) return 0;
+    auto& a = static_cast<McjString*>(mcj_check_null(s))->chars;
+    auto& b = static_cast<McjString*>(o)->chars;
+    if (a.size() != b.size()) return 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char16_t x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return 0;
     }
+    return 1;
+}
+inline int32_t mcj_String_compareTo(McjObj* s, McjObj* o) { return mcj_check_null(s)->j_compareTo(o); }
+inline int32_t mcj_String_hashCode(McjObj* s) { return mcj_check_null(s)->j_hashCode(); }
+inline McjObj* mcj_String_toString(McjObj* s) { return mcj_check_null(s); }
+inline McjObj* mcj_String_intern(McjObj* s) { return mcj_str_intern(static_cast<McjString*>(mcj_check_null(s))); }
+inline int32_t mcj_String_indexOf_I(McjObj* s, int32_t ch) { auto p = static_cast<McjString*>(mcj_check_null(s))->chars.find(char16_t(ch)); return p == std::u16string::npos ? -1 : int32_t(p); }
+inline int32_t mcj_String_indexOf_S(McjObj* s, McjObj* sub) { auto p = static_cast<McjString*>(mcj_check_null(s))->chars.find(static_cast<McjString*>(mcj_check_null(sub))->chars); return p == std::u16string::npos ? -1 : int32_t(p); }
+inline int32_t mcj_String_startsWith(McjObj* s, McjObj* pfx) { auto& a = static_cast<McjString*>(mcj_check_null(s))->chars; auto& b = static_cast<McjString*>(mcj_check_null(pfx))->chars; return (a.size() >= b.size() && a.compare(0, b.size(), b) == 0) ? 1 : 0; }
+inline int32_t mcj_String_endsWith(McjObj* s, McjObj* sfx) { auto& a = static_cast<McjString*>(mcj_check_null(s))->chars; auto& b = static_cast<McjString*>(mcj_check_null(sfx))->chars; return (a.size() >= b.size() && a.compare(a.size() - b.size(), b.size(), b) == 0) ? 1 : 0; }
+inline int32_t mcj_String_contains(McjObj* s, McjObj* sub) { return mcj_String_indexOf_S(s, mcj_val_str_r(mcj_check_null(sub))) >= 0 ? 1 : 0; }
+inline McjObj* mcj_String_concat(McjObj* s, McjObj* o) { auto a = static_cast<McjString*>(mcj_check_null(s))->chars; a.append(static_cast<McjString*>(mcj_check_null(o))->chars); return mcj_str_from_utf16(std::move(a)); }
+inline McjObj* mcj_String_toCharArray(McjObj* s) { auto& c = static_cast<McjString*>(mcj_check_null(s))->chars; auto* a = mcj_alloc<McjCharArray>(&g_rt_cls_arr_C, int32_t(c.size())); for (size_t i = 0; i < c.size(); ++i) a->elems[i] = uint16_t(c[i]); return a; }
+inline McjObj* mcj_String_trim(McjObj* s) { auto& c = static_cast<McjString*>(mcj_check_null(s))->chars; size_t b = 0, e = c.size(); while (b < e && c[b] <= ' ') ++b; while (e > b && c[e - 1] <= ' ') --e; return mcj_str_from_utf16(c.substr(b, e - b)); }
+
+inline void mcj_SB_init(McjObj*) {}
+inline void mcj_SB_init_I(McjObj* s, int32_t cap) { if (cap < 0) mcj_throw_neg_array_size(cap); static_cast<McjStringBuilder*>(s)->buf.reserve(size_t(cap)); }
+inline void mcj_SB_init_S(McjObj* s, McjObj* str) { static_cast<McjStringBuilder*>(s)->buf = mcj_val_str_r(str)->chars; }
+inline McjObj* mcj_SB_append_R(McjObj* s, McjObj* o) { static_cast<McjStringBuilder*>(mcj_check_null(s))->buf.append(mcj_val_str_r(o)->chars); return s; }
+inline McjObj* mcj_SB_append_I(McjObj* s, int32_t v) { static_cast<McjStringBuilder*>(mcj_check_null(s))->buf.append(mcj_val_str_i(v)->chars); return s; }
+inline McjObj* mcj_SB_append_J(McjObj* s, int64_t v) { static_cast<McjStringBuilder*>(mcj_check_null(s))->buf.append(mcj_val_str_j(v)->chars); return s; }
+inline McjObj* mcj_SB_append_F(McjObj* s, float v) { static_cast<McjStringBuilder*>(mcj_check_null(s))->buf.append(mcj_val_str_f(v)->chars); return s; }
+inline McjObj* mcj_SB_append_D(McjObj* s, double v) { static_cast<McjStringBuilder*>(mcj_check_null(s))->buf.append(mcj_val_str_d(v)->chars); return s; }
+inline McjObj* mcj_SB_append_Z(McjObj* s, int32_t v) { static_cast<McjStringBuilder*>(mcj_check_null(s))->buf.append(mcj_val_str_z(v)->chars); return s; }
+inline McjObj* mcj_SB_append_C(McjObj* s, int32_t v) { static_cast<McjStringBuilder*>(mcj_check_null(s))->buf.push_back(char16_t(v)); return s; }
+inline int32_t mcj_SB_length(McjObj* s) { return int32_t(static_cast<McjStringBuilder*>(mcj_check_null(s))->buf.size()); }
+inline int32_t mcj_SB_charAt(McjObj* s, int32_t i) { return static_cast<McjStringBuilder*>(mcj_check_null(s))->j_charSequenceCharAt(i); }
+inline McjObj* mcj_SB_toString(McjObj* s) { return static_cast<McjStringBuilder*>(mcj_check_null(s))->j_toString(); }
+
+inline std::ostream& mcj_ps_os(McjObj* s) { return static_cast<McjPrintStream*>(mcj_check_null(s))->is_err ? std::cerr : std::cout; }
+inline void mcj_PS_println_V(McjObj* s) { mcj_ps_os(s) << '\n'; }
+inline void mcj_PS_println_R(McjObj* s, McjObj* o) { mcj_ps_os(s) << mcj_val_str_r(o)->to_utf8() << '\n'; }
+inline void mcj_PS_println_I(McjObj* s, int32_t v) { mcj_ps_os(s) << v << '\n'; }
+inline void mcj_PS_println_J(McjObj* s, int64_t v) { mcj_ps_os(s) << v << '\n'; }
+inline void mcj_PS_println_F(McjObj* s, float v) { mcj_ps_os(s) << mcj_val_str_f(v)->to_utf8() << '\n'; }
+inline void mcj_PS_println_D(McjObj* s, double v) { mcj_ps_os(s) << mcj_val_str_d(v)->to_utf8() << '\n'; }
+inline void mcj_PS_println_Z(McjObj* s, int32_t v) { mcj_ps_os(s) << (v ? "true" : "false") << '\n'; }
+inline void mcj_PS_println_C(McjObj* s, int32_t v) { mcj_ps_os(s) << mcj_val_str_c(v)->to_utf8() << '\n'; }
+inline void mcj_PS_print_R(McjObj* s, McjObj* o) { mcj_ps_os(s) << mcj_val_str_r(o)->to_utf8(); }
+inline void mcj_PS_print_I(McjObj* s, int32_t v) { mcj_ps_os(s) << v; }
+inline void mcj_PS_print_J(McjObj* s, int64_t v) { mcj_ps_os(s) << v; }
+inline void mcj_PS_print_F(McjObj* s, float v) { mcj_ps_os(s) << mcj_val_str_f(v)->to_utf8(); }
+inline void mcj_PS_print_D(McjObj* s, double v) { mcj_ps_os(s) << mcj_val_str_d(v)->to_utf8(); }
+inline void mcj_PS_print_Z(McjObj* s, int32_t v) { mcj_ps_os(s) << (v ? "true" : "false"); }
+inline void mcj_PS_print_C(McjObj* s, int32_t v) { mcj_ps_os(s) << mcj_val_str_c(v)->to_utf8(); }
+
+inline McjObj* mcj_box_int(int32_t v) { return mcj_alloc<McjBoxInt>(v); }
+inline int32_t mcj_unbox_int(McjObj* o) { return static_cast<McjBoxInt*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_Integer))->v; }
+inline McjObj* mcj_box_long(int64_t v) { return mcj_alloc<McjBoxLong>(v); }
+inline int64_t mcj_unbox_long(McjObj* o) { return static_cast<McjBoxLong*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_Long))->v; }
+inline McjObj* mcj_box_float(float v) { return mcj_alloc<McjBoxFloat>(v); }
+inline float mcj_unbox_float(McjObj* o) { return static_cast<McjBoxFloat*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_Float))->v; }
+inline McjObj* mcj_box_double(double v) { return mcj_alloc<McjBoxDouble>(v); }
+inline double mcj_unbox_double(McjObj* o) { return static_cast<McjBoxDouble*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_Double))->v; }
+inline McjObj* mcj_box_bool(int32_t v) { static McjBoxBool t(1), f(0); return v ? &t : &f; }
+inline int32_t mcj_unbox_bool(McjObj* o) { return static_cast<McjBoxBool*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_Boolean))->v; }
+inline McjObj* mcj_box_byte(int32_t v) { return mcj_alloc<McjBoxByte>(v); }
+inline int32_t mcj_unbox_byte(McjObj* o) { return static_cast<McjBoxByte*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_Byte))->v; }
+inline McjObj* mcj_box_short(int32_t v) { return mcj_alloc<McjBoxShort>(v); }
+inline int32_t mcj_unbox_short(McjObj* o) { return static_cast<McjBoxShort*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_Short))->v; }
+inline McjObj* mcj_box_char(int32_t v) { return mcj_alloc<McjBoxChar>(v); }
+inline int32_t mcj_unbox_char(McjObj* o) { return static_cast<McjBoxChar*>(mcj_checkcast(mcj_check_null(o), &g_rt_cls_Character))->v; }
+
+inline int32_t mcj_Integer_parseInt_R(McjObj* s, int32_t radix) {
+    std::string str = static_cast<McjString*>(mcj_check_null(s))->to_utf8();
+    try { size_t pos = 0; long long v = std::stoll(str, &pos, radix); if (pos != str.size() || v < INT32_MIN || v > INT32_MAX) throw 0; return int32_t(v); }
+    catch (...) { throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_NumberFormatException, static_cast<McjString*>(s))); }
+}
+inline int32_t mcj_Integer_parseInt(McjObj* s) { return mcj_Integer_parseInt_R(s, 10); }
+inline int32_t mcj_Integer_compare(int32_t a, int32_t b) { return (a < b) ? -1 : ((a > b) ? 1 : 0); }
+inline int32_t mcj_Integer_hashCode_I(int32_t a) { return a; }
+inline int32_t mcj_Long_compare(int64_t a, int64_t b) { return (a < b) ? -1 : ((a > b) ? 1 : 0); }
+inline int32_t mcj_Float_floatToRawIntBits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return int32_t(u); }
+inline int32_t mcj_Float_floatToIntBits(float f) { return std::isnan(f) ? 0x7fc00000 : mcj_Float_floatToRawIntBits(f); }
+inline float mcj_Float_intBitsToFloat(int32_t b) { return mcj_bits_to_float(uint32_t(b)); }
+inline int32_t mcj_Float_isNaN(float f) { return std::isnan(f) ? 1 : 0; }
+inline int32_t mcj_Float_isInfinite(float f) { return std::isinf(f) ? 1 : 0; }
+inline int32_t mcj_Float_compare(float a, float b) {
+    if (a < b) return -1;
+    if (a > b) return 1;
+    int32_t ba = mcj_Float_floatToIntBits(a), bb = mcj_Float_floatToIntBits(b);
+    return (ba == bb) ? 0 : ((ba < bb) ? -1 : 1);
+}
+inline int64_t mcj_Double_doubleToRawLongBits(double d) { uint64_t u; std::memcpy(&u, &d, 8); return int64_t(u); }
+inline int64_t mcj_Double_doubleToLongBits(double d) { return std::isnan(d) ? 0x7ff8000000000000LL : mcj_Double_doubleToRawLongBits(d); }
+inline double mcj_Double_longBitsToDouble(int64_t b) { return mcj_bits_to_double(uint64_t(b)); }
+inline int32_t mcj_Double_isNaN(double d) { return std::isnan(d) ? 1 : 0; }
+inline int32_t mcj_Double_isInfinite(double d) { return std::isinf(d) ? 1 : 0; }
+inline int32_t mcj_Double_compare(double a, double b) {
+    if (a < b) return -1;
+    if (a > b) return 1;
+    int64_t ba = mcj_Double_doubleToLongBits(a), bb = mcj_Double_doubleToLongBits(b);
+    return (ba == bb) ? 0 : ((ba < bb) ? -1 : 1);
 }
 
-static inline McjObj* mcj_array_clone(McjObj* o) {
-    if (!o) return nullptr;
-    switch (o->cls_id) {
-        case CID_ARRAY_INT: return static_cast<McjIntArray*>(o)->clone_arr();
-        case CID_ARRAY_LONG: return static_cast<McjLongArray*>(o)->clone_arr();
-        case CID_ARRAY_FLOAT: return static_cast<McjFloatArray*>(o)->clone_arr();
-        case CID_ARRAY_DOUBLE: return static_cast<McjDoubleArray*>(o)->clone_arr();
-        case CID_ARRAY_BYTE: return static_cast<McjByteArray*>(o)->clone_arr();
-        case CID_ARRAY_CHAR: return static_cast<McjCharArray*>(o)->clone_arr();
-        case CID_ARRAY_SHORT: return static_cast<McjShortArray*>(o)->clone_arr();
-        case CID_ARRAY_BOOL: return static_cast<McjBoolArray*>(o)->clone_arr();
-        case CID_ARRAY_OBJ: return static_cast<McjObjArray*>(o)->clone_arr();
-        default: return o;
+inline int64_t mcj_nano_time() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+inline int64_t mcj_current_millis() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+inline void mcj_System_exit(int32_t code) { std::exit(code); }
+inline void mcj_System_gc() {}
+inline void mcj_System_arraycopy(McjObj* src, int32_t sp, McjObj* dst, int32_t dp, int32_t len) {
+    if (!src || !dst) mcj_throw_npe();
+    auto* sa = static_cast<McjArrayBase*>(src);
+    auto* da = static_cast<McjArrayBase*>(dst);
+    if (len < 0 || sp < 0 || dp < 0 || sp + len > sa->length || dp + len > da->length) mcj_throw_aioobe(sp, sa->length);
+    if (len == 0) return;
+    if (src->klass == &g_rt_cls_arr_Z && dst->klass == &g_rt_cls_arr_Z) { std::memmove(&static_cast<McjBoolArray*>(dst)->elems[dp], &static_cast<McjBoolArray*>(src)->elems[sp], size_t(len)); return; }
+    if (src->klass == &g_rt_cls_arr_B && dst->klass == &g_rt_cls_arr_B) { std::memmove(&static_cast<McjByteArray*>(dst)->elems[dp], &static_cast<McjByteArray*>(src)->elems[sp], size_t(len)); return; }
+    if (src->klass == &g_rt_cls_arr_C && dst->klass == &g_rt_cls_arr_C) { std::memmove(&static_cast<McjCharArray*>(dst)->elems[dp], &static_cast<McjCharArray*>(src)->elems[sp], size_t(len) * 2); return; }
+    if (src->klass == &g_rt_cls_arr_S && dst->klass == &g_rt_cls_arr_S) { std::memmove(&static_cast<McjShortArray*>(dst)->elems[dp], &static_cast<McjShortArray*>(src)->elems[sp], size_t(len) * 2); return; }
+    if (src->klass == &g_rt_cls_arr_I && dst->klass == &g_rt_cls_arr_I) { std::memmove(&static_cast<McjIntArray*>(dst)->elems[dp], &static_cast<McjIntArray*>(src)->elems[sp], size_t(len) * 4); return; }
+    if (src->klass == &g_rt_cls_arr_J && dst->klass == &g_rt_cls_arr_J) { std::memmove(&static_cast<McjLongArray*>(dst)->elems[dp], &static_cast<McjLongArray*>(src)->elems[sp], size_t(len) * 8); return; }
+    if (src->klass == &g_rt_cls_arr_F && dst->klass == &g_rt_cls_arr_F) { std::memmove(&static_cast<McjFloatArray*>(dst)->elems[dp], &static_cast<McjFloatArray*>(src)->elems[sp], size_t(len) * 4); return; }
+    if (src->klass == &g_rt_cls_arr_D && dst->klass == &g_rt_cls_arr_D) { std::memmove(&static_cast<McjDoubleArray*>(dst)->elems[dp], &static_cast<McjDoubleArray*>(src)->elems[sp], size_t(len) * 8); return; }
+    if (src->klass->array_dims > 0 && dst->klass->array_dims > 0 && src->klass->component_type->prim_kind == 0 && dst->klass->component_type->prim_kind == 0) {
+        auto* so = static_cast<McjObjArray*>(src);
+        auto* do_ = static_cast<McjObjArray*>(dst);
+        std::vector<McjObj*> tmp(so->elems.begin() + sp, so->elems.begin() + sp + len);
+        for (int32_t i = 0; i < len; ++i) mcj_aastore(do_, dp + i, tmp[size_t(i)]);
+        return;
     }
+    mcj_throw_array_store(src->klass, dst->klass);
 }
 
-static inline int64_t mcj_nano_time() {
-    auto now = std::chrono::steady_clock::now().time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+inline int32_t mcj_Math_abs_I(int32_t x) { return x < 0 ? int32_t(0u - uint32_t(x)) : x; }
+inline int64_t mcj_Math_abs_J(int64_t x) { return x < 0 ? int64_t(0ULL - uint64_t(x)) : x; }
+inline float mcj_Math_abs_F(float x) { return std::fabs(x); }
+inline double mcj_Math_abs_D(double x) { return std::fabs(x); }
+inline double mcj_Math_sqrt(double x) { return std::sqrt(x); }
+inline int32_t mcj_Math_max_I(int32_t a, int32_t b) { return a >= b ? a : b; }
+inline int64_t mcj_Math_max_J(int64_t a, int64_t b) { return a >= b ? a : b; }
+inline double mcj_Math_max_D(double a, double b) { return (std::isnan(a) || std::isnan(b)) ? std::numeric_limits<double>::quiet_NaN() : (a >= b ? a : b); }
+inline int32_t mcj_Math_min_I(int32_t a, int32_t b) { return a <= b ? a : b; }
+inline int64_t mcj_Math_min_J(int64_t a, int64_t b) { return a <= b ? a : b; }
+inline double mcj_Math_min_D(double a, double b) { return (std::isnan(a) || std::isnan(b)) ? std::numeric_limits<double>::quiet_NaN() : (a <= b ? a : b); }
+
+inline int32_t mcj_Objects_equals(McjObj* a, McjObj* b) { return (a == b || (a && a->j_equals(b))) ? 1 : 0; }
+inline int32_t mcj_Objects_hashCode(McjObj* a) { return a ? a->j_hashCode() : 0; }
+inline McjObj* mcj_Objects_requireNonNull(McjObj* a) { return mcj_check_null(a); }
+inline McjObj* mcj_Objects_requireNonNull_S(McjObj* a, McjObj* msg) { if (!a) throw static_cast<McjObj*>(mcj_alloc<McjThrowable>(&g_rt_cls_NullPointerException, static_cast<McjString*>(msg))); return a; }
+
+inline void mcj_ArrayList_init_I(McjObj* s, int32_t c) { if (c < 0) mcj_throw_neg_array_size(c); static_cast<McjArrayList*>(s)->items.reserve(size_t(c)); }
+inline int32_t mcj_ArrayList_add(McjObj* s, McjObj* v) { static_cast<McjArrayList*>(mcj_check_null(s))->items.push_back(v); return 1; }
+inline McjObj* mcj_ArrayList_get(McjObj* s, int32_t i) { auto& v = static_cast<McjArrayList*>(mcj_check_null(s))->items; if (i < 0 || i >= int32_t(v.size())) mcj_throw_aioobe(i, int32_t(v.size())); return v[size_t(i)]; }
+inline McjObj* mcj_ArrayList_set(McjObj* s, int32_t i, McjObj* x) { auto& v = static_cast<McjArrayList*>(mcj_check_null(s))->items; if (i < 0 || i >= int32_t(v.size())) mcj_throw_aioobe(i, int32_t(v.size())); McjObj* old = v[size_t(i)]; v[size_t(i)] = x; return old; }
+inline int32_t mcj_ArrayList_size(McjObj* s) { return int32_t(static_cast<McjArrayList*>(mcj_check_null(s))->items.size()); }
+inline int32_t mcj_ArrayList_isEmpty(McjObj* s) { return static_cast<McjArrayList*>(mcj_check_null(s))->items.empty() ? 1 : 0; }
+inline McjObj* mcj_Iterable_iterator(McjObj* s) { return mcj_check_null(s)->j_iterator(); }
+inline int32_t mcj_Iterator_hasNext(McjObj* s) { return mcj_check_null(s)->j_hasNext() ? 1 : 0; }
+inline McjObj* mcj_Iterator_next(McjObj* s) { return mcj_check_null(s)->j_next(); }
+
+inline McjObj* mcj_HashMap_put(McjObj* s, McjObj* k, McjObj* v) {
+    auto* m = static_cast<McjHashMap*>(mcj_check_null(s));
+    for (auto& kv : m->entries) { if (mcj_Objects_equals(kv.first, k)) { McjObj* old = kv.second; kv.second = v; return old; } }
+    m->entries.push_back({k, v});
+    return nullptr;
+}
+inline McjObj* mcj_HashMap_get(McjObj* s, McjObj* k) {
+    auto* m = static_cast<McjHashMap*>(mcj_check_null(s));
+    for (auto& kv : m->entries) if (mcj_Objects_equals(kv.first, k)) return kv.second;
+    return nullptr;
+}
+inline int32_t mcj_HashMap_size(McjObj* s) { return int32_t(static_cast<McjHashMap*>(mcj_check_null(s))->entries.size()); }
+inline int32_t mcj_HashMap_containsKey(McjObj* s, McjObj* k) {
+    auto* m = static_cast<McjHashMap*>(mcj_check_null(s));
+    for (auto& kv : m->entries) if (mcj_Objects_equals(kv.first, k)) return 1;
+    return 0;
 }
 
-static inline int64_t mcj_current_millis() {
-    auto now = std::chrono::system_clock::now().time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+inline void mcj_Thread_init_R(McjObj* s, McjObj* r) { static_cast<McjThread*>(mcj_check_null(s))->target = r; }
+inline void mcj_Thread_start(McjObj* s) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(s));
+    t->th = std::thread([t]() {
+        try { if (t->target) t->target->j_run(); else t->j_run(); }
+        catch (McjObj* ex) { std::cerr << "Uncaught thread exception: " << mcj_val_str_r(ex)->to_utf8() << "\n"; }
+    });
+}
+inline void mcj_Thread_join(McjObj* s) { auto* t = static_cast<McjThread*>(mcj_check_null(s)); if (t->th.joinable()) t->th.join(); }
+inline void mcj_Thread_sleep(int64_t ms) { if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+inline void mcj_Runnable_run(McjObj* s) { mcj_check_null(s)->j_run(); }
+inline void mcj_AutoCloseable_close(McjObj* s) { mcj_check_null(s)->j_close(); }
+inline int32_t mcj_Comparable_compareTo(McjObj* s, McjObj* o) { return mcj_check_null(s)->j_compareTo(o); }
+inline int32_t mcj_Comparator_compare(McjObj* s, McjObj* a, McjObj* b) { return mcj_check_null(s)->j_compare(a, b); }
+inline int32_t mcj_CharSequence_length(McjObj* s) { return mcj_check_null(s)->j_charSequenceLength(); }
+inline int32_t mcj_CharSequence_charAt(McjObj* s, int32_t i) { return mcj_check_null(s)->j_charSequenceCharAt(i); }
+
+inline void mcj_register_resources(const McjResourceEntry*, size_t) {}
+inline void mcj_rt_init(int, char**) {
+    mcj_register_class(&g_rt_cls_Object);
+    mcj_register_class(&g_rt_cls_String);
+    mcj_register_class(&g_rt_cls_Throwable);
+}
+inline void mcj_rt_shutdown() { std::cout.flush(); std::cerr.flush(); }
+inline McjObj* mcj_make_main_args(int argc, char** argv) {
+    int32_t n = argc > 1 ? argc - 1 : 0;
+    auto* arr = static_cast<McjObjArray*>(mcj_new_obj_array(&g_rt_cls_String, n));
+    for (int32_t i = 0; i < n; ++i) arr->elems[size_t(i)] = mcj_str_from_utf8_cstr(argv[i + 1]);
+    return arr;
+}
+inline void mcj_print_uncaught_exception(McjObj* ex) {
+    std::cerr << "Exception in thread \"main\" " << mcj_val_str_r(ex)->to_utf8() << "\n";
+    if (ex && mcj_instanceof(ex, &g_rt_cls_Throwable)) {
+        for (const auto& f : static_cast<McjThrowable*>(ex)->trace) std::cerr << "\tat " << f << "\n";
+    }
 }
 )MCJRT";
 
-class AotEmitter {
-public:
-    explicit AotEmitter(std::vector<ParsedClass> classes) : classes_(std::move(classes)) {
-        for (size_t i = 0; i < classes_.size(); ++i) {
-            cls_map_[classes_[i].name] = &classes_[i];
-            user_cid_[classes_[i].name] = 100 + int32_t(i);
-        }
-    }
-
-    std::string find_main_class(const std::string& explicit_main) const {
-        if (!explicit_main.empty()) return dot_to_slash(explicit_main);
-        for (const auto& c : classes_) {
-            for (const auto& m : c.methods) {
-                if (m.name == "main" && m.descriptor == "([Ljava/lang/String;)V" && (m.access_flags & ACC_STATIC)) {
-                    return c.name;
-                }
-            }
-        }
-        return "";
-    }
-
-    std::string generate_cpp(const std::string& main_cls, bool emit_exe_main) {
-        std::ostringstream out;
-        out << MCJ_RUNTIME_HEADER << "\n";
-
-        // 1. Assign class IDs & topological order (superclasses before subclasses)
-        std::vector<const ParsedClass*> order;
-        std::unordered_set<std::string> vis;
-        std::function<void(const ParsedClass*)> topo = [&](const ParsedClass* c) {
-            if (!c || !vis.insert(c->name).second) return;
-            auto it = cls_map_.find(c->super_name);
-            if (it != cls_map_.end()) topo(it->second);
-            order.push_back(c);
-        };
-        for (const auto& c : classes_) topo(&c);
-
-        for (const auto* c : order) {
-            out << "constexpr int32_t " << cls_id_name(c->name) << " = " << user_cid_[c->name] << ";\n";
-        }
-        out << "\n";
-
-        // Forward declare class structs & clinit functions
-        for (const auto* c : order) {
-            out << "struct " << cls_struct_name(c->name) << ";\n";
-            out << "static void " << clinit_name(c->name) << "();\n";
-        }
-        out << "\n";
-
-        // Runtime type-checking helper (mcj_is_instance)
-        out << "static bool mcj_is_instance(McjObj* obj, int32_t target_cid) {\n";
-        out << "    if (!obj) return false;\n";
-        out << "    if (target_cid == CID_OBJECT || obj->cls_id == target_cid) return true;\n";
-        out << "    int32_t c = obj->cls_id;\n";
-        out << "    if (target_cid == CID_THROWABLE && c >= CID_THROWABLE && c <= CID_ASSERTION_ERROR) return true;\n";
-        out << "    if (target_cid == CID_EXCEPTION && c >= CID_EXCEPTION && c <= CID_NPE) return true;\n";
-        out << "    if (target_cid == CID_RUNTIME_EXCEPTION && c >= CID_RUNTIME_EXCEPTION && c <= CID_NPE) return true;\n";
-        for (const auto* c : order) {
-            std::unordered_set<int32_t> supers;
-            collect_supertypes(c->name, supers);
-            if (!supers.empty()) {
-                out << "    if (c == " << cls_id_name(c->name) << ") {\n";
-                for (int32_t sid : supers) out << "        if (target_cid == " << sid << ") return true;\n";
-                out << "    }\n";
-            }
-        }
-        out << "    return false;\n}\n\n";
-
-        // 2. Emit class struct definitions (single inheritance + instance fields + virtual toString override!)
-        for (const auto* c : order) {
-            std::string base = "McjObj";
-            if (cls_map_.count(c->super_name)) base = cls_struct_name(c->super_name);
-            else if (c->super_name == "java/lang/Enum") base = "McjEnumBase";
-            else if (is_throwable_name(c->super_name)) base = "McjThrowable";
-
-            out << "struct " << cls_struct_name(c->name) << " : " << base << " {\n";
-            for (const auto& f : c->fields) {
-                if (f.access_flags & ACC_STATIC) continue;
-                out << "    " << cpp_type(f.descriptor) << " " << field_cpp_name(c->name, f.name) << " = {};\n";
-            }
-            out << "    explicit " << cls_struct_name(c->name) << "(int32_t id = " << cls_id_name(c->name)
-                << ") : " << base << "(id) {}\n";
-            // Wire Java toString() into C++ virtual to_std_string() so StringBuilder/println calls user overrides!
-            for (const auto& m : c->methods) {
-                if (m.name == "toString" && m.descriptor == "()Ljava/lang/String;" && !(m.access_flags & ACC_STATIC) && m.has_code) {
-                    out << "    std::string to_std_string() const override;\n";
-                }
-            }
-            out << "};\n";
-
-            // Static fields
-            for (const auto& f : c->fields) {
-                if (!(f.access_flags & ACC_STATIC)) continue;
-                out << "static " << cpp_type(f.descriptor) << " " << sfield_cpp_name(c->name, f.name) << " = ";
-                if (f.const_value.kind == ConstValue::INT) out << f.const_value.i;
-                else if (f.const_value.kind == ConstValue::LONG) out << f.const_value.i << "LL";
-                else if (f.const_value.kind == ConstValue::FLOAT) out << f.const_value.d << "f";
-                else if (f.const_value.kind == ConstValue::DOUBLE) out << f.const_value.d;
-                else if (f.const_value.kind == ConstValue::STRING) out << "mcj_str(" << cpp_str_lit(f.const_value.s) << ")";
-                else out << "{}";
-                out << ";\n";
-            }
-            // Class literal object
-            out << "static McjClassObj g_cls_" << mangle(c->name) << "(" << cls_id_name(c->name) << ", " << cpp_str_lit(c->name) << ");\n\n";
-        }
-
-        // 3. Collect all user methods & virtual dispatch groups
-        struct MethodKey {
-            std::string name, desc;
-            bool operator<(const MethodKey& o) const { return name != o.name ? name < o.name : desc < o.desc; }
-        };
-        std::map<MethodKey, std::vector<const ParsedClass*>> vgroups;
-
-        for (const auto* c : order) {
-            for (const auto& m : c->methods) {
-                if (!m.has_code) continue;
-                emit_method_proto(out, *c, m);
-                out << ";\n";
-                if (!(m.access_flags & ACC_STATIC) && m.name != "<init>" && m.name != "<clinit>") {
-                    vgroups[{m.name, m.descriptor}].push_back(c);
-                }
-            }
-        }
-        out << "\n";
-
-        // Forward declare virtual dispatchers
-        for (const auto& kv : vgroups) {
-            emit_vdisp_proto(out, kv.first.name, kv.first.desc);
-            out << ";\n";
-        }
-        out << "\n";
-
-        // Emit virtual dispatchers
-        for (const auto& kv : vgroups) {
-            emit_vdisp_proto(out, kv.first.name, kv.first.desc);
-            out << " {\n";
-            std::string ret = parse_method_return_desc(kv.first.desc);
-            auto params = parse_method_param_descs(kv.first.desc);
-            out << "    if (!self) throw new McjThrowable(CID_NPE, mcj_str(\"NullPointerException\"));\n";
-            out << "    switch (self->cls_id) {\n";
-            // For every concrete user class, resolve which class's implementation it inherits!
-            for (const auto* c : order) {
-                const ParsedClass* impl = find_method_impl(c->name, kv.first.name, kv.first.desc);
-                if (!impl) continue;
-                out << "        case " << cls_id_name(c->name) << ": ";
-                if (ret != "V") out << "return ";
-                out << fn_name(impl->name, kv.first.name, kv.first.desc) << "(self";
-                for (size_t i = 0; i < params.size(); ++i) out << ", a" << i;
-                out << ");";
-                if (ret == "V") out << " return;";
-                out << "\n";
-            }
-            out << "        default:\n";
-            // Builtin fallbacks for Object.toString / Object.equals / Object.hashCode / Enum.name / Enum.ordinal
-            if (kv.first.name == "toString" && kv.first.desc == "()Ljava/lang/String;") {
-                out << "            return mcj_str(self->to_std_string());\n";
-            } else if (kv.first.name == "equals" && kv.first.desc == "(Ljava/lang/Object;)Z") {
-                out << "            return self->mcj_equals(a0) ? 1 : 0;\n";
-            } else if (kv.first.name == "hashCode" && kv.first.desc == "()I") {
-                out << "            return self->mcj_hash();\n";
-            } else if (ret != "V") {
-                out << "            return {};\n";
-            } else {
-                out << "            return;\n";
-            }
-            out << "    }\n}\n\n";
-        }
-
-        // 4. Emit method bodies + clinit guards + to_std_string bridges
-        for (const auto* c : order) {
-            bool has_clinit = false;
-            for (const auto& m : c->methods) {
-                if (!m.has_code) continue;
-                if (m.name == "<clinit>") has_clinit = true;
-                emit_method_body(out, *c, m, vgroups);
-                if (m.name == "toString" && m.descriptor == "()Ljava/lang/String;" && !(m.access_flags & ACC_STATIC)) {
-                    out << "std::string " << cls_struct_name(c->name) << "::to_std_string() const {\n"
-                        << "    McjObj* s = " << fn_name(c->name, m.name, m.descriptor) << "(const_cast<" << cls_struct_name(c->name) << "*>(this));\n"
-                        << "    return mcj_to_str(s);\n}\n\n";
-                }
-            }
-            out << "static void " << clinit_name(c->name) << "() {\n"
-                << "    static bool done = false;\n"
-                << "    if (done) return;\n"
-                << "    done = true;\n";
-            if (cls_map_.count(c->super_name)) {
-                out << "    " << clinit_name(c->super_name) << "();\n";
-            }
-            if (has_clinit) {
-                out << "    " << fn_name(c->name, "<clinit>", "()V") << "();\n";
-            }
-            out << "}\n\n";
-        }
-
-        // 5. Emit native C++ main() entry point (or exported C entry for shared library)
-        if (emit_exe_main && !main_cls.empty()) {
-            out << "int main(int argc, char** argv) {\n"
-                << "    try {\n"
-                << "        " << clinit_name(main_cls) << "();\n"
-                << "        auto* args = new McjObjArray(argc > 1 ? argc - 1 : 0);\n"
-                << "        for (int i = 1; i < argc; ++i) args->elems[i - 1] = mcj_str(argv[i]);\n"
-                << "        " << fn_name(main_cls, "main", "([Ljava/lang/String;)V") << "(args);\n"
-                << "        return 0;\n"
-                << "    } catch (McjObj* ex) {\n"
-                << "        std::cerr << \"Uncaught exception: \" << mcj_to_str(ex) << \"\\n\";\n"
-                << "        return 1;\n"
-                << "    }\n}\n";
-        } else if (!emit_exe_main && !main_cls.empty()) {
-            out << "extern \"C\" int mcj_aot_main() {\n"
-                << "    try {\n"
-                << "        " << clinit_name(main_cls) << "();\n"
-                << "        auto* args = new McjObjArray(0);\n"
-                << "        " << fn_name(main_cls, "main", "([Ljava/lang/String;)V") << "(args);\n"
-                << "        return 0;\n"
-                << "    } catch (McjObj* ex) {\n"
-                << "        std::cerr << \"Uncaught exception: \" << mcj_to_str(ex) << \"\\n\";\n"
-                << "        return 1;\n"
-                << "    }\n}\n";
-        }
-
-        return out.str();
-    }
-
-private:
-    std::vector<ParsedClass> classes_;
-    std::unordered_map<std::string, const ParsedClass*> cls_map_;
-    std::unordered_map<std::string, int32_t> user_cid_;
-
-    static bool is_throwable_name(const std::string& n) {
-        return n == "java/lang/Throwable" || n == "java/lang/Exception" ||
-               n == "java/lang/RuntimeException" || n == "java/lang/IllegalStateException" ||
-               n == "java/lang/IllegalArgumentException" || n == "java/lang/NullPointerException" ||
-               n == "java/lang/AssertionError";
-    }
-
-    int32_t class_id_for(const std::string& internal_name) const {
-        auto it = user_cid_.find(internal_name);
-        if (it != user_cid_.end()) return it->second;
-        if (internal_name == "java/lang/Object") return 1;
-        if (internal_name == "java/lang/String") return 2;
-        if (internal_name == "java/lang/StringBuilder") return 3;
-        if (internal_name == "java/lang/Throwable") return 13;
-        if (internal_name == "java/lang/Exception") return 14;
-        if (internal_name == "java/lang/RuntimeException") return 15;
-        if (internal_name == "java/lang/IllegalStateException") return 16;
-        if (internal_name == "java/lang/IllegalArgumentException") return 17;
-        if (internal_name == "java/lang/NullPointerException") return 18;
-        if (internal_name == "java/lang/AssertionError") return 19;
-        if (internal_name == "java/lang/Integer") return 20;
-        if (internal_name == "java/lang/Long") return 21;
-        if (internal_name == "java/lang/Float") return 22;
-        if (internal_name == "java/lang/Double") return 23;
-        if (internal_name == "java/lang/Boolean") return 24;
-        if (internal_name == "java/lang/Character") return 25;
-        if (internal_name == "java/util/ArrayList" || internal_name == "java/util/List") return 26;
-        if (internal_name == "java/lang/Enum") return 29;
-        return 1;
-    }
-
-    void collect_supertypes(const std::string& name, std::unordered_set<int32_t>& out) const {
-        auto it = cls_map_.find(name);
-        if (it == cls_map_.end()) return;
-        const ParsedClass* c = it->second;
-        if (!c->super_name.empty()) {
-            out.insert(class_id_for(c->super_name));
-            collect_supertypes(c->super_name, out);
-        }
-        for (const auto& inf : c->interfaces) {
-            out.insert(class_id_for(inf));
-            collect_supertypes(inf, out);
-        }
-    }
-
-    const ParsedClass* find_method_impl(const std::string& start_cls, const std::string& name, const std::string& desc) const {
-        std::string cur = start_cls;
-        while (!cur.empty()) {
-            auto it = cls_map_.find(cur);
-            if (it == cls_map_.end()) break;
-            for (const auto& m : it->second->methods) {
-                if (m.name == name && m.descriptor == desc && m.has_code) return it->second;
-            }
-            cur = it->second->super_name;
-        }
-        return nullptr;
-    }
-
-    std::string find_field_owner(const std::string& start_cls, const std::string& fname, bool is_static) const {
-        std::string cur = start_cls;
-        while (!cur.empty()) {
-            auto it = cls_map_.find(cur);
-            if (it == cls_map_.end()) break;
-            for (const auto& f : it->second->fields) {
-                if (f.name == fname && (((f.access_flags & ACC_STATIC) != 0) == is_static)) return cur;
-            }
-            cur = it->second->super_name;
-        }
-        return start_cls;
-    }
-
-    void emit_method_proto(std::ostringstream& out, const ParsedClass& c, const ParsedMethod& m) const {
-        std::string ret = parse_method_return_desc(m.descriptor);
-        auto params = parse_method_param_descs(m.descriptor);
-        bool is_static = (m.access_flags & ACC_STATIC) != 0;
-        out << "static " << cpp_type(ret) << " " << fn_name(c.name, m.name, m.descriptor) << "(";
-        bool first = true;
-        if (!is_static) { out << "McjObj* p_this"; first = false; }
-        for (size_t i = 0; i < params.size(); ++i) {
-            if (!first) out << ", ";
-            out << cpp_type(params[i]) << " p_" << i;
-            first = false;
-        }
-        out << ")";
-    }
-
-    void emit_vdisp_proto(std::ostringstream& out, const std::string& name, const std::string& desc) const {
-        std::string ret = parse_method_return_desc(desc);
-        auto params = parse_method_param_descs(desc);
-        out << "static " << cpp_type(ret) << " " << vdisp_name(name, desc) << "(McjObj* self";
-        for (size_t i = 0; i < params.size(); ++i) out << ", " << cpp_type(params[i]) << " a" << i;
-        out << ")";
-    }
-
-    template <typename VMap>
-    void emit_method_body(std::ostringstream& out, const ParsedClass& cls, const ParsedMethod& m, const VMap& vgroups) {
-        emit_method_proto(out, cls, m);
-        out << " {\n";
-
-        const auto& bc = m.code.bytecode;
-        auto params = parse_method_param_descs(m.descriptor);
-        bool is_static = (m.access_flags & ACC_STATIC) != 0;
-        bool has_ex = !m.code.exceptions.empty();
-
-        // Simulate stack depth per PC
-        std::vector<int> depth(bc.size(), -1);
-        std::queue<size_t> q;
-        auto enq = [&](size_t pc, int d) {
-            if (pc < bc.size() && depth[pc] < 0) { depth[pc] = d; q.push(pc); }
-        };
-        enq(0, 0);
-        for (const auto& ex : m.code.exceptions) enq(ex.handler_pc, 1);
-
-        int max_d = 4;
-        while (!q.empty()) {
-            size_t pc = q.front(); q.pop();
-            int d = depth[pc];
-            if (d > max_d) max_d = d;
-            uint8_t op = bc[pc];
-            size_t len = jvm_len(bc, pc);
-            int nd = d;
-            bool ft = true;
-            std::vector<size_t> tgts;
-
-            switch (op) {
-                case 0x00: break;
-                case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
-                case 0x0B: case 0x0C: case 0x0D: case 0x10: case 0x11: case 0x12: case 0x13:
-                case 0x15: case 0x17: case 0x19:
-                case 0x1A: case 0x1B: case 0x1C: case 0x1D:
-                case 0x22: case 0x23: case 0x24: case 0x25:
-                case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0xBB: nd += 1; break;
-                case 0x09: case 0x0A: case 0x0E: case 0x0F: case 0x14:
-                case 0x16: case 0x18: case 0x1E: case 0x1F: case 0x20: case 0x21:
-                case 0x26: case 0x27: case 0x28: case 0x29: nd += 2; break;
-                case 0x2E: case 0x30: case 0x32: case 0x33: case 0x34: case 0x35: nd -= 1; break;
-                case 0x2F: case 0x31: break;
-                case 0x36: case 0x38: case 0x3A:
-                case 0x3B: case 0x3C: case 0x3D: case 0x3E:
-                case 0x43: case 0x44: case 0x45: case 0x46:
-                case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x57: nd -= 1; break;
-                case 0x37: case 0x39: case 0x3F: case 0x40: case 0x41: case 0x42:
-                case 0x47: case 0x48: case 0x49: case 0x4A: case 0x58: nd -= 2; break;
-                case 0x4F: case 0x51: case 0x53: case 0x54: case 0x55: case 0x56: nd -= 3; break;
-                case 0x50: case 0x52: nd -= 4; break;
-                case 0x59: case 0x5A: case 0x5B: nd += 1; break;
-                case 0x5C: case 0x5D: case 0x5E: nd += 2; break;
-                case 0x60: case 0x62: case 0x64: case 0x66: case 0x68: case 0x6A:
-                case 0x6C: case 0x6E: case 0x70: case 0x72: case 0x78: case 0x7A:
-                case 0x7C: case 0x7E: case 0x80: case 0x82:
-                case 0x79: case 0x7B: case 0x7D: case 0x88: case 0x89: case 0x8E: case 0x90:
-                case 0x95: case 0x96: nd -= 1; break;
-                case 0x61: case 0x63: case 0x65: case 0x67: case 0x69: case 0x6B:
-                case 0x6D: case 0x6F: case 0x71: case 0x73: case 0x7F: case 0x81: case 0x83: nd -= 2; break;
-                case 0x85: case 0x87: case 0x8C: case 0x8D: nd += 1; break;
-                case 0x94: case 0x97: case 0x98: nd -= 3; break;
-                case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E:
-                case 0xC6: case 0xC7: nd -= 1; tgts.push_back(size_t(int32_t(pc) + rd_i2(bc, pc + 1))); break;
-                case 0x9F: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4:
-                case 0xA5: case 0xA6: nd -= 2; tgts.push_back(size_t(int32_t(pc) + rd_i2(bc, pc + 1))); break;
-                case 0xA7: tgts.push_back(size_t(int32_t(pc) + rd_i2(bc, pc + 1))); ft = false; break;
-                case 0xC8: tgts.push_back(size_t(int32_t(pc) + rd_i4(bc, pc + 1))); ft = false; break;
-                case 0xAA: {
-                    nd -= 1; size_t p = (pc + 4) & ~size_t(3);
-                    tgts.push_back(size_t(int32_t(pc) + rd_i4(bc, p)));
-                    int32_t lo = rd_i4(bc, p + 4), hi = rd_i4(bc, p + 8);
-                    for (int32_t k = 0; k <= hi - lo; ++k) tgts.push_back(size_t(int32_t(pc) + rd_i4(bc, p + 12 + k * 4)));
-                    ft = false; break;
-                }
-                case 0xAB: {
-                    nd -= 1; size_t p = (pc + 4) & ~size_t(3);
-                    tgts.push_back(size_t(int32_t(pc) + rd_i4(bc, p)));
-                    int32_t np = rd_i4(bc, p + 4);
-                    for (int32_t k = 0; k < np; ++k) tgts.push_back(size_t(int32_t(pc) + rd_i4(bc, p + 8 + k * 8 + 4)));
-                    ft = false; break;
-                }
-                case 0xAC: case 0xAD: case 0xAE: case 0xAF: case 0xB0: case 0xB1: case 0xBF: ft = false; break;
-                case 0xB2: { std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc); nd += is_wide_desc(dc) ? 2 : 1; break; }
-                case 0xB3: { std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc); nd -= is_wide_desc(dc) ? 2 : 1; break; }
-                case 0xB4: { std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc); nd += is_wide_desc(dc) ? 1 : 0; break; }
-                case 0xB5: { std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc); nd -= is_wide_desc(dc) ? 3 : 2; break; }
-                case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
-                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                    auto mp = parse_method_param_descs(dc);
-                    if (op != 0xB8) nd -= 1;
-                    for (const auto& pd : mp) nd -= is_wide_desc(pd) ? 2 : 1;
-                    std::string rt = parse_method_return_desc(dc);
-                    if (rt != "V") nd += is_wide_desc(rt) ? 2 : 1;
-                    break;
-                }
-                case 0xC2: case 0xC3: nd -= 1; break;
-                default: break;
-            }
-            if (nd > max_d) max_d = nd;
-            if (ft && pc + len < bc.size()) enq(pc + len, nd);
-            for (size_t t : tgts) enq(t, nd);
-        }
-
-        // Declare locals & operand stack slots
-        int nloc = std::max<int>(m.code.max_locals, 1);
-        out << "    McjSlot L[" << (nloc + 2) << "], S[" << (max_d + 4) << "];\n";
-        // Bind incoming params to L[0..]
-        int slot = 0;
-        if (!is_static) { out << "    L[0].r = p_this;\n"; slot = 1; }
-        for (size_t i = 0; i < params.size(); ++i) {
-            out << "    L[" << slot << "]." << slot_field(params[i]) << " = p_" << i << ";\n";
-            slot += is_wide_desc(params[i]) ? 2 : 1;
-        }
-
-        if (has_ex) {
-            out << "    int32_t __pc = 0, __entry = 0;\n";
-            out << "    while (true) { try {\n";
-            out << "    switch (__entry) { case 0: goto L_0;";
-            std::set<uint16_t> hset;
-            for (const auto& ex : m.code.exceptions) hset.insert(ex.handler_pc);
-            for (uint16_t h : hset) out << " case " << h << ": goto L_" << h << ";";
-            out << " }\n";
-        }
-
-        for (size_t pc = 0; pc < bc.size(); ) {
-            size_t len = jvm_len(bc, pc);
-            if (depth[pc] < 0) { pc += len; continue; }
-            int sp = depth[pc];
-            out << "L_" << pc << ":;\n";
-            if (has_ex) out << "    __pc = " << pc << ";\n";
-
-            uint8_t op = bc[pc];
-            switch (op) {
-                case 0x00: break;
-                case 0x01: out << "    S[" << sp << "].r = nullptr;\n"; break;
-                case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
-                    out << "    S[" << sp << "].i = " << (int(op) - 0x03) << ";\n"; break;
-                case 0x09: out << "    S[" << sp << "].j = 0LL;\n"; break;
-                case 0x0A: out << "    S[" << sp << "].j = 1LL;\n"; break;
-                case 0x0B: out << "    S[" << sp << "].f = 0.0f;\n"; break;
-                case 0x0C: out << "    S[" << sp << "].f = 1.0f;\n"; break;
-                case 0x0D: out << "    S[" << sp << "].f = 2.0f;\n"; break;
-                case 0x0E: out << "    S[" << sp << "].d = 0.0;\n"; break;
-                case 0x0F: out << "    S[" << sp << "].d = 1.0;\n"; break;
-                case 0x10: out << "    S[" << sp << "].i = " << int(int8_t(bc[pc + 1])) << ";\n"; break;
-                case 0x11: out << "    S[" << sp << "].i = " << rd_i2(bc, pc + 1) << ";\n"; break;
-                case 0x12: case 0x13: {
-                    uint16_t idx = (op == 0x12) ? bc[pc + 1] : rd_u2(bc, pc + 1);
-                    const auto& e = cls.cp[idx];
-                    if (e.tag == 3) out << "    S[" << sp << "].i = " << e.int_val << ";\n";
-                    else if (e.tag == 4) out << "    S[" << sp << "].f = " << e.float_val << "f;\n";
-                    else if (e.tag == 8) out << "    S[" << sp << "].r = mcj_str(" << cpp_str_lit(cls.cp_utf8(e.idx1)) << ");\n";
-                    else if (e.tag == 7) {
-                        std::string cn = cls.cp_utf8(e.idx1);
-                        if (cls_map_.count(cn)) out << "    S[" << sp << "].r = &g_cls_" << mangle(cn) << ";\n";
-                        else out << "    S[" << sp << "].r = new McjClassObj(" << class_id_for(cn) << ", " << cpp_str_lit(cn) << ");\n";
-                    }
-                    break;
-                }
-                case 0x14: {
-                    const auto& e = cls.cp[rd_u2(bc, pc + 1)];
-                    if (e.tag == 5) out << "    S[" << sp << "].j = " << e.long_val << "LL;\n";
-                    else if (e.tag == 6) out << "    S[" << sp << "].d = " << e.double_val << ";\n";
-                    break;
-                }
-                case 0x15: out << "    S[" << sp << "].i = L[" << int(bc[pc + 1]) << "].i;\n"; break;
-                case 0x16: out << "    S[" << sp << "].j = L[" << int(bc[pc + 1]) << "].j;\n"; break;
-                case 0x17: out << "    S[" << sp << "].f = L[" << int(bc[pc + 1]) << "].f;\n"; break;
-                case 0x18: out << "    S[" << sp << "].d = L[" << int(bc[pc + 1]) << "].d;\n"; break;
-                case 0x19: out << "    S[" << sp << "].r = L[" << int(bc[pc + 1]) << "].r;\n"; break;
-                case 0x1A: case 0x1B: case 0x1C: case 0x1D: out << "    S[" << sp << "].i = L[" << (op - 0x1A) << "].i;\n"; break;
-                case 0x1E: case 0x1F: case 0x20: case 0x21: out << "    S[" << sp << "].j = L[" << (op - 0x1E) << "].j;\n"; break;
-                case 0x22: case 0x23: case 0x24: case 0x25: out << "    S[" << sp << "].f = L[" << (op - 0x22) << "].f;\n"; break;
-                case 0x26: case 0x27: case 0x28: case 0x29: out << "    S[" << sp << "].d = L[" << (op - 0x26) << "].d;\n"; break;
-                case 0x2A: case 0x2B: case 0x2C: case 0x2D: out << "    S[" << sp << "].r = L[" << (op - 0x2A) << "].r;\n"; break;
-
-                case 0x2E: out << "    S[" << (sp - 2) << "].i = static_cast<McjIntArray*>(S[" << (sp - 2) << "].r)->elems[S[" << (sp - 1) << "].i];\n"; break;
-                case 0x2F: out << "    S[" << (sp - 2) << "].j = static_cast<McjLongArray*>(S[" << (sp - 2) << "].r)->elems[S[" << (sp - 1) << "].i];\n"; break;
-                case 0x30: out << "    S[" << (sp - 2) << "].f = static_cast<McjFloatArray*>(S[" << (sp - 2) << "].r)->elems[S[" << (sp - 1) << "].i];\n"; break;
-                case 0x31: out << "    S[" << (sp - 2) << "].d = static_cast<McjDoubleArray*>(S[" << (sp - 2) << "].r)->elems[S[" << (sp - 1) << "].i];\n"; break;
-                case 0x32: out << "    S[" << (sp - 2) << "].r = static_cast<McjObjArray*>(S[" << (sp - 2) << "].r)->elems[S[" << (sp - 1) << "].i];\n"; break;
-                case 0x33: out << "    S[" << (sp - 2) << "].i = static_cast<McjByteArray*>(S[" << (sp - 2) << "].r)->elems[S[" << (sp - 1) << "].i];\n"; break;
-                case 0x34: out << "    S[" << (sp - 2) << "].i = static_cast<McjCharArray*>(S[" << (sp - 2) << "].r)->elems[S[" << (sp - 1) << "].i];\n"; break;
-                case 0x35: out << "    S[" << (sp - 2) << "].i = static_cast<McjShortArray*>(S[" << (sp - 2) << "].r)->elems[S[" << (sp - 1) << "].i];\n"; break;
-
-                case 0x36: out << "    L[" << int(bc[pc + 1]) << "].i = S[" << (sp - 1) << "].i;\n"; break;
-                case 0x37: out << "    L[" << int(bc[pc + 1]) << "].j = S[" << (sp - 2) << "].j;\n"; break;
-                case 0x38: out << "    L[" << int(bc[pc + 1]) << "].f = S[" << (sp - 1) << "].f;\n"; break;
-                case 0x39: out << "    L[" << int(bc[pc + 1]) << "].d = S[" << (sp - 2) << "].d;\n"; break;
-                case 0x3A: out << "    L[" << int(bc[pc + 1]) << "].r = S[" << (sp - 1) << "].r;\n"; break;
-                case 0x3B: case 0x3C: case 0x3D: case 0x3E: out << "    L[" << (op - 0x3B) << "].i = S[" << (sp - 1) << "].i;\n"; break;
-                case 0x3F: case 0x40: case 0x41: case 0x42: out << "    L[" << (op - 0x3F) << "].j = S[" << (sp - 2) << "].j;\n"; break;
-                case 0x43: case 0x44: case 0x45: case 0x46: out << "    L[" << (op - 0x43) << "].f = S[" << (sp - 1) << "].f;\n"; break;
-                case 0x47: case 0x48: case 0x49: case 0x4A: out << "    L[" << (op - 0x47) << "].d = S[" << (sp - 2) << "].d;\n"; break;
-                case 0x4B: case 0x4C: case 0x4D: case 0x4E: out << "    L[" << (op - 0x4B) << "].r = S[" << (sp - 1) << "].r;\n"; break;
-
-                case 0x4F: out << "    static_cast<McjIntArray*>(S[" << (sp - 3) << "].r)->elems[S[" << (sp - 2) << "].i] = S[" << (sp - 1) << "].i;\n"; break;
-                case 0x50: out << "    static_cast<McjLongArray*>(S[" << (sp - 4) << "].r)->elems[S[" << (sp - 3) << "].i] = S[" << (sp - 2) << "].j;\n"; break;
-                case 0x51: out << "    static_cast<McjFloatArray*>(S[" << (sp - 3) << "].r)->elems[S[" << (sp - 2) << "].i] = S[" << (sp - 1) << "].f;\n"; break;
-                case 0x52: out << "    static_cast<McjDoubleArray*>(S[" << (sp - 4) << "].r)->elems[S[" << (sp - 3) << "].i] = S[" << (sp - 2) << "].d;\n"; break;
-                case 0x53: out << "    static_cast<McjObjArray*>(S[" << (sp - 3) << "].r)->elems[S[" << (sp - 2) << "].i] = S[" << (sp - 1) << "].r;\n"; break;
-                case 0x54: out << "    static_cast<McjByteArray*>(S[" << (sp - 3) << "].r)->elems[S[" << (sp - 2) << "].i] = int8_t(S[" << (sp - 1) << "].i);\n"; break;
-                case 0x55: out << "    static_cast<McjCharArray*>(S[" << (sp - 3) << "].r)->elems[S[" << (sp - 2) << "].i] = uint16_t(S[" << (sp - 1) << "].i);\n"; break;
-                case 0x56: out << "    static_cast<McjShortArray*>(S[" << (sp - 3) << "].r)->elems[S[" << (sp - 2) << "].i] = int16_t(S[" << (sp - 1) << "].i);\n"; break;
-
-                case 0x57: case 0x58: break;
-                case 0x59: out << "    S[" << sp << "] = S[" << (sp - 1) << "];\n"; break;
-                case 0x5A: out << "    S[" << sp << "] = S[" << (sp - 1) << "]; S[" << (sp - 1) << "] = S[" << (sp - 2) << "]; S[" << (sp - 2) << "] = S[" << sp << "];\n"; break;
-                case 0x5C: out << "    S[" << sp << "] = S[" << (sp - 2) << "]; S[" << (sp + 1) << "] = S[" << (sp - 1) << "];\n"; break;
-                case 0x5F: out << "    std::swap(S[" << (sp - 1) << "], S[" << (sp - 2) << "]);\n"; break;
-
-                case 0x60: out << "    S[" << (sp - 2) << "].i = int32_t(uint32_t(S[" << (sp - 2) << "].i) + uint32_t(S[" << (sp - 1) << "].i));\n"; break;
-                case 0x64: out << "    S[" << (sp - 2) << "].i = int32_t(uint32_t(S[" << (sp - 2) << "].i) - uint32_t(S[" << (sp - 1) << "].i));\n"; break;
-                case 0x68: out << "    S[" << (sp - 2) << "].i = int32_t(uint32_t(S[" << (sp - 2) << "].i) * uint32_t(S[" << (sp - 1) << "].i));\n"; break;
-                case 0x6C: out << "    S[" << (sp - 2) << "].i = S[" << (sp - 2) << "].i / S[" << (sp - 1) << "].i;\n"; break;
-                case 0x70: out << "    S[" << (sp - 2) << "].i = S[" << (sp - 2) << "].i % S[" << (sp - 1) << "].i;\n"; break;
-                case 0x74: out << "    S[" << (sp - 1) << "].i = -S[" << (sp - 1) << "].i;\n"; break;
-                case 0x78: out << "    S[" << (sp - 2) << "].i = int32_t(uint32_t(S[" << (sp - 2) << "].i) << (S[" << (sp - 1) << "].i & 31));\n"; break;
-                case 0x7A: out << "    S[" << (sp - 2) << "].i = S[" << (sp - 2) << "].i >> (S[" << (sp - 1) << "].i & 31);\n"; break;
-                case 0x7C: out << "    S[" << (sp - 2) << "].i = int32_t(uint32_t(S[" << (sp - 2) << "].i) >> (S[" << (sp - 1) << "].i & 31));\n"; break;
-                case 0x7E: out << "    S[" << (sp - 2) << "].i &= S[" << (sp - 1) << "].i;\n"; break;
-                case 0x80: out << "    S[" << (sp - 2) << "].i |= S[" << (sp - 1) << "].i;\n"; break;
-                case 0x82: out << "    S[" << (sp - 2) << "].i ^= S[" << (sp - 1) << "].i;\n"; break;
-                case 0x84: out << "    L[" << int(bc[pc + 1]) << "].i += " << int(int8_t(bc[pc + 2])) << ";\n"; break;
-
-                case 0x61: out << "    S[" << (sp - 4) << "].j += S[" << (sp - 2) << "].j;\n"; break;
-                case 0x65: out << "    S[" << (sp - 4) << "].j -= S[" << (sp - 2) << "].j;\n"; break;
-                case 0x69: out << "    S[" << (sp - 4) << "].j *= S[" << (sp - 2) << "].j;\n"; break;
-                case 0x6D: out << "    S[" << (sp - 4) << "].j /= S[" << (sp - 2) << "].j;\n"; break;
-                case 0x71: out << "    S[" << (sp - 4) << "].j %= S[" << (sp - 2) << "].j;\n"; break;
-                case 0x75: out << "    S[" << (sp - 2) << "].j = -S[" << (sp - 2) << "].j;\n"; break;
-                case 0x79: out << "    S[" << (sp - 3) << "].j = int64_t(uint64_t(S[" << (sp - 3) << "].j) << (S[" << (sp - 1) << "].i & 63));\n"; break;
-                case 0x7B: out << "    S[" << (sp - 3) << "].j = S[" << (sp - 3) << "].j >> (S[" << (sp - 1) << "].i & 63);\n"; break;
-                case 0x7D: out << "    S[" << (sp - 3) << "].j = int64_t(uint64_t(S[" << (sp - 3) << "].j) >> (S[" << (sp - 1) << "].i & 63));\n"; break;
-                case 0x7F: out << "    S[" << (sp - 4) << "].j &= S[" << (sp - 2) << "].j;\n"; break;
-                case 0x81: out << "    S[" << (sp - 4) << "].j |= S[" << (sp - 2) << "].j;\n"; break;
-                case 0x83: out << "    S[" << (sp - 4) << "].j ^= S[" << (sp - 2) << "].j;\n"; break;
-
-                case 0x62: out << "    S[" << (sp - 2) << "].f += S[" << (sp - 1) << "].f;\n"; break;
-                case 0x66: out << "    S[" << (sp - 2) << "].f -= S[" << (sp - 1) << "].f;\n"; break;
-                case 0x6A: out << "    S[" << (sp - 2) << "].f *= S[" << (sp - 1) << "].f;\n"; break;
-                case 0x6E: out << "    S[" << (sp - 2) << "].f /= S[" << (sp - 1) << "].f;\n"; break;
-                case 0x72: out << "    S[" << (sp - 2) << "].f = std::fmod(S[" << (sp - 2) << "].f, S[" << (sp - 1) << "].f);\n"; break;
-                case 0x76: out << "    S[" << (sp - 1) << "].f = -S[" << (sp - 1) << "].f;\n"; break;
-
-                case 0x63: out << "    S[" << (sp - 4) << "].d += S[" << (sp - 2) << "].d;\n"; break;
-                case 0x67: out << "    S[" << (sp - 4) << "].d -= S[" << (sp - 2) << "].d;\n"; break;
-                case 0x6B: out << "    S[" << (sp - 4) << "].d *= S[" << (sp - 2) << "].d;\n"; break;
-                case 0x6F: out << "    S[" << (sp - 4) << "].d /= S[" << (sp - 2) << "].d;\n"; break;
-                case 0x73: out << "    S[" << (sp - 4) << "].d = std::fmod(S[" << (sp - 4) << "].d, S[" << (sp - 2) << "].d);\n"; break;
-                case 0x77: out << "    S[" << (sp - 2) << "].d = -S[" << (sp - 2) << "].d;\n"; break;
-
-                case 0x85: out << "    S[" << (sp - 1) << "].j = int64_t(S[" << (sp - 1) << "].i);\n"; break;
-                case 0x86: out << "    S[" << (sp - 1) << "].f = float(S[" << (sp - 1) << "].i);\n"; break;
-                case 0x87: out << "    S[" << (sp - 1) << "].d = double(S[" << (sp - 1) << "].i);\n"; break;
-                case 0x88: out << "    S[" << (sp - 2) << "].i = int32_t(S[" << (sp - 2) << "].j);\n"; break;
-                case 0x89: out << "    S[" << (sp - 2) << "].f = float(S[" << (sp - 2) << "].j);\n"; break;
-                case 0x8A: out << "    S[" << (sp - 2) << "].d = double(S[" << (sp - 2) << "].j);\n"; break;
-                case 0x8B: out << "    S[" << (sp - 1) << "].i = int32_t(S[" << (sp - 1) << "].f);\n"; break;
-                case 0x8C: out << "    S[" << (sp - 1) << "].j = int64_t(S[" << (sp - 1) << "].f);\n"; break;
-                case 0x8D: out << "    S[" << (sp - 1) << "].d = double(S[" << (sp - 1) << "].f);\n"; break;
-                case 0x8E: out << "    S[" << (sp - 2) << "].i = int32_t(S[" << (sp - 2) << "].d);\n"; break;
-                case 0x8F: out << "    S[" << (sp - 2) << "].j = int64_t(S[" << (sp - 2) << "].d);\n"; break;
-                case 0x90: out << "    S[" << (sp - 2) << "].f = float(S[" << (sp - 2) << "].d);\n"; break;
-                case 0x91: out << "    S[" << (sp - 1) << "].i = int8_t(S[" << (sp - 1) << "].i);\n"; break;
-                case 0x92: out << "    S[" << (sp - 1) << "].i = uint16_t(S[" << (sp - 1) << "].i);\n"; break;
-                case 0x93: out << "    S[" << (sp - 1) << "].i = int16_t(S[" << (sp - 1) << "].i);\n"; break;
-
-                case 0x94: out << "    S[" << (sp - 4) << "].i = (S[" << (sp - 4) << "].j < S[" << (sp - 2) << "].j) ? -1 : ((S[" << (sp - 4) << "].j > S[" << (sp - 2) << "].j) ? 1 : 0);\n"; break;
-                case 0x95: case 0x96: out << "    S[" << (sp - 2) << "].i = (S[" << (sp - 2) << "].f < S[" << (sp - 1) << "].f) ? -1 : ((S[" << (sp - 2) << "].f > S[" << (sp - 1) << "].f) ? 1 : 0);\n"; break;
-                case 0x97: case 0x98: out << "    S[" << (sp - 4) << "].i = (S[" << (sp - 4) << "].d < S[" << (sp - 2) << "].d) ? -1 : ((S[" << (sp - 4) << "].d > S[" << (sp - 2) << "].d) ? 1 : 0);\n"; break;
-
-                case 0x99: out << "    if (S[" << (sp - 1) << "].i == 0) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0x9A: out << "    if (S[" << (sp - 1) << "].i != 0) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0x9B: out << "    if (S[" << (sp - 1) << "].i < 0) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0x9C: out << "    if (S[" << (sp - 1) << "].i >= 0) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0x9D: out << "    if (S[" << (sp - 1) << "].i > 0) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0x9E: out << "    if (S[" << (sp - 1) << "].i <= 0) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-
-                case 0x9F: out << "    if (S[" << (sp - 2) << "].i == S[" << (sp - 1) << "].i) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xA0: out << "    if (S[" << (sp - 2) << "].i != S[" << (sp - 1) << "].i) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xA1: out << "    if (S[" << (sp - 2) << "].i < S[" << (sp - 1) << "].i) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xA2: out << "    if (S[" << (sp - 2) << "].i >= S[" << (sp - 1) << "].i) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xA3: out << "    if (S[" << (sp - 2) << "].i > S[" << (sp - 1) << "].i) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xA4: out << "    if (S[" << (sp - 2) << "].i <= S[" << (sp - 1) << "].i) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xA5: out << "    if (S[" << (sp - 2) << "].r == S[" << (sp - 1) << "].r) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xA6: out << "    if (S[" << (sp - 2) << "].r != S[" << (sp - 1) << "].r) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xC6: out << "    if (S[" << (sp - 1) << "].r == nullptr) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xC7: out << "    if (S[" << (sp - 1) << "].r != nullptr) goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xA7: out << "    goto L_" << (int32_t(pc) + rd_i2(bc, pc + 1)) << ";\n"; break;
-                case 0xC8: out << "    goto L_" << (int32_t(pc) + rd_i4(bc, pc + 1)) << ";\n"; break;
-
-                case 0xAA: {
-                    size_t p = (pc + 4) & ~size_t(3);
-                    int32_t def = int32_t(pc) + rd_i4(bc, p);
-                    int32_t lo = rd_i4(bc, p + 4), hi = rd_i4(bc, p + 8);
-                    out << "    switch (S[" << (sp - 1) << "].i) {\n";
-                    for (int32_t k = 0; k <= hi - lo; ++k) {
-                        out << "        case " << (lo + k) << ": goto L_" << (int32_t(pc) + rd_i4(bc, p + 12 + k * 4)) << ";\n";
-                    }
-                    out << "        default: goto L_" << def << ";\n    }\n";
-                    break;
-                }
-                case 0xAB: {
-                    size_t p = (pc + 4) & ~size_t(3);
-                    int32_t def = int32_t(pc) + rd_i4(bc, p);
-                    int32_t np = rd_i4(bc, p + 4);
-                    out << "    switch (S[" << (sp - 1) << "].i) {\n";
-                    for (int32_t k = 0; k < np; ++k) {
-                        out << "        case " << rd_i4(bc, p + 8 + k * 8) << ": goto L_" << (int32_t(pc) + rd_i4(bc, p + 8 + k * 8 + 4)) << ";\n";
-                    }
-                    out << "        default: goto L_" << def << ";\n    }\n";
-                    break;
-                }
-
-                case 0xAC: out << "    return S[" << (sp - 1) << "].i;\n"; break;
-                case 0xAD: out << "    return S[" << (sp - 2) << "].j;\n"; break;
-                case 0xAE: out << "    return S[" << (sp - 1) << "].f;\n"; break;
-                case 0xAF: out << "    return S[" << (sp - 2) << "].d;\n"; break;
-                case 0xB0: out << "    return S[" << (sp - 1) << "].r;\n"; break;
-                case 0xB1: out << "    return;\n"; break;
-
-                case 0xB2: { // getstatic
-                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                    if (o == "java/lang/System" && n == "out") out << "    S[" << sp << "].r = &g_sys_out;\n";
-                    else if (o == "java/lang/System" && n == "err") out << "    S[" << sp << "].r = &g_sys_err;\n";
-                    else if (cls_map_.count(o)) {
-                        std::string fo = find_field_owner(o, n, true);
-                        out << "    " << clinit_name(fo) << "(); S[" << sp << "]." << slot_field(dc) << " = " << sfield_cpp_name(fo, n) << ";\n";
-                    } else {
-                        out << "    S[" << sp << "]." << slot_field(dc) << " = {};\n";
-                    }
-                    break;
-                }
-                case 0xB3: { // putstatic
-                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                    int vsp = is_wide_desc(dc) ? (sp - 2) : (sp - 1);
-                    if (cls_map_.count(o)) {
-                        std::string fo = find_field_owner(o, n, true);
-                        out << "    " << sfield_cpp_name(fo, n) << " = S[" << vsp << "]." << slot_field(dc) << ";\n";
-                    }
-                    break;
-                }
-                case 0xB4: { // getfield
-                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                    std::string fo = find_field_owner(o, n, false);
-                    out << "    S[" << (sp - 1) << "]." << slot_field(dc) << " = static_cast<" << cls_struct_name(fo)
-                        << "*>(S[" << (sp - 1) << "].r)->" << field_cpp_name(fo, n) << ";\n";
-                    break;
-                }
-                case 0xB5: { // putfield
-                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                    std::string fo = find_field_owner(o, n, false);
-                    int vsp = is_wide_desc(dc) ? (sp - 2) : (sp - 1);
-                    int osp = vsp - 1;
-                    out << "    static_cast<" << cls_struct_name(fo) << "*>(S[" << osp << "].r)->"
-                        << field_cpp_name(fo, n) << " = S[" << vsp << "]." << slot_field(dc) << ";\n";
-                    break;
-                }
-                case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
-                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                    emit_invoke(out, op, sp, o, n, dc, vgroups);
-                    break;
-                }
-                case 0xBB: { // new
-                    std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
-                    if (cls_map_.count(cn)) {
-                        out << "    " << clinit_name(cn) << "(); S[" << sp << "].r = new " << cls_struct_name(cn) << "();\n";
-                    } else if (cn == "java/lang/StringBuilder") {
-                        out << "    S[" << sp << "].r = new McjStringBuilder();\n";
-                    } else if (cn == "java/util/ArrayList") {
-                        out << "    S[" << sp << "].r = new McjArrayList();\n";
-                    } else if (is_throwable_name(cn)) {
-                        out << "    S[" << sp << "].r = new McjThrowable(" << class_id_for(cn) << ");\n";
-                    } else {
-                        out << "    S[" << sp << "].r = new McjObj(" << class_id_for(cn) << ");\n";
-                    }
-                    break;
-                }
-                case 0xBC: { // newarray
-                    uint8_t at = bc[pc + 1];
-                    const char* ty = "McjIntArray";
-                    if (at == 4) ty = "McjBoolArray";
-                    else if (at == 5) ty = "McjCharArray";
-                    else if (at == 6) ty = "McjFloatArray";
-                    else if (at == 7) ty = "McjDoubleArray";
-                    else if (at == 8) ty = "McjByteArray";
-                    else if (at == 9) ty = "McjShortArray";
-                    else if (at == 11) ty = "McjLongArray";
-                    out << "    S[" << (sp - 1) << "].r = new " << ty << "(S[" << (sp - 1) << "].i);\n";
-                    break;
-                }
-                case 0xBD: out << "    S[" << (sp - 1) << "].r = new McjObjArray(S[" << (sp - 1) << "].i);\n"; break;
-                case 0xBE: out << "    S[" << (sp - 1) << "].i = mcj_array_len(S[" << (sp - 1) << "].r);\n"; break;
-                case 0xBF: out << "    throw S[" << (sp - 1) << "].r;\n"; break;
-                case 0xC0: break; // checkcast (passes through)
-                case 0xC1: {
-                    std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
-                    out << "    S[" << (sp - 1) << "].i = mcj_is_instance(S[" << (sp - 1) << "].r, " << class_id_for(cn) << ") ? 1 : 0;\n";
-                    break;
-                }
-                case 0xC2: case 0xC3: break;
-                default: break;
-            }
-            pc += len;
-        }
-
-        if (has_ex) {
-            out << "    } catch (McjObj* __ex) {\n";
-            for (const auto& ex : m.code.exceptions) {
-                out << "        if (__pc >= " << ex.start_pc << " && __pc < " << ex.end_pc;
-                if (!ex.catch_type.empty()) {
-                    out << " && mcj_is_instance(__ex, " << class_id_for(ex.catch_type) << ")";
-                }
-                out << ") { S[0].r = __ex; __entry = " << ex.handler_pc << "; continue; }\n";
-            }
-            out << "        throw;\n    } }\n";
-        }
-        out << "}\n\n";
-    }
-
-    template <typename VMap>
-    void emit_invoke(std::ostringstream& out, uint8_t op, int sp,
-                     const std::string& o, const std::string& n, const std::string& dc,
-                     const VMap& vgroups) {
-        auto mp = parse_method_param_descs(dc);
-        std::string ret = parse_method_return_desc(dc);
-        bool is_static = (op == 0xB8);
-
-        int total_slots = is_static ? 0 : 1;
-        for (const auto& pd : mp) total_slots += is_wide_desc(pd) ? 2 : 1;
-        int base = sp - total_slots;
-        std::vector<int> arg_slots;
-        int cur = is_static ? base : base + 1;
-        for (const auto& pd : mp) {
-            arg_slots.push_back(cur);
-            cur += is_wide_desc(pd) ? 2 : 1;
-        }
-
-        // Handle built-in stdlib calls directly!
-        if (o == "java/lang/Object" && n == "<init>") return;
-        if (o == "java/lang/Enum" && n == "<init>") {
-            out << "    static_cast<McjEnumBase*>(S[" << base << "].r)->enum_name = static_cast<McjString*>(S[" << arg_slots[0] << "].r);\n";
-            out << "    static_cast<McjEnumBase*>(S[" << base << "].r)->enum_ordinal = S[" << arg_slots[1] << "].i;\n";
-            return;
-        }
-        if (o == "java/lang/Enum" && n == "ordinal") {
-            out << "    S[" << base << "].i = static_cast<McjEnumBase*>(S[" << base << "].r)->enum_ordinal;\n";
-            return;
-        }
-        if (o == "java/lang/Enum" && n == "name") {
-            out << "    S[" << base << "].r = static_cast<McjEnumBase*>(S[" << base << "].r)->enum_name;\n";
-            return;
-        }
-        if (n == "clone" && !o.empty() && o[0] == '[') {
-            out << "    S[" << base << "].r = mcj_array_clone(S[" << base << "].r);\n";
-            return;
-        }
-        if (o == "java/lang/StringBuilder") {
-            if (n == "<init>") {
-                if (mp.size() == 1 && mp[0] == "Ljava/lang/String;") {
-                    out << "    static_cast<McjStringBuilder*>(S[" << base << "].r)->buf = mcj_to_str(S[" << arg_slots[0] << "].r);\n";
-                }
-                return;
-            }
-            if (n == "append" && mp.size() == 1) {
-                std::string p = mp[0];
-                out << "    { auto* __sb = static_cast<McjStringBuilder*>(S[" << base << "].r); ";
-                if (p == "Ljava/lang/String;" || p == "Ljava/lang/Object;") out << "__sb->buf += mcj_to_str(S[" << arg_slots[0] << "].r);";
-                else if (p == "I") out << "__sb->buf += std::to_string(S[" << arg_slots[0] << "].i);";
-                else if (p == "J") out << "__sb->buf += std::to_string(S[" << arg_slots[0] << "].j);";
-                else if (p == "F") out << "__sb->buf += std::to_string(S[" << arg_slots[0] << "].f);";
-                else if (p == "D") out << "__sb->buf += std::to_string(S[" << arg_slots[0] << "].d);";
-                else if (p == "Z") out << "__sb->buf += (S[" << arg_slots[0] << "].i ? \"true\" : \"false\");";
-                else if (p == "C") out << "__sb->buf.push_back(char(S[" << arg_slots[0] << "].i));";
-                out << " S[" << base << "].r = __sb; }\n";
-                return;
-            }
-            if (n == "toString") {
-                out << "    S[" << base << "].r = mcj_str(static_cast<McjStringBuilder*>(S[" << base << "].r)->buf);\n";
-                return;
-            }
-        }
-        if (o == "java/io/PrintStream" && (n == "println" || n == "print")) {
-            std::string nl = (n == "println") ? " << '\\n'" : "";
-            out << "    { auto& __os = static_cast<McjPrintStream*>(S[" << base << "].r)->is_err ? std::cerr : std::cout; __os";
-            if (mp.size() == 1) {
-                std::string p = mp[0];
-                if (p == "I") out << " << S[" << arg_slots[0] << "].i";
-                else if (p == "J") out << " << S[" << arg_slots[0] << "].j";
-                else if (p == "F") out << " << S[" << arg_slots[0] << "].f";
-                else if (p == "D") out << " << S[" << arg_slots[0] << "].d";
-                else if (p == "Z") out << " << (S[" << arg_slots[0] << "].i ? \"true\" : \"false\")";
-                else if (p == "C") out << " << char(S[" << arg_slots[0] << "].i)";
-                else out << " << mcj_to_str(S[" << arg_slots[0] << "].r)";
-            }
-            out << nl << "; }\n";
-            return;
-        }
-        if (o == "java/lang/String") {
-            if (n == "equals") { out << "    S[" << base << "].i = (S[" << base << "].r && S[" << base << "].r->mcj_equals(S[" << arg_slots[0] << "].r)) ? 1 : 0;\n"; return; }
-            if (n == "length") { out << "    S[" << base << "].i = int32_t(static_cast<McjString*>(S[" << base << "].r)->val.size());\n"; return; }
-            if (n == "charAt") { out << "    S[" << base << "].i = uint8_t(static_cast<McjString*>(S[" << base << "].r)->val[S[" << arg_slots[0] << "].i]);\n"; return; }
-            if (n == "toString") return;
-            if (n == "valueOf" && mp.size() == 1) {
-                if (mp[0] == "I") out << "    S[" << base << "].r = mcj_str(std::to_string(S[" << arg_slots[0] << "].i));\n";
-                else if (mp[0] == "J") out << "    S[" << base << "].r = mcj_str(std::to_string(S[" << arg_slots[0] << "].j));\n";
-                else out << "    S[" << base << "].r = mcj_str(mcj_to_str(S[" << arg_slots[0] << "].r));\n";
-                return;
-            }
-        }
-        if (is_throwable_name(o)) {
-            if (n == "<init>") {
-                if (mp.size() == 1 && mp[0] == "Ljava/lang/String;") {
-                    out << "    static_cast<McjThrowable*>(S[" << base << "].r)->message = static_cast<McjString*>(S[" << arg_slots[0] << "].r);\n";
-                }
-                return;
-            }
-            if (n == "getMessage") {
-                out << "    S[" << base << "].r = static_cast<McjThrowable*>(S[" << base << "].r)->message;\n";
-                return;
-            }
-        }
-        if (o == "java/lang/Integer") {
-            if (n == "valueOf" && mp.size() == 1 && mp[0] == "I") { out << "    S[" << base << "].r = new McjBoxInt(S[" << arg_slots[0] << "].i);\n"; return; }
-            if (n == "intValue") { out << "    S[" << base << "].i = static_cast<McjBoxInt*>(S[" << base << "].r)->v;\n"; return; }
-            if (n == "parseInt") { out << "    S[" << base << "].i = std::stoi(mcj_to_str(S[" << arg_slots[0] << "].r));\n"; return; }
-        }
-        if (o == "java/lang/Long") {
-            if (n == "valueOf" && mp.size() == 1 && mp[0] == "J") { out << "    S[" << base << "].r = new McjBoxLong(S[" << arg_slots[0] << "].j);\n"; return; }
-            if (n == "longValue") { out << "    S[" << base << "].j = static_cast<McjBoxLong*>(S[" << base << "].r)->v;\n"; return; }
-        }
-        if (o == "java/lang/Double") {
-            if (n == "valueOf" && mp.size() == 1 && mp[0] == "D") { out << "    S[" << base << "].r = new McjBoxDouble(S[" << arg_slots[0] << "].d);\n"; return; }
-            if (n == "doubleValue") { out << "    S[" << base << "].d = static_cast<McjBoxDouble*>(S[" << base << "].r)->v;\n"; return; }
-        }
-        if (o == "java/lang/Boolean") {
-            if (n == "valueOf" && mp.size() == 1 && mp[0] == "Z") { out << "    S[" << base << "].r = new McjBoxBool(S[" << arg_slots[0] << "].i);\n"; return; }
-            if (n == "booleanValue") { out << "    S[" << base << "].i = static_cast<McjBoxBool*>(S[" << base << "].r)->v;\n"; return; }
-        }
-        if (o == "java/util/ArrayList" || o == "java/util/List" || o == "java/util/Collection" || o == "java/lang/Iterable") {
-            if (n == "<init>") return;
-            if (n == "add" && mp.size() == 1) { out << "    static_cast<McjArrayList*>(S[" << base << "].r)->items.push_back(S[" << arg_slots[0] << "].r); S[" << base << "].i = 1;\n"; return; }
-            if (n == "get" && mp.size() == 1) { out << "    S[" << base << "].r = static_cast<McjArrayList*>(S[" << base << "].r)->items[S[" << arg_slots[0] << "].i];\n"; return; }
-            if (n == "size") { out << "    S[" << base << "].i = int32_t(static_cast<McjArrayList*>(S[" << base << "].r)->items.size());\n"; return; }
-            if (n == "iterator") { out << "    S[" << base << "].r = new McjIterator(static_cast<McjArrayList*>(S[" << base << "].r));\n"; return; }
-        }
-        if (o == "java/util/Iterator") {
-            if (n == "hasNext") { out << "    { auto* __it = static_cast<McjIterator*>(S[" << base << "].r); S[" << base << "].i = (__it->idx < __it->list->items.size()) ? 1 : 0; }\n"; return; }
-            if (n == "next") { out << "    { auto* __it = static_cast<McjIterator*>(S[" << base << "].r); S[" << base << "].r = __it->list->items[__it->idx++]; }\n"; return; }
-        }
-        if (o == "java/lang/System") {
-            if (n == "nanoTime") { out << "    S[" << base << "].j = mcj_nano_time();\n"; return; }
-            if (n == "currentTimeMillis") { out << "    S[" << base << "].j = mcj_current_millis();\n"; return; }
-            if (n == "exit") { out << "    std::exit(S[" << arg_slots[0] << "].i);\n"; return; }
-        }
-        if (o == "java/lang/Math") {
-            if (n == "abs" && mp.size() == 1) {
-                char sf = slot_field(mp[0]);
-                out << "    S[" << base << "]." << sf << " = std::abs(S[" << arg_slots[0] << "]." << sf << ");\n"; return;
-            }
-            if (n == "sqrt") { out << "    S[" << base << "].d = std::sqrt(S[" << arg_slots[0] << "].d);\n"; return; }
-            if (n == "max" && mp.size() == 2) {
-                char sf = slot_field(mp[0]);
-                out << "    S[" << base << "]." << sf << " = std::max(S[" << arg_slots[0] << "]." << sf << ", S[" << arg_slots[1] << "]." << sf << ");\n"; return;
-            }
-            if (n == "min" && mp.size() == 2) {
-                char sf = slot_field(mp[0]);
-                out << "    S[" << base << "]." << sf << " = std::min(S[" << arg_slots[0] << "]." << sf << ", S[" << arg_slots[1] << "]." << sf << ");\n"; return;
-            }
-        }
-
-        // User-defined method call!
-        if (is_static) {
-            const ParsedClass* impl = find_method_impl(o, n, dc);
-            if (!impl) return;
-            out << "    " << clinit_name(impl->name) << "(); ";
-            if (ret != "V") out << "S[" << base << "]." << slot_field(ret) << " = ";
-            out << fn_name(impl->name, n, dc) << "(";
-            for (size_t i = 0; i < mp.size(); ++i) {
-                if (i) out << ", ";
-                out << "S[" << arg_slots[i] << "]." << slot_field(mp[i]);
-            }
-            out << ");\n";
-        } else if (op == 0xB7) { // invokespecial (<init> or super.foo)
-            const ParsedClass* impl = find_method_impl(o, n, dc);
-            if (!impl) return;
-            out << "    ";
-            if (ret != "V") out << "S[" << base << "]." << slot_field(ret) << " = ";
-            out << fn_name(impl->name, n, dc) << "(S[" << base << "].r";
-            for (size_t i = 0; i < mp.size(); ++i) out << ", S[" << arg_slots[i] << "]." << slot_field(mp[i]);
-            out << ");\n";
-        } else { // invokevirtual / invokeinterface
-            bool in_vdisp = false;
-            for (const auto& kv : vgroups) {
-                if (kv.first.name == n && kv.first.desc == dc) { in_vdisp = true; break; }
-            }
-            if (in_vdisp) {
-                out << "    ";
-                if (ret != "V") out << "S[" << base << "]." << slot_field(ret) << " = ";
-                out << vdisp_name(n, dc) << "(S[" << base << "].r";
-                for (size_t i = 0; i < mp.size(); ++i) out << ", S[" << arg_slots[i] << "]." << slot_field(mp[i]);
-                out << ");\n";
-            } else if (n == "toString" && dc == "()Ljava/lang/String;") {
-                out << "    S[" << base << "].r = mcj_str(mcj_to_str(S[" << base << "].r));\n";
-            } else if (n == "equals" && dc == "(Ljava/lang/Object;)Z") {
-                out << "    S[" << base << "].i = (S[" << base << "].r && S[" << base << "].r->mcj_equals(S[" << arg_slots[0] << "].r)) ? 1 : 0;\n";
-            }
-        }
-    }
-};
-
-std::string find_ndk_arm64_clangxx(const std::string& sdk_dir) {
+std::string find_ndk_arm64_tool(const std::string& sdk_dir, const std::string& tool_suffix, bool api_prefixed) {
     fs::path ndk_root = fs::path(sdk_dir) / "ndk";
     std::error_code ec;
     if (!fs::is_directory(ndk_root, ec)) return "";
@@ -1291,38 +1451,187 @@ std::string find_ndk_arm64_clangxx(const std::string& sdk_dir) {
     if (vers.empty()) return "";
     std::sort(vers.begin(), vers.end());
     fs::path bin_dir = fs::path(vers.back()) / "toolchains/llvm/prebuilt/linux-x86_64/bin";
+    if (!api_prefixed) {
+        fs::path cand = bin_dir / tool_suffix;
+        return fs::is_regular_file(cand, ec) ? cand.string() : "";
+    }
     for (int api : {26, 28, 30, 34, 35, 24, 21}) {
-        fs::path cand = bin_dir / ("aarch64-linux-android" + std::to_string(api) + "-clang++");
+        fs::path cand = bin_dir / ("aarch64-linux-android" + std::to_string(api) + "-" + tool_suffix);
         if (fs::is_regular_file(cand, ec)) return cand.string();
     }
     return "";
 }
 
+std::string locate_runtime_dir() {
+    if (const char* env = std::getenv("MCJ_RUNTIME_DIR"); env && *env) {
+        std::error_code ec;
+        if (fs::is_regular_file(fs::path(env) / "mcj_rt.h", ec)) return env;
+    }
+    std::vector<fs::path> candidates;
+    char exe_buf[4096];
+    ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        fs::path exe_dir = fs::path(exe_buf).parent_path();
+        candidates.push_back(exe_dir / "../src/native/runtime");
+        candidates.push_back(exe_dir / "../../src/native/runtime");
+        candidates.push_back(exe_dir / "../share/mcj/runtime");
+    }
+    candidates.push_back(fs::current_path() / "src/native/runtime");
+
+    std::error_code ec;
+    for (const auto& dir : candidates) {
+        if (!fs::is_regular_file(dir / "mcj_rt.h", ec)) continue;
+        // Require at least one .cpp to treat it as the full precompiled static library runtime
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            if (e.is_regular_file() && ends_with(e.path().string(), ".cpp")) {
+                return fs::weakly_canonical(dir, ec).string();
+            }
+        }
+    }
+    return "";
+}
+
+bool run_shell_cmd(const std::string& cmd, std::string& out_log) {
+    FILE* p = popen((cmd + " 2>&1").c_str(), "r");
+    if (!p) {
+        out_log = "failed to spawn: " + cmd;
+        return false;
+    }
+    char buf[512];
+    while (fgets(buf, sizeof(buf), p)) out_log += buf;
+    return pclose(p) == 0;
+}
+
+// Compile & cache src/native/runtime/*.cpp -> libmcj_rt_<target>_<hash>.a
+bool ensure_runtime_static_lib(const std::string& rt_dir,
+                               const std::string& cxx,
+                               const std::string& ar_tool,
+                               const AotOptions& opts,
+                               std::string& lib_path_out,
+                               std::string& err_out) {
+    std::vector<fs::path> rt_cpps;
+    std::vector<fs::path> all_files;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(rt_dir, ec)) {
+        if (!e.is_regular_file()) continue;
+        std::string p = e.path().string();
+        if (ends_with(p, ".cpp") && !ends_with(p, "_test.cpp")) {
+            rt_cpps.push_back(e.path());
+            all_files.push_back(e.path());
+        } else if (ends_with(p, ".h") || ends_with(p, ".def") || ends_with(p, ".hpp")) {
+            all_files.push_back(e.path());
+        }
+    }
+    std::sort(rt_cpps.begin(), rt_cpps.end());
+    std::sort(all_files.begin(), all_files.end());
+
+    // Hash all runtime sources + compiler/target flags for deterministic cache key
+    uint64_t h = fnv1a_64(opts.target + "|" + cxx + "|O" + std::to_string(opts.opt_level) +
+                          (opts.shared_lib ? "|pic" : "|nopic"));
+    for (const auto& f : all_files) {
+        std::string content;
+        read_file_string(f.string(), content);
+        h = fnv1a_64(f.filename().string(), h);
+        h = fnv1a_64(content, h);
+    }
+
+    fs::path cache_dir = fs::path(get_cache_dir()) / "aot-rt";
+    fs::create_directories(cache_dir, ec);
+    fs::path lib_p = cache_dir / ("libmcj_rt_" + opts.target + "_" + hex64(h) + ".a");
+    if (fs::is_regular_file(lib_p, ec) && fs::file_size(lib_p, ec) > 0) {
+        lib_path_out = lib_p.string();
+        return true;
+    }
+
+    fs::path obj_dir = cache_dir / ("obj_" + hex64(h));
+    fs::create_directories(obj_dir, ec);
+
+    std::string extra_c = (opts.target == "android-arm64")
+        ? (opts.shared_lib ? " -fPIC" : " -fPIE")
+        : (opts.shared_lib ? " -fPIC" : " -march=native");
+
+    std::vector<std::string> objs(rt_cpps.size());
+    std::atomic<bool> failed{false};
+    std::mutex err_mtx;
+    std::string first_err;
+
+    parallel_for(rt_cpps.size(), [&](size_t i) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        std::string obj = (obj_dir / (rt_cpps[i].stem().string() + ".o")).string();
+        objs[i] = obj;
+        std::string cmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
+                          extra_c + " -I\"" + rt_dir + "\" -c \"" + rt_cpps[i].string() + "\" -o \"" + obj + "\"";
+        std::string log;
+        if (!run_shell_cmd(cmd, log)) {
+            failed.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(err_mtx);
+            if (first_err.empty()) first_err = "Failed compiling runtime " + rt_cpps[i].filename().string() + ":\n" + log;
+        }
+    }, opts.jobs > 0 ? size_t(opts.jobs) : 0);
+
+    if (failed.load()) {
+        err_out = first_err;
+        return false;
+    }
+
+    fs::path tmp_lib = lib_p.string() + ".tmp." + std::to_string(::getpid());
+    std::ostringstream ar_cmd;
+    ar_cmd << "\"" << ar_tool << "\" rcs \"" << tmp_lib.string() << "\"";
+    for (const auto& o : objs) ar_cmd << " \"" << o << "\"";
+    std::string ar_log;
+    if (!run_shell_cmd(ar_cmd.str(), ar_log)) {
+        err_out = "Failed archiving libmcj_rt.a:\n" + ar_log;
+        return false;
+    }
+    fs::rename(tmp_lib, lib_p, ec);
+    fs::remove_all(obj_dir, ec);
+    lib_path_out = lib_p.string();
+    return true;
+}
+
 } // namespace
 
-bool compile_classes_to_native(
-    const std::vector<std::vector<uint8_t>>& class_buffers,
+bool compile_program_to_native(
+    const AotProgram& program,
     const AotOptions& opts,
     std::string& err_out) {
     Timer t_total;
-    std::vector<ParsedClass> parsed;
-    parsed.reserve(class_buffers.size());
-    for (const auto& buf : class_buffers) {
-        ParsedClass pc;
-        if (!parse_class_full(buf.data(), buf.size(), pc)) {
-            err_out = "failed to parse .class buffer for AOT compilation";
-            return false;
-        }
-        parsed.push_back(std::move(pc));
+    if (program.classes.empty()) {
+        err_out = "no classes provided for AOT compilation";
+        return false;
     }
 
+    // Pass 1: Context, Indy discovery, and Dispatch table construction
     Timer t_gen;
-    AotEmitter emitter(std::move(parsed));
-    std::string main_cls = emitter.find_main_class(opts.main_class);
-    std::string cpp_src = emitter.generate_cpp(main_cls, !opts.shared_lib);
-    double ms_gen = t_gen.elapsed_ms();
+    AotContext ctx(program);
+    aot_discover_indy_sites(ctx);
+    ctx.build_dispatch_tables();
+    std::string main_cls = ctx.resolve_main_class(opts.main_class);
 
+    // Check if full precompiled runtime exists under src/native/runtime/
+    std::string rt_dir = locate_runtime_dir();
+    bool use_precompiled_rt = !rt_dir.empty();
+
+    // Single-file --emit-cpp mode
     if (opts.emit_cpp_only) {
+        std::ostringstream out;
+        if (use_precompiled_rt) {
+            out << "#include \"mcj_rt.h\"\n\n";
+        } else {
+            out << MCJ_FALLBACK_RT_HEADER << "\n";
+        }
+        ctx.emit_common_header(out, /*include_rt_header=*/false, /*emit_pragma_once=*/false);
+        out << "\n";
+        ctx.emit_dispatch_unit(out);
+        for (const auto* c : ctx.topo_order()) {
+            for (const auto& m : c->methods) {
+                if (ctx.is_method_compiled(*c, m)) aot_emit_method_body(out, ctx, *c, m);
+            }
+            ctx.emit_class_clinit_and_hooks(out, *c);
+        }
+        ctx.emit_meta_unit(out, main_cls, !opts.shared_lib, opts.embed_resources);
+        std::string cpp_src = out.str();
         if (!write_file_bytes(opts.output_path, reinterpret_cast<const uint8_t*>(cpp_src.data()), cpp_src.size())) {
             err_out = "failed to write C++ output: " + opts.output_path;
             return false;
@@ -1330,61 +1639,223 @@ bool compile_classes_to_native(
         return true;
     }
 
-    std::string cpp_path = opts.keep_cpp ? (opts.output_path + ".cpp")
-                                         : (get_cache_dir() + "/aot-" + hex64(fnv1a_64(cpp_src)) + ".cpp");
-    if (!write_file_bytes(cpp_path, reinterpret_cast<const uint8_t*>(cpp_src.data()), cpp_src.size())) {
-        err_out = "failed to write temporary C++ file: " + cpp_path;
-        return false;
-    }
-
-    fs::path out_p(opts.output_path);
-    if (out_p.has_parent_path()) {
-        std::error_code ec;
-        fs::create_directories(out_p.parent_path(), ec);
-    }
-
-    std::string cxx;
-    std::string extra_flags;
+    // Choose compiler & archiver
+    std::string cxx, ar_tool, cc_extra, ld_extra;
     if (opts.target == "android-arm64") {
         std::string sdk = detect_android_sdk();
-        cxx = find_ndk_arm64_clangxx(sdk);
+        cxx = find_ndk_arm64_tool(sdk, "clang++", true);
+        ar_tool = find_ndk_arm64_tool(sdk, "llvm-ar", false);
+        if (ar_tool.empty()) ar_tool = "ar";
         if (cxx.empty()) {
             err_out = "Android NDK aarch64-linux-android*-clang++ not found under " + sdk + "/ndk";
             return false;
         }
-        extra_flags = opts.shared_lib ? " -shared -fPIC" : " -fPIE -pie";
+        cc_extra = opts.shared_lib ? " -fPIC" : " -fPIE";
+        ld_extra = (opts.shared_lib ? " -shared -fPIC" : " -fPIE -pie") + std::string(use_precompiled_rt ? " -lz" : "");
     } else {
         cxx = "g++";
-        extra_flags = opts.shared_lib ? " -shared -fPIC" : " -march=native";
+        ar_tool = "ar";
+        cc_extra = opts.shared_lib ? " -fPIC" : " -march=native";
+        ld_extra = (opts.shared_lib ? " -shared -fPIC" : " -march=native") +
+                   std::string(" -pthread") + std::string(use_precompiled_rt ? " -lz" : "");
+    }
+
+    // Ensure cached libmcj_rt.a if src/native/runtime/ is available
+    std::string rt_lib_path;
+    if (use_precompiled_rt) {
+        if (!ensure_runtime_static_lib(rt_dir, cxx, ar_tool, opts, rt_lib_path, err_out)) {
+            return false;
+        }
+    }
+
+    // Prepare temp build directory (or keep directory alongside output_path)
+    uint64_t build_hash = fnv1a_64(opts.output_path + "|" + main_cls + "|" + std::to_string(program.classes.size()) +
+                                   "|" + std::to_string(::getpid()));
+    fs::path work_dir = opts.keep_cpp
+        ? fs::path(opts.output_path + ".mcj_cpp")
+        : (fs::path(get_cache_dir()) / ("aot-build-" + hex64(build_hash)));
+    std::error_code ec;
+    fs::create_directories(work_dir, ec);
+
+    std::string inc_flag;
+    if (use_precompiled_rt) {
+        inc_flag = " -I\"" + rt_dir + "\" -I\"" + work_dir.string() + "\"";
+    } else {
+        std::string fb_rt = (work_dir / "mcj_rt.h").string();
+        if (!write_file_bytes(fb_rt, reinterpret_cast<const uint8_t*>(MCJ_FALLBACK_RT_HEADER),
+                              std::strlen(MCJ_FALLBACK_RT_HEADER))) {
+            err_out = "failed to write fallback mcj_rt.h";
+            return false;
+        }
+        inc_flag = " -I\"" + work_dir.string() + "\"";
+    }
+
+    // Decide single-TU vs multi-TU
+    size_t nclasses = ctx.topo_order().size();
+    size_t max_per_tu = opts.max_classes_per_tu > 0 ? size_t(opts.max_classes_per_tu) : 24;
+    bool multi_tu = nclasses > max_per_tu;
+
+    std::vector<std::string> tu_cpps;
+    if (!multi_tu) {
+        std::ostringstream out;
+        ctx.emit_common_header(out, /*include_rt_header=*/true, /*emit_pragma_once=*/false);
+        out << "\n";
+        ctx.emit_dispatch_unit(out);
+        for (const auto* c : ctx.topo_order()) {
+            for (const auto& m : c->methods) {
+                if (ctx.is_method_compiled(*c, m)) aot_emit_method_body(out, ctx, *c, m);
+            }
+            ctx.emit_class_clinit_and_hooks(out, *c);
+        }
+        ctx.emit_meta_unit(out, main_cls, !opts.shared_lib, opts.embed_resources);
+        std::string cpp_path = (work_dir / "aot_all.cpp").string();
+        std::string src = out.str();
+        if (!write_file_bytes(cpp_path, reinterpret_cast<const uint8_t*>(src.data()), src.size())) {
+            err_out = "failed to write " + cpp_path;
+            return false;
+        }
+        tu_cpps.push_back(cpp_path);
+    } else {
+        // Multi-TU emission: aot_common.h + aot_meta.cpp + aot_dispatch.cpp + aot_unit_k.cpp
+        {
+            std::ostringstream hdr;
+            ctx.emit_common_header(hdr, /*include_rt_header=*/true);
+            std::string s = hdr.str();
+            if (!write_file_bytes((work_dir / "aot_common.h").string(),
+                                  reinterpret_cast<const uint8_t*>(s.data()), s.size())) {
+                err_out = "failed to write aot_common.h";
+                return false;
+            }
+        }
+        {
+            std::ostringstream meta;
+            meta << "#include \"aot_common.h\"\n\n";
+            ctx.emit_meta_unit(meta, main_cls, !opts.shared_lib, opts.embed_resources);
+            std::string p = (work_dir / "aot_meta.cpp").string();
+            std::string s = meta.str();
+            write_file_bytes(p, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+            tu_cpps.push_back(p);
+        }
+        {
+            std::ostringstream disp;
+            disp << "#include \"aot_common.h\"\n\n";
+            ctx.emit_dispatch_unit(disp);
+            std::string p = (work_dir / "aot_dispatch.cpp").string();
+            std::string s = disp.str();
+            write_file_bytes(p, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+            tu_cpps.push_back(p);
+        }
+
+        size_t num_units = (nclasses + max_per_tu - 1) / max_per_tu;
+        std::vector<std::string> unit_paths(num_units);
+        parallel_for(num_units, [&](size_t u) {
+            size_t begin = u * max_per_tu;
+            size_t end = std::min(begin + max_per_tu, nclasses);
+            std::ostringstream out;
+            out << "#include \"aot_common.h\"\n\n";
+            for (size_t i = begin; i < end; ++i) {
+                const ParsedClass* c = ctx.topo_order()[i];
+                for (const auto& m : c->methods) {
+                    if (ctx.is_method_compiled(*c, m)) aot_emit_method_body(out, ctx, *c, m);
+                }
+                ctx.emit_class_clinit_and_hooks(out, *c);
+            }
+            std::string p = (work_dir / ("aot_unit_" + std::to_string(u) + ".cpp")).string();
+            std::string s = out.str();
+            write_file_bytes(p, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+            unit_paths[u] = std::move(p);
+        }, opts.jobs > 0 ? size_t(opts.jobs) : 0);
+
+        for (auto& up : unit_paths) tu_cpps.push_back(std::move(up));
+    }
+    double ms_gen = t_gen.elapsed_ms();
+
+    fs::path out_p(opts.output_path);
+    if (out_p.has_parent_path()) {
+        fs::create_directories(out_p.parent_path(), ec);
     }
 
     Timer t_cc;
-    std::string cmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
-                      extra_flags + " -Wno-unused-label -Wno-unused-variable \"" + cpp_path +
-                      "\" -o \"" + opts.output_path + "\" 2>&1";
-    FILE* p = popen(cmd.c_str(), "r");
-    std::string cc_out;
-    if (p) {
-        char b[512];
-        while (fgets(b, sizeof(b), p)) cc_out += b;
-        int rc = pclose(p);
-        if (!opts.keep_cpp) std::remove(cpp_path.c_str());
-        if (rc != 0) {
+    const std::string warn_flags = " -Wno-unused-label -Wno-unused-variable -Wno-unused-parameter";
+    if (tu_cpps.size() == 1) {
+        std::string cmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
+                          inc_flag + warn_flags + " \"" + tu_cpps[0] + "\"";
+        if (use_precompiled_rt) cmd += " \"" + rt_lib_path + "\"";
+        cmd += ld_extra + " -o \"" + opts.output_path + "\"";
+        std::string cc_out;
+        bool ok = run_shell_cmd(cmd, cc_out);
+        if (!opts.keep_cpp) fs::remove_all(work_dir, ec);
+        if (!ok) {
             err_out = "Native backend compilation failed:\n" + cc_out;
             return false;
         }
     } else {
-        err_out = "Failed to invoke native C++ compiler: " + cxx;
-        return false;
+        // Parallel compile every TU -> .o, then link once
+        std::vector<std::string> objs(tu_cpps.size());
+        std::atomic<bool> failed{false};
+        std::mutex err_mtx;
+        std::string first_err;
+
+        parallel_for(tu_cpps.size(), [&](size_t i) {
+            if (failed.load(std::memory_order_relaxed)) return;
+            std::string obj = tu_cpps[i] + ".o";
+            objs[i] = obj;
+            std::string cmd = "\"" + cxx + "\" -std=c++20 -O" + std::to_string(opts.opt_level) +
+                              cc_extra + inc_flag + warn_flags + " -c \"" + tu_cpps[i] + "\" -o \"" + obj + "\"";
+            std::string log;
+            if (!run_shell_cmd(cmd, log)) {
+                failed.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(err_mtx);
+                if (first_err.empty()) first_err = "Native TU compilation failed (" + tu_cpps[i] + "):\n" + log;
+            }
+        }, opts.jobs > 0 ? size_t(opts.jobs) : 0);
+
+        if (failed.load()) {
+            if (!opts.keep_cpp) fs::remove_all(work_dir, ec);
+            err_out = first_err;
+            return false;
+        }
+
+        std::ostringstream ld_cmd;
+        ld_cmd << "\"" << cxx << "\"";
+        for (const auto& o : objs) ld_cmd << " \"" << o << "\"";
+        if (use_precompiled_rt) ld_cmd << " \"" << rt_lib_path << "\"";
+        ld_cmd << ld_extra << " -o \"" << opts.output_path << "\"";
+        std::string ld_out;
+        bool ok = run_shell_cmd(ld_cmd.str(), ld_out);
+        if (!opts.keep_cpp) fs::remove_all(work_dir, ec);
+        if (!ok) {
+            err_out = "Native backend linking failed:\n" + ld_out;
+            return false;
+        }
     }
     double ms_cc = t_cc.elapsed_ms();
 
     if (opts.stats) {
-        std::cerr << "[mcj aot] " << class_buffers.size() << " class(es) -> " << opts.output_path
-                  << " (" << opts.target << (opts.shared_lib ? " .so" : " elf") << ") in "
-                  << t_total.elapsed_ms() << " ms (ir-gen=" << ms_gen << "ms, native-cc=" << ms_cc << "ms)\n";
+        std::cerr << "[mcj aot] " << nclasses << " class(es)"
+                  << (tu_cpps.size() > 1 ? (" [" + std::to_string(tu_cpps.size()) + " TUs]") : "")
+                  << " -> " << opts.output_path << " (" << opts.target << (opts.shared_lib ? " .so" : " elf")
+                  << ") in " << t_total.elapsed_ms() << " ms (ir-gen=" << ms_gen << "ms, native-cc=" << ms_cc << "ms)\n";
     }
     return true;
+}
+
+bool compile_classes_to_native(
+    const std::vector<std::vector<uint8_t>>& class_buffers,
+    const AotOptions& opts,
+    std::string& err_out) {
+    AotProgram prog;
+    prog.classes.reserve(class_buffers.size());
+    for (const auto& buf : class_buffers) {
+        ParsedClass pc;
+        if (!parse_class_full(buf.data(), buf.size(), pc)) {
+            err_out = "failed to parse .class buffer for AOT compilation";
+            return false;
+        }
+        prog.classes.push_back(std::move(pc));
+    }
+    prog.main_class = opts.main_class;
+    return compile_program_to_native(prog, opts, err_out);
 }
 
 } // namespace mcj
