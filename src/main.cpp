@@ -53,8 +53,11 @@ void print_usage() {
         "  --no-shake-methods         Disable method-level RTA tree-shaking (use class-level only)\n"
         "  --no-resources             Do not embed non-.class JAR resources in AOT binary\n"
         "  --release-version <N>      Target Java version for Multi-Release JARs (default: 25)\n"
-        "  -j, --jobs <N>             Parallel C++ compilation jobs for AOT (default: auto)\n"
+        "  --gc <stw|none>            AOT GC mode: stw (default, stop-the-world) or none (block allocator)\n"
+        "  -j[N], --jobs[=N]          Parallel C++ compilation jobs for AOT (0 or bare -j = auto)\n"
         "  --max-classes-per-tu <N>   Classes per generated AOT C++ translation unit (default: 24)\n"
+        "  --max-loc-per-tu <N>       Target LOC budget per generated AOT C++ TU (default: 3000; 0 = class-count only)\n"
+        "  --no-obj-cache             Disable incremental per-TU .o disk cache for AOT builds\n"
         "  --emit-cpp                 Write generated AOT C++ source instead of invoking C++ compiler\n"
         "  --keep-cpp                 Keep generated intermediate .cpp file(s) alongside AOT binary\n"
         "  -O0..-O3                   AOT native optimization level (default: -O3)\n"
@@ -180,6 +183,173 @@ std::vector<std::string> expand_cli_args(int argc, char** argv, int start_idx) {
     return args;
 }
 
+bool parse_nonneg_int(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    int64_t val = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + (c - '0');
+        if (val > 100000000LL) return false;
+    }
+    out = static_cast<int>(val);
+    return true;
+}
+
+bool is_ascii_digits(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+bool validate_gc_mode(const std::string& mode, const char* prefix) {
+    if (mode == "stw" || mode == "none") return true;
+    std::cerr << prefix << ": invalid --gc mode '" << mode << "' (expected 'stw' or 'none')\n";
+    return false;
+}
+
+bool try_parse_aot_shared_flag(
+    const std::vector<std::string>& args,
+    size_t& i,
+    const char* prefix,
+    std::string& gc_mode,
+    int& jobs,
+    int& max_classes_per_tu,
+    int& max_loc_per_tu,
+    bool& no_obj_cache,
+    bool& ok_out) {
+    const std::string& a = args[i];
+    ok_out = true;
+
+    if (a == "--gc") {
+        if (i + 1 >= args.size()) {
+            std::cerr << prefix << ": --gc requires a value ('stw' or 'none')\n";
+            ok_out = false;
+            return true;
+        }
+        gc_mode = args[++i];
+        ok_out = validate_gc_mode(gc_mode, prefix);
+        return true;
+    }
+    if (mcj::starts_with(a, "--gc=")) {
+        gc_mode = a.substr(5);
+        ok_out = validate_gc_mode(gc_mode, prefix);
+        return true;
+    }
+    if (a == "-j") {
+        if (i + 1 < args.size() && is_ascii_digits(args[i + 1])) {
+            int n = 0;
+            if (!parse_nonneg_int(args[++i], n)) {
+                std::cerr << prefix << ": invalid -j value '" << args[i] << "'\n";
+                ok_out = false;
+                return true;
+            }
+            jobs = n;
+        } else {
+            jobs = 0; // bare -j = auto (all cores)
+        }
+        return true;
+    }
+    if (mcj::starts_with(a, "-j") && a.size() > 2) {
+        std::string val = a.substr(2);
+        int n = 0;
+        if (!parse_nonneg_int(val, n)) {
+            std::cerr << prefix << ": invalid -j value '" << val << "'\n";
+            ok_out = false;
+            return true;
+        }
+        jobs = n;
+        return true;
+    }
+    if (a == "--jobs") {
+        if (i + 1 >= args.size()) {
+            std::cerr << prefix << ": --jobs requires a non-negative integer\n";
+            ok_out = false;
+            return true;
+        }
+        std::string val = args[++i];
+        int n = 0;
+        if (!parse_nonneg_int(val, n)) {
+            std::cerr << prefix << ": invalid --jobs value '" << val << "'\n";
+            ok_out = false;
+            return true;
+        }
+        jobs = n;
+        return true;
+    }
+    if (mcj::starts_with(a, "--jobs=")) {
+        std::string val = a.substr(7);
+        int n = 0;
+        if (!parse_nonneg_int(val, n)) {
+            std::cerr << prefix << ": invalid --jobs value '" << val << "'\n";
+            ok_out = false;
+            return true;
+        }
+        jobs = n;
+        return true;
+    }
+    if (a == "--max-classes-per-tu") {
+        if (i + 1 >= args.size()) {
+            std::cerr << prefix << ": --max-classes-per-tu requires a positive integer\n";
+            ok_out = false;
+            return true;
+        }
+        std::string val = args[++i];
+        int n = 0;
+        if (!parse_nonneg_int(val, n) || n <= 0) {
+            std::cerr << prefix << ": invalid --max-classes-per-tu value '" << val << "'\n";
+            ok_out = false;
+            return true;
+        }
+        max_classes_per_tu = n;
+        return true;
+    }
+    if (mcj::starts_with(a, "--max-classes-per-tu=")) {
+        std::string val = a.substr(21);
+        int n = 0;
+        if (!parse_nonneg_int(val, n) || n <= 0) {
+            std::cerr << prefix << ": invalid --max-classes-per-tu value '" << val << "'\n";
+            ok_out = false;
+            return true;
+        }
+        max_classes_per_tu = n;
+        return true;
+    }
+    if (a == "--max-loc-per-tu") {
+        if (i + 1 >= args.size()) {
+            std::cerr << prefix << ": --max-loc-per-tu requires a non-negative integer\n";
+            ok_out = false;
+            return true;
+        }
+        std::string val = args[++i];
+        int n = 0;
+        if (!parse_nonneg_int(val, n)) {
+            std::cerr << prefix << ": invalid --max-loc-per-tu value '" << val << "'\n";
+            ok_out = false;
+            return true;
+        }
+        max_loc_per_tu = n;
+        return true;
+    }
+    if (mcj::starts_with(a, "--max-loc-per-tu=")) {
+        std::string val = a.substr(17);
+        int n = 0;
+        if (!parse_nonneg_int(val, n)) {
+            std::cerr << prefix << ": invalid --max-loc-per-tu value '" << val << "'\n";
+            ok_out = false;
+            return true;
+        }
+        max_loc_per_tu = n;
+        return true;
+    }
+    if (a == "--no-obj-cache") {
+        no_obj_cache = true;
+        return true;
+    }
+    return false;
+}
+
 int run_aot_subcommand(int argc, char** argv) {
     mcj::Timer total_t;
     mcj::AotOptions opts;
@@ -192,8 +362,11 @@ int run_aot_subcommand(int argc, char** argv) {
     bool shake_methods = mcj::AotLoadOptions{}.shake_methods;
     bool embed_resources = true;
     int release_version = 25;
+    std::string gc_mode = "stw";
     int jobs = 0;
     int max_classes_per_tu = 24;
+    int max_loc_per_tu = 3000;
+    bool no_obj_cache = false;
     bool verbose = false;
     bool use_android = false;
     int api_level = 0;
@@ -202,6 +375,12 @@ int run_aot_subcommand(int argc, char** argv) {
     std::vector<std::string> args = expand_cli_args(argc, argv, 2);
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
+        bool flag_ok = true;
+        if (try_parse_aot_shared_flag(args, i, "mcj aot", gc_mode, jobs, max_classes_per_tu,
+                                      max_loc_per_tu, no_obj_cache, flag_ok)) {
+            if (!flag_ok) return 1;
+            continue;
+        }
         if ((a == "-o" || a == "--output") && i + 1 < args.size()) opts.output_path = args[++i];
         else if (a == "--main" && i + 1 < args.size()) opts.main_class = args[++i];
         else if (a == "--target" && i + 1 < args.size()) opts.target = args[++i];
@@ -215,9 +394,6 @@ int run_aot_subcommand(int argc, char** argv) {
         else if (a == "--no-shake-methods") shake_methods = false;
         else if (a == "--no-resources") embed_resources = false;
         else if (a == "--keep" && i + 1 < args.size()) keep_patterns.push_back(args[++i]);
-        else if ((a == "-j" || a == "--jobs") && i + 1 < args.size()) jobs = std::atoi(args[++i].c_str());
-        else if (mcj::starts_with(a, "-j") && a.size() > 2) jobs = std::atoi(a.c_str() + 2);
-        else if (a == "--max-classes-per-tu" && i + 1 < args.size()) max_classes_per_tu = std::atoi(args[++i].c_str());
         else if ((a == "--release-version" || a == "--java-version") && i + 1 < args.size()) {
             release_version = std::atoi(args[++i].c_str());
         }
@@ -295,8 +471,11 @@ int run_aot_subcommand(int argc, char** argv) {
     }
 
 #if __has_include("native/aot_types.h")
+    opts.gc_mode = gc_mode;
     opts.jobs = jobs;
     opts.max_classes_per_tu = max_classes_per_tu;
+    opts.max_loc_per_tu = max_loc_per_tu;
+    opts.no_obj_cache = no_obj_cache;
     opts.all_classes = all_classes || opts.shared_lib;
     opts.embed_resources = embed_resources;
     opts.keep_patterns = keep_patterns;
@@ -307,8 +486,11 @@ int run_aot_subcommand(int argc, char** argv) {
         return 1;
     }
 #else
+    (void)gc_mode;
     (void)jobs;
     (void)max_classes_per_tu;
+    (void)max_loc_per_tu;
+    (void)no_obj_cache;
     // Pre-merge compatibility path until compile_program_to_native lands from aot_compiler
     std::vector<std::vector<uint8_t>> class_bufs = std::move(load_opts.memory_classes);
     for (const auto& inp : bin_inputs) {
@@ -499,8 +681,11 @@ int main(int argc, char** argv) {
     bool aot_shake_methods = mcj::AotLoadOptions{}.shake_methods;
     bool aot_embed_resources = true;
     int aot_release_version = 25;
+    std::string aot_gc_mode = "stw";
     int aot_jobs = 0;
     int aot_max_classes_per_tu = 24;
+    int aot_max_loc_per_tu = 3000;
+    bool aot_no_obj_cache = false;
     bool aot_verbose = false;
     bool write_classes = true;
     bool use_android = true;
@@ -514,6 +699,12 @@ int main(int argc, char** argv) {
 
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
+        bool flag_ok = true;
+        if (try_parse_aot_shared_flag(args, i, "mcj", aot_gc_mode, aot_jobs, aot_max_classes_per_tu,
+                                      aot_max_loc_per_tu, aot_no_obj_cache, flag_ok)) {
+            if (!flag_ok) return 1;
+            continue;
+        }
         if (a == "-h" || a == "--help") { print_usage(); return 0; }
         if (a == "-v" || a == "--version" || a == "-version") {
             std::cout << "mcj 0.4.0\n";
@@ -540,8 +731,6 @@ int main(int argc, char** argv) {
         else if ((a == "--release-version" || a == "--java-version") && i + 1 < args.size()) {
             aot_release_version = std::atoi(args[++i].c_str());
         }
-        else if ((a == "-j" || a == "--jobs") && i + 1 < args.size()) { aot_jobs = std::atoi(args[++i].c_str()); }
-        else if (a == "--max-classes-per-tu" && i + 1 < args.size()) { aot_max_classes_per_tu = std::atoi(args[++i].c_str()); }
         else if (a == "--verbose") { aot_verbose = true; }
         else if (a == "--emit-cpp") { aot_opts.emit_cpp_only = true; }
         else if (a == "--keep-cpp") { aot_opts.keep_cpp = true; }
@@ -759,8 +948,11 @@ int main(int argc, char** argv) {
             std::cerr << "mcj: native AOT load failed: " << aot_err << "\n";
             return 1;
         }
+        aot_opts.gc_mode = aot_gc_mode;
         aot_opts.jobs = aot_jobs;
         aot_opts.max_classes_per_tu = aot_max_classes_per_tu;
+        aot_opts.max_loc_per_tu = aot_max_loc_per_tu;
+        aot_opts.no_obj_cache = aot_no_obj_cache;
         aot_opts.all_classes = aot_all_classes || aot_opts.shared_lib;
         aot_opts.embed_resources = aot_embed_resources;
         aot_opts.keep_patterns = aot_keep_patterns;
@@ -774,6 +966,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 #else
+        (void)aot_gc_mode;
         (void)aot_keep_patterns;
         (void)aot_all_classes;
         (void)aot_shake_methods;
@@ -781,6 +974,8 @@ int main(int argc, char** argv) {
         (void)aot_release_version;
         (void)aot_jobs;
         (void)aot_max_classes_per_tu;
+        (void)aot_max_loc_per_tu;
+        (void)aot_no_obj_cache;
         (void)aot_verbose;
         std::vector<std::vector<uint8_t>> bufs;
         bufs.reserve(emitted.size());
