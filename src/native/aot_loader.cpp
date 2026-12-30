@@ -1081,10 +1081,12 @@ struct LoaderState {
             // Always keep <clinit> on reachable classes
             mark_method(pc->name, "<clinit>", "()V");
 
-            // Enum classes frequently have values()/valueOf() called reflectively
-            if (pc->super_name == "java/lang/Enum") {
+            // Enum classes frequently have values()/valueOf(String) called reflectively
+            if ((pc->access_flags & ACC_ENUM) || pc->super_name == "java/lang/Enum") {
                 for (const auto& m : pc->methods) {
-                    if (m.name == "values" || m.name == "valueOf") {
+                    if ((m.access_flags & ACC_STATIC) &&
+                        ((m.name == "values" && starts_with(m.descriptor, "()")) ||
+                         (m.name == "valueOf" && starts_with(m.descriptor, "(Ljava/lang/String;)")))) {
                         mark_method(pc->name, m.name, m.descriptor);
                     }
                 }
@@ -1136,13 +1138,46 @@ struct LoaderState {
                 {"length", "()I"},
                 {"charAt", "(I)C"},
                 {"finalize", "()V"},
-                // java.util.function.* hooks
+                // java.util.function.* hooks (object + primitive SAMs)
                 {"apply", "(Ljava/lang/Object;)Ljava/lang/Object;"},
                 {"apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"},
+                {"apply", "(I)Ljava/lang/Object;"},
+                {"apply", "(J)Ljava/lang/Object;"},
+                {"apply", "(D)Ljava/lang/Object;"},
+                {"applyAsInt", "(I)I"},
+                {"applyAsInt", "(II)I"},
+                {"applyAsInt", "(Ljava/lang/Object;)I"},
+                {"applyAsInt", "(J)I"},
+                {"applyAsInt", "(D)I"},
+                {"applyAsLong", "(J)J"},
+                {"applyAsLong", "(JJ)J"},
+                {"applyAsLong", "(Ljava/lang/Object;)J"},
+                {"applyAsLong", "(I)J"},
+                {"applyAsLong", "(D)J"},
+                {"applyAsDouble", "(D)D"},
+                {"applyAsDouble", "(DD)D"},
+                {"applyAsDouble", "(Ljava/lang/Object;)D"},
+                {"applyAsDouble", "(I)D"},
+                {"applyAsDouble", "(J)D"},
                 {"test", "(Ljava/lang/Object;)Z"},
+                {"test", "(I)Z"},
+                {"test", "(J)Z"},
+                {"test", "(D)Z"},
                 {"accept", "(Ljava/lang/Object;)V"},
                 {"accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"},
+                {"accept", "(I)V"},
+                {"accept", "(J)V"},
+                {"accept", "(D)V"},
+                {"accept", "(Ljava/lang/Object;I)V"},
+                {"accept", "(Ljava/lang/Object;J)V"},
+                {"accept", "(Ljava/lang/Object;D)V"},
                 {"get", "()Ljava/lang/Object;"},
+                {"getAsInt", "()I"},
+                {"getAsLong", "()J"},
+                {"getAsDouble", "()D"},
+                {"getAsBoolean", "()Z"},
+                // java.util.LinkedHashMap hook
+                {"removeEldestEntry", "(Ljava/util/Map$Entry;)Z"},
                 // java.lang.Number hooks
                 {"intValue", "()I"},
                 {"longValue", "()J"},
