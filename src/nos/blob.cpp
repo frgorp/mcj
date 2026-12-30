@@ -25,7 +25,7 @@ void print(const char* msg) {
     while (msg[n]) ++n;
     raw(SYS_write, 2, Word(msg), n);
 }
-[[noreturn]] void fail(State* s, const char* msg, long rc) {
+[[noreturn]] void fail(const char* msg, long rc) {
     print("mcj-nos: restore: ");
     print(msg);
     char number[24];
@@ -35,18 +35,17 @@ void print(const char* msg) {
     do { *--p = '0' + n % 10; n /= 10; } while (n);
     *--p = ' ';
     print(p);
-    if (s->shm[0]) raw(SYS_unlink, Word(s->shm));
     raw(SYS_exit_group, 42);
     __builtin_unreachable();
 }
-void ok(State* s, long rc, const char* name) {
-    if (rc < 0) fail(s, name, rc);
+void ok(long rc, const char* name) {
+    if (rc < 0) fail(name, rc);
 }
 void clear(Word addr, Word bytes) {
     asm volatile("rep stosb" : "+D"(addr), "+c"(bytes) : "a"(0) : "memory");
 }
-void remap(State* s, Word from, Word to, Word size) {
-    ok(s, raw(SYS_mremap, from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, to), "mremap");
+void remap(Word from, Word to, Word size) {
+    ok(raw(SYS_mremap, from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, to), "mremap");
 }
 void layout(State* s) {
     auto& im = s->image;
@@ -54,16 +53,16 @@ void layout(State* s) {
         auto& m = s->old[i];
         if (m.kind == Vsyscall) continue;
         if (m.kind >= Vvar) {
-            remap(s, m.start, Word(s->bounce[m.kind - Vvar]), m.size);
+            remap(m.start, Word(s->bounce[m.kind - Vvar]), m.size);
         } else if (m.start + m.size <= Word(s) || m.start >= s->island_end) {
-            ok(s, raw(SYS_munmap, m.start, m.size), "munmap");
+            ok(raw(SYS_munmap, m.start, m.size), "munmap");
         }
     }
     for (int i = 0; i < im.h.maps; ++i) {
         const auto& m = im.maps[i];
         if (m.kind == Vsyscall) continue;
         if (m.kind >= Vvar) {
-            remap(s, Word(s->bounce[m.kind - Vvar]), m.start, m.size);
+            remap(Word(s->bounce[m.kind - Vvar]), m.start, m.size);
             continue;
         }
         int flags = MAP_FIXED | (m.shared ? MAP_SHARED : MAP_PRIVATE);
@@ -72,7 +71,7 @@ void layout(State* s) {
         if (m.file < 0) flags |= MAP_ANONYMOUS;
         else fd = im.files[m.file].fd;
         int prot = m.shared ? m.prot : PROT_READ | PROT_WRITE;
-        ok(s, raw(SYS_mmap, m.start, m.size, prot, flags, fd, m.offset), "mmap");
+        ok(raw(SYS_mmap, m.start, m.size, prot, flags, fd, m.offset), "mmap");
     }
 }
 
@@ -91,7 +90,7 @@ void spawn(State* s, int index, Entry entry, Word tid, Word tls, Word clear_tid)
                  "mov %%r12, %%rdi; mov %%r13, %%rsi; call *%%rbx; ud2; 1:"
                  : "+a"(result) : "D"(Flags), "S"(top), "d"(tid), "r"(ctid),
                    "r"(fs), "r"(state), "r"(slot), "b"(entry) : "rcx", "r11", "memory", "cc");
-    ok(s, result, "clone");
+    ok(result, "clone");
 }
 void load(State* s) {
     auto& im = s->image;
@@ -106,7 +105,7 @@ void load(State* s) {
         }
         for (Word off = 0; off < r.size;) {
             long n = raw(SYS_pread64, s->pages, r.addr+off, r.size-off, r.offset+off);
-            if (n <= 0) fail(s, "pread", n);
+            if (n <= 0) fail("pread", n);
             off += n;
         }
     }
@@ -128,31 +127,31 @@ void pages(State* s) {
     for (int i = 0; i < im.h.maps; ++i) {
         const auto& m = im.maps[i];
         if (m.kind < Vvar && !m.shared && m.prot != (PROT_READ | PROT_WRITE))
-            ok(s, raw(SYS_mprotect, m.start, m.size, m.prot), "mprotect");
+            ok(raw(SYS_mprotect, m.start, m.size, m.prot), "mprotect");
     }
     for (int i = 0; i < im.h.runs; ++i) {
         const auto& r = im.runs[i];
         if (r.offset == Guard)
-            ok(s, raw(SYS_madvise, r.addr, r.size, MADV_GUARD_INSTALL), "guard");
+            ok(raw(SYS_madvise, r.addr, r.size, MADV_GUARD_INSTALL), "guard");
     }
 }
 
 [[noreturn]] void resume(State* s, int index) {
     auto& t = s->image.threads[index];
     if (!index) {
-        ok(s, raw(SYS_arch_prctl, ARCH_SET_FS, t.regs.fs_base), "set FS");
+        ok(raw(SYS_arch_prctl, ARCH_SET_FS, t.regs.fs_base), "set FS");
         long id = raw(SYS_set_tid_address, t.clear_tid);
-        ok(s, id, "set_tid_address");
+        ok(id, "set_tid_address");
         *reinterpret_cast<int*>(t.regs.fs_base + TidOffset) = id;
     }
-    ok(s, raw(SYS_arch_prctl, ARCH_SET_GS, t.regs.gs_base), "set GS");
-    ok(s, raw(SYS_prctl, PR_SET_NAME, Word(t.name)), "thread name");
-    if (t.robust) ok(s, raw(SYS_set_robust_list, t.robust, t.robust_size), "robust list");
+    ok(raw(SYS_arch_prctl, ARCH_SET_GS, t.regs.gs_base), "set GS");
+    ok(raw(SYS_prctl, PR_SET_NAME, Word(t.name)), "thread name");
+    if (t.robust) ok(raw(SYS_set_robust_list, t.robust, t.robust_size), "robust list");
     auto& q = t.rseq;
     if (q.rseq_abi_pointer) {
         clear(q.rseq_abi_pointer, q.rseq_abi_size);
         *reinterpret_cast<int*>(q.rseq_abi_pointer + 4) = -1;
-        ok(s, raw(SYS_rseq, q.rseq_abi_pointer, q.rseq_abi_size, q.flags, q.signature), "rseq");
+        ok(raw(SYS_rseq, q.rseq_abi_pointer, q.rseq_abi_size, q.flags, q.signature), "rseq");
     }
     // No application code can run until every pthread has its new TID.
     int count = s->image.h.threads;
@@ -176,18 +175,14 @@ extern "C" void nos_restore(State* s) {
     pages(s);
     for (int i = 0; i < h.files; ++i) {
         auto& f = im.files[i];
-        if (f.target >= 0) ok(s, raw(SYS_dup3, f.fd, f.target, f.flags & O_CLOEXEC), "dup3");
+        if (f.target >= 0) ok(raw(SYS_dup3, f.fd, f.target, f.flags & O_CLOEXEC), "dup3");
         raw(SYS_close, f.fd);
     }
     for (int sig = 1; sig <= 64; ++sig) if (sig != SIGKILL && sig != SIGSTOP)
-        ok(s, raw(SYS_rt_sigaction, sig, Word(h.handlers[sig]), 0, 8), "sigaction");
-    ok(s, raw(SYS_prctl, PR_SET_MM, PR_SET_MM_MAP, Word(&h.mm), sizeof h.mm), "PR_SET_MM_MAP");
-    ok(s, raw(SYS_chdir, Word(h.cwd)), "chdir");
+        ok(raw(SYS_rt_sigaction, sig, Word(h.handlers[sig]), 0, 8), "sigaction");
+    ok(raw(SYS_prctl, PR_SET_MM, PR_SET_MM_MAP, Word(&h.mm), sizeof h.mm), "PR_SET_MM_MAP");
+    ok(raw(SYS_chdir, Word(h.cwd)), "chdir");
     raw(SYS_umask, h.mask);
-    if (h.siginfo) {
-        Word dst = h.siginfo, src = Word(&s->info), n = sizeof s->info;
-        asm volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
-    }
     for (int i = 1; i < h.threads; ++i) {
         auto& t = im.threads[i];
         spawn(s, i, resume, t.regs.fs_base + TidOffset, t.regs.fs_base, t.clear_tid);

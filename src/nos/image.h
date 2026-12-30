@@ -11,17 +11,17 @@
 // of each table; runtime-only fields (fds, frame pointers) are set on restore.
 namespace nos {
 using Word = unsigned long;
-constexpr int Page = 4096, Notify = 36, TidOffset = 720;
+constexpr int Page = 4096, TidOffset = 720;
 constexpr int MaxThreads = 512, StackSize = 16384, Workers = 4;
 constexpr int MaxXstate = 16384, MaxFiles = 2048, MaxMaps = 8192, MaxRuns = 262144;
 struct Machine {
-    char release[80];
+    char release[80], boot_id[40];
     Word cpu, vdso, xfeatures, page, xsize;
 };
 struct Header {
     char magic[8];
     Machine host;
-    Word key, bytes, siginfo;
+    Word key, bytes, zero_bytes, guard_pages;
     int maps, files, runs, threads;
     unsigned mask;
     char cwd[4096];
@@ -29,7 +29,7 @@ struct Header {
     Word handlers[65][4]; // kernel sigaction: handler, flags, restorer, mask
 };
 struct File {
-    char path[4096];
+    char path[4096]; // Empty only for a verified closed-peer NIO EOF socket.
     Word dev, ino, size, seconds, nanos, offset;
     int target, flags, fd;
 };
@@ -64,8 +64,6 @@ struct State {
     Map old[MaxMaps];
     Word island_end;
     int old_count, pages, next_run, barrier, workers[Workers];
-    siginfo_t info;
-    char shm[64];
     alignas(Page) char bounce[3][16 * Page];
     alignas(16) char stacks[MaxThreads + Workers][StackSize];
 };

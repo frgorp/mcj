@@ -1,6 +1,9 @@
 // Checkpoint only a cooperative child we launched, never an arbitrary PID.
 #include "host.h"
 #include <chrono>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <poll.h>
 #include <elf.h>
 #include <linux/futex.h>
 #include <sstream>
@@ -61,6 +64,28 @@ int maps(int pid, Map* out, Image* image) {
 }
 
 namespace {
+// OpenJDK NIO holds one end of an AF_UNIX socketpair with its peer
+// immediately closed, for FileDispatcherImpl.preClose. This is a permanent
+// EOF source, not a live connection. Reject anything else.
+void check_eof(int pid, int fd) {
+    int process = check(syscall(SYS_pidfd_open, pid, 0), "pidfd_open");
+    int s = check(syscall(SYS_pidfd_getfd, process, fd, 0), "pidfd_getfd");
+    close(process);
+    sockaddr addr{};
+    socklen_t n = sizeof addr;
+    int type = 0, bytes = -1;
+    socklen_t len = sizeof type;
+    ucred peer{};
+    socklen_t size = sizeof peer;
+    pollfd p{s, POLLIN, 0};
+    require(!getsockname(s, &addr, &n) && addr.sa_family == AF_UNIX && n == sizeof(sa_family_t) &&
+            !getsockopt(s, SOL_SOCKET, SO_TYPE, &type, &len) && type == SOCK_STREAM &&
+            !getsockopt(s, SOL_SOCKET, SO_PEERCRED, &peer, &size) && peer.pid == pid &&
+            peer.uid == getuid() && peer.gid == getgid() && poll(&p, 1, 0) == 1 &&
+            (p.revents & POLLHUP) && !ioctl(s, FIONREAD, &bytes) && !bytes,
+            "unsupported live socket");
+    close(s);
+}
 void descriptors(int pid, Image& im) {
     string root = proc(pid);
     for (auto& e : fs::directory_iterator(root + "fd")) {
@@ -69,6 +94,15 @@ void descriptors(int pid, Image& im) {
         if (num < 3) continue;
         require(num < 1020, "unsupported high descriptor: " + name);
         string path = fs::read_symlink(e.path());
+        if (path.starts_with("socket:[")) {
+            check_eof(pid, num);
+            require(im.h.files < MaxFiles, "too many files");
+            auto& f = im.files[im.h.files++];
+            f.target = num;
+            f.flags = stoi(line(root + "fdinfo/" + name, "flags:").substr(6), nullptr, 8);
+            require((f.flags & ~O_CLOEXEC) == O_RDWR, "unsupported NIO EOF fd flags");
+            continue; // empty path indicates a verified EOF source
+        }
         auto& f = im.files[add_file(im, path, false)];
         struct stat st;
         check(stat(e.path().c_str(), &st), path);
@@ -133,7 +167,10 @@ void dump_pages(int pid, Image& im, int fd) {
             for (Word j = 0; j < n;) {
                 Word addr = a + j * Page;
                 if (!needed(entries[j])) {
-                    if (entries[j] & (1UL << 58)) add(addr, Guard);
+                    if (entries[j] & (1UL << 58)) {
+                        add(addr, Guard);
+                        ++im.h.guard_pages;
+                    }
                     ++j;
                     continue;
                 }
@@ -146,7 +183,8 @@ void dump_pages(int pid, Image& im, int fd) {
                     bool empty = !memcmp(data+b, zero, Page);
                     // Anonymous zero pages are implicit in a fresh mapping.
                     if (!empty || m.file >= 0) add(a + j*Page, empty ? Zero : im.h.bytes + used);
-                    if (!empty) {
+                    if (empty) im.h.zero_bytes += Page;
+                    else {
                         if (used != b) memcpy(data+used, data+b, Page);
                         used += Page;
                     }
@@ -184,24 +222,27 @@ long query(int tid, const user_regs_struct& saved, long nr, Word a=0, Word b=0,
     return r.rax;
 }
 
-void thread(int pid, int tid, Thread& t, Header& h, bool stop) {
+bool sleep_call(long nr) {
+    return nr == SYS_nanosleep || nr == SYS_clock_nanosleep || nr == SYS_rt_sigtimedwait;
+}
+
+void thread(int pid, int tid, Thread& t, Header& h, int& readers) {
     copy(t.name, line(proc(tid) + "comm"));
     auto& r = t.regs;
     check(ptrace(PTRACE_GETREGS, tid, 0, &r), "getregs");
     require(peek<uint16_t>(pid, r.rip - 2) == 0x050f, string(t.name) + " not parked at syscall");
-    if (r.orig_rax == SYS_rt_sigtimedwait && !stop) {
-        require(!h.siginfo && r.rsi && r.r10 == 8 && !r.rdx &&
-                peek<Word>(pid, r.rdi) == 1UL << (Notify - 1), "unexpected signal wait");
-        h.siginfo = r.rsi;
-        r.rax = Notify;
-    } else if (stop && tid == pid) {
-        require(r.orig_rax == SYS_tgkill && r.rdx == SIGSTOP && !r.rax, "expected raise(SIGSTOP)");
+    const long result = long(r.rax);
+    const bool restart = result == -512 || result == -513 || result == -514 || result == -516;
+    if (r.orig_rax == SYS_read) {
+        ++readers;
+        require(!r.rdi && r.rdx && restart && readers == 1,
+                "expected one restartable read on stdin");
     } else {
         int op = r.rsi & FUTEX_CMD_MASK;
-        require(r.orig_rax == SYS_futex && (op == FUTEX_WAIT || op == FUTEX_WAIT_BITSET) &&
-                long(r.rax) <= -512 && long(r.rax) >= -516,
+        bool futex = r.orig_rax == SYS_futex && (op == FUTEX_WAIT || op == FUTEX_WAIT_BITSET);
+        require((futex && restart) || (sleep_call(r.orig_rax) && (restart || result == -EINTR)),
                 string(t.name) + " unsupported syscall " + to_string(long(r.orig_rax)) +
-                " return " + to_string(long(r.rax)));
+                " return " + to_string(result));
     }
     auto& uc = t.context;
     check(ptrace(PTRACE_GETSIGMASK, tid, 8, &uc.uc_sigmask), "sigmask");
@@ -234,10 +275,10 @@ void thread(int pid, int tid, Thread& t, Header& h, bool stop) {
         }
     }
     memory(pid, buf, backup, sizeof backup, true);
-    if (r.orig_rax == SYS_futex) {
-        r.rax = r.orig_rax;
-        r.rip -= 2;
-    }
+    // Replay the interrupted instruction. In particular, read(0, ...) uses
+    // the restore caller's stdin, never the checkpoint pipe.
+    r.rax = r.orig_rax;
+    r.rip -= 2;
 }
 
 void process(int pid, Header& h) {
@@ -264,17 +305,19 @@ std::vector<int> tasks(int pid) {
     std::sort(ids.begin(), ids.end());
     return ids;
 }
-bool ready(int pid) {
+// A warmed JVM can still have active compiler and GC threads. Check for
+// quiescence before seizing, then validate again from the stopped registers.
+bool parked(int pid) {
+    int readers = 0;
     for (int tid : tasks(pid)) {
-        string name;
-        getline(std::ifstream(proc(tid) + "comm"), name);
-        if (tid != pid && name != "VM Thread") continue;
         int nr;
-        Word set;
-        if (std::ifstream(proc(tid) + "syscall") >> nr >> std::hex >> set && nr == SYS_rt_sigtimedwait &&
-            peek<Word>(pid, set) == 1UL << (Notify - 1)) return true;
+        Word fd;
+        std::ifstream in(proc(tid) + "syscall");
+        if (!(in >> nr >> std::hex >> fd)) return false;
+        if (nr == SYS_read && fd == 0) ++readers;
+        else if (nr != SYS_futex && !sleep_call(nr)) return false;
     }
-    return false;
+    return readers == 1;
 }
 struct Child {
     int pid;
@@ -287,48 +330,53 @@ struct Child {
 } // namespace
 
 void capture(const Options& opt, Image& im, int pages) {
+    using namespace std::chrono;
+    int input[2];
+    check(pipe2(input, O_CLOEXEC), "checkpoint stdin pipe");
     Child child{int(check(fork(), "fork"))};
     int p = child.pid;
     if (!p) {
-        if (syscall(SYS_close_range, 3, ~0u, 0)) _exit(125);
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || (opt.stop && ptrace(PTRACE_TRACEME))) _exit(125);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || dup2(input[0], STDIN_FILENO) < 0 ||
+            fcntl(STDIN_FILENO, F_SETFD, 0) || syscall(SYS_close_range, 3, ~0u, 0)) _exit(125);
         execvp(opt.cmd[0], opt.cmd);
         perror(opt.cmd[0]);
         _exit(127);
     }
-    using namespace std::chrono;
-    auto start = steady_clock::now();
-    bool exec = false;
+    close(input[0]);
+    auto deadline = steady_clock::now() + milliseconds(opt.timeout);
+    auto settle = steady_clock::time_point::max();
     for (;;) {
         int st;
         if (check(waitpid(p, &st, WNOHANG), "wait for checkpoint")) {
-            if (!WIFSTOPPED(st)) {
-                child.pid = 0;
-                throw std::runtime_error("child exited before checkpoint: status " + to_string(st));
-            }
-            if (opt.stop && exec && WSTOPSIG(st) == SIGSTOP) break;
-            require(opt.stop && !exec && WSTOPSIG(st) == SIGTRAP, "unexpected child signal");
-            exec = true;
-            check(ptrace(PTRACE_CONT, p, 0, 0), "continue");
-        } else if (!opt.stop && ready(p)) break;
-        require(steady_clock::now() - start < milliseconds(opt.timeout), "checkpoint timed out");
+            child.pid = 0;
+            throw std::runtime_error("child exited before checkpoint: status " + to_string(st));
+        }
+        auto now = steady_clock::now();
+        require(now < deadline, "checkpoint timed out");
+        if (settle == steady_clock::time_point::max() && fs::is_regular_file(opt.marker))
+            settle = now + milliseconds(50);
+        if (now >= settle) {
+            if (parked(p)) break;
+            require(now - settle < seconds(2), "expected one blocked read(0) and idle threads");
+        }
         usleep(10000);
     }
     auto ids = tasks(p);
     require(!ids.empty() && ids.size() <= MaxThreads, "unsupported thread count");
     auto leader = std::find(ids.begin(), ids.end(), p);
     require(leader != ids.end(), "missing leader");
-    int first = opt.stop ? p : -1;
-    for (int t : ids) if (t != first) {
+    for (int t : ids) {
         check(ptrace(PTRACE_SEIZE, t, 0, PTRACE_O_EXITKILL), "seize");
         check(ptrace(PTRACE_INTERRUPT, t, 0, 0), "interrupt");
     }
-    for (int t : ids) if (t != first) stopped(t, SIGTRAP);
+    for (int t : ids) stopped(t, SIGTRAP);
     require(ids == tasks(p), "thread list changed during freeze");
     std::iter_swap(ids.begin(), leader);
     process(p, im.h);
-    for (int t : ids) thread(p, t, im.threads[im.h.threads++], im.h, opt.stop);
-    require(opt.stop || im.h.siginfo, "missing CRaC wait");
+    int readers = 0;
+    for (int t : ids) thread(p, t, im.threads[im.h.threads++], im.h, readers);
+    require(readers == 1, "missing stdin wait");
+    close(input[1]);
     descriptors(p, im);
     im.h.maps = maps(p, im.maps, &im);
     dump_pages(p, im, pages);

@@ -2,7 +2,7 @@
 #include "host.h"
 #include <cpuid.h>
 #include <sys/auxv.h>
-#include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/resource.h>
 #include <sys/rseq.h>
 #include <sys/utsname.h>
@@ -22,7 +22,7 @@ File describe(const string& path, int fd) {
     return f;
 }
 namespace {
-constexpr char Magic[] = "MCJNOS\0\1";
+constexpr char Magic[] = "MCJNOS\0\2";
 constexpr Word Seed = 14695981039346656037UL;
 Word hash(const void* data, size_t size, Word h = Seed) {
     auto p = static_cast<const unsigned char*>(data);
@@ -43,6 +43,7 @@ Machine machine() {
     utsname u;
     check(uname(&u), "uname");
     copy(m.release, u.release);
+    copy(m.boot_id, line("/proc/sys/kernel/random/boot_id"));
     m.page = getauxval(AT_PAGESZ);
     require(m.page == Page, "requires 4K pages");
     unsigned a, b, c, d;
@@ -106,7 +107,9 @@ void checkpoint(const Options& opt) {
         check(close(meta), "close metadata");
         check(renameat2(AT_FDCWD, temp.c_str(), AT_FDCWD, opt.dir.c_str(), RENAME_NOREPLACE),
               "publish image");
-        fprintf(stderr, "mcj-nos: saved %d threads, %d mappings, %lu bytes\n", h.threads, h.maps, h.bytes);
+        fprintf(stderr, "mcj-nos: saved %d threads, %d mappings, %lu bytes "
+                        "(%lu zero bytes skipped, %lu guard pages)\n",
+                h.threads, h.maps, h.bytes, h.zero_bytes, h.guard_pages);
     } catch (...) {
         fs::remove_all(temp);
         throw;
@@ -137,6 +140,13 @@ void files(State& s) {
     // Pin each checked inode above the exact FD slots needed by the image.
     for (int i = 0; i < im.h.files; ++i) {
         auto& f = im.files[i];
+        if (!f.path[0]) {
+            int pair[2];
+            check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), "NIO EOF fd");
+            close(pair[1]);
+            f.fd = pin(pair[0], min);
+            continue;
+        }
         int fd = check(open(f.path, f.flags | O_CLOEXEC | O_NOFOLLOW), f.path);
         File now = describe(f.path, fd);
         require(f.dev == now.dev && f.ino == now.ino && f.seconds == now.seconds &&
@@ -165,35 +175,6 @@ void frame(Thread& t, Word len) {
     memcpy(t.xstate + 464, &sw, sizeof sw);
     uint32_t end = FP_XSTATE_MAGIC2;
     memcpy(t.xstate + len, &end, 4);
-}
-
-long nanos(clockid_t id) {
-    timespec ts;
-    check(clock_gettime(id, &ts), "clock_gettime");
-    return ts.tv_sec * 1000000000L + ts.tv_nsec;
-}
-void crac(State& s) {
-    struct Request {
-        long millis, monotonic;
-        int flags, props, env, padding;
-    } req{nanos(CLOCK_REALTIME) / 1000000, nanos(CLOCK_MONOTONIC), 0, 0, 0, 0};
-    static_assert(sizeof req == 32);
-    for (auto p = environ; *p; ++p) req.env += strlen(*p) + 1;
-    auto& si = s.info;
-    si.si_signo = Notify; si.si_code = SI_QUEUE;
-    si.si_pid = getpid(); si.si_uid = getuid();
-    unsigned id;
-    require(getrandom(&id, sizeof id, 0) == sizeof id, "cannot choose CRaC id");
-    si.si_int = (id & 0x3fffffff) + 1;
-    char path[64];
-    snprintf(path, sizeof path, "/dev/shm/crac_%d", si.si_int);
-    int f = check(open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600), "CRaC request");
-    strcpy(s.shm, path);
-    check(fchmod(f, 0600), "request mode");
-    put(f, &req, sizeof req);
-    for (auto p = environ; *p; ++p) put(f, *p, strlen(*p)+1);
-    put(f, "", 1); // no replacement command line
-    check(close(f), "close CRaC request");
 }
 
 // Find a scratch island free in *both* layouts. MAP_FIXED_NOREPLACE is the
@@ -228,7 +209,7 @@ void restore(const Options& opt) {
     metadata(meta, saved, false);
     const auto& h = saved.h;
     Machine host = machine();
-    require(!memcmp(&host, &h.host, sizeof host), "kernel, vDSO, CPU or XSTATE mismatch");
+    require(!memcmp(&host, &h.host, sizeof host), "boot ID, kernel, vDSO, CPU or XSTATE mismatch");
     require(key(opt.key) == h.key, "image key mismatch");
     check(fstat(pages, &st), "pages.bin");
     require(Word(st.st_size) == h.bytes, "incorrect pages.bin length");
@@ -263,22 +244,16 @@ void restore(const Options& opt) {
     }
     Word all = ~0UL;
     check(syscall(SYS_rt_sigprocmask, SIG_SETMASK, &all, nullptr, 8), "block signals");
-    try {
-        if (h.siginfo) crac(*s);
-        // No kernel reference to libc's rseq area may survive its unmapping.
-        if (__rseq_size) {
-            auto area = static_cast<char*>(__builtin_thread_pointer()) + __rseq_offset;
-            check(syscall(SYS_rseq, area, std::max(__rseq_size, 32u), RSEQ_FLAG_UNREGISTER,
-                          RSEQ_SIG), "unregister launcher rseq");
-        }
-        auto entry = code + (Word(nos_restore) - Word(nos_begin));
-        asm volatile("mov %0, %%rsp; call *%1; ud2" :: "r"(s->stacks[0]+StackSize),
-                     "r"(entry), "D"(s) : "memory");
-        __builtin_unreachable();
-    } catch (...) {
-        if (*s->shm) unlink(s->shm);
-        throw;
+    // No kernel reference to libc's rseq area may survive its unmapping.
+    if (__rseq_size) {
+        auto area = static_cast<char*>(__builtin_thread_pointer()) + __rseq_offset;
+        check(syscall(SYS_rseq, area, std::max(__rseq_size, 32u), RSEQ_FLAG_UNREGISTER,
+                      RSEQ_SIG), "unregister launcher rseq");
     }
+    auto entry = code + (Word(nos_restore) - Word(nos_begin));
+    asm volatile("mov %0, %%rsp; call *%1; ud2" :: "r"(s->stacks[0]+StackSize),
+                 "r"(entry), "D"(s) : "memory");
+    __builtin_unreachable();
 }
 } // namespace
 } // namespace nos
@@ -288,7 +263,7 @@ int main(int argc, char** argv) {
     bool save = argc > 1 && !strcmp(argv[1], "checkpoint");
     bool load = argc > 1 && !strcmp(argv[1], "restore");
     if (argc < 3 || (!save && !load)) {
-        fprintf(stderr, "usage: mcj-nos checkpoint DIR [--key-file FILE] [--timeout-ms N] [--wait-sigstop] -- CMD ...\n"
+        fprintf(stderr, "usage: mcj-nos checkpoint DIR --wait-stdin READY_FILE [--key-file FILE] [--timeout-ms N] -- CMD ...\n"
                         "       mcj-nos restore DIR [--key-file FILE]\n");
         return 2;
     }
@@ -299,13 +274,15 @@ int main(int argc, char** argv) {
             string arg(argv[i]);
             if (arg == "--key-file" && i+1 < argc) opt.key = argv[++i];
             else if (save && arg == "--timeout-ms" && i+1 < argc) opt.timeout = std::stoi(argv[++i]);
-            else if (save && arg == "--wait-sigstop") opt.stop = true;
+            else if (save && arg == "--wait-stdin" && i+1 < argc) opt.marker = argv[++i];
             else if (save && arg == "--" && i+1 < argc) { opt.cmd = argv+i+1; break; }
             else throw std::runtime_error("unknown or incomplete option: " + arg);
         }
         require(getuid() == geteuid() && getgid() == getegid(), "no set-id execution");
         if (save) {
             require(opt.cmd && opt.timeout > 0, "checkpoint requires a command and positive timeout");
+            require(!opt.marker.empty() && !fs::exists(opt.marker),
+                    "checkpoint requires --wait-stdin with an absent ready file");
             checkpoint(opt);
         } else restore(opt);
         return 0;

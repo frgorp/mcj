@@ -51,22 +51,16 @@ static void *worker(void *arg) {
     assert(signal_tid == gettid());
     return arg;
 }
-// Use the JVM's notification protocol so the primordial thread can be
-// *inside* pthread_join at checkpoint time, just like a Java launcher.
+// The primordial thread must be inside pthread_join during checkpoint,
+// just like the Java launcher thread.
 static void *checkpoint(void *arg) {
-    assert(!pthread_setname_np(pthread_self(), "VM Thread"));
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, 36);
-    assert(!pthread_sigmask(SIG_BLOCK, &mask, NULL));
-    siginfo_t info;
-    assert(sigwaitinfo(&mask, &info) == 36 && info.si_code == SI_QUEUE);
-    char path[64];
-    snprintf(path, sizeof path, "/dev/shm/crac_%d", info.si_int);
-    assert(!unlink(path));
+    assert(!close(open(arg, O_WRONLY | O_EXCL | O_CREAT, 0600)));
+    char c;
+    assert(read(0, &c, 1) == 1 && c == 'x');
     return arg;
 }
-int main(void) {
+int main(int argc, char **argv) {
+    assert(argc == 2);
     struct sigaction sa = {.sa_handler = handler, .sa_flags = SA_ONSTACK};
     assert(!sigaction(SIGUSR1, &sa, NULL));
     pthread_t t;
@@ -75,9 +69,9 @@ int main(void) {
     usleep(10000);
     int before = guarded();
     pthread_t vm;
-    assert(!pthread_create(&vm, NULL, checkpoint, alternate));
+    assert(!pthread_create(&vm, NULL, checkpoint, argv[1]));
     void *joined;
-    assert(!pthread_join(vm, &joined) && joined == alternate);
+    assert(!pthread_join(vm, &joined) && joined == argv[1]);
     assert(before == guarded());
     assert(mallopt(M_MMAP_MAX, 0));
     void *brk = sbrk(0);

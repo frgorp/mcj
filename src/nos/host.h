@@ -45,9 +45,8 @@ inline void put(int fd, const void* buf, size_t len) {
 }
 inline string proc(int pid) { return "/proc/" + to_string(pid) + "/"; }
 struct Options {
-    string dir, key;
-    bool stop = false;
-    int timeout = 60000;
+    string dir, key, marker;
+    int timeout = 120000;
     char** cmd = nullptr;
 };
 File describe(const string& path, int fd = -1);
