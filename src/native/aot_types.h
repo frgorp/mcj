@@ -52,8 +52,10 @@ struct AotOptions {
     std::string target = "host";     // "host" (native Linux x86_64) or "android-arm64" (Android NDK aarch64)
     std::string gc_mode = "stw";     // "stw" (-DMCJ_GC_MODE=1) or "none" (-DMCJ_GC_MODE=0)
     bool shared_lib = false;         // emit .so instead of executable
-    bool emit_cpp_only = false;      // write single merged generated .cpp directly to output_path
-    bool keep_cpp = false;           // keep intermediate generated C++ files alongside binary
+    bool emit_llvm_only = false;     // write merged generated LLVM IR (.ll) directly to output_path
+    bool keep_ir = false;            // keep intermediate generated .ll files alongside binary
+    bool emit_cpp_only = false;      // legacy (removed when C++ backend is dropped)
+    bool keep_cpp = false;           // legacy (removed when C++ backend is dropped)
     int opt_level = 3;               // -O0..-O3
     int jobs = 0;                    // parallel C++ compile jobs (0 = auto nproc)
     int max_classes_per_tu = 24;     // max classes per generated C++ translation unit
