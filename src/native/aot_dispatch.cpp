@@ -2240,12 +2240,20 @@ void AotContext::emit_meta_unit(std::ostream& out,
             super_init = "&g_rt_cls_Object";
         }
 
+        uint32_t cls_flags = c->access_flags & ~0x0020u; // strip ACC_SUPER per Class.getModifiers()
+        for (const auto& ic : c->inner_classes) {
+            if (ic.inner_class == c->name) {
+                // JVMS: nested-class visibility & ACC_STATIC live in InnerClasses.inner_class_access_flags
+                cls_flags = (ic.access_flags & 0x761Fu) | (c->access_flags & 0x7600u);
+                break;
+            }
+        }
         std::string dot = slash_to_dot(c->name);
         out << "McjClassInfo " << aot_ci_name(c->name) << " = {\n"
             << "    " << aot_cid_name(c->name) << ", "
             << aot_octal_str_lit(c->name) << ", "
             << aot_octal_str_lit(dot) << ", "
-            << c->access_flags << "u,\n"
+            << cls_flags << "u,\n"
             << "    " << super_init << ", "
             << ifaces_sym << ", " << c->interfaces.size() << "u,\n"
             << "    nullptr, nullptr, 0, 0,\n"
