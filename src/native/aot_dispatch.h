@@ -267,7 +267,23 @@ public:
                      std::string& scope_pkg_out) const;
 
     const std::set<ScopedVdispKey>& vdisp_keys() const { return vdisp_keys_; }
+    const std::vector<ScopedVdispKey>& vdisp_list() const { return vdisp_list_; }
+    const std::map<ScopedVdispKey, std::string>& vdisp_declared_owner() const { return vdisp_declared_owner_; }
     size_t vdisp_count() const { return vdisp_list_.size(); }
+
+    const std::unordered_map<std::string, std::vector<const ParsedClass*>>& concrete_subtypes_of() const { return concrete_subtypes_of_; }
+    const std::unordered_map<MethodSigKey, std::vector<const ParsedClass*>, MethodSigKeyHash>& sig_defining_classes() const { return sig_defining_classes_; }
+    const std::unordered_map<MethodSigKey, std::vector<std::pair<size_t, size_t>>, MethodSigKeyHash>& sig_indy_lambdas() const { return sig_indy_lambdas_; }
+    const std::unordered_map<MethodSigKey, std::vector<std::pair<size_t, const ParsedClass*>>, MethodSigKeyHash>& sig_indy_defaults() const { return sig_indy_defaults_; }
+    const std::unordered_map<MethodSigKey, std::vector<std::pair<size_t, size_t>>, MethodSigKeyHash>& sig_anno_attrs() const { return sig_anno_attrs_; }
+
+    bool uses_annotations() const { return uses_annotations_; }
+    const std::vector<AnnoTypeSpec>& anno_types() const { return anno_types_; }
+    const std::unordered_map<std::string, int32_t>& anno_type_map() const { return anno_type_map_; }
+    const std::vector<AnnoInstanceSpec>& anno_instances() const { return anno_instances_; }
+    const std::unordered_map<const ParsedAnnotation*, int32_t>& anno_inst_map() const { return anno_inst_map_; }
+    const std::vector<AnnoBindingSpec>& anno_bindings() const { return anno_bindings_; }
+    const std::unordered_map<std::string, std::vector<size_t>>& anno_bindings_by_class() const { return anno_bindings_by_class_; }
 
     // Main class resolution.
     std::string resolve_main_class(const std::string& explicit_main) const;

@@ -1,0 +1,234 @@
+#pragma once
+
+#include "native/aot_dispatch.h"
+
+#include <cstdint>
+#include <map>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace mcj {
+
+// Inheritable runtime C++ base class kinds matching McjBaseKind in src/native/runtime/mcj_rt.h.
+enum McjBaseKindId : int32_t {
+    MCJ_BK_OBJ                 = 0,  // McjObj
+    MCJ_BK_THROWABLE           = 1,  // McjThrowable
+    MCJ_BK_ENUM                = 2,  // McjEnumBase
+    MCJ_BK_NUMBER              = 3,  // McjNumber
+    MCJ_BK_INPUT_STREAM        = 4,  // McjInputStream
+    MCJ_BK_FILTER_INPUT_STREAM = 5,  // McjFilterInputStream
+    MCJ_BK_OUTPUT_STREAM       = 6,  // McjOutputStream
+    MCJ_BK_FILTER_OUTPUT_STREAM= 7,  // McjFilterOutputStream
+    MCJ_BK_DATA_OUTPUT_STREAM  = 8,  // McjDataOutputStream
+    MCJ_BK_PRINT_STREAM        = 9,  // McjPrintStream
+    MCJ_BK_READER              = 10, // McjReader
+    MCJ_BK_WRITER              = 11, // McjWriter
+    MCJ_BK_RANDOM              = 12, // McjRandom
+    MCJ_BK_LIST                = 13, // McjListBase
+    MCJ_BK_SET                 = 14, // McjSetBase
+    MCJ_BK_MAP                 = 15, // McjMapBase
+    MCJ_BK_THREAD              = 16, // McjThread
+    MCJ_BK_COUNT               = 17,
+};
+
+// Target ABI struct sizes & offsets parsed from cached mcj_rt_layout_probe.cpp LLVM IR.
+struct TargetLayout {
+    uint32_t base_user_offset[MCJ_BK_COUNT] = {};
+    uint32_t off_obj_klass = 8;
+    uint32_t off_ci_cls_id = 0;
+    uint32_t off_ci_array_dims = 64;
+    uint32_t sz_class_info = 136;
+    uint32_t sz_obj_hooks = 384;
+    uint32_t sz_field_info = 40;
+    uint32_t sz_method_info = 32;
+    uint32_t sz_clinit_state = 16;
+    uint32_t off_clinit_state = 0;
+    uint32_t sz_stack_frame = 24;
+    uint32_t sz_resource_entry = 24;
+    uint32_t sz_method_meta = 40;
+    uint32_t sz_line_entry = 4;
+};
+
+struct ClassLayout {
+    int32_t base_kind = MCJ_BK_OBJ;
+    uint32_t total_size = 32;
+    // Keyed by "owner_internal#field_name#field_desc" -> exact byte offset in object
+    std::unordered_map<std::string, uint32_t> field_offsets;
+    // Sorted byte offsets of all McjObj* instance fields across superclasses + self
+    std::vector<uint32_t> ref_offsets;
+};
+
+struct LambdaLayout {
+    uint32_t total_size = 32;
+    std::vector<uint32_t> cap_offsets;
+    std::vector<uint32_t> ref_offsets;
+};
+
+struct AnnoLayout {
+    uint32_t total_size = 32;
+    std::vector<uint32_t> attr_offsets;
+    std::vector<uint32_t> ref_offsets;
+};
+
+// Precomputed exact field/object layouts for all user classes, IndyLambdas, and Anno proxies.
+class LlvmLayoutTable {
+public:
+    LlvmLayoutTable(const AotContext& ctx, const TargetLayout& target);
+
+    const TargetLayout& target() const { return target_; }
+    const ClassLayout* find_class_layout(const std::string& internal_name) const;
+    uint32_t field_offset(const std::string& owner_internal,
+                          const std::string& field_name,
+                          const std::string& field_desc) const;
+    const LambdaLayout& lambda_layout(int32_t lam_id) const { return lambda_layouts_[lam_id]; }
+    const AnnoLayout& anno_layout(int32_t anno_type_id) const { return anno_layouts_[anno_type_id]; }
+
+    static int32_t base_kind_from_cpp_struct(std::string_view cpp_struct);
+
+private:
+    TargetLayout target_;
+    std::unordered_map<std::string, ClassLayout> class_layouts_;
+    std::vector<LambdaLayout> lambda_layouts_;
+    std::vector<AnnoLayout> anno_layouts_;
+};
+
+// Self-contained per-TU opaque-pointer LLVM IR emitter (thread-safe: one instance per worker TU).
+class LlvmTuEmitter {
+public:
+    explicit LlvmTuEmitter(std::string target_triple);
+
+    std::ostringstream& body() { return body_; }
+
+    // Intern a NUL-terminated C string constant; returns "@.str.N" (usable as `ptr`).
+    std::string intern_cstr(std::string_view s);
+    // Intern raw byte array (no trailing NUL unless included); returns "@.bin.N".
+    std::string intern_bytes(const uint8_t* data, size_t len);
+
+    // Register an external function declaration (deduplicated by symbol name).
+    void decl_fn(const std::string& name, const std::string& ret_ty, const std::string& params_ty,
+                 bool is_vararg = false, bool is_noreturn = false, bool is_nounwind = false);
+    // Register an external global variable/constant (deduplicated by symbol name).
+    void decl_global(const std::string& name, const std::string& ll_ty, bool is_const = false);
+    // Register a symbol as defined in this TU (suppresses any matching external decl).
+    void mark_defined_fn(const std::string& name) { defined_fns_.insert(name); }
+    void mark_defined_global(const std::string& name) { defined_globals_.insert(name); }
+    // Append a module-level internal global definition (e.g. cached ldc string slot, method meta).
+    void add_module_global(std::string def_line) { module_globals_.push_back(std::move(def_line)); }
+    // Allocate a unique TU-wide ID for internal globals/helpers.
+    uint32_t next_tu_id() { return tu_counter_++; }
+
+    // Request emission of internal JVMS div/rem helpers in this TU (only emitted if used).
+    void need_idiv() { need_idiv_ = true; }
+    void need_irem() { need_irem_ = true; }
+    void need_ldiv() { need_ldiv_ = true; }
+    void need_lrem() { need_lrem_ = true; }
+
+    // Allocate a fresh SSA register or label suffix inside the current function.
+    std::string next_reg() { return "%r" + std::to_string(reg_counter_++); }
+    void reset_regs() { reg_counter_ = 0; }
+
+    // Assemble final complete .ll module text.
+    std::string finish() const;
+
+private:
+    std::string triple_;
+    uint32_t reg_counter_ = 0;
+    uint32_t tu_counter_ = 0;
+    std::vector<std::string> module_globals_;
+
+    std::unordered_map<std::string, std::string> cstr_map_;
+    std::vector<std::pair<std::string, std::string>> cstr_list_; // (sym, raw_bytes_with_nul)
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> bin_list_;
+
+    struct FnDecl {
+        std::string ret_ty;
+        std::string params_ty;
+        bool is_vararg = false;
+        bool is_noreturn = false;
+        bool is_nounwind = false;
+    };
+    std::map<std::string, FnDecl> fn_decls_;
+    std::unordered_set<std::string> defined_fns_;
+
+    struct GlobalDecl {
+        std::string ll_ty;
+        bool is_const = false;
+    };
+    std::map<std::string, GlobalDecl> global_decls_;
+    std::unordered_set<std::string> defined_globals_;
+
+    bool need_idiv_ = false;
+    bool need_irem_ = false;
+    bool need_ldiv_ = false;
+    bool need_lrem_ = false;
+
+    std::ostringstream body_;
+};
+
+// Shared LLVM IR type & literal formatting helpers
+std::string llvm_type_for_desc(std::string_view desc);
+std::string llvm_zero_for_desc(std::string_view desc);
+uint32_t llvm_align_for_desc(std::string_view desc);
+std::string llvm_escape_bytes(const uint8_t* data, size_t len);
+std::string llvm_float_bits_const(uint32_t bits);
+std::string llvm_double_bits_const(uint64_t bits);
+std::string llvm_float_const(float f);
+std::string llvm_double_const(double d);
+std::string llvm_params_sig(const std::vector<std::string>& param_descs, bool with_self);
+
+// Direct ELF symbol name for a builtin or user McjClassInfo (empty if dynamic e.g. "[L...;" or unknown).
+std::string llvm_direct_ci_sym(const AotContext& ctx, const std::string& internal_name);
+
+// Emit LLVM IR computing a `ptr` to McjClassInfo* for any internal/array/primitive name.
+// If `unwind_lpad` is non-empty, throwing runtime calls use `invoke ... unwind label %<unwind_lpad>`.
+std::string llvm_emit_ci_ptr(LlvmTuEmitter& em, const AotContext& ctx,
+                             const std::string& internal_or_array_name,
+                             const std::string& unwind_lpad = "");
+
+// Emit an invoke or call in LLVM IR (using invoke when unwind_lpad is non-empty and !is_nounwind).
+std::string llvm_emit_call(LlvmTuEmitter& em,
+                           const std::string& ret_ty,
+                           const std::string& fn_sym,
+                           const std::string& args_ir,
+                           const std::string& unwind_lpad,
+                           bool is_noreturn = false,
+                           bool is_nounwind = false);
+
+// Emit LLVM IR adapting `val` from `from_desc` to `to_desc` (boxing, unboxing, widening/narrowing, checkcast).
+std::string llvm_emit_type_adapt(LlvmTuEmitter& em, const AotContext& ctx,
+                                 const std::string& val_reg,
+                                 const std::string& from_desc,
+                                 const std::string& to_desc,
+                                 const std::string& unwind_lpad);
+
+// Emit direct MethodHandle target call in LLVM IR (used by IndyLambda SAM bodies).
+std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
+                                     uint8_t ref_kind, const std::string& owner,
+                                     const std::string& name, const std::string& desc,
+                                     const std::vector<std::string>& arg_regs,
+                                     const std::string& res_desc,
+                                     const std::string& unwind_lpad);
+
+// Parse mcj_rt_layout_info[30] from clang++ -S -emit-llvm output of mcj_rt_layout_probe.cpp.
+bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, std::string& err_out);
+
+// Top-level pure LLVM IR unit emitters
+void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
+                           const ParsedClass& cls, const ParsedMethod& m);
+void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
+                              const ParsedClass& cls);
+void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
+                                  size_t begin, size_t end);
+void llvm_emit_anno_preamble(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay);
+void llvm_emit_dispatch_preamble(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay);
+void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
+                           size_t begin, size_t end);
+void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
+                         const std::string& main_cls, bool emit_exe_main,
+                         bool embed_resources, bool emit_per_class_meta);
+
+} // namespace mcj
