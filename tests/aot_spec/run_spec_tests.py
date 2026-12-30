@@ -419,7 +419,12 @@ class SpecRunner:
             ref_ms = meta["ref_run_ms"]
 
             native_bin = workdir / "aot_bin"
-            cmd = [str(self.mcj_bin), "aot", f"-O{self.args.opt}", app_jar]
+            cmd = [str(self.mcj_bin), "aot", f"-O{self.args.opt}"]
+            if self.args.gc:
+                cmd += [f"--gc={self.args.gc}"]
+            for extra_flag in (self.args.aot_flag or []):
+                cmd.append(extra_flag)
+            cmd.append(app_jar)
             if mode == "multi_jar_cp":
                 cmd += ["-cp", os.pathsep.join(dep_jars)]
             elif mode == "multi_jar_pos":
@@ -619,6 +624,8 @@ def main():
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR), help="External suite & JAR cache dir")
     ap.add_argument("--fetch", action="store_true", help="Auto-fetch/verify cached suites via setup_suites.py first")
     ap.add_argument("--opt", type=int, choices=[0, 1, 2, 3], default=1, help="mcj aot -O<n> level (default: 1)")
+    ap.add_argument("--gc", choices=["stw", "none"], default=None, help="Forward --gc=<mode> to mcj aot")
+    ap.add_argument("--aot-flag", action="append", default=[], help="Extra flag to forward to mcj aot (repeatable)")
     ap.add_argument("--javac-release", type=int, default=None, help="Optional javac --release N")
     ap.add_argument("--compile-timeout", type=int, default=30, help="Seconds per mcj aot compile")
     ap.add_argument("--run-timeout", type=int, default=10, help="Seconds per test execution")
@@ -679,6 +686,8 @@ def main():
             "mcj": str(Path(args.mcj).resolve()),
             "javac": runner.javac_ver,
             "opt": args.opt,
+            "gc": args.gc,
+            "aot_flags": list(args.aot_flag or []),
             "suites": suites,
             "wall_seconds": round(wall_s, 3),
             "counts": dict(Counter(r.status for r in results)),

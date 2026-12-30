@@ -39,6 +39,17 @@ ART tests requiring JNI (`.cc`), `smali`, `jasmin`, `dalvik.system.*`, or ART-sp
    # Filter by substring or #tag
    python3 tests/aot_spec/run_spec_tests.py --all --filter 012-math -v
    python3 tests/aot_spec/run_spec_tests.py --all --filter '#indy' -v
+
+   # Forward GC mode or arbitrary mcj aot flags
+   python3 tests/aot_spec/run_spec_tests.py --all --gc=stw --jobs 16
+   python3 tests/aot_spec/run_spec_tests.py --all --gc=none --aot-flag=--no-obj-cache --jobs 16
+   ```
+
+3. **Run AOT compile-speed & GC/allocator benchmarks**:
+   ```bash
+   python3 tests/aot_spec/bench_aot.py --json /tmp/mcj-aot-bench.json
+   python3 tests/aot_spec/bench_aot.py --only CoreTest,gson,okio-kotlin --opts 0,1,2,3 --jobs-list 1,16
+   python3 tests/aot_spec/bench_aot.py --skip-compile --rt-opt 3
    ```
 
 ## How Each Test Runs
