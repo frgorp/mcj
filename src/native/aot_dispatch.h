@@ -259,7 +259,10 @@ public:
     // Finalize dispatch tables after Pass 1 (indy discovery).
     void build_dispatch_tables();
 
-    // Determine which vdisp scope to use for a virtual/interface call site (empty = global, pkg = package-scoped).
+    // Determine which vdisp scope to use for a virtual/interface call site (empty = global, owner = pkg-private declaring class).
+    std::string resolve_declared_pkg_private_owner(const std::string& owner,
+                                                   const std::string& name,
+                                                   const std::string& desc) const;
     bool needs_vdisp(const std::string& owner, const std::string& name, const std::string& desc,
                      std::string& scope_pkg_out) const;
 

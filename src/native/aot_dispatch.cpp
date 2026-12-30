@@ -1288,11 +1288,14 @@ void AotContext::build_dispatch_tables() {
                     if (is_anno_reflect_name(n)) uses_annotations_ = true;
                     if (op != 0xB7 && !n.empty() && !dc.empty() && !is_final_builtin_class(o)) {
                         MethodSigKey sig{n, dc};
-                        if (pkg_private_sigs_.count(sig) && find_class(o) != nullptr) {
-                            std::string pkg = aot_package_of(o);
-                            ScopedVdispKey sk{pkg, n, dc};
+                        std::string pp_owner = resolve_declared_pkg_private_owner(o, n, dc);
+                        if (!pp_owner.empty()) {
+                            // Scope by exact package-private declaring class so unrelated classes in the
+                            // same package with identical signatures (e.g. apksig v4 SigningInfo/HashingInfo
+                            // toByteArray) never collide, while public/interface calls stay unscoped.
+                            ScopedVdispKey sk{pp_owner, n, dc};
                             vdisp_keys_.insert(sk);
-                            if (!vdisp_declared_owner_.count(sk)) vdisp_declared_owner_[sk] = o;
+                            vdisp_declared_owner_[sk] = pp_owner;
                         } else if (user_virtual_sigs_.count(sig) || find_class(o) != nullptr) {
                             vdisp_keys_.insert({"", n, dc});
                         }
@@ -1308,11 +1311,11 @@ void AotContext::build_dispatch_tables() {
         if (is_anno_reflect_name(lam.impl_name)) uses_annotations_ = true;
         if ((lam.impl_ref_kind == 5 || lam.impl_ref_kind == 9) && !is_final_builtin_class(lam.impl_owner)) {
             MethodSigKey sig{lam.impl_name, lam.impl_desc};
-            if (pkg_private_sigs_.count(sig) && find_class(lam.impl_owner) != nullptr) {
-                std::string pkg = aot_package_of(lam.impl_owner);
-                ScopedVdispKey sk{pkg, lam.impl_name, lam.impl_desc};
+            std::string pp_owner = resolve_declared_pkg_private_owner(lam.impl_owner, lam.impl_name, lam.impl_desc);
+            if (!pp_owner.empty()) {
+                ScopedVdispKey sk{pp_owner, lam.impl_name, lam.impl_desc};
                 vdisp_keys_.insert(sk);
-                if (!vdisp_declared_owner_.count(sk)) vdisp_declared_owner_[sk] = lam.impl_owner;
+                vdisp_declared_owner_[sk] = pp_owner;
             } else if (user_virtual_sigs_.count(sig) || find_class(lam.impl_owner)) {
                 vdisp_keys_.insert({"", lam.impl_name, lam.impl_desc});
             }
@@ -1492,13 +1495,33 @@ void AotContext::collect_annotations() {
     }
 }
 
+std::string AotContext::resolve_declared_pkg_private_owner(const std::string& owner,
+                                                           const std::string& name,
+                                                           const std::string& desc) const {
+    if (!pkg_private_sigs_.count({name, desc})) return "";
+    std::string cur = owner;
+    std::unordered_set<std::string> vis;
+    while (!cur.empty() && vis.insert(cur).second) {
+        const ParsedClass* c = find_class(cur);
+        if (!c) return "";
+        for (const auto& m : c->methods) {
+            if (m.name == name && m.descriptor == desc && !(m.access_flags & (ACC_STATIC | ACC_PRIVATE))) {
+                if (m.access_flags & (ACC_PUBLIC | ACC_PROTECTED)) return "";
+                return c->name;
+            }
+        }
+        cur = c->super_name;
+    }
+    return "";
+}
+
 bool AotContext::needs_vdisp(const std::string& owner, const std::string& name, const std::string& desc,
                              std::string& scope_pkg_out) const {
     scope_pkg_out.clear();
     if (is_final_builtin_class(owner)) return false;
-    MethodSigKey sig{name, desc};
-    if (pkg_private_sigs_.count(sig) && find_class(owner) != nullptr) {
-        scope_pkg_out = aot_package_of(owner);
+    std::string pp_owner = resolve_declared_pkg_private_owner(owner, name, desc);
+    if (!pp_owner.empty()) {
+        scope_pkg_out = pp_owner;
         if (vdisp_keys_.count({scope_pkg_out, name, desc})) return true;
         scope_pkg_out.clear();
     }
