@@ -190,6 +190,27 @@ struct GradleMeta {
 
 GradleMeta parse_gradle_meta(const fs::path& project_dir) {
     GradleMeta m;
+
+    // 1. Prefer declarative mcj.toml (Gradle-free Android project config)
+    std::string mcj_toml;
+    if (read_file_string((project_dir / "mcj.toml").string(), mcj_toml)) {
+        std::smatch sm;
+        std::regex kt_re("kotlin_version\\s*=\\s*\"([^\"]+)\"");
+        if (std::regex_search(mcj_toml, sm, kt_re)) m.kotlin_version = sm[1];
+        std::regex sdk_re("compile_sdk\\s*=\\s*([0-9]+)");
+        if (std::regex_search(mcj_toml, sm, sdk_re)) m.compile_sdk = std::atoi(sm[1].str().c_str());
+        std::regex jvm_re("jvm_target\\s*=\\s*\"([^\"]+)\"");
+        if (std::regex_search(mcj_toml, sm, jvm_re)) m.jvm_target = sm[1];
+        std::regex ns_re("namespace\\s*=\\s*\"([^\"]+)\"");
+        if (std::regex_search(mcj_toml, sm, ns_re)) m.namespace_pkg = sm[1];
+        std::regex compose_re("compose\\s*=\\s*true");
+        if (std::regex_search(mcj_toml, sm, compose_re)) m.has_compose = true;
+        std::regex ser_re("serialization\\s*=\\s*true");
+        if (std::regex_search(mcj_toml, sm, ser_re)) m.has_serialization = true;
+        return m;
+    }
+
+    // 2. Fallback to build.gradle(.kts) for Gradle projects
     std::string root_gradle;
     if (read_file_string((project_dir / "build.gradle.kts").string(), root_gradle) ||
         read_file_string((project_dir / "build.gradle").string(), root_gradle)) {
