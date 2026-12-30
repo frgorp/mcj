@@ -368,9 +368,11 @@ class SpecRunner:
             cp = os.pathsep.join([str(app_jar)] + extra_dep_jars)
             jcmd = ["java", "-cp", cp, main_class] + run_args
 
+        ref_cwd = workdir / "ref_cwd"
+        ref_cwd.mkdir(parents=True, exist_ok=True)
         t0 = time.perf_counter()
         try:
-            jr = subprocess.run(jcmd, capture_output=True, text=True, timeout=spec.get("timeout_sec", self.args.run_timeout))
+            jr = subprocess.run(jcmd, cwd=ref_cwd, capture_output=True, text=True, timeout=spec.get("timeout_sec", self.args.run_timeout))
         except subprocess.TimeoutExpired:
             return None, None, "reference OpenJDK timed out"
         ref_ms = (time.perf_counter() - t0) * 1000.0
@@ -458,10 +460,12 @@ class SpecRunner:
                     ref_run_ms=ref_ms, tags=tags,
                 )
 
-            # Execute compiled native binary
+            # Execute compiled native binary in an isolated temp cwd
+            aot_cwd = workdir / "aot_cwd"
+            aot_cwd.mkdir(parents=True, exist_ok=True)
             t1 = time.perf_counter()
             try:
-                nr = subprocess.run([str(native_bin)] + run_args, capture_output=True, text=True, timeout=run_timeout)
+                nr = subprocess.run([str(native_bin)] + run_args, cwd=aot_cwd, capture_output=True, text=True, timeout=run_timeout)
             except subprocess.TimeoutExpired:
                 return TestResult(
                     test_id=test_id, suite=suite, status="TIMEOUT",
