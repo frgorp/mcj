@@ -1,0 +1,144 @@
+{
+  "suite": "real-jars",
+  "tier": 3,
+  "source": "real-jars",
+  "description": "Real-world arbitrary JARs: modern Java 17-27 bytecode JARs (invokedynamic, records, switch patterns), JAR MANIFEST.MF + embedded resources, multi-JAR -cp, Kotlin JARs, and real open-source Maven/Gradle JARs.",
+  "tests": [
+    {
+      "id": "real-jars/modern-indy-concat",
+      "kind": "java_jar",
+      "sources": ["real_jars/drivers/ModernIndyConcat.java"],
+      "main_class": "ModernIndyConcat",
+      "tags": ["modern-java", "indy", "string-concat"]
+    },
+    {
+      "id": "real-jars/modern-lambdas",
+      "kind": "java_jar",
+      "sources": ["real_jars/drivers/ModernLambdas.java"],
+      "main_class": "ModernLambdas",
+      "tags": ["modern-java", "indy", "lambda", "methodref"]
+    },
+    {
+      "id": "real-jars/modern-records",
+      "kind": "java_jar",
+      "sources": ["real_jars/drivers/ModernRecords.java"],
+      "main_class": "ModernRecords",
+      "tags": ["modern-java", "indy", "records"]
+    },
+    {
+      "id": "real-jars/modern-switch",
+      "kind": "java_jar",
+      "sources": ["real_jars/drivers/ModernSwitch.java"],
+      "main_class": "ModernSwitch",
+      "tags": ["modern-java", "indy", "switch", "patterns"]
+    },
+    {
+      "id": "real-jars/jar-manifest-resources",
+      "kind": "java_jar",
+      "sources": ["real_jars/drivers/ManifestAndResources.java"],
+      "resources_dir": "real_jars/resources",
+      "main_class": "ManifestAndResources",
+      "test_manifest_auto_main": true,
+      "tags": ["jar", "manifest", "resources"],
+      "note": "Includes AAADecoyMain to verify mcj aot honors META-INF/MANIFEST.MF Main-Class without --main, plus embedded resource loading."
+    },
+    {
+      "id": "real-jars/multi-jar-classpath",
+      "kind": "multi_jar_cp",
+      "lib_sources": ["real_jars/drivers/MultiJarLib.java"],
+      "app_sources": ["real_jars/drivers/MultiJarApp.java"],
+      "main_class": "MultiJarApp",
+      "tags": ["jar", "classpath", "multi-jar"],
+      "note": "Tests mcj aot app.jar -cp lib.jar with MANIFEST.MF Class-Path & Main-Class."
+    },
+    {
+      "id": "real-jars/kotlin-jar",
+      "kind": "kotlin_jar",
+      "sources": ["real_jars/drivers/KotlinJarApp.kt"],
+      "main_class": "ktjar.KotlinJarAppKt",
+      "tags": ["kotlin", "jar"]
+    },
+    {
+      "id": "real-jars/commons-codec",
+      "kind": "maven_jar",
+      "sources": ["real_jars/drivers/CommonsCodecDriver.java"],
+      "main_class": "CommonsCodecDriver",
+      "maven_deps": [
+        {"group": "commons-codec", "artifact": "commons-codec"}
+      ],
+      "tags": ["third-party", "apache", "codec"]
+    },
+    {
+      "id": "real-jars/commons-lang3",
+      "kind": "maven_jar",
+      "sources": ["real_jars/drivers/CommonsLang3Driver.java"],
+      "main_class": "CommonsLang3Driver",
+      "maven_deps": [
+        {"group": "org.apache.commons", "artifact": "commons-lang3"}
+      ],
+      "tags": ["third-party", "apache", "lang3"]
+    },
+    {
+      "id": "real-jars/re2j",
+      "kind": "maven_jar",
+      "sources": ["real_jars/drivers/Re2jDriver.java"],
+      "main_class": "Re2jDriver",
+      "maven_deps": [
+        {"group": "com.google.re2j", "artifact": "re2j"}
+      ],
+      "tags": ["third-party", "google", "regex"]
+    },
+    {
+      "id": "real-jars/asm",
+      "kind": "maven_jar",
+      "sources": ["real_jars/drivers/AsmDriver.java"],
+      "main_class": "AsmDriver",
+      "maven_deps": [
+        {"group": "org.ow2.asm", "artifact": "asm"}
+      ],
+      "tags": ["third-party", "ow2", "bytecode"]
+    },
+    {
+      "id": "real-jars/gson",
+      "kind": "maven_jar",
+      "sources": ["real_jars/drivers/GsonDriver.java"],
+      "main_class": "GsonDriver",
+      "maven_deps": [
+        {"group": "com.google.code.gson", "artifact": "gson"}
+      ],
+      "tags": ["third-party", "google", "json", "reflect"]
+    },
+    {
+      "id": "real-jars/snakeyaml",
+      "kind": "maven_jar",
+      "sources": ["real_jars/drivers/SnakeYamlDriver.java"],
+      "main_class": "SnakeYamlDriver",
+      "maven_deps": [
+        {"group": "org.yaml", "artifact": "snakeyaml"}
+      ],
+      "tags": ["third-party", "yaml"]
+    },
+    {
+      "id": "real-jars/junit4",
+      "kind": "maven_jar",
+      "sources": ["real_jars/drivers/JUnit4Driver.java"],
+      "main_class": "JUnit4Driver",
+      "maven_deps": [
+        {"group": "junit", "artifact": "junit"},
+        {"group": "org.hamcrest", "artifact": "hamcrest-core"}
+      ],
+      "tags": ["third-party", "junit", "reflect", "annotations"]
+    },
+    {
+      "id": "real-jars/okio-kotlin",
+      "kind": "maven_jar",
+      "sources": ["real_jars/drivers/OkioKotlinDriver.java"],
+      "main_class": "OkioKotlinDriver",
+      "maven_deps": [
+        {"group": "com.squareup.okio", "artifact": "okio-jvm"},
+        {"group": "org.jetbrains.kotlin", "artifact": "kotlin-stdlib"}
+      ],
+      "tags": ["third-party", "kotlin", "okio"]
+    }
+  ]
+}
