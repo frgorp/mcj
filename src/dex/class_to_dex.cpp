@@ -114,6 +114,7 @@ struct DexOp {
     uint8_t branch_units = 2; // relaxed unit count for GOTO (1/2/3) or IF_COND (2/5/...)
 
     uint16_t dst = 0, a = 0, b = 0;
+    uint16_t sp_after = 0xFFFF; // stack top register after this JVM op (for safe dead-stack liveness)
     int32_t imm32 = 0;
     int64_t imm64 = 0;
     size_t target_pc = 0;
@@ -340,20 +341,32 @@ public:
             p += wide ? 2 : 1;
         }
 
+        uint16_t writable_locals = 0;
+        for (uint16_t l = 0; l < jvm_locals; ++l) {
+            if (l < ins && param_readonly[l]) continue;
+            ++writable_locals;
+        }
+
+        uint16_t stack_sz = static_cast<uint16_t>(max_stack_seen + 2);
+        uint16_t est_regs = writable_locals + stack_sz + ins;
+        // Reserve v0..v3 as dedicated unaliased low scratch registers whenever any
+        // register can reach >= 16 or an opcode lowering needs temporary storage.
+        // Because v0..v3 never hold live locals or operand stack slots, lowering
+        // 4-bit-register Dalvik opcodes never needs type-unsafe save/restore moves.
+        if (est_regs >= 16) needs_scratch = true;
+        uint16_t scratch_count = needs_scratch ? 4 : 0;
+        uint16_t tmp0 = 0; // v0 (or v0:v1 for wide)
+        uint16_t tmp1 = 2; // v2 (or v2:v3 for wide)
+
         std::vector<uint16_t> local_map(jvm_locals, 0);
-        uint16_t low_locals = 0;
+        uint16_t low_locals = scratch_count;
         for (uint16_t l = 0; l < jvm_locals; ++l) {
             if (l < ins && param_readonly[l]) continue; // assigned to param_base + l below
             local_map[l] = low_locals++;
         }
 
         uint16_t stack_base = low_locals;
-        uint16_t stack_sz = static_cast<uint16_t>(max_stack_seen + 2);
-        uint16_t est_regs = stack_base + stack_sz + ins;
-        if (est_regs > 15) needs_scratch = true;
-        uint16_t tmp0 = stack_base + stack_sz;
-        uint16_t tmp1 = tmp0 + 2;
-        uint16_t param_base = needs_scratch ? (tmp1 + 2) : (stack_base + stack_sz);
+        uint16_t param_base = stack_base + stack_sz;
         uint16_t total_regs = param_base + ins;
 
         for (uint16_t p = 0; p < ins; ++p) {
@@ -392,14 +405,38 @@ public:
             DexOp d; d.kind = DexOp::MOV; d.dst = dst; d.a = src; d.sk = k; push_op(std::move(d));
         };
         auto emit_const32 = [&](uint16_t dst, int32_t v) {
-            DexOp d; d.kind = DexOp::CONST32; d.dst = dst; d.imm32 = v; push_op(std::move(d));
+            if (dst <= 255) {
+                DexOp d; d.kind = DexOp::CONST32; d.dst = dst; d.imm32 = v; push_op(std::move(d));
+            } else {
+                DexOp d; d.kind = DexOp::CONST32; d.dst = tmp0; d.imm32 = v; push_op(std::move(d));
+                emit_mov(dst, tmp0, SK_INT);
+            }
         };
         auto emit_const64 = [&](uint16_t dst, int64_t v) {
-            DexOp d; d.kind = DexOp::CONST64; d.dst = dst; d.imm64 = v; push_op(std::move(d));
+            if (dst <= 255) {
+                DexOp d; d.kind = DexOp::CONST64; d.dst = dst; d.imm64 = v; push_op(std::move(d));
+            } else {
+                DexOp d; d.kind = DexOp::CONST64; d.dst = tmp0; d.imm64 = v; push_op(std::move(d));
+                emit_mov(dst, tmp0, SK_WIDE);
+            }
         };
-        auto emit_binop = [&](uint8_t op, uint16_t dst, uint16_t a, uint16_t b) {
+        auto emit_binop = [&](uint8_t op, uint16_t dst, uint16_t a, uint16_t b, uint16_t sp_aft = 0xFFFF) {
             if (op >= 0x90 && op <= 0xAF) {
-                DexOp d; d.kind = DexOp::BINOP; d.opcode = op; d.dst = dst; d.a = a; d.b = b; push_op(std::move(d));
+                if (dst <= 255 && a <= 255 && b <= 255) {
+                    DexOp d; d.kind = DexOp::BINOP; d.opcode = op; d.dst = dst; d.a = a; d.b = b; d.sp_after = sp_aft;
+                    push_op(std::move(d));
+                } else {
+                    bool w_res = (op >= 0x9B && op <= 0xA5) || (op >= 0xAB && op <= 0xAF);
+                    bool w_b = (op >= 0x9B && op <= 0xA2) || (op >= 0xAB && op <= 0xAF);
+                    uint16_t ra = (a <= 255) ? a : tmp0;
+                    uint16_t rb = (b <= 255) ? b : tmp1;
+                    uint16_t rd = (dst <= 255) ? dst : tmp0;
+                    if (ra != a) emit_mov(ra, a, w_res ? SK_WIDE : SK_INT);
+                    if (rb != b) emit_mov(rb, b, w_b ? SK_WIDE : SK_INT);
+                    DexOp d; d.kind = DexOp::BINOP; d.opcode = op; d.dst = rd; d.a = ra; d.b = rb; d.sp_after = 0xFFFF;
+                    push_op(std::move(d));
+                    if (rd != dst) emit_mov(dst, rd, w_res ? SK_WIDE : SK_INT);
+                }
             } else {
                 emit_raw2(uint16_t(op) | (dst << 8), uint16_t(a) | (b << 8));
             }
@@ -408,26 +445,39 @@ public:
             if (dst < 16 && src < 16) {
                 emit_raw1(uint16_t(op) | (dst << 8) | (src << 12));
             } else {
-                emit_mov(tmp0, 0, SK_WIDE);
-                emit_mov(0, src, sk);
-                emit_raw1(uint16_t(op));
-                emit_mov(dst, 0, dk);
-                emit_mov(0, tmp0, SK_WIDE);
+                emit_mov(tmp0, src, sk);
+                emit_raw1(uint16_t(op) | (tmp1 << 8) | (tmp0 << 12));
+                emit_mov(dst, tmp1, dk);
             }
         };
-        auto emit_if = [&](uint8_t op, uint16_t ra, uint16_t rb, bool is_z, size_t tgt) {
-            DexOp d; d.kind = DexOp::IF_COND; d.opcode = op; d.a = ra; d.b = rb; d.is_z = is_z; d.target_pc = tgt;
+        auto emit_if = [&](uint8_t op, uint16_t ra, uint16_t rb, bool is_z, SlotKind sk, size_t tgt, uint16_t sp_aft) {
+            if (is_z && ra > 255) {
+                emit_mov(tmp0, ra, sk);
+                DexOp d; d.kind = DexOp::IF_COND; d.opcode = op; d.a = tmp0; d.b = 0; d.is_z = true; d.sk = sk;
+                d.target_pc = tgt; d.sp_after = 0xFFFF;
+                push_op(std::move(d));
+                return;
+            }
+            DexOp d; d.kind = DexOp::IF_COND; d.opcode = op; d.a = ra; d.b = rb; d.is_z = is_z; d.sk = sk;
+            d.target_pc = tgt; d.sp_after = sp_aft;
             push_op(std::move(d));
         };
         auto emit_goto = [&](size_t tgt) {
             DexOp d; d.kind = DexOp::GOTO; d.target_pc = tgt; push_op(std::move(d));
         };
         auto emit_ret = [&](uint8_t op, uint16_t reg) {
-            DexOp d; d.kind = DexOp::RET; d.opcode = op; d.a = reg; push_op(std::move(d));
+            if (op != 0x0E && reg > 255) {
+                SlotKind sk = (op == 0x10) ? SK_WIDE : ((op == 0x11) ? SK_REF : SK_INT);
+                emit_mov(tmp0, reg, sk);
+                DexOp d; d.kind = DexOp::RET; d.opcode = op; d.a = tmp0; d.sp_after = stack_base; push_op(std::move(d));
+                return;
+            }
+            DexOp d; d.kind = DexOp::RET; d.opcode = op; d.a = reg; d.sp_after = stack_base; push_op(std::move(d));
         };
 
-        // Prologue: only copy WRITABLE incoming params from param_base into local_map[slot]
-        cur_jvm_pc = 0;
+        // Prologue: only copy WRITABLE incoming params from param_base into local_map[slot].
+        // Tagged with sentinel jvm_pc so backward branches to JVM pc=0 skip the prologue.
+        cur_jvm_pc = std::numeric_limits<size_t>::max();
         {
             uint16_t slot = 0;
             if (!is_static) {
@@ -556,41 +606,41 @@ public:
                     break;
                 }
 
-                case 0x60: emit_binop(0x90, sp - 2, sp - 2, sp - 1); break;
-                case 0x64: emit_binop(0x91, sp - 2, sp - 2, sp - 1); break;
-                case 0x68: emit_binop(0x92, sp - 2, sp - 2, sp - 1); break;
-                case 0x6C: emit_binop(0x93, sp - 2, sp - 2, sp - 1); break;
-                case 0x70: emit_binop(0x94, sp - 2, sp - 2, sp - 1); break;
-                case 0x7E: emit_binop(0x95, sp - 2, sp - 2, sp - 1); break;
-                case 0x80: emit_binop(0x96, sp - 2, sp - 2, sp - 1); break;
-                case 0x82: emit_binop(0x97, sp - 2, sp - 2, sp - 1); break;
-                case 0x78: emit_binop(0x98, sp - 2, sp - 2, sp - 1); break;
-                case 0x7A: emit_binop(0x99, sp - 2, sp - 2, sp - 1); break;
-                case 0x7C: emit_binop(0x9A, sp - 2, sp - 2, sp - 1); break;
+                case 0x60: emit_binop(0x90, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x64: emit_binop(0x91, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x68: emit_binop(0x92, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x6C: emit_binop(0x93, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x70: emit_binop(0x94, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x7E: emit_binop(0x95, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x80: emit_binop(0x96, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x82: emit_binop(0x97, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x78: emit_binop(0x98, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x7A: emit_binop(0x99, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x7C: emit_binop(0x9A, sp - 2, sp - 2, sp - 1, sp - 1); break;
 
-                case 0x61: emit_binop(0x9B, sp - 4, sp - 4, sp - 2); break;
-                case 0x65: emit_binop(0x9C, sp - 4, sp - 4, sp - 2); break;
-                case 0x69: emit_binop(0x9D, sp - 4, sp - 4, sp - 2); break;
-                case 0x6D: emit_binop(0x9E, sp - 4, sp - 4, sp - 2); break;
-                case 0x71: emit_binop(0x9F, sp - 4, sp - 4, sp - 2); break;
-                case 0x7F: emit_binop(0xA0, sp - 4, sp - 4, sp - 2); break;
-                case 0x81: emit_binop(0xA1, sp - 4, sp - 4, sp - 2); break;
-                case 0x83: emit_binop(0xA2, sp - 4, sp - 4, sp - 2); break;
-                case 0x79: emit_binop(0xA3, sp - 3, sp - 3, sp - 1); break;
-                case 0x7B: emit_binop(0xA4, sp - 3, sp - 3, sp - 1); break;
-                case 0x7D: emit_binop(0xA5, sp - 3, sp - 3, sp - 1); break;
+                case 0x61: emit_binop(0x9B, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x65: emit_binop(0x9C, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x69: emit_binop(0x9D, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x6D: emit_binop(0x9E, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x71: emit_binop(0x9F, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x7F: emit_binop(0xA0, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x81: emit_binop(0xA1, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x83: emit_binop(0xA2, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x79: emit_binop(0xA3, sp - 3, sp - 3, sp - 1, sp - 1); break;
+                case 0x7B: emit_binop(0xA4, sp - 3, sp - 3, sp - 1, sp - 1); break;
+                case 0x7D: emit_binop(0xA5, sp - 3, sp - 3, sp - 1, sp - 1); break;
 
-                case 0x62: emit_binop(0xA6, sp - 2, sp - 2, sp - 1); break;
-                case 0x66: emit_binop(0xA7, sp - 2, sp - 2, sp - 1); break;
-                case 0x6A: emit_binop(0xA8, sp - 2, sp - 2, sp - 1); break;
-                case 0x6E: emit_binop(0xA9, sp - 2, sp - 2, sp - 1); break;
-                case 0x72: emit_binop(0xAA, sp - 2, sp - 2, sp - 1); break;
+                case 0x62: emit_binop(0xA6, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x66: emit_binop(0xA7, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x6A: emit_binop(0xA8, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x6E: emit_binop(0xA9, sp - 2, sp - 2, sp - 1, sp - 1); break;
+                case 0x72: emit_binop(0xAA, sp - 2, sp - 2, sp - 1, sp - 1); break;
 
-                case 0x63: emit_binop(0xAB, sp - 4, sp - 4, sp - 2); break;
-                case 0x67: emit_binop(0xAC, sp - 4, sp - 4, sp - 2); break;
-                case 0x6B: emit_binop(0xAD, sp - 4, sp - 4, sp - 2); break;
-                case 0x6F: emit_binop(0xAE, sp - 4, sp - 4, sp - 2); break;
-                case 0x73: emit_binop(0xAF, sp - 4, sp - 4, sp - 2); break;
+                case 0x63: emit_binop(0xAB, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x67: emit_binop(0xAC, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x6B: emit_binop(0xAD, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x6F: emit_binop(0xAE, sp - 4, sp - 4, sp - 2, sp - 2); break;
+                case 0x73: emit_binop(0xAF, sp - 4, sp - 4, sp - 2, sp - 2); break;
 
                 case 0x74: emit_unop(0x7B, sp - 1, sp - 1, SK_INT, SK_INT); break;
                 case 0x75: emit_unop(0x7D, sp - 2, sp - 2, SK_WIDE, SK_WIDE); break;
@@ -626,19 +676,23 @@ public:
                 case 0x97: emit_binop(0x2F, sp - 4, sp - 4, sp - 2); break;
                 case 0x98: emit_binop(0x30, sp - 4, sp - 4, sp - 2); break;
 
-                case 0x99: case 0xC6: emit_if(0x38, sp - 1, 0, true, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0x9A: case 0xC7: emit_if(0x39, sp - 1, 0, true, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0x9B: emit_if(0x3A, sp - 1, 0, true, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0x9C: emit_if(0x3B, sp - 1, 0, true, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0x9D: emit_if(0x3C, sp - 1, 0, true, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0x9E: emit_if(0x3D, sp - 1, 0, true, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
+                case 0x99: emit_if(0x38, sp - 1, 0, true, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 1); break;
+                case 0x9A: emit_if(0x39, sp - 1, 0, true, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 1); break;
+                case 0xC6: emit_if(0x38, sp - 1, 0, true, SK_REF, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 1); break;
+                case 0xC7: emit_if(0x39, sp - 1, 0, true, SK_REF, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 1); break;
+                case 0x9B: emit_if(0x3A, sp - 1, 0, true, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 1); break;
+                case 0x9C: emit_if(0x3B, sp - 1, 0, true, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 1); break;
+                case 0x9D: emit_if(0x3C, sp - 1, 0, true, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 1); break;
+                case 0x9E: emit_if(0x3D, sp - 1, 0, true, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 1); break;
 
-                case 0x9F: case 0xA5: emit_if(0x32, sp - 2, sp - 1, false, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0xA0: case 0xA6: emit_if(0x33, sp - 2, sp - 1, false, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0xA1: emit_if(0x34, sp - 2, sp - 1, false, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0xA2: emit_if(0x35, sp - 2, sp - 1, false, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0xA3: emit_if(0x36, sp - 2, sp - 1, false, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
-                case 0xA4: emit_if(0x37, sp - 2, sp - 1, false, size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
+                case 0x9F: emit_if(0x32, sp - 2, sp - 1, false, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 2); break;
+                case 0xA0: emit_if(0x33, sp - 2, sp - 1, false, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 2); break;
+                case 0xA5: emit_if(0x32, sp - 2, sp - 1, false, SK_REF, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 2); break;
+                case 0xA6: emit_if(0x33, sp - 2, sp - 1, false, SK_REF, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 2); break;
+                case 0xA1: emit_if(0x34, sp - 2, sp - 1, false, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 2); break;
+                case 0xA2: emit_if(0x35, sp - 2, sp - 1, false, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 2); break;
+                case 0xA3: emit_if(0x36, sp - 2, sp - 1, false, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 2); break;
+                case 0xA4: emit_if(0x37, sp - 2, sp - 1, false, SK_INT, size_t(int32_t(pc) + rd_i2(bc_, pc + 1)), sp - 2); break;
 
                 case 0xA7: emit_goto(size_t(int32_t(pc) + rd_i2(bc_, pc + 1))); break;
                 case 0xC8: emit_goto(size_t(int32_t(pc) + rd_i4(bc_, pc + 1))); break;
@@ -649,8 +703,8 @@ public:
                     int32_t lo = rd_i4(bc_, p + 4), hi = rd_i4(bc_, p + 8);
                     for (int32_t k = 0; k <= hi - lo; ++k) {
                         size_t tgt = size_t(int32_t(pc) + rd_i4(bc_, p + 12 + k * 4));
-                        emit_const32(tmp0, lo + k);
-                        emit_if(0x32, sp - 1, tmp0, false, tgt);
+                        emit_const32(tmp1, lo + k);
+                        emit_if(0x32, sp - 1, tmp1, false, SK_INT, tgt, sp);
                     }
                     emit_goto(def_pc);
                     break;
@@ -662,8 +716,8 @@ public:
                     for (int32_t k = 0; k < np; ++k) {
                         int32_t key = rd_i4(bc_, p + 8 + k * 8);
                         size_t tgt = size_t(int32_t(pc) + rd_i4(bc_, p + 8 + k * 8 + 4));
-                        emit_const32(tmp0, key);
-                        emit_if(0x32, sp - 1, tmp0, false, tgt);
+                        emit_const32(tmp1, key);
+                        emit_if(0x32, sp - 1, tmp1, false, SK_INT, tgt, sp);
                     }
                     emit_goto(def_pc);
                     break;
@@ -703,12 +757,10 @@ public:
                     if (val_r < 16 && obj_r < 16) {
                         emit_raw2_patch(uint16_t(dop) | (val_r << 8) | (obj_r << 12), {DexIdPatch::FIELD, 1, false, class_to_descriptor(o), n, d});
                     } else {
-                        emit_mov(tmp0, 0, SK_WIDE); emit_mov(tmp1, 2, SK_REF);
-                        emit_mov(2, obj_r, SK_REF);
-                        if (is_put) emit_mov(0, val_r, desc_slot_kind(d));
-                        emit_raw2_patch(uint16_t(dop) | (0 << 8) | (2 << 12), {DexIdPatch::FIELD, 1, false, class_to_descriptor(o), n, d});
-                        if (!is_put) emit_mov(val_r, 0, desc_slot_kind(d));
-                        emit_mov(0, tmp0, SK_WIDE); emit_mov(2, tmp1, SK_REF);
+                        emit_mov(tmp1, obj_r, SK_REF);
+                        if (is_put) emit_mov(tmp0, val_r, desc_slot_kind(d));
+                        emit_raw2_patch(uint16_t(dop) | (tmp0 << 8) | (tmp1 << 12), {DexIdPatch::FIELD, 1, false, class_to_descriptor(o), n, d});
+                        if (!is_put) emit_mov(val_r, tmp0, desc_slot_kind(d));
                     }
                     break;
                 }
@@ -764,9 +816,9 @@ public:
                     if (r < 16) {
                         emit_raw2_patch(0x0023 | (r << 8) | (r << 12), {DexIdPatch::TYPE, 1, false, adesc, "", ""});
                     } else {
-                        emit_mov(tmp0, 0, SK_INT); emit_mov(0, r, SK_INT);
-                        emit_raw2_patch(0x0023, {DexIdPatch::TYPE, 1, false, adesc, "", ""});
-                        emit_mov(r, 0, SK_REF); emit_mov(0, tmp0, SK_INT);
+                        emit_mov(tmp0, r, SK_INT);
+                        emit_raw2_patch(0x0023 | (tmp1 << 8) | (tmp0 << 12), {DexIdPatch::TYPE, 1, false, adesc, "", ""});
+                        emit_mov(r, tmp1, SK_REF);
                     }
                     break;
                 }
@@ -783,9 +835,9 @@ public:
                     if (r < 16) {
                         emit_raw2_patch(0x0020 | (r << 8) | (r << 12), {DexIdPatch::TYPE, 1, false, class_to_descriptor(cname), "", ""});
                     } else {
-                        emit_mov(tmp0, 0, SK_REF); emit_mov(0, r, SK_REF);
-                        emit_raw2_patch(0x0020, {DexIdPatch::TYPE, 1, false, class_to_descriptor(cname), "", ""});
-                        emit_mov(r, 0, SK_INT); emit_mov(0, tmp0, SK_REF);
+                        emit_mov(tmp0, r, SK_REF);
+                        emit_raw2_patch(0x0020 | (tmp1 << 8) | (tmp0 << 12), {DexIdPatch::TYPE, 1, false, class_to_descriptor(cname), "", ""});
+                        emit_mov(r, tmp1, SK_INT);
                     }
                     break;
                 }
@@ -832,12 +884,12 @@ public:
             uint16_t vc = ops[i].dst;
             int32_t k = ops[i].imm32;
             auto& b = ops[i + 1];
-            if (!is_temp_stack(vc) || b.b != vc || b.a == vc || b.dst > 255 || b.a > 255) continue;
+            if (!is_temp_stack(vc) || b.sp_after > vc || b.b != vc || b.a == vc || b.dst > 255 || b.a > 255) continue;
             uint8_t lit_op = 0;
-            int32_t lit_val = k;
+            int64_t lit_val = k;
             switch (b.opcode) {
                 case 0x90: lit_op = 0xD8; break; // add-int/lit8
-                case 0x91: lit_op = 0xD8; lit_val = -k; break; // sub-int k -> add-int/lit8 -k
+                case 0x91: lit_op = 0xD8; lit_val = -int64_t(k); break; // sub-int k -> add-int/lit8 -k
                 case 0x92: lit_op = 0xDA; break; // mul-int/lit8
                 case 0x93: lit_op = 0xDB; break; // div-int/lit8
                 case 0x94: lit_op = 0xDC; break; // rem-int/lit8
@@ -852,7 +904,7 @@ public:
             if (lit_op != 0 && lit_val >= -128 && lit_val <= 127) {
                 b.kind = DexOp::BINOP_LIT8;
                 b.opcode = lit_op;
-                b.imm32 = lit_val;
+                b.imm32 = int32_t(lit_val);
                 kill_preserving_boundary(i, i + 1);
             }
         }
@@ -871,24 +923,26 @@ public:
                 if (j >= ops.size() || ops[j].block_start) continue;
 
                 auto& nxt = ops[j];
-                // Direct consumer patterns where vs is consumed (popped) and dead afterward
-                if (nxt.kind == DexOp::RET && (nxt.opcode == 0x0F || nxt.opcode == 0x11) && nxt.a == vs) {
+                // Direct consumer patterns where vs is guaranteed dead after nxt
+                // (popped per sp_after, or overwritten as nxt.dst). Checking sp_after
+                // prevents killing the live bottom slot of `dup; ifnull` / `dup; invoke`!
+                if (nxt.kind == DexOp::RET && (nxt.opcode == 0x0F || nxt.opcode == 0x11) && nxt.a == vs && vsrc <= 255) {
                     nxt.a = vsrc;
                     kill_preserving_boundary(i, j);
-                } else if (nxt.kind == DexOp::IF_COND && nxt.is_z && nxt.a == vs && vsrc <= 255) {
+                } else if (nxt.kind == DexOp::IF_COND && nxt.is_z && nxt.a == vs && nxt.sp_after <= vs && vsrc <= 255) {
                     nxt.a = vsrc;
                     kill_preserving_boundary(i, j);
-                } else if (nxt.kind == DexOp::IF_COND && !nxt.is_z && vsrc < 16) {
+                } else if (nxt.kind == DexOp::IF_COND && !nxt.is_z && nxt.sp_after <= vs && vsrc < 16) {
                     if (nxt.a == vs && nxt.b != vs && nxt.b < 16) { nxt.a = vsrc; kill_preserving_boundary(i, j); }
                     else if (nxt.b == vs && nxt.a != vs && nxt.a < 16) { nxt.b = vsrc; kill_preserving_boundary(i, j); }
-                } else if (nxt.kind == DexOp::BINOP_LIT8 && nxt.a == vs && vsrc <= 255) {
+                } else if (nxt.kind == DexOp::BINOP_LIT8 && nxt.a == vs && (nxt.sp_after <= vs || nxt.dst == vs) && vsrc <= 255) {
                     nxt.a = vsrc;
                     kill_preserving_boundary(i, j);
-                } else if (nxt.kind == DexOp::BINOP && vsrc <= 255) {
+                } else if (nxt.kind == DexOp::BINOP && (nxt.sp_after <= vs || nxt.dst == vs) && vsrc <= 255) {
                     if (nxt.a == vs && nxt.b != vs) { nxt.a = vsrc; kill_preserving_boundary(i, j); }
                     else if (nxt.b == vs && nxt.a != vs) { nxt.b = vsrc; kill_preserving_boundary(i, j); }
                 } else if (nxt.kind == DexOp::INVOKE && nxt.use_short_invoke && nxt.invoke_nargs == 1 &&
-                           nxt.invoke_regs[0] == vs && vsrc < 16) {
+                           nxt.invoke_regs[0] == vs && vs >= nxt.invoke_first_reg && vsrc < 16) {
                     nxt.invoke_regs[0] = vsrc;
                     kill_preserving_boundary(i, j);
                 } else if (nxt.kind == DexOp::CONST32 && nxt.dst != vs && nxt.dst != vsrc) {
@@ -896,7 +950,8 @@ public:
                     size_t k = j + 1;
                     while (k < ops.size() && ops[k].kind == DexOp::DEAD) ++k;
                     if (k < ops.size() && !ops[k].block_start && ops[k].kind == DexOp::IF_COND &&
-                        !ops[k].is_z && ops[k].a == vs && ops[k].b == nxt.dst && vsrc < 16 && nxt.dst < 16) {
+                        !ops[k].is_z && ops[k].sp_after <= vs && ops[k].a == vs && ops[k].b == nxt.dst &&
+                        vsrc < 16 && nxt.dst < 16) {
                         ops[k].a = vsrc;
                         kill_preserving_boundary(i, j);
                     }
@@ -990,9 +1045,8 @@ public:
             else if (d.kind == DexOp::IF_COND) {
                 if (d.is_z || (d.a < 16 && d.b < 16)) d.branch_units = 2;
                 else {
-                    // Bounce through v0, v1 with goto/32
-                    d.branch_units = uint8_t(mov_units(tmp0, 0) + mov_units(0, d.a) + mov_units(1, d.b) +
-                                             2 + mov_units(0, tmp0) + 3 + mov_units(0, tmp0));
+                    // Copy operands into dedicated low scratch v0, v1 with inverted branch + goto/32
+                    d.branch_units = uint8_t(mov_units(0, d.a) + mov_units(1, d.b) + 2 + 3);
                 }
             }
         }
@@ -1006,7 +1060,8 @@ public:
             uint32_t cur = 0;
             for (size_t i = 0; i < live.size(); ++i) {
                 op_off[i] = cur;
-                if (pc_to_dex.find(live[i].jvm_pc) == pc_to_dex.end()) {
+                if (live[i].jvm_pc != std::numeric_limits<size_t>::max() &&
+                    pc_to_dex.find(live[i].jvm_pc) == pc_to_dex.end()) {
                     pc_to_dex[live[i].jvm_pc] = cur;
                 }
                 cur += fixed_units(live[i]);
@@ -1166,17 +1221,16 @@ public:
                             e3(0x002A, uint16_t(uint32_t(rel) & 0xFFFF), uint16_t((uint32_t(rel) >> 16) & 0xFFFF));
                         }
                     } else {
-                        enc_mov(tmp0, 0, SK_WIDE);
-                        enc_mov(0, d.a, SK_INT);
-                        enc_mov(1, d.b, SK_INT);
-                        size_t br_base = insns.size();
-                        uint16_t skip = uint16_t(2 + mov_units(0, tmp0) + 3);
-                        e2(uint16_t(d.opcode ^ 1) | (0 << 8) | (1 << 12), skip);
-                        enc_mov(0, tmp0, SK_WIDE);
+                        if (d.b == 0) {
+                            enc_mov(1, d.b, d.sk);
+                            enc_mov(0, d.a, d.sk);
+                        } else {
+                            enc_mov(0, d.a, d.sk);
+                            enc_mov(1, d.b, d.sk);
+                        }
+                        e2(uint16_t(d.opcode ^ 1) | (0 << 8) | (1 << 12), 5);
                         int32_t rel = tgt - int32_t(insns.size());
                         e3(0x002A, uint16_t(uint32_t(rel) & 0xFFFF), uint16_t((uint32_t(rel) >> 16) & 0xFFFF));
-                        enc_mov(0, tmp0, SK_WIDE);
-                        (void)br_base;
                     }
                     break;
                 }

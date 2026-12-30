@@ -667,8 +667,12 @@ int build_android_project(const AndroidBuildOptions& opts) {
     size_t class_count = 0;
     size_t dex_size = 0;
     fs::path dex_path = out_base / "classes.dex";
+    fs::path dex_sig_path = out_base / "dex.sig";
+    const std::string want_dex_sig = "mcj-dex-v2";
+    std::string prev_dex_sig;
+    bool dex_stale = !read_file_string(dex_sig_path.string(), prev_dex_sig) || prev_dex_sig != want_dex_sig;
     bool need_app_dex = opts.emit_dex && !(opts.variant == "release" && cfg.minify && !opts.apk_out.empty());
-    if (need_app_dex && (any_compiled || !fs::is_regular_file(dex_path, ec))) {
+    if (need_app_dex && (any_compiled || dex_stale || !fs::is_regular_file(dex_path, ec))) {
         Timer t_dex;
         std::vector<std::string> cls_files;
         std::unordered_set<std::string> rel_seen;
@@ -695,6 +699,7 @@ int build_android_project(const AndroidBuildOptions& opts) {
             return 1;
         }
         dex_size = dex_bytes.size();
+        write_file_bytes(dex_sig_path.string(), reinterpret_cast<const uint8_t*>(want_dex_sig.data()), want_dex_sig.size());
         ms_dex = t_dex.elapsed_ms();
     }
 

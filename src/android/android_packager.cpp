@@ -217,15 +217,69 @@ std::string normalize_component_name(const std::string& raw_name, const std::str
     return raw_name;
 }
 
-// Expand relative android:name=".Foo" inside an AAR element to full package name
-std::string expand_aar_element_names(const std::string& raw, const std::string& aar_pkg) {
-    if (aar_pkg.empty()) return raw;
-    std::string name = extract_xml_attr(raw, "android:name");
-    if (!name.empty() && name[0] == '.') {
-        return replace_all_str(raw, "android:name=\"" + name + "\"",
-                               "android:name=\"" + aar_pkg + name + "\"");
+void insert_attr_into_open_tag(std::string& open_tag, const std::string& attr_text) {
+    if (open_tag.size() >= 2 && open_tag[open_tag.size() - 2] == '/' && open_tag.back() == '>') {
+        open_tag.insert(open_tag.size() - 2, " " + attr_text);
+    } else if (!open_tag.empty() && open_tag.back() == '>') {
+        open_tag.insert(open_tag.size() - 1, " " + attr_text);
     }
-    return raw;
+}
+
+void merge_xml_open_tag_attrs(
+    std::string& existing_open,
+    const std::string& incoming_open,
+    const std::unordered_set<std::string>& skip_attrs) {
+    size_t i = 0;
+    // Skip "<tagname"
+    while (i < incoming_open.size() && !std::isspace(static_cast<unsigned char>(incoming_open[i]))) ++i;
+    while (i < incoming_open.size()) {
+        while (i < incoming_open.size() && std::isspace(static_cast<unsigned char>(incoming_open[i]))) ++i;
+        if (i >= incoming_open.size() || incoming_open[i] == '>' || incoming_open[i] == '/') break;
+        size_t nstart = i;
+        while (i < incoming_open.size() && !std::isspace(static_cast<unsigned char>(incoming_open[i])) &&
+               incoming_open[i] != '=' && incoming_open[i] != '>' && incoming_open[i] != '/') ++i;
+        std::string aname = incoming_open.substr(nstart, i - nstart);
+        while (i < incoming_open.size() && std::isspace(static_cast<unsigned char>(incoming_open[i]))) ++i;
+        if (i >= incoming_open.size() || incoming_open[i] != '=') continue;
+        ++i;
+        while (i < incoming_open.size() && std::isspace(static_cast<unsigned char>(incoming_open[i]))) ++i;
+        if (i >= incoming_open.size() || (incoming_open[i] != '"' && incoming_open[i] != '\'')) continue;
+        char qc = incoming_open[i++];
+        size_t vstart = i;
+        size_t vend = incoming_open.find(qc, vstart);
+        if (vend == std::string::npos) break;
+        std::string aval = incoming_open.substr(vstart, vend - vstart);
+        i = vend + 1;
+        if (aname.empty() || starts_with(aname, "tools:") || starts_with(aname, "xmlns:") || aname == "xmlns") continue;
+        if (skip_attrs.count(aname)) continue;
+        if (extract_xml_attr(existing_open, aname).empty()) {
+            insert_attr_into_open_tag(existing_open, aname + "=\"" + aval + "\"");
+        }
+    }
+}
+
+// Expand relative android:name=".Foo" or "Foo" inside an element's opening tag only
+std::string expand_element_open_name(const std::string& raw, const std::string& pkg) {
+    if (pkg.empty()) return raw;
+    size_t gt = raw.find('>');
+    if (gt == std::string::npos) return raw;
+    std::string open = raw.substr(0, gt + 1);
+    std::string name = extract_xml_attr(open, "android:name");
+    std::string full = normalize_component_name(name, pkg);
+    if (full.empty() || full == name) return raw;
+    std::string updated = replace_all_str(open, "android:name=\"" + name + "\"",
+                                          "android:name=\"" + full + "\"");
+    if (updated == open) {
+        updated = replace_all_str(open, "android:name='" + name + "'",
+                                  "android:name=\"" + full + "\"");
+    }
+    return updated + raw.substr(gt + 1);
+}
+
+uint64_t hash_single_file(const std::string& path) {
+    std::vector<uint8_t> b;
+    if (!read_file_bytes(path, b)) return 0;
+    return fnv1a_64(b.data(), b.size());
 }
 
 uint64_t hash_dir_contents(const fs::path& dir) {
@@ -279,7 +333,8 @@ bool is_packaging_excluded(const std::string& entry_name, const std::vector<std:
         }
         if (ends_with(entry_name, "LICENSE") || ends_with(entry_name, "LICENSE.txt") ||
             ends_with(entry_name, "NOTICE") || ends_with(entry_name, "NOTICE.txt") ||
-            starts_with(entry_name, "META-INF/maven/") || starts_with(entry_name, "META-INF/proguard/")) {
+            starts_with(entry_name, "META-INF/maven/") || starts_with(entry_name, "META-INF/proguard/") ||
+            starts_with(entry_name, "META-INF/com.android.tools/")) {
             return true;
         }
     }
@@ -476,7 +531,7 @@ bool merge_android_manifests(
     for (const auto& el : top_elems) {
         if (el.tag == "uses-sdk") has_uses_sdk = true;
         if (el.tag == "application") {
-            app_open = el.open_tag;
+            app_open = expand_element_open_name(el.open_tag, ns_pkg);
             auto gt = el.raw.find('>');
             auto close = el.raw.rfind("</application>");
             if (gt != std::string::npos && close != std::string::npos && close > gt) {
@@ -490,7 +545,11 @@ bool merge_android_manifests(
                         continue;
                     }
                     if (!cname.empty()) app_key_index[key] = merged_app_children.size();
-                    merged_app_children.push_back(strip_tools_attrs(ch.raw));
+                    std::string expanded = (ch.tag == "activity" || ch.tag == "activity-alias" ||
+                                            ch.tag == "service" || ch.tag == "receiver" || ch.tag == "provider")
+                                               ? expand_element_open_name(ch.raw, ns_pkg)
+                                               : ch.raw;
+                    merged_app_children.push_back(strip_tools_attrs(expanded));
                 }
             }
             continue;
@@ -508,14 +567,34 @@ bool merge_android_manifests(
 
     // Add android:debuggable="true" for debug builds if not specified
     if (variant != "release" && extract_xml_attr(app_open, "android:debuggable").empty()) {
-        app_open.insert(app_open.size() - 1, " android:debuggable=\"true\"");
+        insert_attr_into_open_tag(app_open, "android:debuggable=\"true\"");
+    }
+    // We store native .so libraries uncompressed and page-aligned; match AGP's extractNativeLibs="false"
+    if (cfg.min_sdk >= 23 && extract_xml_attr(app_open, "android:extractNativeLibs").empty()) {
+        insert_attr_into_open_tag(app_open, "android:extractNativeLibs=\"false\"");
     }
     app_open = strip_tools_attrs(app_open);
 
-    // Helper: merge <meta-data> children from an AAR component into an existing merged component
-    // (critical for Firebase ComponentDiscoveryService and AndroidX InitializationProvider!)
+    // Helper: merge missing opening-tag attributes (e.g. android:directBootAware) and <meta-data> children
+    // from an AAR component into an existing merged component (critical for Firebase
+    // ComponentDiscoveryService, ML Kit, and AndroidX InitializationProvider!).
+    const std::unordered_set<std::string> comp_skip_attrs = {"android:name"};
+    const std::unordered_set<std::string> app_skip_attrs = {
+        "android:name", "android:label", "android:icon", "android:roundIcon",
+        "android:theme", "android:debuggable", "android:allowBackup", "android:supportsRtl",
+    };
     auto merge_component_metadata = [&](std::string& existing_raw, const std::string& tag, const std::string& incoming_raw) {
+        auto ex_gt = existing_raw.find('>');
         auto in_gt = incoming_raw.find('>');
+        if (ex_gt != std::string::npos && in_gt != std::string::npos) {
+            std::string ex_open = existing_raw.substr(0, ex_gt + 1);
+            std::string in_open = incoming_raw.substr(0, in_gt + 1);
+            std::string orig = ex_open;
+            merge_xml_open_tag_attrs(ex_open, in_open, comp_skip_attrs);
+            if (ex_open != orig) {
+                existing_raw.replace(0, ex_gt + 1, ex_open);
+            }
+        }
         std::string close_tag = "</" + tag + ">";
         auto in_end = incoming_raw.rfind(close_tag);
         if (in_gt == std::string::npos || in_end == std::string::npos || in_end <= in_gt) return;
@@ -565,6 +644,8 @@ bool merge_android_manifests(
         for (const auto& el : a_top) {
             if (el.tag == "uses-sdk") continue;
             if (el.tag == "application") {
+                // Merge attributes even on self-closing <application ... /> (e.g. androidx.core's android:appComponentFactory!)
+                merge_xml_open_tag_attrs(app_open, el.open_tag, app_skip_attrs);
                 auto gt = el.raw.find('>');
                 auto close = el.raw.rfind("</application>");
                 if (gt == std::string::npos || close == std::string::npos || close <= gt) continue;
@@ -584,7 +665,10 @@ bool merge_android_manifests(
                         }
                         app_key_index[key] = merged_app_children.size();
                     }
-                    std::string expanded = expand_aar_element_names(ch.raw, aar_pkg);
+                    std::string expanded = (ch.tag == "activity" || ch.tag == "activity-alias" ||
+                                            ch.tag == "service" || ch.tag == "receiver" || ch.tag == "provider")
+                                               ? expand_element_open_name(ch.raw, aar_pkg)
+                                               : ch.raw;
                     merged_app_children.push_back(strip_tools_attrs(expanded));
                 }
                 continue;
@@ -926,19 +1010,76 @@ bool package_standalone_apk(
             return false;
         }
 
-        // Default Android R8 keep rules to ensure clean shrink with zero missing-class aborts
+        // Extract JAR-embedded consumer R8/ProGuard rules (e.g. kotlinx-coroutines volatile field
+        // rules, kotlinx-serialization, okhttp3) and collect META-INF/services/* providers so R8
+        // cannot strip runtime-loaded ServiceLoader implementations or AFU-accessed fields!
+        fs::path jar_pg_dir = out_base / "jar-proguard";
+        fs::remove_all(jar_pg_dir, ec);
+        fs::create_directories(jar_pg_dir, ec);
+        std::vector<std::string> jar_pg_files;
+        std::set<std::string> service_impls;
+        int pg_idx = 0;
+        for (const auto& dj : dep_jars) {
+            ZipArchive za;
+            if (!za.open_file(dj)) continue;
+            bool has_r8_rules = false;
+            std::vector<const ZipEntry*> r8_entries;
+            std::vector<const ZipEntry*> pg_entries;
+            for (const auto& e : za.entries()) {
+                if (ends_with(e.name, "/")) continue;
+                if (starts_with(e.name, "META-INF/services/")) {
+                    std::vector<uint8_t> d;
+                    if (za.extract_entry(e, d)) {
+                        std::istringstream iss(std::string(reinterpret_cast<const char*>(d.data()), d.size()));
+                        std::string line;
+                        while (std::getline(iss, line)) {
+                            auto hash = line.find('#');
+                            if (hash != std::string::npos) line = line.substr(0, hash);
+                            line = trim(line);
+                            if (!line.empty()) service_impls.insert(line);
+                        }
+                    }
+                } else if (starts_with(e.name, "META-INF/com.android.tools/r8")) {
+                    has_r8_rules = true;
+                    // Skip r8-upto-* rules meant only for legacy R8 (Android build-tools ships R8 8.x+)
+                    if (starts_with(e.name, "META-INF/com.android.tools/r8/") ||
+                        starts_with(e.name, "META-INF/com.android.tools/r8-from-")) {
+                        if (ends_with(e.name, ".pro")) r8_entries.push_back(&e);
+                    }
+                } else if (starts_with(e.name, "META-INF/proguard/") && ends_with(e.name, ".pro")) {
+                    pg_entries.push_back(&e);
+                }
+            }
+            const auto& chosen = has_r8_rules ? r8_entries : pg_entries;
+            for (const ZipEntry* ze : chosen) {
+                std::vector<uint8_t> d;
+                if (za.extract_entry(*ze, d) && !d.empty()) {
+                    fs::path out_p = jar_pg_dir / (std::to_string(pg_idx++) + "_" + fs::path(ze->name).filename().string());
+                    if (write_file_bytes(out_p.string(), d)) jar_pg_files.push_back(out_p.string());
+                }
+            }
+        }
+
+        // Default Android R8 keep rules to ensure clean shrink with zero missing-class/reflection aborts
         fs::path default_pg = out_base / "mcj-default-proguard.pro";
         {
             std::ofstream po(default_pg);
             po << "-dontwarn **\n"
                << "-ignorewarnings\n"
-               << "-keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod\n"
+               << "-keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod,AnnotationDefault\n"
                << "-keep public class * extends android.app.Application\n"
                << "-keep public class * extends android.app.Activity\n"
                << "-keep public class * extends android.app.Service\n"
                << "-keep public class * extends android.content.BroadcastReceiver\n"
                << "-keep public class * extends android.content.ContentProvider\n"
+               << "-keep public class * extends android.app.AppComponentFactory { *; }\n"
+               << "-keep class * implements android.os.Parcelable { public static final ** CREATOR; }\n"
+               << "-keepclasseswithmembers,includedescriptorclasses class * { native <methods>; }\n"
+               << "-keepclassmembers enum * { public static **[] values(); public static ** valueOf(java.lang.String); }\n"
                << "-keep class " << cfg.namespace_pkg << ".R$* { *; }\n";
+            for (const auto& impl : service_impls) {
+                po << "-keep class " << impl << " { *; }\n";
+            }
         }
 
         fs::path r8_args = out_base / "r8.args";
@@ -961,6 +1102,9 @@ bool package_standalone_apk(
                     ro << "--pg-conf\n" << aar.proguard_file << "\n";
                 }
             }
+            for (const auto& jpf : jar_pg_files) {
+                ro << "--pg-conf\n" << jpf << "\n";
+            }
             ro << app_jar.string() << "\n";
             if (!res_out.r_jar_path.empty() && fs::is_regular_file(res_out.r_jar_path, ec)) {
                 ro << res_out.r_jar_path << "\n";
@@ -981,8 +1125,8 @@ bool package_standalone_apk(
         fs::path lib_dex_dir = out_base / "lib-dex";
         fs::path lib_dex_sig_path = out_base / "lib-dex.sig";
         std::ostringstream dsig;
-        dsig << cfg.min_sdk << "|" << res_out.r_jar_path << "|";
-        if (fs::is_regular_file(res_out.r_jar_path, ec)) dsig << fs::file_size(res_out.r_jar_path, ec) << "|";
+        dsig << "v2|" << cfg.min_sdk << "|" << res_out.r_jar_path << "|"
+             << hex64(hash_single_file(res_out.r_jar_path)) << "|";
         for (const auto& dj : dep_jars) dsig << dj << ";";
         std::string want_sig = hex64(fnv1a_64(dsig.str()));
 
@@ -1033,11 +1177,15 @@ bool package_standalone_apk(
         fs::copy_file(app_dex_path, stage_dex / app_slot_name, fs::copy_options::overwrite_existing, ec);
     }
 
-    // 2. Stage cached base APK payload: resources.ap_ + AAR assets + AAR jni/*.so + JAR resources (META-INF/services)
+    // 2. Stage cached base APK payload: resources.ap_ + AAR/app assets + jni/*.so + JAR resources (META-INF/services)
     fs::path base_payload = out_base / "base-payload.apk";
     fs::path payload_sig_path = out_base / "base-payload.sig";
+    fs::path app_assets_dir = project_dir / "app/src/main/assets";
+    fs::path app_jnilibs_dir = project_dir / "app/src/main/jniLibs";
     std::ostringstream psig;
-    psig << res_out.resources_ap_path << "|" << fs::file_size(res_out.resources_ap_path, ec) << "|" << aars.size() << "|" << dep_jars.size();
+    psig << "v2|" << res_out.resources_ap_path << "|" << hex64(hash_single_file(res_out.resources_ap_path))
+         << "|" << hex64(hash_dir_contents(app_assets_dir)) << "|" << hex64(hash_dir_contents(app_jnilibs_dir))
+         << "|" << aars.size() << "|" << dep_jars.size();
     std::string want_psig = hex64(fnv1a_64(psig.str()));
     std::string prev_psig;
 
@@ -1071,6 +1219,24 @@ bool package_standalone_apk(
                     fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
                     has_libs = true;
                 }
+            }
+        }
+
+        // Overlay app-level assets/ and jniLibs/<abi>/*.so if present
+        if (fs::is_directory(app_assets_dir, ec)) {
+            fs::create_directories(assets_res_stage / "assets", ec);
+            fs::copy(app_assets_dir, assets_res_stage / "assets",
+                     fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+            has_extras = true;
+        }
+        if (fs::is_directory(app_jnilibs_dir, ec)) {
+            for (const auto& e : fs::recursive_directory_iterator(app_jnilibs_dir, ec)) {
+                if (!e.is_regular_file() || !ends_with(e.path().string(), ".so")) continue;
+                fs::path rel = fs::relative(e.path(), app_jnilibs_dir, ec);
+                fs::path dst = native_lib_stage / "lib" / rel;
+                fs::create_directories(dst.parent_path(), ec);
+                fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
+                has_libs = true;
             }
         }
 
@@ -1110,7 +1276,16 @@ bool package_standalone_apk(
 
         std::string zlog;
         if (has_extras) {
-            if (run_cmd_capture("cd \"" + assets_res_stage.string() + "\" && zip -q -r \"" + base_payload.string() + "\" .", zlog) != 0) {
+            // Keep ML/TFLite models and already-compressed media extensions STORED (-n) so
+            // AssetManager.openFd() / mmap (e.g. ML Kit barcode scanning) does not throw FileNotFoundException.
+            const std::string no_compress =
+                ".tflite:.lite:.task:.model:.pb:.onnx:.bin:.dat:"
+                ".png:.jpg:.jpeg:.gif:.webp:.wav:.mp2:.mp3:.ogg:.aac:.mpg:.mpeg:"
+                ".mid:.midi:.smf:.jet:.rtttl:.imy:.xmf:.mp4:.m4a:.m4v:.3gp:.3gpp:"
+                ".3g2:.3gpp2:.amr:.awb:.wma:.wmv:.webm:.mkv:.flac:.opus:"
+                ".gz:.zip:.7z:.rar:.jar";
+            if (run_cmd_capture("cd \"" + assets_res_stage.string() + "\" && zip -q -r -n \"" + no_compress +
+                                "\" \"" + base_payload.string() + "\" .", zlog) != 0) {
                 err_out = "Failed to package AAR assets/resources into APK:\n" + zlog;
                 return false;
             }
