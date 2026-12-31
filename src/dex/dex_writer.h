@@ -105,6 +105,12 @@ public:
     void set_min_version(int ver) { min_version_ = ver; }
     // Returns empty vector if any 16-bit-indexed table exceeds max_refs (clamped to <= 65535).
     std::vector<uint8_t> build(uint32_t max_refs = 65535);
+    // Borrow a shard instead of copying its class records. Only instruction IDs are
+    // patched, in place. On success, optional code_item offsets follow input class
+    // order, direct then virtual methods per class (zero for methods without code).
+    std::vector<uint8_t> build_classes(std::vector<DexClassBuild>& classes,
+                                       uint32_t max_refs = 65535,
+                                       std::vector<uint32_t>* code_offsets = nullptr);
 
 private:
     std::vector<DexClassBuild> classes_;
