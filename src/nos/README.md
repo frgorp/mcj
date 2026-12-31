@@ -110,7 +110,8 @@ demand, up to `-W` / `--workers` (default half the online CPUs, clamped to
 `--status` reports the server PID, worker counts, successful framed replies
 (including tool errors), queued requests, summed worker RSS in KiB and uptime.
 `--shutdown` stops accepting requests, drains accepted jobs and reaps workers.
-SIGINT or SIGTERM instead cancels outstanding work. The server exits after
+SIGINT or SIGTERM instead cancels outstanding work and returns 125 to an
+in-progress `--shutdown` client. The server exits after
 `--idle-timeout` seconds without work (60 by default); `--job-timeout` bounds
 an assigned job including restore (300 seconds). A worker failure returns 125
 without replaying a potentially non-idempotent job. Later requests boot a

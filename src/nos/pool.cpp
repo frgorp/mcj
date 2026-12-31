@@ -39,6 +39,29 @@ struct Fd {
     void reset(int n = -1) { if (fd >= 0) close(fd); fd = n; }
 };
 
+// The client may inherit nonblocking stdio from a build orchestrator. Only
+// wait here for blocking operations; the server uses its central poll loop.
+long blocking_io(int fd, short events, const char* label, auto operation) {
+    for (;;) {
+        long n = operation();
+        if (n >= 0) return n;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN) return check(-1, label);
+        pollfd ready{fd, events, 0};
+        int rc;
+        do { rc = poll(&ready, 1, -1); } while (rc < 0 && errno == EINTR);
+        check(rc, label);
+    }
+}
+void write_all(int fd, const char* data, size_t len) {
+    while (len) {
+        auto n = blocking_io(fd, POLLOUT, "write", [&] { return write(fd, data, len); });
+        require(n > 0, "short write");
+        data += n;
+        len -= n;
+    }
+}
+
 void number(string& s, uint32_t n) {
     uint32_t be = htonl(n);
     s.append(reinterpret_cast<const char*>(&be), sizeof be);
@@ -66,10 +89,10 @@ string reply(int code, const string& out, const string& err = {}) {
 struct Frame {
     string bytes;
     size_t sent = 0;
-    bool done() const { return bytes.size() >= 4 && bytes.size() == 4 + value(bytes.data()); }
+    bool done() const { return bytes.size() >= 4 && bytes.size() == size_t(4) + value(bytes.data()); }
     bool receive(int fd) {
         char buf[32768];
-        size_t wanted = bytes.size() < 4 ? 4 : 4 + value(bytes.data());
+        size_t wanted = bytes.size() < 4 ? 4 : size_t(4) + value(bytes.data());
         ssize_t n = read(fd, buf, std::min(sizeof buf, wanted - bytes.size()));
         if (n <= 0) return n < 0 && (errno == EAGAIN || errno == EINTR);
         bytes.append(buf, n);
@@ -94,11 +117,12 @@ sockaddr_un address(const Config& cfg) {
     copy(addr.sun_path, cfg.socket);
     return addr;
 }
-void private_dir(const string& path) {
+struct stat private_dir(const string& path) {
     struct stat st{};
     check(lstat(path.c_str(), &st), path);
     require(S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0700,
             path + " must be an owned private directory (0700)");
+    return st;
 }
 bool same_user(int fd) {
     ucred peer{};
@@ -121,9 +145,13 @@ struct Endpoint {
     void start(const Config& cfg) {
         string dir = fs::path(cfg.socket).parent_path();
         if (mkdir(dir.c_str(), 0700) < 0 && errno != EEXIST) check(-1, dir);
-        private_dir(dir);
         lock.reset(check(open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC), dir));
         check(flock(lock.fd, LOCK_EX | LOCK_NB), "pool directory in use");
+        struct stat locked{};
+        check(fstat(lock.fd, &locked), "stat locked directory");
+        auto current = private_dir(dir);
+        require(locked.st_dev == current.st_dev && locked.st_ino == current.st_ino,
+                "pool directory changed during startup");
         auto addr = address(cfg);
         listener.reset(check(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), "socket"));
         struct stat st{};
@@ -145,7 +173,7 @@ struct Endpoint {
         Fd file(check(open(pid.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600), pid));
         pidfile = pid;
         string text = to_string(getpid()) + "\n";
-        put(file.fd, text.data(), text.size());
+        write_all(file.fd, text.data(), text.size());
         check(listen(listener.fd, 256), "listen");
     }
 };
@@ -183,7 +211,12 @@ struct Worker {
             if (graceful) {
                 Fd child(syscall(SYS_pidfd_open, pid, 0));
                 pollfd ended{child.fd, POLLIN, 0};
-                if (child.fd >= 0) poll(&ended, 1, 100);
+                if (child.fd >= 0) {
+                    auto end = Clock::now() + 100ms;
+                    while (auto ms = std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now()).count()) {
+                        if (ms < 0 || poll(&ended, 1, ms) >= 0 || errno != EINTR) break;
+                    }
+                }
             }
             pid_t done;
             do { done = waitpid(pid, nullptr, WNOHANG); } while (done < 0 && errno == EINTR);
@@ -213,7 +246,9 @@ struct Worker {
         // A worker is dedicated to this server. Never retain client sockets
         // or another worker's pipes across exec, even if the server crashes.
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
-            dup2(in.fd, STDIN_FILENO) < 0 || dup2(out.fd, STDOUT_FILENO) < 0) _exit(Failed);
+            dup2(in.fd, STDIN_FILENO) < 0 || dup2(out.fd, STDOUT_FILENO) < 0 ||
+            fcntl(STDIN_FILENO, F_SETFD, 0) < 0 || fcntl(STDOUT_FILENO, F_SETFD, 0) < 0)
+            _exit(Failed);
         sigset_t empty;
         sigemptyset(&empty);
         sigprocmask(SIG_SETMASK, &empty, nullptr);
@@ -272,7 +307,9 @@ class Pool {
             if (!c.frame.send_to(c.socket.fd) || c.frame.sent == c.frame.bytes.size()) c.state = Client::Done;
         } else if (c.state == Client::Opcode) {
             char op;
-            if (read(c.socket.fd, &op, 1) != 1) { c.state = Client::Done; return; }
+            ssize_t n = read(c.socket.fd, &op, 1);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
+            if (n != 1) { c.state = Client::Done; return; }
             if (op == RunJob) c.state = Client::Reading;
             else if (op == Status) c.respond(reply(0, status()));
             else if (op == Shutdown && !draining) {
@@ -325,6 +362,8 @@ public:
         signal(SIGCHLD, SIG_DFL);
         signals.reset(check(signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC), "signalfd"));
         endpoint.start(cfg);
+        auto accept_at = Clock::time_point::min();
+        bool interrupted = false;
         for (;;) {
             schedule();
             auto now = Clock::now();
@@ -333,8 +372,9 @@ public:
             std::vector<pollfd> fds;
             auto watch = [&](int fd, short events) { fds.push_back({fd, events, 0}); };
             watch(signals.fd, POLLIN);
-            watch(endpoint.listener.fd, POLLIN);
+            watch(now < accept_at ? -1 : endpoint.listener.fd, POLLIN);
             auto deadline = clients.empty() ? idle_end : now + 30s;
+            if (now < accept_at) deadline = std::min(deadline, accept_at);
             for (auto& c : clients) {
                 if (c.state == Client::Opcode || c.state == Client::Reading || c.state == Client::Reply) {
                     deadline = std::min(deadline, c.deadline);
@@ -352,7 +392,7 @@ public:
                 check(-1, "poll pool");
             }
             now = Clock::now();
-            if (fds[0].revents) break; // SIGTERM/SIGINT cancel even a stuck job
+            if (fds[0].revents) { interrupted = true; break; } // SIGTERM or SIGINT
             size_t i = 2;
             for (auto& c : clients) {
                 auto& event = fds[i++];
@@ -370,7 +410,12 @@ public:
                 if (fd >= 0) {
                     if (same_user(fd) && clients.size() < 512) clients.emplace_back(fd);
                     else close(fd);
-                } else if (errno != EINTR && errno != EAGAIN) check(-1, "accept client");
+                } else if (errno == EMFILE || errno == ENFILE) {
+                    // Keep servicing active jobs while descriptors are scarce.
+                    accept_at = now + 100ms;
+                } else if (errno != EINTR && errno != EAGAIN && errno != ECONNABORTED && errno != EPROTO) {
+                    check(-1, "accept client");
+                }
             }
         }
         // Start all EOF shutdowns together; waitpid every child before ack.
@@ -378,8 +423,8 @@ public:
         for (auto& w : workers) w.stop(!w.job);
         endpoint.close_endpoint();
         if (shutdown_client.fd >= 0) {
-            auto ack = reply(0, {});
-            (void)send(shutdown_client.fd, ack.data(), ack.size(), MSG_NOSIGNAL);
+            auto ack = interrupted ? reply(Failed, {}, "mcj-nos: shutdown interrupted\n") : reply(0, {});
+            while (send(shutdown_client.fd, ack.data(), ack.size(), MSG_NOSIGNAL) < 0 && errno == EINTR) {}
         }
     }
 };
@@ -388,21 +433,24 @@ int submit(const Config& cfg, char op, const string& body) {
     private_dir(fs::path(cfg.socket).parent_path());
     auto addr = address(cfg);
     Fd socket_fd(check(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), "socket"));
-    check(connect(socket_fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr), "connect pool");
+    blocking_io(socket_fd.fd, POLLOUT, "connect pool", [&] {
+        int rc = connect(socket_fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+        return rc < 0 && errno == EISCONN ? 0 : rc;
+    });
     require(same_user(socket_fd.fd), "pool is not owned by this user");
-    put(socket_fd.fd, &op, 1);
+    write_all(socket_fd.fd, &op, 1);
     if (op == RunJob) {
         string frame;
         field(frame, body);
-        put(socket_fd.fd, frame.data(), frame.size());
+        write_all(socket_fd.fd, frame.data(), frame.size());
     }
     Frame answer;
     while (!answer.done()) require(answer.receive(socket_fd.fd), "pool closed without a response");
     require(answer.valid_reply(), "invalid pool response");
     auto* data = answer.bytes.data();
     uint32_t n = value(data+8);
-    put(1, data+12, n);
-    put(2, data+12+n, answer.bytes.size()-12-n);
+    write_all(1, data+12, n);
+    write_all(2, data+12+n, answer.bytes.size()-12-n);
     return value(data+4);
 }
 } // namespace
@@ -471,7 +519,7 @@ int pool_main(int argc, char** argv) {
         } else {
             char buf[32768];
             for (;;) {
-                ssize_t n = check(read(0, buf, sizeof buf), "read stdin");
+                auto n = blocking_io(0, POLLIN, "read stdin", [&] { return read(0, buf, sizeof buf); });
                 if (!n) break;
                 body.append(buf, n);
                 require(body.size() <= MaxFrame, "job exceeds 64 MiB");

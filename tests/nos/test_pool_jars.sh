@@ -93,11 +93,11 @@ try:
     os.utime(jar, ns=(stamp, stamp))
     compile(b'REV4', 'resize')
 finally:
-    if standalone:
-        proc.stdin.close()
-    else:
-        subprocess.run([nos, 'pool', '--shutdown', 'im'], timeout=10, check=False)
     try:
+        if standalone:
+            proc.stdin.close()
+        else:
+            subprocess.run([nos, 'pool', '--shutdown', 'im'], timeout=10, check=False)
         assert proc.wait(timeout=10) == 0
     except subprocess.TimeoutExpired:
         proc.kill()

@@ -126,11 +126,16 @@ with server('-W', '1', '--job-timeout', '1'):
 for sig in (signal.SIGINT, signal.SIGTERM):
     with server('-W', '1') as proc:
         job(sig.name)
-        with ThreadPoolExecutor(1) as clients:
+        with ThreadPoolExecutor(2) as clients:
             blocked = clients.submit(client, 'run', data=b'hold')
             status(active=1)
+            drain = clients.submit(client, '--shutdown')
+            deadline = time.monotonic() + 5
+            while client('--status').returncode == 0:
+                assert time.monotonic() < deadline
             proc.send_signal(sig)
             assert blocked.result().returncode != 0
+            assert drain.result().returncode == 125
 
 with server('--idle-timeout', '1'):
     job('idle')

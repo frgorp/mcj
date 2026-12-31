@@ -105,7 +105,12 @@ def benchmark(directory, pooled):
         sampler.join()
         if server and server.poll() is None:
             server.terminate()
-            server.wait(timeout=10)
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+                raise
     leaked = [pid for pid in seen if Path(f'/proc/{pid}').exists()]
     assert not leaked, leaked
     print(f'{mode}: n={COUNT}, W={W}, wall={wall:.3f}s, CPU={cpu()-start_cpu:.3f}s, '

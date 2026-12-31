@@ -144,8 +144,12 @@ public final class McjNosToolWorker implements Closeable {
                     else jars.setLocationFromPaths(StandardLocation.CLASS_OUTPUT,
                             List.of(Files.createDirectories(output).toRealPath()));
                     var units = inputs.getJavaFileObjectsFromPaths(sources);
-                    var task = javac.getTask(new PrintWriter(System.err, true), jars, null, options, null, units);
-                    if (task.call()) return 0;
+                    var diagnostics = new PrintWriter(System.err, true, UTF_8);
+                    var task = javac.getTask(diagnostics, jars, null, options, null, units);
+                    boolean ok;
+                    try { ok = task.call(); }
+                    finally { diagnostics.flush(); }
+                    if (ok) return 0;
                     close();
                     return 1;
                 }
