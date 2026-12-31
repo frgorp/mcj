@@ -6,8 +6,10 @@ Measures:
      - cold vs warm (isolated MCJ_CACHE_DIR per cold run vs reused cache)
      - -j1 vs -jN
      - -O0 / -O1 / -O2 / -O3
-  2. Runtime allocation throughput & peak RSS comparing --gc=stw vs --gc=none
-     (and reference OpenJDK `java`) on GcAllocBench:
+  2. Runtime allocation throughput, CPU time (user+sys) & peak RSS comparing
+     --gc=stw (default 100M 2 MiB-aligned THP arena plus optional
+     --mcj-gc-arena=<size> runs, e.g. 1G) vs --gc=none (and reference OpenJDK
+     `java`) on GcAllocBench:
      - short  (millions of short-lived linked objects)
      - medium (int[64] buffers)
      - stress (~400 MB cumulative int[1024] churn with ~1 MB live ring buffer)
@@ -18,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -59,13 +62,20 @@ class CompileBenchResult:
 class RuntimeBenchResult:
     workload: str
     iters: int
-    runtime: str  # java | aot-stw | aot-none
+    runtime: str  # java | aot-stw | aot-stw-<arena> | aot-none
     status: str
     wall_ms: float
     peak_rss_kb: int
     allocs_per_sec: float
     checksum: str = ""
     internal_ms: str = ""
+    user_s: float = 0.0
+    sys_s: float = 0.0
+    cpu_s: float = 0.0
+    arena: str = ""
+    gc_cycles: int | None = None
+    gc_pause_ms: float | None = None
+    gc_alloc_mb: float | None = None
     error: str = ""
 
 
@@ -164,7 +174,7 @@ def build_compile_bundles(cache_dir: Path, targets: list[str]) -> dict[str, dict
     return bundles
 
 
-def build_gc_bench_jar(cache_dir: Path) -> Path:
+def build_gc_bench_jar(cache_dir: Path, javac_bin: str = "javac") -> Path:
     tdir = cache_dir / "bench_jars" / "GcAllocBench"
     cls_dir = tdir / "classes"
     jar_path = tdir / "app.jar"
@@ -172,7 +182,7 @@ def build_gc_bench_jar(cache_dir: Path) -> Path:
     if cls_dir.exists():
         shutil.rmtree(cls_dir)
     cls_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.check_call(["javac", "-encoding", "UTF-8", "-d", str(cls_dir), str(src)])
+    subprocess.check_call([javac_bin, "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir), str(src)])
     rst.create_jar(jar_path, cls_dir, main_class="GcAllocBench")
     return jar_path
 
@@ -210,10 +220,11 @@ def run_aot_compile(mcj_bin: Path, bundle: dict, out_bin: Path, opt: int, jobs: 
     return True, round(wall_ms, 2), out_bin.stat().st_size, stats_line, ""
 
 
-def run_with_peak_rss(cmd: list[str], cwd: Path, timeout_sec: int) -> tuple[int, str, str, float, int]:
-    """Run subprocess and capture exact per-child peak RSS (KB) via os.wait4."""
+def run_with_rusage(cmd: list[str], cwd: Path, timeout_sec: int,
+                    env: dict[str, str] | None = None) -> tuple[int, str, str, float, int, float, float]:
+    """Run subprocess and capture exact per-child peak RSS (KB) and CPU time via os.wait4."""
     t0 = time.perf_counter()
-    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     # Poll with deadline via wait4 using WNOHANG so timeouts work without losing rusage
     rusage = None
     rc = None
@@ -228,8 +239,12 @@ def run_with_peak_rss(cmd: list[str], cwd: Path, timeout_sec: int) -> tuple[int,
             proc.kill()
             _, status, ru = os.wait4(proc.pid, 0)
             out, err = proc.communicate()
-            return -999, out, f"timeout after {timeout_sec}s\n{err}", (time.perf_counter() - t0) * 1000.0, int(ru.ru_maxrss)
-        time.sleep(0.002)
+            return (
+                -999, out, f"timeout after {timeout_sec}s\n{err}",
+                (time.perf_counter() - t0) * 1000.0, int(ru.ru_maxrss),
+                float(ru.ru_utime), float(ru.ru_stime),
+            )
+        time.sleep(0.0005)
     wall_ms = (time.perf_counter() - t0) * 1000.0
     # Mark Popen reaped so communicate() does not call waitpid() again
     proc.returncode = rc
@@ -239,7 +254,20 @@ def run_with_peak_rss(cmd: list[str], cwd: Path, timeout_sec: int) -> tuple[int,
         proc.stdout.close()
     if proc.stderr:
         proc.stderr.close()
-    return rc, out, err, round(wall_ms, 2), int(rusage.ru_maxrss) if rusage else 0
+    user_s = float(rusage.ru_utime) if rusage else 0.0
+    sys_s = float(rusage.ru_stime) if rusage else 0.0
+    return rc, out, err, round(wall_ms, 2), int(rusage.ru_maxrss) if rusage else 0, user_s, sys_s
+
+
+def parse_gc_stats(stderr: str) -> tuple[int | None, float | None, float | None]:
+    m_c = re.search(r"\[mcj-gc\].*?\bcycles=(\d+)", stderr)
+    m_p = re.search(r"\[mcj-gc\].*?\bpause_ms=([0-9.]+)", stderr)
+    m_a = re.search(r"\[mcj-gc\].*?\balloc_MB=([0-9.]+)", stderr)
+    return (
+        int(m_c.group(1)) if m_c else None,
+        float(m_p.group(1)) if m_p else None,
+        float(m_a.group(1)) if m_a else None,
+    )
 
 
 def parse_bench_output(stdout: str) -> tuple[str, str]:
@@ -315,7 +343,8 @@ def run_compile_suite(args, mcj_bin: Path, supported_flags: set[str], bundles: d
     return results
 
 
-def run_runtime_suite(args, mcj_bin: Path, supported_flags: set[str], bench_jar: Path) -> list[RuntimeBenchResult]:
+def run_runtime_suite(args, mcj_bin: Path, supported_flags: set[str], bench_jar: Path,
+                      java_bin: str = "java") -> list[RuntimeBenchResult]:
     results: list[RuntimeBenchResult] = []
     workloads = [
         ("short", args.short_iters),
@@ -323,19 +352,27 @@ def run_runtime_suite(args, mcj_bin: Path, supported_flags: set[str], bench_jar:
         ("stress", args.stress_iters),
     ]
     gc_modes = ["stw", "none"] if "--gc" in supported_flags else ["stw"]
-    print(f"\n=== Runtime Allocation & GC Benchmark (opt=-O{args.rt_opt}, gc_modes={gc_modes}) ===")
+    extra_arenas = [a.strip() for a in args.gc_arenas.split(",") if a.strip()]
+    runs = max(1, args.runs)
+    warmup = max(0, args.warmup)
+    print(
+        f"\n=== Runtime Allocation & GC Benchmark "
+        f"(opt=-O{args.rt_opt}, gc_modes={gc_modes}, stw_arenas=['100M (default)']+{extra_arenas}, "
+        f"runs={runs}, warmup={warmup}, java={java_bin}) ==="
+    )
     if "--gc" not in supported_flags:
         print("  NOTE: this mcj binary does not advertise --gc; skipping separate --gc=none run.")
 
+    env_mcj_cache = os.environ.get("MCJ_CACHE_DIR")
     with tempfile.TemporaryDirectory(prefix="mcj_rbench_") as tmp_s:
         tmp = Path(tmp_s)
         bundle = {"app_jar": str(bench_jar), "dep_jars": [], "main_class": "GcAllocBench"}
         aot_bins: dict[str, Path] = {}
         for gcm in gc_modes:
-            cache_d = tmp / f"cache_{gcm}"
+            cache_d = Path(env_mcj_cache) if env_mcj_cache else (tmp / f"cache_{gcm}")
             cache_d.mkdir(parents=True, exist_ok=True)
             out_bin = tmp / f"gc_bench_{gcm}"
-            jobs = max(1, os.cpu_count() or 4)
+            jobs = args.rt_jobs if args.rt_jobs > 0 else max(1, min(16, os.cpu_count() or 4))
             ok, ms, bsz, sline, err = run_aot_compile(
                 mcj_bin, bundle, out_bin, args.rt_opt, jobs, gcm,
                 cache_d, supported_flags, args.compile_timeout,
@@ -348,30 +385,88 @@ def run_runtime_suite(args, mcj_bin: Path, supported_flags: set[str], bench_jar:
 
         for wl, iters in workloads:
             ref_checksum = None
-            runtimes = [("java", ["java", "-jar", str(bench_jar), wl, str(iters)])]
-            for gcm, bpath in aot_bins.items():
-                runtimes.append((f"aot-{gcm}", [str(bpath), wl, str(iters)]))
-            for rt_name, cmd in runtimes:
+            runtimes: list[tuple[str, list[str], str, bool]] = [
+                ("java", [java_bin, "-jar", str(bench_jar), wl, str(iters)], "", False)
+            ]
+            if "stw" in aot_bins:
+                runtimes.append(("aot-stw", [str(aot_bins["stw"]), wl, str(iters)], "100M", True))
+                for arena in extra_arenas:
+                    runtimes.append((
+                        f"aot-stw-{arena}",
+                        [str(aot_bins["stw"]), f"--mcj-gc-arena={arena}", wl, str(iters)],
+                        arena,
+                        True,
+                    ))
+            if "none" in aot_bins:
+                runtimes.append(("aot-none", [str(aot_bins["none"]), wl, str(iters)], "", False))
+
+            for rt_name, cmd, arena, is_stw in runtimes:
                 rcwd = tmp / f"cwd_{wl}_{rt_name}"
                 rcwd.mkdir(parents=True, exist_ok=True)
-                rc, out, err, wall_ms, rss_kb = run_with_peak_rss(cmd, rcwd, args.run_timeout)
-                cs, ims = parse_bench_output(out)
-                if rc == 0 and rt_name == "java":
-                    ref_checksum = cs
-                ok = (rc == 0) and (ref_checksum is None or cs == ref_checksum)
-                rate = (iters / (wall_ms / 1000.0)) if (ok and wall_ms > 0) else 0.0
-                res = RuntimeBenchResult(
-                    workload=wl, iters=iters, runtime=rt_name,
-                    status="PASS" if ok else ("TIMEOUT" if rc == -999 else "FAIL"),
-                    wall_ms=wall_ms, peak_rss_kb=rss_kb, allocs_per_sec=round(rate, 1),
-                    checksum=cs, internal_ms=ims,
-                    error="" if ok else (f"rc={rc} cs={cs} ref={ref_checksum} {rst.strip_java_opts_noise(err)[:160]}"),
-                )
+                for _ in range(warmup):
+                    run_with_rusage(cmd, rcwd, args.run_timeout)
+
+                samples = []
+                last_fail = None
+                for _ in range(runs):
+                    rc, out, err, wall_ms, rss_kb, user_s, sys_s = run_with_rusage(cmd, rcwd, args.run_timeout)
+                    cs, ims = parse_bench_output(out)
+                    if rc == 0 and rt_name == "java" and ref_checksum is None:
+                        ref_checksum = cs
+                    ok_run = (rc == 0) and (ref_checksum is None or cs == ref_checksum)
+                    if ok_run:
+                        samples.append((wall_ms, rss_kb, user_s, sys_s, cs, ims))
+                    else:
+                        last_fail = (rc, cs, err, wall_ms, rss_kb, user_s, sys_s, ims)
+                        break
+
+                if last_fail is not None:
+                    rc, cs, err, wall_ms, rss_kb, user_s, sys_s, ims = last_fail
+                    res = RuntimeBenchResult(
+                        workload=wl, iters=iters, runtime=rt_name,
+                        status="TIMEOUT" if rc == -999 else "FAIL",
+                        wall_ms=wall_ms, peak_rss_kb=rss_kb, allocs_per_sec=0.0,
+                        checksum=cs, internal_ms=ims,
+                        user_s=round(user_s, 4), sys_s=round(sys_s, 4), cpu_s=round(user_s + sys_s, 4),
+                        arena=arena,
+                        error=f"rc={rc} cs={cs} ref={ref_checksum} {rst.strip_java_opts_noise(err)[:160]}",
+                    )
+                else:
+                    med_wall = round(statistics.median(s[0] for s in samples), 2)
+                    med_rss = int(statistics.median(s[1] for s in samples))
+                    med_user = round(statistics.median(s[2] for s in samples), 4)
+                    med_sys = round(statistics.median(s[3] for s in samples), 4)
+                    med_cpu = round(med_user + med_sys, 4)
+                    inner_vals = [int(s[5]) for s in samples if s[5]]
+                    med_ims = str(int(round(statistics.median(inner_vals)))) if inner_vals else ""
+                    cs = samples[0][4]
+                    rate = (iters / (med_wall / 1000.0)) if med_wall > 0 else 0.0
+                    gc_cycles = gc_pause_ms = gc_alloc_mb = None
+                    if args.gc_stats and is_stw:
+                        gc_env = os.environ.copy()
+                        gc_env["MCJ_GC_STATS"] = "1"
+                        _, _, gc_err, _, _, _, _ = run_with_rusage(cmd, rcwd, args.run_timeout, env=gc_env)
+                        gc_cycles, gc_pause_ms, gc_alloc_mb = parse_gc_stats(gc_err)
+                    res = RuntimeBenchResult(
+                        workload=wl, iters=iters, runtime=rt_name,
+                        status="PASS",
+                        wall_ms=med_wall, peak_rss_kb=med_rss, allocs_per_sec=round(rate, 1),
+                        checksum=cs, internal_ms=med_ims,
+                        user_s=med_user, sys_s=med_sys, cpu_s=med_cpu,
+                        arena=arena,
+                        gc_cycles=gc_cycles, gc_pause_ms=gc_pause_ms, gc_alloc_mb=gc_alloc_mb,
+                    )
                 results.append(res)
+                gc_str = (
+                    f"  gc={res.gc_cycles}c/{res.gc_pause_ms:.1f}ms/{res.gc_alloc_mb:.0f}MB"
+                    if (res.gc_cycles is not None and res.gc_pause_ms is not None and res.gc_alloc_mb is not None)
+                    else ""
+                )
                 print(
-                    f"  [{wl:6s} {iters:9d}] {rt_name:9s} {res.status:4s} "
-                    f"wall={wall_ms:7.1f} ms  inner={ims or '-':>5s} ms  "
-                    f"RSS={rss_kb/1024:6.1f} MB  {rate/1e6:6.2f} M/s"
+                    f"  [{wl:6s} {iters:9d}] {rt_name:12s} {res.status:4s} "
+                    f"wall={res.wall_ms:7.1f} ms  inner={res.internal_ms or '-':>5s} ms  "
+                    f"cpu={res.cpu_s:6.3f}s  RSS={res.peak_rss_kb/1024:6.1f} MiB  "
+                    f"{res.allocs_per_sec/1e6:6.2f} M/s{gc_str}"
                     + (f"  ({res.error})" if res.error else "")
                 )
     return results
@@ -409,11 +504,11 @@ def print_baseline_comparison(baseline_path: Path, compile_results: list[Compile
     rt_rows = [(b_rt[(r.workload, r.runtime)], r) for r in runtime_results if r.status == "PASS" and (r.workload, r.runtime) in b_rt]
     if rt_rows:
         print(f"\n=== Runtime Comparison vs {baseline_path.name} ===")
-        print(f"  {'Workload':8s} {'Runtime':9s} {'base ms':>9s} {'curr ms':>9s} {'speedup':>8s} {'base RSS':>9s} {'curr RSS':>9s}")
+        print(f"  {'Workload':8s} {'Runtime':12s} {'base ms':>9s} {'curr ms':>9s} {'speedup':>8s} {'base RSS':>9s} {'curr RSS':>9s}")
         for br, cr in rt_rows:
             spd = (br["wall_ms"] / cr.wall_ms) if cr.wall_ms > 0 else 0.0
             print(
-                f"  {cr.workload:8s} {cr.runtime:9s} {br['wall_ms']:9.1f} {cr.wall_ms:9.1f} {spd:7.2f}x "
+                f"  {cr.workload:8s} {cr.runtime:12s} {br['wall_ms']:9.1f} {cr.wall_ms:9.1f} {spd:7.2f}x "
                 f"{br.get('peak_rss_kb', 0)/1024:8.1f}M {cr.peak_rss_kb/1024:8.1f}M"
             )
 
@@ -430,7 +525,13 @@ def main():
     ap.add_argument("--jobs-list", default=f"1,{default_jobs}", help=f"Comma-separated -j values (default: 1,{default_jobs})")
     ap.add_argument("--opts", default="0,1,2,3", help="Comma-separated -O levels (default: 0,1,2,3)")
     ap.add_argument("--gc", choices=["stw", "none"], default="stw", help="GC mode for compile benchmark (default: stw)")
+    ap.add_argument("--gc-arenas", default="1G", help="Comma-separated extra --mcj-gc-arena sizes for --gc=stw runtime bench (default: 1G; empty to disable)")
     ap.add_argument("--rt-opt", type=int, choices=[0, 1, 2, 3], default=3, help="-O level for runtime bench binaries (default: 3)")
+    ap.add_argument("--rt-jobs", type=int, default=0, help="Parallel Clang jobs when building runtime bench binaries (0 = auto, capped at 16)")
+    ap.add_argument("--runs", type=int, default=1, help="Timed runs per runtime benchmark (reports median; default: 1)")
+    ap.add_argument("--warmup", type=int, default=0, help="Untimed warmup runs per runtime benchmark (default: 0)")
+    ap.add_argument("--gc-stats", action="store_true", help="Run a separate MCJ_GC_STATS=1 pass per STW runtime benchmark")
+    ap.add_argument("--java", default=None, help="Path to reference OpenJDK java binary (default: java on PATH)")
     ap.add_argument("--short-iters", type=int, default=2_000_000)
     ap.add_argument("--medium-iters", type=int, default=500_000)
     ap.add_argument("--stress-iters", type=int, default=100_000)
@@ -459,8 +560,10 @@ def main():
             compile_results = run_compile_suite(args, mcj_bin, supported, bundles)
 
     if not args.skip_runtime:
-        bench_jar = build_gc_bench_jar(cache_dir)
-        runtime_results = run_runtime_suite(args, mcj_bin, supported, bench_jar)
+        java_bin = args.java or "java"
+        javac_bin = str(Path(java_bin).parent / "javac") if args.java and (Path(java_bin).parent / "javac").is_file() else "javac"
+        bench_jar = build_gc_bench_jar(cache_dir, javac_bin=javac_bin)
+        runtime_results = run_runtime_suite(args, mcj_bin, supported, bench_jar, java_bin=java_bin)
 
     if args.baseline_json:
         print_baseline_comparison(args.baseline_json, compile_results, runtime_results)
