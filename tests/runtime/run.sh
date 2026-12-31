@@ -36,3 +36,20 @@ run_case() {
 
 run_case SubListClearTest SUBLIST_CLEAR_OK
 run_case TreeMapIterRemoveTest TREEMAP_ITER_REMOVE_OK
+
+# C++ STW GC regression test: GcLargeObj landing between two arenas.
+rt_stw=$(ls -t "$MCJ_CACHE_DIR"/aot-rt/libmcj_rt_llvm_host_O1_gcstw_*.a 2>/dev/null | head -n1 || true)
+[[ -n "$rt_stw" ]] || { echo "FAIL: cached STW libmcj_rt archive not found under $MCJ_CACHE_DIR/aot-rt"; exit 1; }
+cxx_bin=${CXX:-$(command -v clang++-19 || command -v clang++ || command -v g++)}
+cxx_extra=()
+if [[ "$(basename "$cxx_bin")" == clang* ]] && command -v g++ >/dev/null 2>&1; then
+  gcc_dir=$(dirname "$(g++ -print-file-name=libstdc++.so)")
+  [[ -d "$gcc_dir" ]] && cxx_extra+=("--gcc-install-dir=$gcc_dir")
+fi
+"$cxx_bin" "${cxx_extra[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -DMCJ_GC_MODE=1 \
+  -I"$root/src/native/runtime" \
+  "$root/tests/runtime/test_large_between_arenas.cpp" "$rt_stw" \
+  -lpthread -lz -lm -ldl -o "$t/test_large_between_arenas"
+lba_out=$("$t/test_large_between_arenas")
+echo "$lba_out" | grep -qx "LARGE_BETWEEN_ARENAS_OK" || { echo "FAIL (test_large_between_arenas): $lba_out"; exit 1; }
+echo "test_large_between_arenas (STW): LARGE_BETWEEN_ARENAS_OK"
