@@ -738,6 +738,7 @@ bool compile_program_to_native(
                   << "; nothrow-frame: elided=" << st.frames_elided
                   << "; subtype-bitmap: sites=" << st.bitmap_sites << " bytes=" << ctx.subtype_bits().size()
                   << "; flat-vtable: tables=" << st.flat_tables << " bytes=" << st.flat_bytes
+                  << " capped=" << st.flat_capped
                   << "; thinlto=" << ctx.opts.thinlto << " aggressive-inline=" << ctx.opts.aggressive_inline
                   << " native-cpu=" << ctx.opts.native_cpu << "\n";
     };

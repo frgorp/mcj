@@ -159,7 +159,7 @@ std::string aot_lambda_sam_fn_name(int32_t id, size_t bridge_idx_or_max);
 struct AotPassStats {
     std::atomic<size_t> direct{0}, bimorphic{0}, getters{0}, intervals{0}, cached_dispatchers{0};
     std::atomic<size_t> nonnull_this{0}, alloc_returns{0}, cold_edges{0};
-    std::atomic<size_t> frames_elided{0}, bitmap_sites{0}, flat_tables{0}, flat_bytes{0};
+    std::atomic<size_t> frames_elided{0}, bitmap_sites{0}, flat_tables{0}, flat_bytes{0}, flat_capped{0};
 };
 
 // Whole-program AOT analysis & dispatch context shared across aot_compiler, aot_dispatch, aot_indy, aot_llvm*.
@@ -289,6 +289,9 @@ public:
     const std::vector<ScopedVdispKey>& vdisp_list() const { return vdisp_list_; }
     const std::map<ScopedVdispKey, std::string>& vdisp_declared_owner() const { return vdisp_declared_owner_; }
     size_t vdisp_count() const { return vdisp_list_.size(); }
+    bool flat_table_fits(size_t vi, size_t span, size_t targets) const {
+        return span <= flat_slot_limits_[vi] && flat_table_dense(span, targets);
+    }
 
     const std::unordered_map<std::string, std::vector<const ParsedClass*>>& concrete_subtypes_of() const { return concrete_subtypes_of_; }
     const std::unordered_map<MethodSigKey, std::vector<const ParsedClass*>, MethodSigKeyHash>& sig_defining_classes() const { return sig_defining_classes_; }
@@ -357,6 +360,13 @@ private:
     std::map<ScopedVdispKey, CallTargets> call_targets_; // keyed by declared receiver, not package
     std::set<ScopedVdispKey> vdisp_keys_;
     std::vector<ScopedVdispKey> vdisp_list_;
+    std::vector<uint32_t> flat_slot_limits_;
+    void plan_flat_tables();
+    bool flat_table_dense(size_t span, size_t targets) const {
+        // Small SDK tools can have >8K IDs after adding SAMs. Preserve their
+        // tables, but always enforce both the hard span and global limits.
+        return topo_order_.size() <= 8192 || span <= 8192 || targets * 16 >= span;
+    }
     std::map<ScopedVdispKey, std::string> vdisp_declared_owner_; // representative owner for package-private scope
 
     // Fast O(1) precomputed dispatch & hierarchy indices (eliminates O(|V|*|C|) scans on huge JARs like d8.jar)

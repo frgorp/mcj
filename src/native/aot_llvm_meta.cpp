@@ -1159,13 +1159,18 @@ bool try_emit_flat_vtable(LlvmTuEmitter& em, const AotContext& ctx, size_t vi,
     std::unordered_set<std::string_view> targets;
     int32_t lo = cases.front().cid, hi = lo;
     for (const auto& ci : cases) {
-        if (targets.size() < kMinTargets) targets.insert(ci.target_fn);
+        targets.insert(ci.target_fn);
         lo = std::min(lo, ci.cid);
         hi = std::max(hi, ci.cid);
     }
     if (targets.size() < kMinTargets) return false;
 
-    std::vector<std::string_view> slots(hi - lo + 1);
+    size_t span = size_t(hi - lo) + 1;
+    if (!ctx.flat_table_fits(vi, span, targets.size())) {
+        ctx.stats.flat_capped.fetch_add(1, std::memory_order_relaxed);
+        return false; // Keep the ordinary switch, including all fallback paths.
+    }
+    std::vector<std::string_view> slots(span);
     for (const auto& ci : cases) slots[ci.cid - lo] = ci.target_fn;
     std::string table = "@.vtable." + std::to_string(vi);
     std::ostringstream def;

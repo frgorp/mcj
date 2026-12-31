@@ -1412,16 +1412,60 @@ void AotContext::build_dispatch_tables() {
         }
     }
     vdisp_list_.assign(vdisp_keys_.begin(), vdisp_keys_.end());
+    if (opts.flat_vtable && !is_plugin()) plan_flat_tables();
     if (opts.subtype_bitmap && !is_plugin()) build_subtype_bitmap();
     if (opts.nothrow_frame) analyze_nothrow();
+}
+
+// Reserve a deterministic upper bound per selector in the sorted dispatch
+// order, not in the order parallel LLVM workers happen to finish. The emitter
+// can omit receivers (e.g. an abstract override), so its actual span may be
+// narrower. Never generate more slots than reserved, even if the sets change.
+void AotContext::plan_flat_tables() {
+    constexpr size_t kMaxSpan = 32768;
+    size_t remaining = (64u << 20) / 8; // 64-bit pointers on all AOT targets
+    flat_slot_limits_.assign(vdisp_list_.size(), 0);
+    for (size_t i = 0; i < vdisp_list_.size() && remaining; ++i) {
+        const auto& vk = vdisp_list_[i];
+        MethodSigKey sig{vk.name, vk.desc};
+        int32_t lo = class_id_limit(), hi = 0;
+        size_t targets = 0;
+        auto include = [&](int32_t cid) { lo = std::min(lo, cid); hi = std::max(hi, cid); };
+        if (auto defs = sig_defining_classes_.find(sig); defs != sig_defining_classes_.end()) {
+            targets += defs->second.size();
+            for (auto* def : defs->second) {
+                auto subs = concrete_subtypes_of_.find(def->name);
+                if (subs != concrete_subtypes_of_.end())
+                    for (auto* sub : subs->second) include(user_cid(sub->name));
+            }
+        }
+        auto include_lambdas = [&](const auto& index) {
+            if (auto it = index.find(sig); it != index.end()) {
+                targets += it->second.size();
+                for (const auto& item : it->second) include(indy_lambdas_[item.first].cls_id);
+            }
+        };
+        if (vk.scope_pkg.empty()) {
+            include_lambdas(sig_indy_lambdas_);
+            include_lambdas(sig_indy_defaults_);
+        }
+        if (targets < 4 || hi < lo) continue;
+        size_t span = size_t(hi - lo) + 1;
+        if (span > kMaxSpan || span > remaining || !flat_table_dense(span, targets)) continue;
+        flat_slot_limits_[i] = uint32_t(span);
+        remaining -= span;
+    }
 }
 
 // Rows and columns cover retained user classes only. Additional runtime IDs
 // (including lambda/annotation implementations) must use the runtime check.
 void AotContext::build_subtype_bitmap() {
     const size_t count = topo_order_.size();
-    if (!count || count > 65536) return;
+    constexpr size_t kMaxBytes = 32u << 20;
     const size_t stride = subtype_stride();
+    // Empty means fall back to interval or runtime type checks. The largest
+    // fitting square matrix is 16,384 classes (32 MiB vs 512 MiB at 65,536).
+    if (!count || stride > kMaxBytes / count) return;
     subtype_bits_.assign(count * stride, 0);
     for (const auto* cls : topo_order_) {
         auto* row = subtype_bits_.data() + (user_cid(cls->name) - first_user_cid) * stride;
