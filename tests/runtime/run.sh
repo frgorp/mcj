@@ -42,6 +42,37 @@ run_case ArraysRangeTest ARRAYS_RANGE_OK
 run_case CopyOnWriteArraySetTest COW_SET_OK
 run_case ReadWriteLockTest RWLOCK_OK
 
+# Compile FunctionalHooksTest with javac so real invokedynamic LambdaMetafactory
+# IndyLambda classes (and inherited default-method hooks like Guava Predicate) are exercised.
+javac_bin="${JAVA_HOME:+$JAVA_HOME/bin/javac}"
+if [[ -z "$javac_bin" || ! -x "$javac_bin" ]]; then
+  javac_bin=$(command -v javac || true)
+fi
+if [[ -n "$javac_bin" ]]; then
+  jar_bin="$(dirname "$javac_bin")/jar"
+  [[ -x "$jar_bin" ]] || jar_bin=$(command -v jar)
+  fh_src="$root/tests/runtime/FunctionalHooksTest.java"
+  fh_cls="$t/fh_classes"
+  fh_jar="$t/fh.jar"
+  mkdir -p "$fh_cls"
+  "$javac_bin" -d "$fh_cls" "$fh_src"
+  if [[ -n "$java_bin" ]]; then
+    ref=$("$java_bin" -cp "$fh_cls" FunctionalHooksTest)
+    [[ "$ref" == "FUNCTIONAL_HOOKS_OK" ]] || { echo "FAIL (FunctionalHooksTest JVM ref): $ref"; exit 1; }
+    echo "FunctionalHooksTest JVM ref: $ref"
+  fi
+  (cd "$fh_cls" && "$jar_bin" cf "$fh_jar" .)
+  for gc in stw none; do
+    bin="$t/FunctionalHooksTest_jar_${gc}"
+    "$mcj" aot --no-android --main FunctionalHooksTest --gc="$gc" -O1 "$fh_jar" -o "$bin"
+    out=$("$bin")
+    [[ "$out" == "FUNCTIONAL_HOOKS_OK" ]] || { echo "FAIL (FunctionalHooksTest jar --gc=$gc): $out"; exit 1; }
+    echo "FunctionalHooksTest (javac jar) AOT --gc=$gc: $out"
+  done
+else
+  echo "FunctionalHooksTest: SKIP (javac not found; requires javac for invokedynamic LambdaMetafactory)"
+fi
+
 # C++ STW GC regression test: GcLargeObj landing between two arenas.
 rt_stw=$(ls -t "$MCJ_CACHE_DIR"/aot-rt/libmcj_rt_llvm_host_O1_gcstw_*.a 2>/dev/null | head -n1 || true)
 [[ -n "$rt_stw" ]] || { echo "FAIL: cached STW libmcj_rt archive not found under $MCJ_CACHE_DIR/aot-rt"; exit 1; }

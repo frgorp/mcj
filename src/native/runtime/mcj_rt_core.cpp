@@ -2695,29 +2695,96 @@ uint16_t McjObj::j_charSequenceCharAt(int32_t idx) {
     return s ? s->j_charSequenceCharAt(idx) : 0;
 }
 
+static McjTrampolineFn find_hook_trampoline(const McjClassInfo* ci, const char* name,
+                                            const char* desc, int depth = 0) {
+    if (!ci || depth > 16) return nullptr;
+    for (const McjClassInfo* c = ci; c; c = c->super_class) {
+        for (uint32_t i = 0; i < c->method_count; ++i) {
+            const auto& m = c->methods[i];
+            if (m.invoke && !(m.flags & (MCJ_ACC_STATIC | MCJ_ACC_PRIVATE)) &&
+                std::strcmp(m.name, name) == 0 && std::strcmp(m.desc, desc) == 0) {
+                return m.invoke;
+            }
+        }
+    }
+    for (const McjClassInfo* c = ci; c; c = c->super_class) {
+        for (uint32_t i = 0; i < c->interface_count; ++i) {
+            if (auto fn = find_hook_trampoline(c->interfaces[i], name, desc, depth + 1)) {
+                return fn;
+            }
+        }
+    }
+    return nullptr;
+}
+
+[[noreturn]] static void throw_hook_unimpl(const char* what, const McjClassInfo* klass) {
+    std::string msg(what);
+    msg += " not implemented";
+    if (klass && klass->dot_name && klass->dot_name[0]) {
+        msg += " for ";
+        msg += klass->dot_name;
+    }
+    mcj_throw_uoe(msg.c_str());
+}
+
 McjObj* McjObj::j_apply(McjObj* arg) {
     if (klass && klass->hooks && klass->hooks->j_apply) return klass->hooks->j_apply(this, arg);
-    mcj_throw_uoe("Function.apply not implemented");
+    if (auto fn = find_hook_trampoline(klass, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;")) {
+        McjSlot a{}; a.r = arg;
+        return fn(this, &a, 1).r;
+    }
+    throw_hook_unimpl("Function.apply", klass);
 }
 McjObj* McjObj::j_biApply(McjObj* a, McjObj* b) {
     if (klass && klass->hooks && klass->hooks->j_biApply) return klass->hooks->j_biApply(this, a, b);
-    mcj_throw_uoe("BiFunction.apply not implemented");
+    if (auto fn = find_hook_trampoline(klass, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")) {
+        McjSlot args[2]; args[0].r = a; args[1].r = b;
+        return fn(this, args, 2).r;
+    }
+    throw_hook_unimpl("BiFunction.apply", klass);
 }
 bool McjObj::j_test(McjObj* arg) {
     if (klass && klass->hooks && klass->hooks->j_test) return klass->hooks->j_test(this, arg) != 0;
-    mcj_throw_uoe("Predicate.test not implemented");
+    if (auto fn = find_hook_trampoline(klass, "test", "(Ljava/lang/Object;)Z")) {
+        McjSlot a{}; a.r = arg;
+        return fn(this, &a, 1).i != 0;
+    }
+    throw_hook_unimpl("Predicate.test", klass);
 }
 void McjObj::j_accept(McjObj* arg) {
     if (klass && klass->hooks && klass->hooks->j_accept) { klass->hooks->j_accept(this, arg); return; }
-    mcj_throw_uoe("Consumer.accept not implemented");
+    if (auto fn = find_hook_trampoline(klass, "accept", "(Ljava/lang/Object;)V")) {
+        McjSlot a{}; a.r = arg;
+        fn(this, &a, 1);
+        return;
+    }
+    throw_hook_unimpl("Consumer.accept", klass);
 }
 void McjObj::j_biAccept(McjObj* a, McjObj* b) {
     if (klass && klass->hooks && klass->hooks->j_biAccept) { klass->hooks->j_biAccept(this, a, b); return; }
-    mcj_throw_uoe("BiConsumer.accept not implemented");
+    if (auto fn = find_hook_trampoline(klass, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V")) {
+        McjSlot args[2]; args[0].r = a; args[1].r = b;
+        fn(this, args, 2);
+        return;
+    }
+    throw_hook_unimpl("BiConsumer.accept", klass);
 }
 McjObj* McjObj::j_get() {
     if (klass && klass->hooks && klass->hooks->j_get) return klass->hooks->j_get(this);
-    mcj_throw_uoe("Supplier.get not implemented");
+    if (auto fn = find_hook_trampoline(klass, "get", "()Ljava/lang/Object;")) {
+        return fn(this, nullptr, 0).r;
+    }
+    if (klass && mcj_is_assignable_from(&MCJ_CLS_java_util_concurrent_Callable, klass)) {
+        if (auto fn = find_hook_trampoline(klass, "call", "()Ljava/lang/Object;")) {
+            return fn(this, nullptr, 0).r;
+        }
+    }
+    if (klass && mcj_is_assignable_from(&MCJ_CLS_java_security_PrivilegedAction, klass)) {
+        if (auto fn = find_hook_trampoline(klass, "run", "()Ljava/lang/Object;")) {
+            return fn(this, nullptr, 0).r;
+        }
+    }
+    throw_hook_unimpl("Supplier.get", klass);
 }
 void McjObj::mcj_trace(McjGcVisitor& /*v*/) {}
 

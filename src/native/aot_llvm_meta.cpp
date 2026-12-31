@@ -782,37 +782,70 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             emit_sam(aot_lambda_sam_fn_name(lam.id, bi), lam.bridges[bi].desc);
         }
 
-        // Hook table for IndyLambda (supports Runnable/Comparator/Comparable/Closeable + all boxed & prim j.u.f.*)
-        auto lam_hook_fn = [&](const char* hn, const char* hd) -> std::string {
+        // Hook table for IndyLambda (supports direct hooks, Callable/PrivilegedAction, and
+        // boxed/primitive j.u.f.* — resolving SAM, bridges, and inherited interface default
+        // methods such as Guava Predicate.test(Object) or Callable.call() on sub-interfaces).
+        auto lam_has_superiface = [&](const char* target) -> bool {
+            for (const auto& inf : all_ifaces) {
+                if (inf == target || ctx.class_has_superiface(inf, target)) return true;
+            }
+            return false;
+        };
+        auto lam_hook_fn = [&](const char* hn, const char* hd, bool check_defaults = true) -> std::string {
             if (lam.sam_name == hn && lam.sam_desc == hd) return aot_lambda_sam_fn_name(lam.id, SIZE_MAX);
             for (size_t bi = 0; bi < lam.bridges.size(); ++bi) {
                 if (lam.bridges[bi].name == hn && lam.bridges[bi].desc == hd) return aot_lambda_sam_fn_name(lam.id, bi);
             }
-            return "";
+            if (!check_defaults || all_ifaces.empty() || !ctx.has_defining_class_for_sig(hn, hd)) return "";
+            std::vector<const ParsedClass*> cands;
+            for (const auto& inf : all_ifaces) {
+                const ParsedClass* impl = ctx.resolve_virtual_impl(inf, inf, hn, hd);
+                if (impl && ctx.is_sig_compiled(impl, hn, hd)) cands.push_back(impl);
+            }
+            if (cands.empty()) return "";
+            const ParsedClass* winner = cands[0];
+            if (cands.size() > 1) {
+                for (const ParsedClass* cand : cands) {
+                    bool dominated = false;
+                    for (const ParsedClass* other : cands) {
+                        if (other != cand && ctx.class_has_superiface(other->name, cand->name)) {
+                            dominated = true;
+                            break;
+                        }
+                    }
+                    if (!dominated) { winner = cand; break; }
+                }
+            }
+            std::string fn = aot_fn_name(winner->name, hn, hd);
+            auto ps = parse_method_param_descs(hd);
+            std::string rt = parse_method_return_desc(hd);
+            em.decl_fn(fn, llvm_type_for_desc(rt), llvm_params_sig(ps, true));
+            return fn;
         };
         std::array<std::string, HK_SLOT_COUNT> lslots;
-        if (auto f = lam_hook_fn("run", "()V"); !f.empty()) lslots[HK_RUN] = "@" + f;
-        if (auto f = lam_hook_fn("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I"); !f.empty()) lslots[HK_COMPARE] = "@" + f;
-        if (auto f = lam_hook_fn("compareTo", "(Ljava/lang/Object;)I"); !f.empty()) lslots[HK_COMPARE_TO] = "@" + f;
-        if (auto f = lam_hook_fn("close", "()V"); !f.empty()) lslots[HK_CLOSE] = "@" + f;
-        if (auto f = lam_hook_fn("iterator", "()Ljava/util/Iterator;"); !f.empty()) lslots[HK_ITERATOR] = "@" + f;
-        if (auto f = lam_hook_fn("apply", "(Ljava/lang/Object;)Ljava/lang/Object;"); !f.empty()) lslots[HK_APPLY] = "@" + f;
-        if (auto f = lam_hook_fn("apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"); !f.empty()) lslots[HK_BI_APPLY] = "@" + f;
-        if (auto f = lam_hook_fn("test", "(Ljava/lang/Object;)Z"); !f.empty()) lslots[HK_TEST] = "@" + f;
-        if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;)V"); !f.empty()) lslots[HK_ACCEPT] = "@" + f;
-        if (auto f = lam_hook_fn("accept", "(Ljava/lang/Object;Ljava/lang/Object;)V"); !f.empty()) lslots[HK_BI_ACCEPT] = "@" + f;
-        if (auto f = lam_hook_fn("get", "()Ljava/lang/Object;"); !f.empty()) lslots[HK_GET] = "@" + f;
+        bool lam_is_charseq = lam_has_superiface("java/lang/CharSequence");
+        for (const auto& hk : kDirectObjHooks) {
+            if (hk.requires_charseq && !lam_is_charseq) continue;
+            if (hk.slot == HK_TO_STRING || hk.slot == HK_EQUALS ||
+                hk.slot == HK_HASH_CODE || hk.slot == HK_CLONE) {
+                continue; // interfaces cannot declare default Object methods (JLS 9.4.1.2)
+            }
+            if (auto f = lam_hook_fn(hk.jname, hk.jdesc); !f.empty()) lslots[hk.slot] = "@" + f;
+        }
         if (lslots[HK_GET].empty()) {
-            if (auto f = lam_hook_fn("call", "()Ljava/lang/Object;"); !f.empty()) lslots[HK_GET] = "@" + f;
+            bool is_callable = lam_has_superiface("java/util/concurrent/Callable");
+            if (auto f = lam_hook_fn("call", "()Ljava/lang/Object;", is_callable); !f.empty()) {
+                lslots[HK_GET] = "@" + f;
+            }
         }
         if (lslots[HK_GET].empty() &&
-            (lam.iface_internal == "java/security/PrivilegedAction" ||
-             lam.iface_internal == "java/security/PrivilegedExceptionAction")) {
+            (lam_has_superiface("java/security/PrivilegedAction") ||
+             lam_has_superiface("java/security/PrivilegedExceptionAction"))) {
             if (auto f = lam_hook_fn("run", "()Ljava/lang/Object;"); !f.empty()) lslots[HK_GET] = "@" + f;
         }
         for (const auto& pa : kPrimAdapters) {
             if (!lslots[pa.slot].empty()) continue;
-            if (auto f = lam_hook_fn(pa.jname, pa.jdesc); !f.empty()) {
+            if (auto f = lam_hook_fn(pa.jname, pa.jdesc, lam_has_superiface(pa.iface)); !f.empty()) {
                 std::string aname = "hk_lam_" + std::to_string(lam.id) + "_" + std::to_string(int(pa.slot));
                 lslots[pa.slot] = emit_prim_hook_adapter(em, aname, pa, f);
             }
