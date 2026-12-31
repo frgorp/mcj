@@ -17,6 +17,11 @@
 
 namespace fs = std::filesystem;
 
+static uint16_t rd_u16(const uint8_t* p, bool be);
+static void wr_u16(uint8_t* p, uint16_t v, bool be);
+static uint32_t rd_u32(const uint8_t* p, bool be);
+static void wr_u32(uint8_t* p, uint32_t v, bool be);
+
 namespace {
 
 static std::string uppercase_str(std::string s) {
@@ -391,11 +396,21 @@ struct McjBufferBase : McjObj {
 };
 
 struct McjByteBufferObj : McjBufferBase {
-    McjByteArray* hb = nullptr; // backing heap array (always allocated; hidden when is_direct)
-    McjByteBufferObj(McjByteArray* arr, int32_t off, int32_t c, bool direct)
-        : McjBufferBase(&MCJ_CLS_java_nio_ByteBuffer, c), hb(arr) {
+    McjByteArray* hb; // Managed backing, including allocateDirect().
+    uint8_t* raw_ptr; // Borrowed JNI storage when hb is null; never owned or traced.
+    McjByteBufferObj(McjByteArray* arr, int32_t off, int32_t c, bool direct, uint8_t* raw = nullptr)
+        : McjBufferBase(&MCJ_CLS_java_nio_ByteBuffer, c), hb(arr), raw_ptr(raw) {
         offset = off;
         is_direct = direct;
+    }
+    // Typed views store absolute byte offsets; ByteBuffer indices are slice-relative.
+    uint8_t* backing() const { return hb ? reinterpret_cast<uint8_t*>(hb->elems.data()) : raw_ptr; }
+    uint8_t* data() const { return backing() + offset; }
+    McjByteBufferObj* view(int32_t index, int32_t length) const {
+        auto* b = mcj_alloc<McjByteBufferObj>(hb, offset + index, length, is_direct, raw_ptr);
+        b->big_endian = big_endian;
+        b->read_only = read_only;
+        return b;
     }
     void mcj_trace(McjGcVisitor& v) override { v.visit(hb); }
 };
@@ -417,21 +432,11 @@ struct McjCharBufferObj : McjBufferBase {
     }
     uint16_t get_at(int32_t i) const {
         if (hb) return hb->elems[static_cast<size_t>(offset + i)];
-        size_t p = static_cast<size_t>(byte_offset + i * 2);
-        uint16_t b0 = static_cast<uint8_t>(byte_view->hb->elems[p]);
-        uint16_t b1 = static_cast<uint8_t>(byte_view->hb->elems[p + 1]);
-        return big_endian ? static_cast<uint16_t>((b0 << 8) | b1) : static_cast<uint16_t>((b1 << 8) | b0);
+        return rd_u16(byte_view->backing() + byte_offset + i * 2, big_endian);
     }
     void put_at(int32_t i, uint16_t v) {
         if (hb) { hb->elems[static_cast<size_t>(offset + i)] = v; return; }
-        size_t p = static_cast<size_t>(byte_offset + i * 2);
-        if (big_endian) {
-            byte_view->hb->elems[p]     = static_cast<int8_t>((v >> 8) & 0xFF);
-            byte_view->hb->elems[p + 1] = static_cast<int8_t>(v & 0xFF);
-        } else {
-            byte_view->hb->elems[p]     = static_cast<int8_t>(v & 0xFF);
-            byte_view->hb->elems[p + 1] = static_cast<int8_t>((v >> 8) & 0xFF);
-        }
+        wr_u16(byte_view->backing() + byte_offset + i * 2, v, big_endian);
     }
     int32_t j_charSequenceLength() override { return lim - pos; }
     uint16_t j_charSequenceCharAt(int32_t idx) override {
@@ -479,29 +484,11 @@ struct McjIntBufferObj : McjBufferBase {
     }
     int32_t get_at(int32_t i) const {
         if (hb) return hb->elems[static_cast<size_t>(offset + i)];
-        size_t p = static_cast<size_t>(byte_offset + i * 4);
-        uint32_t b0 = static_cast<uint8_t>(byte_view->hb->elems[p]);
-        uint32_t b1 = static_cast<uint8_t>(byte_view->hb->elems[p + 1]);
-        uint32_t b2 = static_cast<uint8_t>(byte_view->hb->elems[p + 2]);
-        uint32_t b3 = static_cast<uint8_t>(byte_view->hb->elems[p + 3]);
-        return static_cast<int32_t>(big_endian ? ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
-                                               : ((b3 << 24) | (b2 << 16) | (b1 << 8) | b0));
+        return static_cast<int32_t>(rd_u32(byte_view->backing() + byte_offset + i * 4, big_endian));
     }
     void put_at(int32_t i, int32_t v) {
         if (hb) { hb->elems[static_cast<size_t>(offset + i)] = v; return; }
-        size_t p = static_cast<size_t>(byte_offset + i * 4);
-        uint32_t u = static_cast<uint32_t>(v);
-        if (big_endian) {
-            byte_view->hb->elems[p]     = static_cast<int8_t>((u >> 24) & 0xFF);
-            byte_view->hb->elems[p + 1] = static_cast<int8_t>((u >> 16) & 0xFF);
-            byte_view->hb->elems[p + 2] = static_cast<int8_t>((u >> 8) & 0xFF);
-            byte_view->hb->elems[p + 3] = static_cast<int8_t>(u & 0xFF);
-        } else {
-            byte_view->hb->elems[p]     = static_cast<int8_t>(u & 0xFF);
-            byte_view->hb->elems[p + 1] = static_cast<int8_t>((u >> 8) & 0xFF);
-            byte_view->hb->elems[p + 2] = static_cast<int8_t>((u >> 16) & 0xFF);
-            byte_view->hb->elems[p + 3] = static_cast<int8_t>((u >> 24) & 0xFF);
-        }
+        wr_u32(byte_view->backing() + byte_offset + i * 4, static_cast<uint32_t>(v), big_endian);
     }
     void mcj_trace(McjGcVisitor& v) override { v.visit(hb); v.visit(byte_view); }
 };
@@ -1517,6 +1504,16 @@ McjObj* rt_ByteBuffer_allocateDirect(int32_t cap) {
     auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, cap);
     return mcj_alloc<McjByteBufferObj>(arr, 0, cap, true);
 }
+extern "C" void* mcjc_direct_buffer_address(McjObj* obj) {
+    if (!obj || (obj->klass != &MCJ_CLS_java_nio_ByteBuffer &&
+                 obj->klass != &MCJ_CLS_java_nio_MappedByteBuffer)) return nullptr;
+    auto* b = static_cast<McjByteBufferObj*>(obj);
+    return b->is_direct ? b->data() : nullptr;
+}
+extern "C" McjObj* mcjc_wrap_direct_buffer(void* address, int32_t capacity) {
+    if (!address || capacity < 0) return nullptr;
+    return mcj_alloc<McjByteBufferObj>(nullptr, 0, capacity, true, static_cast<uint8_t*>(address));
+}
 McjObj* rt_ByteBuffer_wrap_B(McjObj* arr) {
     auto* a = static_cast<McjByteArray*>(mcj_check_null(arr));
     return rt_ByteBuffer_wrap_BII(a, 0, a->length);
@@ -1531,32 +1528,25 @@ McjObj* rt_ByteBuffer_wrap_BII(McjObj* arr, int32_t off, int32_t len) {
 }
 McjObj* rt_ByteBuffer_slice(McjObj* self) {
     auto* b = static_cast<McjByteBufferObj*>(mcj_check_null(self));
-    int32_t rem = b->lim - b->pos;
-    auto* s = mcj_alloc<McjByteBufferObj>(b->hb, b->offset + b->pos, rem, b->is_direct);
-    s->big_endian = b->big_endian;
-    s->read_only = b->read_only;
-    return s;
+    return b->view(b->pos, b->lim - b->pos);
 }
 McjObj* rt_ByteBuffer_slice_II(McjObj* self, int32_t index, int32_t length) {
     auto* b = static_cast<McjByteBufferObj*>(mcj_check_null(self));
     if (index < 0 || length < 0 || index > b->lim - length) mcj_throw_ioobe("slice out of bounds");
-    auto* s = mcj_alloc<McjByteBufferObj>(b->hb, b->offset + index, length, b->is_direct);
-    s->big_endian = b->big_endian;
-    s->read_only = b->read_only;
-    return s;
+    return b->view(index, length);
 }
 McjObj* rt_ByteBuffer_duplicate(McjObj* self) {
     auto* b = static_cast<McjByteBufferObj*>(mcj_check_null(self));
-    auto* d = mcj_alloc<McjByteBufferObj>(b->hb, b->offset, b->cap, b->is_direct);
+    auto* d = b->view(0, b->cap);
     d->pos = b->pos; d->lim = b->lim; d->mark = b->mark;
-    d->big_endian = b->big_endian; d->read_only = b->read_only;
     return d;
 }
 McjObj* rt_ByteBuffer_compact(McjObj* self) {
     auto* b = static_cast<McjByteBufferObj*>(mcj_check_null(self));
+    if (b->read_only) mcj_throw(mcj_new_ReadOnlyBufferException());
     int32_t rem = b->lim - b->pos;
     if (rem > 0) {
-        std::memmove(b->hb->elems.data() + b->offset, b->hb->elems.data() + b->offset + b->pos, static_cast<size_t>(rem));
+        std::memmove(b->data(), b->data() + b->pos, static_cast<size_t>(rem));
     }
     b->pos = rem; b->lim = b->cap; b->mark = -1;
     return b;
@@ -1574,14 +1564,15 @@ McjObj* rt_ByteBuffer_order_BO(McjObj* self, McjObj* bo) {
 }
 
 static uint8_t* bb_ptr(McjByteBufferObj* b, int32_t idx, int32_t sz, bool is_rel, bool is_put) {
+    if (is_put && b->read_only) mcj_throw(mcj_new_ReadOnlyBufferException());
     if (is_rel) {
         if (b->lim - b->pos < sz) { if (is_put) mcj_throw_buffer_overflow(); else mcj_throw_buffer_underflow(); }
         int32_t p = b->pos;
         b->pos += sz;
-        return reinterpret_cast<uint8_t*>(b->hb->elems.data() + b->offset + p);
+        return b->data() + p;
     }
     if (idx < 0 || b->lim - idx < sz) mcj_throw_ioobe();
-    return reinterpret_cast<uint8_t*>(b->hb->elems.data() + b->offset + idx);
+    return b->data() + idx;
 }
 
 int32_t rt_ByteBuffer_get(McjObj* s) { return static_cast<int8_t>(*bb_ptr(static_cast<McjByteBufferObj*>(mcj_check_null(s)), 0, 1, true, false)); }
@@ -2021,8 +2012,7 @@ struct McjPrimBufferObj : McjBufferBase {
     }
     ElemT get_at(int32_t i) const {
         if (hb) return hb->elems[static_cast<size_t>(offset + i)];
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(byte_view->hb->elems.data()) +
-                           static_cast<size_t>(byte_offset) + static_cast<size_t>(i) * Bytes;
+        const uint8_t* p = byte_view->backing() + byte_offset + static_cast<size_t>(i) * Bytes;
         uint8_t tmp[8]{};
         if constexpr (Bytes == 2) {
             uint16_t u = rd_u16(p, big_endian);
@@ -2040,8 +2030,7 @@ struct McjPrimBufferObj : McjBufferBase {
     }
     void put_at(int32_t i, ElemT v) {
         if (hb) { hb->elems[static_cast<size_t>(offset + i)] = v; return; }
-        uint8_t* p = reinterpret_cast<uint8_t*>(byte_view->hb->elems.data()) +
-                     static_cast<size_t>(byte_offset) + static_cast<size_t>(i) * Bytes;
+        uint8_t* p = byte_view->backing() + byte_offset + static_cast<size_t>(i) * Bytes;
         if constexpr (Bytes == 2) {
             uint16_t u = 0; std::memcpy(&u, &v, 2); wr_u16(p, u, big_endian);
         } else if constexpr (Bytes == 4) {
@@ -2324,7 +2313,7 @@ McjObj* rt_CharsetDecoder_decode_BB(McjObj* s, McjObj* bb_obj) {
     auto* d = static_cast<McjCharsetDecoderObj*>(mcj_check_null(s));
     auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
     int32_t rem = bb->lim - bb->pos;
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(bb->hb->elems.data()) + bb->offset + bb->pos;
+    const uint8_t* ptr = bb->data() + bb->pos;
     std::u16string out;
     const std::string& cn = d->cs->canonical;
     if (cn == "UTF-8") {
@@ -2355,7 +2344,7 @@ McjObj* rt_CharsetDecoder_decode_3(McjObj* s, McjObj* in_obj, McjObj* out_obj, i
     auto* in = static_cast<McjByteBufferObj*>(mcj_check_null(in_obj));
     auto* out = static_cast<McjCharBufferObj*>(mcj_check_null(out_obj));
     int32_t rem = in->lim - in->pos;
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(in->hb->elems.data()) + in->offset + in->pos;
+    const uint8_t* ptr = in->data() + in->pos;
     std::u16string dec;
     int32_t bad_len = 1;
     if (d->cs->canonical == "UTF-8") {
@@ -2451,7 +2440,7 @@ const uint8_t* bb_readable_ptr(McjObj* bb_obj, int32_t& out_rem) {
     auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
     out_rem = bb->lim - bb->pos;
     if (out_rem <= 0) { out_rem = 0; return nullptr; }
-    return reinterpret_cast<const uint8_t*>(bb->hb->elems.data()) + bb->offset + bb->pos;
+    return bb->data() + bb->pos;
 }
 void bb_advance(McjObj* bb_obj, int32_t n) {
     auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
@@ -2741,7 +2730,7 @@ int32_t rt_FileChannel_read_BB(McjObj* self, McjObj* bb_obj) {
     int32_t rem = bb->lim - bb->pos;
     if (rem <= 0) return 0;
     std::lock_guard<std::mutex> lk(fc->sfd->mu);
-    ssize_t r = ::read(fc->sfd->fd, bb->hb->elems.data() + bb->offset + bb->pos, static_cast<size_t>(rem));
+    ssize_t r = ::read(fc->sfd->fd, bb->data() + bb->pos, static_cast<size_t>(rem));
     if (r < 0) mcj_throw_ioe(std::strerror(errno));
     if (r == 0) return -1;
     bb->pos += static_cast<int32_t>(r);
@@ -2755,7 +2744,7 @@ int32_t rt_FileChannel_read_BBJ(McjObj* self, McjObj* bb_obj, int64_t pos) {
     if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
     int32_t rem = bb->lim - bb->pos;
     if (rem <= 0) return 0;
-    ssize_t r = ::pread(fc->sfd->fd, bb->hb->elems.data() + bb->offset + bb->pos, static_cast<size_t>(rem), static_cast<off_t>(pos));
+    ssize_t r = ::pread(fc->sfd->fd, bb->data() + bb->pos, static_cast<size_t>(rem), static_cast<off_t>(pos));
     if (r < 0) mcj_throw_ioe(std::strerror(errno));
     if (r == 0) return -1;
     bb->pos += static_cast<int32_t>(r);
@@ -2768,7 +2757,7 @@ int32_t rt_FileChannel_write_BB(McjObj* self, McjObj* bb_obj) {
     int32_t rem = bb->lim - bb->pos;
     if (rem <= 0) return 0;
     std::lock_guard<std::mutex> lk(fc->sfd->mu);
-    ssize_t w = ::write(fc->sfd->fd, bb->hb->elems.data() + bb->offset + bb->pos, static_cast<size_t>(rem));
+    ssize_t w = ::write(fc->sfd->fd, bb->data() + bb->pos, static_cast<size_t>(rem));
     if (w < 0) mcj_throw_ioe(std::strerror(errno));
     bb->pos += static_cast<int32_t>(w);
     return static_cast<int32_t>(w);
