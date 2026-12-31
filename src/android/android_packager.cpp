@@ -553,7 +553,13 @@ bool run_sdk_tool_aot_or_jvm(
                 }
 
                 if (have_bin) {
-                    int nrc = run_cmd_capture("\"" + bin_path.string() + "\" " + tool_args, out_log);
+                    // Q6: native R8 benefits from a 4G demand-paged STW GC arena at memories scale
+                    // (14% faster wall, -25% user CPU, 0.89s pause); d8 and apksigner stay at 100M.
+                    std::string native_prefix;
+                    if (gc_mode == "stw" && tool_name == "r8") {
+                        native_prefix = "--mcj-gc-arena=4G ";
+                    }
+                    int nrc = run_cmd_capture("\"" + bin_path.string() + "\" " + native_prefix + tool_args, out_log);
                     if (nrc == 0) {
                         return true;
                     }

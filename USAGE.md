@@ -140,7 +140,7 @@ mcj repack base.apk -o out.apk \
 ### `mcj aot <input.java|.kt|.class|.jar|dir ...>`
 - `-o`, `--output <path>` — output path (default: `a.out`, `libmcj_app.so` with `--shared`, or `a.out.ll` with `--emit-llvm`)
 - `-O0` | `-O1` | `-O2` | `-O3` — LLVM optimization level (**default: `-O3`**; use `-O1` or `-O0` for faster one-off compiles of huge JARs)
-- `--gc <stw|none>` / `--gc=<stw|none>` — **default: `stw`** (arena-backed multi-threaded stop-the-world conservative mark-sweep, 100 MiB default primary arena; AOT binaries accept runtime flag `--mcj-gc-arena=<size>` / `--mcj-gc-arena <size>` in `64K..64G`, stripped before Java `main`, stopping at `--`); `none` selects lock-free TLAB bump-pointer block allocator (reclaims at process exit)
+- `--gc <stw|none>` / `--gc=<stw|none>` — **default: `stw`** (arena-backed multi-threaded stop-the-world conservative mark-sweep, 100 MiB default primary arena; AOT binaries accept runtime flag `--mcj-gc-arena=<size>` / `--mcj-gc-arena <size>` in `64K..64G`, stripped before Java `main`, stopping at `--`; `mcj build --release` passes `--mcj-gc-arena=4G` to native `r8` while keeping `100M` for `d8`/`apksigner`); `none` selects lock-free TLAB bump-pointer block allocator (reclaims at process exit)
 - `--target <host|android-arm64>` — **default: `host`** (native Linux `x86_64`); `android-arm64` cross-compiles via Android NDK
 - `--shared` — emit `.so` shared library exporting `mcj_aot_main` (implies `--all-classes`)
 - `--main <class>` — explicit entry point (`com.foo.Main` or `com/foo/Main`; overrides `MANIFEST.MF` `Main-Class`)
