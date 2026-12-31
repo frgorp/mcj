@@ -42,6 +42,28 @@ run_case ArraysRangeTest ARRAYS_RANGE_OK
 run_case CopyOnWriteArraySetTest COW_SET_OK
 run_case ReadWriteLockTest RWLOCK_OK
 run_case ListDispatchTest LIST_DISPATCH_OK
+run_case TurbineStdlibTest TURBINE_STDLIB_OK
+
+# TurbineStdlibJdk21Test uses JDK 21 APIs (SequencedSet, StringBuilder.repeat,
+# Duration.isPositive, MatchException); gate on active JDK major version >= 21.
+java_major=""
+if [[ -n "$java_bin" ]]; then
+  java_major=$("$java_bin" -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n1 || true)
+fi
+if [[ -n "$java_major" && "$java_major" -ge 21 ]]; then
+  if [[ -z "${JAVA_HOME:-}" ]]; then
+    jdk21_home=$(cd "$(dirname "$(readlink -f "$java_bin")")/.." && pwd)
+    if [[ -f "$jdk21_home/jmods/java.base.jmod" ]]; then
+      JAVA_HOME="$jdk21_home" run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
+    else
+      run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
+    fi
+  else
+    run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
+  fi
+else
+  echo "TurbineStdlibJdk21Test: SKIP (requires JDK 21+; active java major=${java_major:-none})"
+fi
 
 # ReferenceTest: MCJ_BK_REF subclass layout, ReferenceQueue, and pressure-gated SoftReference.
 ref_src="$root/tests/runtime/ReferenceTest.java"

@@ -378,6 +378,8 @@ std::vector<Classpath::MethodHit> Classpath::find_methods(const std::string& own
         if (!cs) continue;
         for (const auto& m : cs->methods) {
             if (m.name == name) {
+                // JLS §8.4.8: private methods are never inherited from superclasses/interfaces.
+                if (cur != owner_internal && (m.access_flags & ACC_PRIVATE)) continue;
                 if (seen_descs.insert(m.descriptor).second) {
                     hits.push_back({cs, &m});
                 }
