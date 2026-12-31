@@ -687,13 +687,10 @@ struct GcGlobal {
     MmapVec<McjObj*> pending_dtors;
     MmapVec<GcLargeObj*> pending_large_dtors;
 
-    // Parallel STW marking & Step-11 dtor pool (worker 0 = collector; 1..mark_helper_count = helpers).
-    enum class WorkerMode : uint32_t { MARK = 0, DTOR = 1 };
+    // Parallel STW marking pool (worker 0 = collector thread; 1..mark_helper_count = helper pthreads).
     bool mark_pool_inited = false;
     uint32_t mark_helper_count = 0;
     uint32_t mark_total_threads = 1;
-    std::atomic<uint32_t> worker_mode{0};
-    std::atomic<size_t> dtor_cursor{0};
     GcSpinLock mark_lock;
     std::atomic<uint32_t> mark_active{0};
     std::atomic<uint32_t> mark_work_nonempty{0};
@@ -1233,20 +1230,6 @@ void gc_run_mark_worker(GcGlobal& g, GcMarkWorker& w) {
     }
 }
 
-void gc_run_dtor_worker(GcGlobal& g) noexcept {
-    constexpr size_t kChunk = 256u;
-    const size_t n = g.pending_dtors.len;
-    McjObj* const* items = g.pending_dtors.data;
-    for (;;) {
-        size_t start = g.dtor_cursor.fetch_add(kChunk, std::memory_order_relaxed);
-        if (start >= n) break;
-        size_t end = std::min(start + kChunk, n);
-        for (size_t i = start; i < end; ++i) {
-            items[i]->~McjObj();
-        }
-    }
-}
-
 void* gc_mark_helper_main(void* arg) {
     // Never register in g.slots; block STW suspend signal on GC helper threads.
     sigset_t mask;
@@ -1263,12 +1246,7 @@ void* gc_mark_helper_main(void* arg) {
             sem_post(&w->done_sem);
             return nullptr;
         }
-        if (g.worker_mode.load(std::memory_order_acquire) ==
-            static_cast<uint32_t>(GcGlobal::WorkerMode::DTOR)) {
-            gc_run_dtor_worker(g);
-        } else {
-            gc_run_mark_worker(g, *w);
-        }
+        gc_run_mark_worker(g, *w);
         sem_post(&w->done_sem);
     }
 }
@@ -1612,7 +1590,6 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         g.mark_total_threads = nh + 1u;
         g.mark_active.store(nh + 1u, std::memory_order_release);
         g.mark_work_nonempty.store(g.mark_stack.empty() ? 0u : 1u, std::memory_order_release);
-        g.worker_mode.store(static_cast<uint32_t>(GcGlobal::WorkerMode::MARK), std::memory_order_release);
         for (uint32_t i = 1u; i <= nh; ++i) {
             sem_post(&g.mark_workers[i].start_sem);
         }
@@ -1790,25 +1767,12 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
     mcj_rt_internal::shutdown_hooks_mu().unlock();
 
     // 11. Run deferred destructors outside STW & outside heap_mu (while holding stw_mu).
+    // Keep serial on the collector thread: fanning out free() across mark_workers while
+    // mutators have already resumed triggers heavy cross-arena glibc malloc_state lock
+    // contention (+2.8x dtor_ms, +2.6x sys, +4x vol_cs on R8 mem20/mem120/mem154).
     auto t_dtor0 = std::chrono::steady_clock::now();
-#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
-    if (g.pending_dtors.len >= 512u && g.mark_helper_count > 0u) {
-        uint32_t nh = g.mark_helper_count;
-        g.dtor_cursor.store(0u, std::memory_order_relaxed);
-        g.worker_mode.store(static_cast<uint32_t>(GcGlobal::WorkerMode::DTOR), std::memory_order_release);
-        for (uint32_t i = 1u; i <= nh; ++i) {
-            sem_post(&g.mark_workers[i].start_sem);
-        }
-        gc_run_dtor_worker(g);
-        for (uint32_t i = 1u; i <= nh; ++i) {
-            while (sem_wait(&g.mark_workers[i].done_sem) != 0 && errno == EINTR) {}
-        }
-    } else
-#endif
-    {
-        for (size_t i = 0; i < g.pending_dtors.len; ++i) {
-            g.pending_dtors.data[i]->~McjObj();
-        }
+    for (size_t i = 0; i < g.pending_dtors.len; ++i) {
+        g.pending_dtors.data[i]->~McjObj();
     }
     for (size_t i = 0; i < g.pending_large_dtors.len; ++i) {
         GcLargeObj* dead_lo = g.pending_large_dtors.data[i];
