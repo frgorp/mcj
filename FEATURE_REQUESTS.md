@@ -60,26 +60,6 @@
 
 ---
 
-## FR-30 (P1): Fix Builtin `java.util` Collection/Map Superclass Chains (`AbstractCollection`/`AbstractList`/`AbstractSet`/`AbstractQueue`/`AbstractMap`) for SDK 36+ `d8.jar`
-
-**Context / repro:**
-- AOT-compiling Android SDK `build-tools/36.0.0/lib/d8.jar` (`R8_8.10.9-dev`) with `mcj aot d8.jar --main com.android.tools.r8.D8 --gc=stw -O2` succeeds (`39.1 s`, `72 MB` ELF), but fails immediately at runtime with:
-  ```
-  Caused by: java.lang.ClassCastException: class java.util.ArrayList cannot be cast to class java.util.AbstractCollection
-      at com.android.tools.r8.utils.i.<init>(R8_8.10.9-dev:9)
-  ```
-- **Root cause:** In `src/native/runtime/mcj_rt_core.cpp` (lines `2903–3097`) and `src/native/runtime/mcj_rt_builtins.def`, standard JDK abstract base classes and their concrete subclasses declare `java/lang/Object` as their superclass instead of the real JDK hierarchy:
-  - `AbstractList`, `AbstractSet`, `AbstractQueue` → should extend `AbstractCollection` (not `Object`).
-  - `ArrayList`, `Vector` → should extend `AbstractList`; `LinkedList` → `AbstractSequentialList`; `ArrayDeque` → `AbstractCollection`; `PriorityQueue` → `AbstractQueue`; `HashSet`/`TreeSet`/`EnumSet` → `AbstractSet`; `HashMap`/`TreeMap`/`IdentityHashMap`/`WeakHashMap`/`EnumMap`/`ConcurrentHashMap` → `AbstractMap`.
-- Newer R8 builds (`8.10+`, shipped in Android SDK `build-tools/36.0.0+`) shrink/narrow `Collection` types to `AbstractCollection` (and similar abstract superclasses), triggering `checkcast` failures at runtime.
-
-**Acceptance criteria:**
-- Wire the standard JDK superclass chains for `java.util` collections/maps in both `mcj_rt_core.cpp` (`MCJ_DEFINE_CLASS_INFO`) and `mcj_rt_builtins.def` (`MCJ_BUILTIN_CLASS`), ensuring `instanceof` / `checkcast` and virtual dispatch behave identically to the JDK.
-- Add a runtime regression test verifying `instanceof` and casts (`ArrayList` → `AbstractList` → `AbstractCollection`, `LinkedList` → `AbstractSequentialList`, `HashSet`/`TreeSet` → `AbstractSet` → `AbstractCollection`, `HashMap`/`TreeMap` → `AbstractMap`, `ArrayDeque` → `AbstractCollection`, `PriorityQueue` → `AbstractQueue` → `AbstractCollection`).
-- AOT-compiled `build-tools/36.0.0/lib/d8.jar` runs end-to-end on `--lib <JDK_HOME>` and Android JARs without `ClassCastException` and passes `dexdump -f`.
-
----
-
 ## FR-31 (P2): Investigate & Fix `$r8$lambda$` Synthetic Hash Divergence in AOT `D8 --lib <JDK_HOME>`
 
 **Context / repro:**
