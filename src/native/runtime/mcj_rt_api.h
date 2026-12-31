@@ -268,6 +268,18 @@ int64_t rt_Runtime_maxMemory(McjObj* self);
 void rt_Runtime_gc(McjObj* self);
 void rt_Runtime_exit(McjObj* self, int32_t status);
 void rt_Runtime_addShutdownHook(McjObj* self, McjObj* hook);
+McjObj* rt_Runtime_version();
+McjObj* rt_RuntimeVersion_parse(McjObj* s);
+int32_t rt_RuntimeVersion_feature(McjObj* self);
+int32_t rt_RuntimeVersion_interim(McjObj* self);
+int32_t rt_RuntimeVersion_update(McjObj* self);
+int32_t rt_RuntimeVersion_patch(McjObj* self);
+McjObj* rt_RuntimeVersion_version(McjObj* self);
+McjObj* rt_RuntimeVersion_pre(McjObj* self);
+McjObj* rt_RuntimeVersion_build(McjObj* self);
+McjObj* rt_RuntimeVersion_optional(McjObj* self);
+int32_t rt_RuntimeVersion_compareTo(McjObj* self, McjObj* other);
+int32_t rt_RuntimeVersion_compareToIgnoreOptional(McjObj* self, McjObj* other);
 
 // Record & ObjectMethods helpers
 void rt_Record_init(McjObj* self);
@@ -3021,4 +3033,5 @@ extern const McjClassInfo MCJ_CLS_java_nio_channels_Channels;
 extern const McjClassInfo MCJ_CLS_java_nio_channels_ReadableByteChannel;
 extern const McjClassInfo MCJ_CLS_java_nio_channels_WritableByteChannel;
 extern const McjClassInfo MCJ_CLS_java_nio_channels_Channel;
+extern const McjClassInfo MCJ_CLS_java_lang_Runtime_Version;
 #endif

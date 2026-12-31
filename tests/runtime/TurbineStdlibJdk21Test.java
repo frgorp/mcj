@@ -53,6 +53,29 @@ public class TurbineStdlibJdk21Test {
         MatchException me = new MatchException("m", null);
         check("m".equals(me.getMessage()), "MatchException");
 
+        // List extends SequencedCollection (getFirst/getLast/addFirst/addLast/removeFirst/removeLast).
+        List<String> al = new ArrayList<>();
+        check(al instanceof java.util.SequencedCollection, "ArrayList instanceof SequencedCollection");
+        al.addLast("mid");
+        al.addFirst("head");
+        al.addLast("tail");
+        check("head".equals(al.getFirst()) && "tail".equals(al.getLast()), "al first/last");
+        check("head".equals(al.removeFirst()) && "tail".equals(al.removeLast()), "al removeFirst/Last");
+        check(List.of("mid").equals(al), "al remaining");
+        al.removeFirst();
+        threw = false;
+        try { al.getFirst(); } catch (NoSuchElementException e) { threw = true; }
+        check(threw, "al empty getFirst");
+
+        // Custom AbstractList subclass (mirrors Guava ImmutableList.getLast() in turbine).
+        List<String> ro = new java.util.AbstractList<String>() {
+            private final String[] data = {"x", "y", "z"};
+            @Override public String get(int i) { return data[i]; }
+            @Override public int size() { return data.length; }
+        };
+        check("x".equals(ro.getFirst()) && "z".equals(ro.getLast()), "custom List first/last");
+        check("x".equals(List.of("x", "y").getFirst()) && "y".equals(List.of("x", "y").getLast()), "List.of first/last");
+
         System.out.println("TURBINE_JDK21_OK");
     }
 }

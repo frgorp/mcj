@@ -3317,7 +3317,8 @@ MCJ_DEF_EX(MCJ_CLS_java_nio_file_NoSuchFileException, MCJ_CID_NO_SUCH_FILE_EXCEP
 static const McjClassInfo* const kIfIterable[] = { &MCJ_CLS_java_lang_Iterable };
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Collection, MCJ_CID_COLLECTION, "java/util/Collection", "java.util.Collection", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfIterable, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 static const McjClassInfo* const kIfCollection[] = { &MCJ_CLS_java_util_Collection };
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_List, MCJ_CID_LIST, "java/util/List", "java.util.List", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCollection, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfListIface[] = { &MCJ_CLS_java_util_SequencedCollection, &MCJ_CLS_java_util_Collection };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_List, MCJ_CID_LIST, "java/util/List", "java.util.List", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfListIface, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Set, MCJ_CID_SET, "java/util/Set", "java.util.Set", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCollection, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 static const McjClassInfo* const kIfSet[] = { &MCJ_CLS_java_util_Set };
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_SortedSet, MCJ_CID_SORTED_SET, "java/util/SortedSet", "java.util.SortedSet", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfSet, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
@@ -3726,6 +3727,7 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_Channels, 599, "java/nio/channel
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_ReadableByteChannel, 600, "java/nio/channels/ReadableByteChannel", "java.nio.channels.ReadableByteChannel", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfChannel, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_WritableByteChannel, 601, "java/nio/channels/WritableByteChannel", "java.nio.channels.WritableByteChannel", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfChannel, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_Channel, 602, "java/nio/channels/Channel", "java.nio.channels.Channel", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCloseablePA, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Runtime_Version, 603, "java/lang/Runtime$Version", "java.lang.Runtime$Version", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 #undef MCJ_DEF_EX
 
 #undef MCJ_DEFINE_CLASS_INFO
@@ -3987,6 +3989,7 @@ struct ClassRegistry {
             &MCJ_CLS_java_nio_channels_ReadableByteChannel,
             &MCJ_CLS_java_nio_channels_WritableByteChannel,
             &MCJ_CLS_java_nio_channels_Channel,
+            &MCJ_CLS_java_lang_Runtime_Version,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }
@@ -5546,6 +5549,288 @@ void rt_Runtime_addShutdownHook(McjObj* self, McjObj* hook) {
     mcj_check_null(hook);
     std::lock_guard<std::mutex> lk(mcj_rt_internal::shutdown_hooks_mu());
     mcj_rt_internal::shutdown_hooks().push_back(hook);
+}
+
+namespace {
+struct McjRuntimeVersionObj : McjObj {
+    std::vector<int32_t> nums;
+    bool has_pre = false;
+    std::string pre;
+    bool has_build = false;
+    int32_t build = 0;
+    bool has_opt = false;
+    std::string opt;
+
+    McjRuntimeVersionObj() : McjObj(&MCJ_CLS_java_lang_Runtime_Version) {}
+
+    static bool is_ascii_digits(const std::string& s) {
+        if (s.empty()) return false;
+        for (unsigned char c : s) {
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    static int32_t cmp_pre(const McjRuntimeVersionObj& a, const McjRuntimeVersionObj& b) {
+        if (!a.has_pre && !b.has_pre) return 0;
+        if (!a.has_pre) return 1;  // 21 > 21-ea
+        if (!b.has_pre) return -1;
+        bool ad = is_ascii_digits(a.pre);
+        bool bd = is_ascii_digits(b.pre);
+        if (ad && bd) {
+            size_t ai = a.pre.find_first_not_of('0');
+            size_t bi = b.pre.find_first_not_of('0');
+            std::string_view as = (ai == std::string::npos) ? "0" : std::string_view(a.pre).substr(ai);
+            std::string_view bs = (bi == std::string::npos) ? "0" : std::string_view(b.pre).substr(bi);
+            if (as.size() != bs.size()) return as.size() < bs.size() ? -1 : 1;
+            int c = as.compare(bs);
+            return c < 0 ? -1 : (c > 0 ? 1 : 0);
+        }
+        if (ad != bd) return ad ? -1 : 1;
+        int c = a.pre.compare(b.pre);
+        return c < 0 ? -1 : (c > 0 ? 1 : 0);
+    }
+
+    int32_t compare_with(const McjRuntimeVersionObj& o, bool ignore_opt) const {
+        size_t n = std::min(nums.size(), o.nums.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (nums[i] != o.nums[i]) return nums[i] < o.nums[i] ? -1 : 1;
+        }
+        if (nums.size() != o.nums.size()) return nums.size() < o.nums.size() ? -1 : 1;
+        if (int32_t c = cmp_pre(*this, o); c != 0) return c;
+        if (has_build != o.has_build) return has_build ? 1 : -1;
+        if (has_build && build != o.build) return build < o.build ? -1 : 1;
+        if (!ignore_opt) {
+            if (has_opt != o.has_opt) return has_opt ? 1 : -1;
+            if (has_opt) {
+                int c = opt.compare(o.opt);
+                if (c != 0) return c < 0 ? -1 : 1;
+            }
+        }
+        return 0;
+    }
+
+    McjString* j_toString() override {
+        std::string s;
+        for (size_t i = 0; i < nums.size(); ++i) {
+            if (i) s.push_back('.');
+            s += std::to_string(nums[i]);
+        }
+        if (has_pre) { s.push_back('-'); s += pre; }
+        if (has_build) {
+            s.push_back('+');
+            s += std::to_string(build);
+            if (has_opt) { s.push_back('-'); s += opt; }
+        } else if (has_opt) {
+            s += has_pre ? "-" : "+-";
+            s += opt;
+        }
+        return mcj_str_from_utf8(s);
+    }
+
+    bool j_equals(McjObj* o) override {
+        if (o == this) return true;
+        if (!o || !o->klass || o->klass->cls_id != 603) return false;
+        const auto& b = *static_cast<const McjRuntimeVersionObj*>(o);
+        return nums == b.nums && has_pre == b.has_pre && pre == b.pre &&
+               has_build == b.has_build && build == b.build &&
+               has_opt == b.has_opt && opt == b.opt;
+    }
+
+    int32_t j_hashCode() override {
+        uint32_t h = 1;
+        for (int32_t v : nums) h = h * 31u + static_cast<uint32_t>(v);
+        auto mix_str = [&](const std::string& st) {
+            for (unsigned char c : st) h = h * 31u + c;
+        };
+        if (has_pre) mix_str(pre);
+        if (has_build) h = h * 31u + static_cast<uint32_t>(build);
+        if (has_opt) mix_str(opt);
+        return static_cast<int32_t>(h);
+    }
+
+    int32_t j_compareTo(McjObj* o) override {
+        mcj_check_null(o);
+        if (!o->klass || o->klass->cls_id != 603) {
+            mcj_throw_class_cast(o->klass, &MCJ_CLS_java_lang_Runtime_Version);
+        }
+        return compare_with(*static_cast<const McjRuntimeVersionObj*>(o), false);
+    }
+};
+
+[[noreturn]] void throw_bad_runtime_version(std::string_view sv) {
+    std::string msg = "Invalid version string: '";
+    msg.append(sv.data(), sv.size());
+    msg.push_back('\'');
+    mcj_throw_iae(msg.c_str());
+}
+
+McjRuntimeVersionObj* parse_runtime_version(std::string_view sv) {
+    auto bad = [&]() { throw_bad_runtime_version(sv); };
+    if (sv.empty()) bad();
+    auto parse_nonneg_i32 = [&](size_t& p, bool forbid_zero) -> int32_t {
+        if (p >= sv.size() || sv[p] < '0' || sv[p] > '9') bad();
+        size_t start = p;
+        int64_t val = 0;
+        while (p < sv.size() && sv[p] >= '0' && sv[p] <= '9') {
+            val = val * 10 + (sv[p] - '0');
+            if (val > INT32_MAX) bad();
+            ++p;
+        }
+        if (p - start > 1 && sv[start] == '0') bad();
+        if (forbid_zero && val == 0) bad();
+        return static_cast<int32_t>(val);
+    };
+    auto is_alnum = [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+    auto is_opt = [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-';
+    };
+
+    std::vector<int32_t> nums;
+    bool has_pre = false;
+    std::string pre;
+    bool has_build = false;
+    int32_t build = 0;
+    bool has_opt = false;
+    std::string opt;
+    size_t p = 0;
+    nums.push_back(parse_nonneg_i32(p, /*forbid_zero=*/true));
+    while (p < sv.size() && sv[p] == '.') {
+        ++p;
+        nums.push_back(parse_nonneg_i32(p, /*forbid_zero=*/false));
+    }
+    if (nums.size() > 1 && nums.back() == 0) bad();
+    if (p < sv.size() && sv[p] == '-') {
+        ++p;
+        size_t s0 = p;
+        while (p < sv.size() && is_alnum(sv[p])) ++p;
+        if (p == s0) bad();
+        has_pre = true;
+        pre.assign(sv.data() + s0, p - s0);
+    }
+    if (p < sv.size() && sv[p] == '+') {
+        ++p;
+        if (p >= sv.size()) bad();
+        if (sv[p] == '-') {
+            if (has_pre) bad();
+            ++p;
+            size_t s0 = p;
+            while (p < sv.size() && is_opt(sv[p])) ++p;
+            if (p == s0) bad();
+            has_opt = true;
+            opt.assign(sv.data() + s0, p - s0);
+        } else {
+            has_build = true;
+            build = parse_nonneg_i32(p, /*forbid_zero=*/false);
+            if (p < sv.size() && sv[p] == '-') {
+                ++p;
+                size_t s0 = p;
+                while (p < sv.size() && is_opt(sv[p])) ++p;
+                if (p == s0) bad();
+                has_opt = true;
+                opt.assign(sv.data() + s0, p - s0);
+            }
+        }
+    } else if (has_pre && p < sv.size() && sv[p] == '-') {
+        ++p;
+        size_t s0 = p;
+        while (p < sv.size() && is_opt(sv[p])) ++p;
+        if (p == s0) bad();
+        has_opt = true;
+        opt.assign(sv.data() + s0, p - s0);
+    }
+    if (p != sv.size()) bad();
+    auto* v = mcj_alloc<McjRuntimeVersionObj>();
+    v->nums = std::move(nums);
+    v->has_pre = has_pre;
+    v->pre = std::move(pre);
+    v->has_build = has_build;
+    v->build = build;
+    v->has_opt = has_opt;
+    v->opt = std::move(opt);
+    return v;
+}
+} // namespace
+
+McjObj* rt_Runtime_version() {
+    std::string ver;
+    {
+        std::lock_guard<std::mutex> lk(mcj_rt_internal::sys_props_mu());
+        init_default_sys_props_locked();
+        auto& props = mcj_rt_internal::sys_props();
+        auto it = props.find("java.version");
+        ver = (it != props.end() && !it->second.empty()) ? it->second : "21";
+    }
+    return parse_runtime_version(ver);
+}
+McjObj* rt_RuntimeVersion_parse(McjObj* s) {
+    std::string sv = static_cast<McjString*>(mcj_check_null(s))->to_utf8();
+    return parse_runtime_version(sv);
+}
+int32_t rt_RuntimeVersion_feature(McjObj* self) {
+    const auto& n = static_cast<McjRuntimeVersionObj*>(mcj_check_null(self))->nums;
+    return n.size() > 0 ? n[0] : 0;
+}
+int32_t rt_RuntimeVersion_interim(McjObj* self) {
+    const auto& n = static_cast<McjRuntimeVersionObj*>(mcj_check_null(self))->nums;
+    return n.size() > 1 ? n[1] : 0;
+}
+int32_t rt_RuntimeVersion_update(McjObj* self) {
+    const auto& n = static_cast<McjRuntimeVersionObj*>(mcj_check_null(self))->nums;
+    return n.size() > 2 ? n[2] : 0;
+}
+int32_t rt_RuntimeVersion_patch(McjObj* self) {
+    const auto& n = static_cast<McjRuntimeVersionObj*>(mcj_check_null(self))->nums;
+    return n.size() > 3 ? n[3] : 0;
+}
+McjObj* rt_RuntimeVersion_version(McjObj* self) {
+    auto* v = static_cast<McjRuntimeVersionObj*>(mcj_check_null(self));
+    McjGcKeep _kv(v);
+    McjObj* list = mcj_new_ArrayList();
+    McjGcKeep _kl(list);
+    for (int32_t x : v->nums) {
+        McjObj* boxed = rt_Integer_valueOf_I(x);
+        McjGcKeep _kb(boxed);
+        rt_Collection_add(list, boxed);
+    }
+    return rt_Collections_unmodifiableList(list);
+}
+McjObj* rt_RuntimeVersion_pre(McjObj* self) {
+    auto* v = static_cast<McjRuntimeVersionObj*>(mcj_check_null(self));
+    McjGcKeep _kv(v);
+    if (!v->has_pre) return rt_Optional_empty();
+    McjObj* s = mcj_str_from_utf8(v->pre);
+    McjGcKeep _ks(s);
+    return rt_Optional_of(s);
+}
+McjObj* rt_RuntimeVersion_build(McjObj* self) {
+    auto* v = static_cast<McjRuntimeVersionObj*>(mcj_check_null(self));
+    McjGcKeep _kv(v);
+    if (!v->has_build) return rt_Optional_empty();
+    McjObj* b = rt_Integer_valueOf_I(v->build);
+    McjGcKeep _kb(b);
+    return rt_Optional_of(b);
+}
+McjObj* rt_RuntimeVersion_optional(McjObj* self) {
+    auto* v = static_cast<McjRuntimeVersionObj*>(mcj_check_null(self));
+    McjGcKeep _kv(v);
+    if (!v->has_opt) return rt_Optional_empty();
+    McjObj* s = mcj_str_from_utf8(v->opt);
+    McjGcKeep _ks(s);
+    return rt_Optional_of(s);
+}
+int32_t rt_RuntimeVersion_compareTo(McjObj* self, McjObj* other) {
+    return mcj_check_null(self)->j_compareTo(other);
+}
+int32_t rt_RuntimeVersion_compareToIgnoreOptional(McjObj* self, McjObj* other) {
+    auto* a = static_cast<McjRuntimeVersionObj*>(mcj_check_null(self));
+    mcj_check_null(other);
+    if (!other->klass || other->klass->cls_id != 603) {
+        mcj_throw_class_cast(other->klass, &MCJ_CLS_java_lang_Runtime_Version);
+    }
+    return a->compare_with(*static_cast<const McjRuntimeVersionObj*>(other), true);
 }
 
 void mcj_register_resources(const McjResourceEntry* entries, size_t count) {

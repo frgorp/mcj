@@ -284,12 +284,72 @@ public class TurbineStdlibTest {
         check(jh == null || !jh.isEmpty(), "java.home non-empty when set");
     }
 
+    @SuppressWarnings("deprecation")
+    private static void testRuntimeVersion() {
+        Runtime.Version cur = Runtime.version();
+        check(cur != null && cur.feature() >= 17, "Runtime.version feature");
+
+        Runtime.Version v = Runtime.Version.parse("21.0.2.1-ea+7-LTS");
+        check(v.feature() == 21 && v.interim() == 0 && v.update() == 2 && v.patch() == 1, "v components");
+        check(v.major() == 21 && v.minor() == 0 && v.security() == 2, "v legacy accessors");
+        check(List.of(21, 0, 2, 1).equals(v.version()), "v.version()");
+        check("ea".equals(v.pre().orElse(null)), "v.pre()");
+        check(Integer.valueOf(7).equals(v.build().orElse(null)), "v.build()");
+        check("LTS".equals(v.optional().orElse(null)), "v.optional()");
+        check("21.0.2.1-ea+7-LTS".equals(v.toString()), "v.toString(): " + v);
+
+        Runtime.Version vOptOnly = Runtime.Version.parse("21+-opt.1");
+        check(!vOptOnly.pre().isPresent() && !vOptOnly.build().isPresent()
+                && "opt.1".equals(vOptOnly.optional().orElse(null)), "vOptOnly");
+        check("21+-opt.1".equals(vOptOnly.toString()), "vOptOnly.toString()");
+
+        Runtime.Version vSimple = Runtime.Version.parse("21");
+        check(vSimple.feature() == 21 && vSimple.interim() == 0 && vSimple.update() == 0 && vSimple.patch() == 0, "vSimple");
+        check(vSimple.pre().isEmpty() && vSimple.build().isEmpty() && vSimple.optional().isEmpty(), "vSimple opts");
+        check(vSimple.equals(Runtime.Version.parse("21")), "vSimple equals");
+        check(vSimple.hashCode() == Runtime.Version.parse("21").hashCode(), "vSimple hashCode");
+        check(!vSimple.equals(Runtime.Version.parse("21.0.1")), "21 != 21.0.1");
+
+        Runtime.Version vPreOpt = Runtime.Version.parse("21-ea-opt");
+        check("ea".equals(vPreOpt.pre().orElse(null)) && vPreOpt.build().isEmpty()
+                && "opt".equals(vPreOpt.optional().orElse(null)), "vPreOpt");
+        Runtime.Version vBuild0 = Runtime.Version.parse("21-ea+0");
+        check(Integer.valueOf(0).equals(vBuild0.build().orElse(null)), "vBuild0");
+
+        Runtime.Version vPreNum9 = Runtime.Version.parse("21-9");
+        Runtime.Version vPreNum10 = Runtime.Version.parse("21-10");
+        Runtime.Version vPreEa = Runtime.Version.parse("21-ea");
+        Runtime.Version vB1 = Runtime.Version.parse("21+1");
+        Runtime.Version vB2 = Runtime.Version.parse("21+2");
+        Runtime.Version vB2Opt = Runtime.Version.parse("21+2-foo");
+        Runtime.Version v21_0_1 = Runtime.Version.parse("21.0.1");
+        check(vPreNum9.compareTo(vPreNum10) < 0, "21-9 < 21-10");
+        check(vPreNum10.compareTo(vPreEa) < 0, "21-10 < 21-ea");
+        check(vPreEa.compareTo(vBuild0) < 0, "21-ea < 21-ea+0");
+        check(vPreEa.compareTo(vSimple) < 0, "21-ea < 21");
+        check(vSimple.compareTo(vB1) < 0, "21 < 21+1");
+        check(vB1.compareTo(vB2) < 0, "21+1 < 21+2");
+        check(vB2.compareTo(vB2Opt) < 0, "21+2 < 21+2-foo");
+        check(vB2.compareToIgnoreOptional(vB2Opt) == 0, "compareToIgnoreOptional");
+        check(vB2Opt.compareTo(v21_0_1) < 0, "21+2-foo < 21.0.1");
+
+        for (String bad : new String[]{"", "0", "01", "21.0", "21.0.0", "21.01", "21-", "21+", "21-ea+-opt", "abc"}) {
+            boolean threw = false;
+            try { Runtime.Version.parse(bad); } catch (IllegalArgumentException e) { threw = true; }
+            check(threw, "expected IAE for version: '" + bad + "'");
+        }
+        boolean npe = false;
+        try { Runtime.Version.parse(null); } catch (NullPointerException e) { npe = true; }
+        check(npe, "expected NPE for null version");
+    }
+
     public static void main(String[] args) throws Exception {
         testLocalDateTime();
         testDuration();
         testJarAndZip();
         testNioAndPaths();
         testBreakIteratorAndMisc();
+        testRuntimeVersion();
         System.out.println("TURBINE_STDLIB_OK");
     }
 }
