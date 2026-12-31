@@ -57,3 +57,37 @@
 
 **Acceptance criteria:**
 - A `mcj aot`-compiled `D8 --lib <JDK_HOME>` (or `android.jar`) zygote checkpoints cleanly under `mcj-nos`, restores across multiple `out/<dir>` directories via `--cwd` with bit-for-bit DEX parity vs cold AOT `D8`, runs significantly faster than cold AOT `D8 --lib` (target: eliminate repeated `--lib` indexing overhead), and stays well under 100 MB on disk with zero background daemons.
+
+---
+
+## FR-30 (P1): Fix Builtin `java.util` Collection/Map Superclass Chains (`AbstractCollection`/`AbstractList`/`AbstractSet`/`AbstractQueue`/`AbstractMap`) for SDK 36+ `d8.jar`
+
+**Context / repro:**
+- AOT-compiling Android SDK `build-tools/36.0.0/lib/d8.jar` (`R8_8.10.9-dev`) with `mcj aot d8.jar --main com.android.tools.r8.D8 --gc=stw -O2` succeeds (`39.1 s`, `72 MB` ELF), but fails immediately at runtime with:
+  ```
+  Caused by: java.lang.ClassCastException: class java.util.ArrayList cannot be cast to class java.util.AbstractCollection
+      at com.android.tools.r8.utils.i.<init>(R8_8.10.9-dev:9)
+  ```
+- **Root cause:** In `src/native/runtime/mcj_rt_core.cpp` (lines `2903–3097`) and `src/native/runtime/mcj_rt_builtins.def`, standard JDK abstract base classes and their concrete subclasses declare `java/lang/Object` as their superclass instead of the real JDK hierarchy:
+  - `AbstractList`, `AbstractSet`, `AbstractQueue` → should extend `AbstractCollection` (not `Object`).
+  - `ArrayList`, `Vector` → should extend `AbstractList`; `LinkedList` → `AbstractSequentialList`; `ArrayDeque` → `AbstractCollection`; `PriorityQueue` → `AbstractQueue`; `HashSet`/`TreeSet`/`EnumSet` → `AbstractSet`; `HashMap`/`TreeMap`/`IdentityHashMap`/`WeakHashMap`/`EnumMap`/`ConcurrentHashMap` → `AbstractMap`.
+- Newer R8 builds (`8.10+`, shipped in Android SDK `build-tools/36.0.0+`) shrink/narrow `Collection` types to `AbstractCollection` (and similar abstract superclasses), triggering `checkcast` failures at runtime.
+
+**Acceptance criteria:**
+- Wire the standard JDK superclass chains for `java.util` collections/maps in both `mcj_rt_core.cpp` (`MCJ_DEFINE_CLASS_INFO`) and `mcj_rt_builtins.def` (`MCJ_BUILTIN_CLASS`), ensuring `instanceof` / `checkcast` and virtual dispatch behave identically to the JDK.
+- Add a runtime regression test verifying `instanceof` and casts (`ArrayList` → `AbstractList` → `AbstractCollection`, `LinkedList` → `AbstractSequentialList`, `HashSet`/`TreeSet` → `AbstractSet` → `AbstractCollection`, `HashMap`/`TreeMap` → `AbstractMap`, `ArrayDeque` → `AbstractCollection`, `PriorityQueue` → `AbstractQueue` → `AbstractCollection`).
+- AOT-compiled `build-tools/36.0.0/lib/d8.jar` runs end-to-end on `--lib <JDK_HOME>` and Android JARs without `ClassCastException` and passes `dexdump -f`.
+
+---
+
+## FR-31 (P2): Investigate & Fix `$r8$lambda$` Synthetic Hash Divergence in AOT `D8 --lib <JDK_HOME>`
+
+**Context / repro:**
+- Running AOT-compiled `build-tools/34.0.0/lib/d8.jar` (`R8_8.2.2-dev`, `--gc=stw -O2`) on `CoreTest.java` + `OopAndLambdaTest.java` with `--min-api 26 --lib <jdk-17>` runs **8.1× faster than JVM** (`133 ms` vs `1,081 ms`) and produces a valid `dexdump -f`-passing `6,284`-byte `classes.dex` with identical bytecode and layout — **except** the synthetic lambda method hash suffix differs:
+  - JVM: `test.OopAndLambdaTest.$r8$lambda$soEse6fUH0UWnSO5CKDQFoz7cI0`
+  - AOT: `test.OopAndLambdaTest.$r8$lambda$ya_LadjfVEQRvBb2qsy9tG0Ekuw`
+- All other classes, methods, registers, and instructions in `dexdump -d` are identical; only the hashed `$r8$lambda$<hash>` identifier diverges (pointing to a subtle difference in D8's synthetic hash input, `MessageDigest`/Guava `Hashing`, or `jrt:/` classfile metadata/order fed into synthetic naming).
+
+**Acceptance criteria:**
+- Identify why the `$r8$lambda$<hash>` suffix differs between JVM `D8` and AOT `D8` on `OopAndLambdaTest.java` (`--min-api 26 --lib <jdk-17>`).
+- Fix the underlying divergence so AOT `D8 --lib <JDK_HOME>` achieves **100% bit-exact SHA-256 `classes.dex` parity** with JVM `D8` on lambda-containing inputs (and add a regression check).
