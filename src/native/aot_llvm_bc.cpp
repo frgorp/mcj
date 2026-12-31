@@ -1080,8 +1080,66 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
 
 namespace {
 
+// A resolved, nonvolatile load of a field on `this` cannot throw. Recognize
+// only an exact getter: no stores to local 0, alternate entries or handlers.
+uint32_t getter_offset(const AotContext& ctx, const LlvmLayoutTable& lay,
+                       const ParsedClass& cls, const ParsedMethod& m) {
+    const auto& code = m.code.bytecode;
+    if (code.size() != 5 || code[0] != 0x2a || code[1] != 0xb4 ||
+        code[4] < 0xac || code[4] > 0xb0 || (m.access_flags & (ACC_STATIC | ACC_SYNCHRONIZED)) ||
+        !m.code.exceptions.empty()) return 0;
+    auto field = cls.cp_member_ref(rd_u2(code, 2));
+    std::string owner;
+    const ParsedField* def = nullptr;
+    if (m.descriptor != "()" + field.desc ||
+        !ctx.resolve_field(field.owner, field.name, field.desc, false, owner, &def) ||
+        !def || (def->access_flags & ACC_VOLATILE)) return 0;
+    return lay.field_offset(owner, field.name, field.desc);
+}
+
+std::string emit_class_id(LlvmTuEmitter& em, const LlvmLayoutTable& lay, const std::string& obj) {
+    auto kp = em.next_reg(), klass = em.next_reg(), cp = em.next_reg(), id = em.next_reg();
+    em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << lay.target().off_obj_klass << "\n"
+              << "  " << klass << " = load ptr, ptr " << kp << ", align 8\n"
+              << "  " << cp << " = getelementptr inbounds i8, ptr " << klass << ", i64 " << lay.target().off_ci_cls_id << "\n"
+              << "  " << id << " = load i32, ptr " << cp << ", align 4\n";
+    return id;
+}
+
+// cid - first < count (unsigned) tests both bounds with a single comparison.
+// Null succeeds for checkcast and returns false for instanceof. A failing cast
+// still goes through the runtime for its exception, stack trace and handler.
+void emit_class_test(LlvmTuEmitter& em, const LlvmLayoutTable& lay, AotContext::ClassRange range,
+                     const std::string& obj, const std::string& ci, const std::string& slot,
+                     bool cast, const std::string& lp) {
+    auto suffix = std::to_string(em.next_tu_id());
+    auto done = "type_done_" + suffix, test = "type_test_" + suffix;
+    if (!cast) store_slot(em, slot, "I", "0");
+    auto is_null = em.next_reg();
+    em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
+              << "  br i1 " << is_null << ", label %" << done << ", label %" << test << "\n"
+              << test << ":\n";
+    auto id = emit_class_id(em, lay, obj);
+    auto offset = em.next_reg(), match = em.next_reg();
+    em.body() << "  " << offset << " = sub i32 " << id << ", " << range.first << "\n"
+              << "  " << match << " = icmp ult i32 " << offset << ", " << range.count << "\n";
+    if (cast) {
+        auto miss = "type_miss_" + suffix;
+        em.body() << "  br i1 " << match << ", label %" << done << ", label %" << miss << "\n"
+                  << miss << ":\n";
+        em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
+        llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
+    } else {
+        auto result = em.next_reg();
+        em.body() << "  " << result << " = zext i1 " << match << " to i32\n";
+        store_slot(em, slot, "I", result);
+    }
+    em.body() << "  br label %" << done << "\n" << done << ":\n";
+}
+
 // Emit an invoke opcode (0xB6..0xB9); returns true if instruction terminated the block (always-throw).
-bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const ParsedClass& caller_cls,
+bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
+                         const ParsedClass& caller_cls,
                          uint8_t op, int sp, const std::string& o, const std::string& n,
                          const std::string& dc, const std::string& unwind_lpad) {
     auto mp = parse_method_param_descs(dc);
@@ -1215,6 +1273,44 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const ParsedC
         std::string fn = aot_fn_name(priv_impl->name, n, dc);
         em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true));
         store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(true, true), unwind_lpad));
+        return false;
+    }
+
+    if (auto targets = ctx.virtual_targets(o, n, dc); targets.primary) {
+        std::string recv = load_slot(em, "%S_" + std::to_string(base), "Ljava/lang/Object;");
+        emit_null_check(em, recv, "Null receiver in virtual call " + n, unwind_lpad);
+        auto args = load_args_ir(true, false);
+        auto direct = [&](const ParsedClass* impl) {
+            if (mp.empty()) {
+                for (const auto& method : impl->methods) {
+                    if (method.name != n || method.descriptor != dc) continue;
+                    if (uint32_t off = getter_offset(ctx, lay, *impl, method)) {
+                        auto field = em.next_reg();
+                        em.body() << "  " << field << " = getelementptr inbounds i8, ptr " << recv
+                                  << ", i64 " << off << "\n";
+                        store_ret(load_slot(em, field, ret));
+                        return;
+                    }
+                    break;
+                }
+            }
+            std::string fn = aot_fn_name(impl->name, n, dc);
+            em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true));
+            store_ret(llvm_emit_call(em, ret_ty, fn, args, unwind_lpad));
+        };
+        if (!targets.secondary) {
+            direct(targets.primary);
+        } else {
+            auto cid = emit_class_id(em, lay, recv), match = em.next_reg();
+            auto id = std::to_string(em.next_tu_id());
+            em.body() << "  " << match << " = icmp eq i32 " << cid << ", " << targets.secondary_cid << "\n"
+                      << "  br i1 " << match << ", label %alt_" << id << ", label %primary_" << id << "\n"
+                      << "primary_" << id << ":\n";
+            direct(targets.primary);
+            em.body() << "  br label %join_" << id << "\nalt_" << id << ":\n";
+            direct(targets.secondary);
+            em.body() << "  br label %join_" << id << "\njoin_" << id << ":\n";
+        }
         return false;
     }
 
@@ -2061,7 +2157,8 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         for (size_t t : tgts) enq(t, nd);
     }
 
-    bool has_frame = any_can_throw || is_sync || has_ex;
+    bool trivial_getter = getter_offset(ctx, lay, cls, m) != 0;
+    bool has_frame = (any_can_throw && !trivial_getter) || is_sync || has_ex;
     bool need_personality = has_frame || is_sync || has_ex;
 
     // Emit McjMethodMeta + LineNumberTable as private TU globals when has_frame
@@ -2791,7 +2888,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             case 0xB4: { // getfield (single direct GEP + load!)
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
                 std::string obj = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
-                emit_null_check(em, obj, "Null object in getfield " + o + "." + n, lp);
+                if (!trivial_getter) emit_null_check(em, obj, "Null object in getfield " + o + "." + n, lp);
                 std::string fo;
                 if (ctx.resolve_field(o, n, dc, false, fo)) {
                     uint32_t off = lay.field_offset(fo, n, dc);
@@ -2840,7 +2937,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             // Invocations
             case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                if (emit_llvm_invoke_op(em, ctx, cls, op, sp, o, n, dc, lp)) block_terminated = true;
+                if (emit_llvm_invoke_op(em, ctx, lay, cls, op, sp, o, n, dc, lp)) block_terminated = true;
                 break;
             }
             case 0xBA: {
@@ -2910,6 +3007,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
                 std::string obj = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
                 std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
+                if (auto range = ctx.class_range(cn); range.count) {
+                    emit_class_test(em, lay, range, obj, ci, S(sp - 1), true, lp);
+                    break;
+                }
                 em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
                 store_slot(em, S(sp - 1), "Ljava/lang/Object;",
                            llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp));
@@ -2919,6 +3020,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
                 std::string obj = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
                 std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
+                if (auto range = ctx.class_range(cn); range.count) {
+                    emit_class_test(em, lay, range, obj, ci, S(sp - 1), false, lp);
+                    break;
+                }
                 em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr");
                 store_slot(em, S(sp - 1), "I",
                            llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp));

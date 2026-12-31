@@ -164,6 +164,17 @@ public:
     const ParsedClass* find_class(const std::string& internal_name) const;
     int32_t user_cid(const std::string& internal_name) const;
     int32_t next_cid() { return next_cid_++; }
+    // A nonempty interval covers exactly this user class and its subclasses.
+    struct ClassRange { int32_t first = 0, count = 0; };
+    ClassRange class_range(const std::string& name) const;
+
+    struct CallTargets {
+        const ParsedClass* primary = nullptr;
+        const ParsedClass* secondary = nullptr;
+        int32_t secondary_cid = 0;
+    };
+    CallTargets virtual_targets(const std::string& owner, const std::string& name,
+                                const std::string& desc) const;
 
     // Method reachability filter (honors program.reachable_methods when non-empty).
     bool is_method_compiled(const ParsedClass& c, const ParsedMethod& m) const;
@@ -283,7 +294,7 @@ private:
     const AotProgram& program_;
     std::unordered_map<std::string, const ParsedClass*> cls_map_;
     std::vector<const ParsedClass*> topo_order_;
-    std::unordered_map<std::string, int32_t> user_cid_;
+    std::unordered_map<std::string, ClassRange> class_ranges_;
     int32_t next_cid_ = 1000;
 
     std::unordered_map<std::string, BuiltinClassSpec> builtin_classes_;
@@ -308,6 +319,9 @@ private:
     // Populated by build_dispatch_tables()
     std::unordered_set<MethodSigKey, MethodSigKeyHash> user_virtual_sigs_;
     std::unordered_set<MethodSigKey, MethodSigKeyHash> pkg_private_sigs_;
+    CallTargets analyze_virtual_targets(const std::string& owner, const std::string& name,
+                                        const std::string& desc, const std::string& scope) const;
+    std::map<ScopedVdispKey, CallTargets> call_targets_; // keyed by declared receiver, not package
     std::set<ScopedVdispKey> vdisp_keys_;
     std::vector<ScopedVdispKey> vdisp_list_;
     std::map<ScopedVdispKey, std::string> vdisp_declared_owner_; // representative owner for package-private scope

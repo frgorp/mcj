@@ -1220,6 +1220,30 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         // Default: builtin polymorphic fallbacks
         em.body() << "def:\n";
         auto bms = ctx.find_all_builtin_virtuals(vk.name, vk.desc);
+        // Overloaded collection signatures (e.g. size, isEmpty) can require
+        // dozens of instanceof probes. Cache only successful builtin fallback
+        // selections. The key is the immutable class, never a Java object.
+        // Keep the fast user-class switch above independent of this cache.
+        const bool cache_builtin = bms.size() >= 4;
+        if (cache_builtin) {
+            std::string cache = "@.dispatch_cache." + std::to_string(vi);
+            em.add_module_global(cache + " = internal thread_local global [8 x {ptr, ptr}] zeroinitializer, align 8");
+            em.body() << "  %index = and i32 %cid, 7\n"
+                      << "  %entry_ptr = getelementptr inbounds [8 x {ptr, ptr}], ptr " << cache << ", i32 0, i32 %index\n"
+                      << "  %fn_ptr = getelementptr inbounds {ptr, ptr}, ptr %entry_ptr, i32 0, i32 1\n"
+                      << "  %cached_class = load ptr, ptr %entry_ptr, align 8\n"
+                      << "  %hit = icmp eq ptr %klass, %cached_class\n"
+                      << "  br i1 %hit, label %cached, label %lookup\n"
+                      << "cached:\n"
+                      << "  %fn = load ptr, ptr %fn_ptr, align 8\n";
+            if (rty == "void") {
+                em.body() << "  tail call void %fn(" << call_args << ")\n  ret void\n";
+            } else {
+                em.body() << "  %rv = tail call " << rty << " %fn(" << call_args << ")\n"
+                          << "  ret " << rty << " %rv\n";
+            }
+            em.body() << "lookup:\n";
+        }
         bool emitted_uncond = false;
         std::unordered_set<std::string> emitted_owners;
         for (const auto* bm : bms) {
@@ -1245,6 +1269,10 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 em.body() << "  " << ok << " = icmp ne i32 " << inst << ", 0\n"
                           << "  br i1 " << ok << ", label %" << bb_hit << ", label %" << bb_nxt << "\n"
                           << bb_hit << ":\n";
+                if (cache_builtin) {
+                    em.body() << "  store ptr @" << bm->cpp_fn << ", ptr %fn_ptr, align 8\n"
+                              << "  store ptr %klass, ptr %entry_ptr, align 8\n";
+                }
                 if (rty == "void") {
                     em.body() << "  tail call void @" << bm->cpp_fn << "(" << call_args << ")\n  ret void\n";
                 } else {

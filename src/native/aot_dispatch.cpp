@@ -172,9 +172,20 @@ AotContext::AotContext(const AotProgram& program) : program_(program) {
     };
     for (const auto& c : program_.classes) topo(&c);
 
-    for (const auto* c : topo_order_) {
-        user_cid_[c->name] = next_cid_++;
-    }
+    // Number the class forest in preorder without changing metadata or
+    // initialization order. In a sealed world, no subclass can be added later.
+    std::unordered_map<std::string, std::vector<const ParsedClass*>> children;
+    for (const auto* c : topo_order_) children[c->super_name].push_back(c);
+    std::function<void(const ParsedClass*)> number = [&](const ParsedClass* c) {
+        auto [it, fresh] = class_ranges_.try_emplace(c->name);
+        if (!fresh) return;
+        auto& range = it->second;
+        range.first = next_cid_++;
+        if (auto ch = children.find(c->name); ch != children.end())
+            for (auto* sub : ch->second) number(sub);
+        range.count = next_cid_ - range.first;
+    };
+    for (const auto* c : topo_order_) number(c);
 
     init_builtins();
 }
@@ -557,8 +568,50 @@ const ParsedClass* AotContext::find_class(const std::string& internal_name) cons
 }
 
 int32_t AotContext::user_cid(const std::string& internal_name) const {
-    auto it = user_cid_.find(internal_name);
-    return it != user_cid_.end() ? it->second : 0;
+    auto it = class_ranges_.find(internal_name);
+    return it != class_ranges_.end() ? it->second.first : 0;
+}
+
+AotContext::ClassRange AotContext::class_range(const std::string& name) const {
+    const auto* c = find_class(name);
+    // Runtime classes and arrays have their own IDs; interfaces may also be
+    // implemented by generated lambdas and annotation mirrors.
+    if (!c || (c->access_flags & ACC_INTERFACE) || find_builtin_class(name)) return {};
+    return class_ranges_.at(name);
+}
+
+AotContext::CallTargets AotContext::virtual_targets(const std::string& owner,
+        const std::string& name, const std::string& desc) const {
+    auto it = call_targets_.find({owner, name, desc});
+    return it != call_targets_.end() ? it->second : CallTargets{};
+}
+
+AotContext::CallTargets AotContext::analyze_virtual_targets(const std::string& owner,
+        const std::string& name, const std::string& desc, const std::string& scope) const {
+    const auto* declared = find_class(owner);
+    if (!declared || find_builtin_class(owner)) return {};
+    if (declared->access_flags & ACC_INTERFACE) {
+        MethodSigKey key{name, desc};
+        if ((declared->access_flags & ACC_ANNOTATION) || sig_indy_lambdas_.count(key) ||
+            sig_indy_defaults_.count(key) || sig_anno_attrs_.count(key)) return {};
+    }
+    auto found = concrete_subtypes_of_.find(owner);
+    if (found == concrete_subtypes_of_.end() || found->second.size() > 16) return {};
+    // Consider all retained concrete classes, even those reached only through
+    // reflection. Missing or uncompiled targets require the normal dispatcher.
+    CallTargets targets;
+    const auto& candidates = found->second;
+    for (const auto* c : candidates) {
+        auto* impl = resolve_virtual_impl(c->name, scope, name, desc);
+        if (!is_sig_compiled(impl, name, desc)) return {};
+        if (!targets.primary) targets.primary = impl;
+        if (targets.primary != impl) {
+            if (candidates.size() != 2) return {};
+            targets.secondary = impl;
+            targets.secondary_cid = user_cid(c->name);
+        }
+    }
+    return targets;
 }
 
 // User native methods have a generated body despite having no Code attribute.
@@ -1077,6 +1130,7 @@ void AotContext::build_dispatch_tables() {
     user_virtual_sigs_.clear();
     pkg_private_sigs_.clear();
     vdisp_keys_.clear();
+    call_targets_.clear();
     vdisp_list_.clear();
     vdisp_declared_owner_.clear();
     all_superifaces_.clear();
@@ -1213,6 +1267,17 @@ void AotContext::build_dispatch_tables() {
                     if (op != 0xB7 && !n.empty() && !dc.empty() && !is_final_builtin_class(o)) {
                         MethodSigKey sig{n, dc};
                         std::string pp_owner = resolve_declared_pkg_private_owner(o, n, dc);
+                        // Analyze once per declared receiver, not once per use in every TU.
+                        // A shared dispatcher is still generated if *any* unresolved site,
+                        // lambda body or annotation needs it.
+                        if (find_class(o)) {
+                            auto [it, fresh] = call_targets_.try_emplace(ScopedVdispKey{o, n, dc});
+                            if (fresh) it->second = analyze_virtual_targets(o, n, dc, pp_owner);
+                            if (it->second.primary) {
+                                pc += len;
+                                continue;
+                            }
+                        }
                         if (!pp_owner.empty()) {
                             // Scope by exact package-private declaring class so unrelated classes in the
                             // same package with identical signatures (e.g. apksig v4 SigningInfo/HashingInfo
