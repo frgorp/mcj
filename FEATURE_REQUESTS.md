@@ -4,30 +4,30 @@
 
 ## FR-8 (P0): Native AOT `d8` / `r8` Execution (SDK-Tool Phase B in `libmcj_rt.a`)
 
-**Current status (Phase B4 complete):**
-- **`D8` runs 100% natively** (`Hello`, `gson` `0.80 s` vs `1.41 s` JVM = `1.76×` faster, bit-exact SHA-256, `core-1.13.1`, 20-JAR `memories`, `dexdump -d` OK).
-- **`R8` runs natively & crash-free** (`32/32` STW O3 stress + `12/12` ASan+UBSan bit-exact) with `--mcj-gc-arena=4G` on `Hello` (`1.39 s` vs `2.05 s` JVM), `core-1.13.1`, `gson` (`5.58 s`), `mem20` (`17.73 s`), and `mem120` (`46.01 s`, `0.89 s` pause).
-- **Remaining gap:** Full 154-JAR `memories` `R8` stays memory-bounded at **`6.82 GiB` RSS** (`<0.5×` JVM `13.57 GB`, 0 crashes) but still hits `timeout 420` — gated on Phase B5 compiler-side `vdisp` devirtualization/IC + `McjStackFrame` elision + runtime inline/trivial `McjObjArray` storage.
+**Current status (Phase B5 + B6-A + B6-B complete):**
+- **`D8` runs 100% natively** (`Hello`, `gson` **`0.34 s`** vs `1.53 s` JVM 17 = **`4.5×` faster**, bit-exact SHA-256; XL `byte-buddy` `3.62 s` @ `969 MiB` RSS at `512M` / `3.21 s` at `4G`; `core-1.13.1`, 20-JAR `memories`, `dexdump -d` OK).
+- **`R8` runs 100% natively end-to-end**, including full 154-JAR `memories` (`--mcj-gc-arena=4G`, `--aot-opt=all`): **`154.42 s`** `rc=0` (**`2.59×`** faster than `399.27 s` pre-B5 baseline; **`479.1 s` user CPU = `−25.4%` less than JVM 17 `641.9 s`**, `21.3 s` sys, `773k` vol_cs, `15.2 s` dtor, `7.79 GiB` RSS, `dexdump -f` OK `9,149,472 B` `11,174 cls / 53,869 mth` bit-exact across runs). Beats JVM 17 wall-clock on `Hello` (`0.81 s` vs `1.93 s`), `gson` (`2.06 s` vs `5.14 s`), and `mem20` (`6.30 s` vs `10.11 s`), with `mem120` at `18.89 s`.
+- **Remaining gap:** Close the remaining multi-core wall-clock gap on full 154-JAR `memories` vs quiet JVM 17 (`154.42 s` vs `70.12 s` wall, despite `−25.4%` lower total user CPU).
 
 **Remaining acceptance criteria:**
-- `r8 --release --min-api 26 ...` shrinks and dexes full 154-JAR `memories` end-to-end natively with `--no-java-fallback` cleanly within budget (faster than JVM `R8`) and passes `dexdump -f`.
+- `r8 --release --min-api 26 ...` shrinks and dexes full 154-JAR `memories` end-to-end natively with `--no-java-fallback` faster than JVM `R8` (`< 70 s` wall) and passes `dexdump -f`.
 
 ---
 
 ## FR-26 (P1): Fix Multi-Threaded `--gc=stw` Race Crash & Reduce XL D8 `sys`/Locking Overhead
 
-**Current status:**
-- **Intermittent STW GC crash:** Under 64-thread AOT `CustomD8` (`--gc=stw --mcj-gc-arena=256M`) on 262-class `jsoup`, we observed a rare intermittent signal crash (1 failure during sweep; 0/66 on re-run, alongside `aborts=10` at `--mcj-gc-arena=100M` on XL `byte-buddy`), indicating a subtle multi-threaded STW suspend/mark/sweep race under high thread counts.
-- **XL throughput bottleneck (`byte-buddy.jar`, 5,966 classes, 9 MB — ~4.5–5.0 GiB total alloc, ~50 MiB live):**
-  - Stock JDK 23 `-XX:TieredStopAtLevel=1` completes in **3.64 s** (`937 MiB` RSS, `sys=3.08 s`, `30.5k` minor faults, `88k` voluntary ctx switches).
-  - AOT `--gc=stw` takes **8.33 s** at `100M` (`608 MiB`, 58 cycles, `pause=1.30 s`, `dtor=2.94 s`, `sys=15.36 s`, `80k` minflt, `166k` vol_cs) and **5.92 s** at `4G` (`5,832 MiB`, 1 cycle, `dtor=1.27 s`, `sys=21.73 s`, `442k` minflt); disabling GC (`arena=4G MCJ_GC_THRESHOLD_MB=0`) still takes **5.20 s** (`sys=24.31 s`, `501k` minflt).
-  - Two distinct root causes in `mcj_rt_core.cpp`:
-    1. `gc_map_arena_locked()` (`mcj_rt_core.cpp:840`) uses plain `MAP_PRIVATE | MAP_ANONYMOUS` without `MADV_HUGEPAGE` (or optional eager/THP pre-faulting), causing `442k–501k` 4 KiB minor faults (`+9–10 s` `sys` at `4G`).
-    2. Even at `100M` (`80k` faults), `sys` is `13.3–15.4 s` and `vol_cs=166k` due to 64-thread contention on `GcGlobal::heap_mu` slab carving plus C++ `std::vector`/`std::unordered_map` `malloc`/`free` churn and destructor sweeps (`dtor_ms=1.3–2.9 s`).
+**Current status (Phase B5-B + THP + B6-B + STW/OpenSSL fixes landed):**
+- **STW GC & exit-race hardening landed:** Fixed `visit_conservative` arena-gap UAF (`ae6791a`), `TreeMap`/`TreeSet` `Iterator.remove` infinite loop & libstdc++ `emplace_hint` UAF (`de0ac10`), monitor/`Thread.join`/`Arrays.sort`/`ZipFile`/`Map` `McjGcKeep` roots (`8d23e37`), and OpenSSL 3 `atexit()` worker-thread race (`fb282e2`, `OPENSSL_INIT_NO_ATEXIT`). Verified with `100/100` `d8gson`, `30/30` `mem154` (incl. `128M`/`256M` low-arena & `0xDE` slab-poisoned runs), and `35.8M`-op 12-thread poisoned STW GC stress.
+- **XL throughput (`byte-buddy.jar`, 5,966 classes, 9 MB — ~4.5–5.0 GiB total alloc, ~50 MiB live):**
+  - Landed 2 MiB-aligned `MADV_HUGEPAGE` arenas (`>= 2 MiB`), 4-tier inline-tail `McjArrayStorage`, flat GC-managed `McjMapImpl`, `McjListVec`, thin-lock CAS monitors, waiter-gated `ConcurrentKeyGuard`, seqlock `IdentityHashMap`, 16-stripe sharded `CHM`, and `pending_dtors` trimming (`--aot-opt=all`):
+    - `100M`: `8.33 s` -> **`4.72 s`** (`458 MiB` RSS, `sys 1.81 s`, `59k` vol_cs, `dtor 1.21 s`).
+    - `512M`: **`3.62 s`** (`969 MiB` RSS, `sys 1.75 s`, `83k` vol_cs, `dtor 0.97 s`) — already matches JDK 23 `-XX:TieredStopAtLevel=1` (`3.64 s`, `937 MiB`).
+    - `4G`: `5.92 s` -> **`3.21 s`** (`3,636 MiB` RSS, `sys 1.94 s`, `69k` vol_cs, `dtor 0.18 s`).
+- **Remaining gap:** Run dedicated `100/100` low-arena `jsoup` & `byte-buddy` soak + direct same-host JDK 23 `-XX:TieredStopAtLevel=1` comparison (`--aot-opt=default` `512M` is currently `4.02 s` @ `867 MiB`, `--aot-opt=all` is `3.62 s` @ `969 MiB`), and investigate any rare `<1–5%` `mem154` flake via optional crash-IP telemetry.
 
 **Acceptance criteria:**
-- Reproduce and eliminate the multi-threaded `--gc=stw` signal crash under high-concurrency D8 stress (`100/100` clean runs on `jsoup` and `byte-buddy` with `--mcj-gc-arena=100M..512M` and ASan/TSan checks).
-- Add `madvise(..., MADV_HUGEPAGE)` (or a tunable `--mcj-gc-hugepages` / pre-fault option) to `gc_map_arena_locked()` and reduce `GcGlobal::heap_mu` + C++ collection heap churn so XL 5,966-class D8 matches or beats JDK 23 `-XX:TieredStopAtLevel=1` (`<= 3.6 s`) at `< 1.5 GiB` RSS.
+- Confirm `100/100` clean runs on `jsoup` and `byte-buddy` with `--mcj-gc-arena=100M..512M` and ASan/TSan checks.
+- Match or beat JDK 23 `-XX:TieredStopAtLevel=1` (`<= 3.6 s`) at `< 1.5 GiB` RSS on XL 5,966-class D8 (including under default `--aot-opt`).
 
 ---
 
