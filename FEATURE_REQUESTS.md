@@ -84,3 +84,51 @@
 **Acceptance criteria:**
 - Profile AOT `apksigner sign` (v2 + v4) on a 300 MB APK against OpenJDK 23 to pinpoint whether time goes to `MessageDigest` hashing, `FileChannel`/`ByteBuffer` I/O copies, or AOT dispatch/allocation in `apksig` loops.
 - Close the throughput gap so AOT `apksigner` matches or beats JDK 23 on ~300 MB APKs (while preserving bit-for-bit identical APK and `.idsig` output).
+
+---
+
+## FR-37 (P1): Built-in Elastic `mcj-nos` Worker Pool & Ergonomic HotSpot GC/JIT Thread Clamping
+
+**Current status:**
+- `mcj-nos` currently supports single-shot stateless `restore` (with FR-27 `--cwd`/`--inherit-cwd` and FR-36 `--stdin-file`/`--forbid-prefix` global snapshot piggybacking), which gives **1.49–1.86×** end-to-end speedups on Chromium Android builds with zero daemon.
+- However, Chromium Phase 6 tuning across `W = 4..64` workers (`71,605` live calls, `0` errors) proved two large wins that currently require an external Python pool harness:
+  1. **HotSpot default thread storm on many-core hosts:** On a many-core Linux workstation, an unclamped OpenJDK 23 process spawns **many ParallelGC + C2 threads** and consumes **`472 MiB` RSS/worker** (hitting `1,643` OS threads / `52.9 GiB` RSS at `W = 64`). Clamping to **`-XX:ParallelGCThreads=2 -XX:CICompilerCount=2`** cuts per-worker RSS **`1.92×` (`472 -> 246 MiB`)** and eliminates L3/futex contention.
+  2. **Small elastic `mcj-nos`-booted worker pool (`W = 8, gc = 2`) crushes both stateless `mcj-nos` and `W = 64`:** Concentrating `662–827` `javac`/`turbine` jobs onto `8` warm workers (`83–103` jobs/worker) with an `(dev/ino, mtime_ns, size)`-validated classpath JAR cache beats stateless 1-shot `mcj-nos` by **`1.33–2.57×` wall** and **`1.54–4.55×` CPU** — hitting **`111.59 s` (`3.10×` vs `346.14 s` stock, `4.59×` less CPU)** on clean 2,669-step Chromium Java+Kotlin+DEX+APK and **`38.37 s` (`4.64×` vs `177.92 s` stock)** on 1,117-step `base_sig` ABI fan-out at only **`13.0–17.6 GiB` peak RSS** (`255–597` threads).
+
+**Acceptance criteria:**
+- Apply ergonomic thread clamping (`-XX:ParallelGCThreads=2 -XX:CICompilerCount=2`, configurable) by default in `mcj-nos` JVM snapshot/runner launches so multi-process Ninja/Siso builds do not suffer `61`-thread/JVM storms.
+- Add a first-class elastic `mcj-nos` worker-pool mode (e.g., `mcj-nos pool` over `AF_UNIX` sockets) that boots workers via `mcj-nos restore` on demand up to configurable `W` (default small, e.g. `min(8, nproc/2)`), supports per-worker `max_jobs` auto-recycling, idle auto-shutdown, clean `--status`/`--shutdown` controls, and optional `(dev/ino, mtime_ns, size)`-validated read-only classpath JAR caching.
+- Demonstrate parity (exit codes, stdout/stderr, outputs) and `>= 1.5×` wall speedup over stateless 1-shot `mcj-nos` on a multi-hundred-step `javac`/`turbine` fan-out workload with bounded RSS and zero leaked processes after idle timeout.
+
+---
+
+## FR-38 (P1): On-Demand Pure-Java JDK Module Bytecode Compilation (`jmods/*.jmod`) & `URLClassLoader` Polish for Open-World AOT
+
+**Current status:**
+- Commits `82237bf..df1d454` landed Open-World Linux AOT plugins (`--open-world`, `--open-pkg`), sealed baked JAR plugins (`9c8653f`), and native `java.lang.reflect.Proxy` (`8a74921`), removing the dynamic-classloading and `Proxy` compile-time blockers for Chromium's `turbine.jar` (`802` steps), `javac` (`jdk.compiler.jmod`, `830` steps), and `manifest-merger.jar`.
+- All three remain blocked at runtime by **pure-Java JDK module classes** missing from `libmcj_rt.a` (see also FR-28): `java.time.*` (`LocalDateTime`, `Duration`) in `java.base.jmod`, `javax.lang.model.*` / `javax.annotation.processing.*` / `javax.tools.*` (`64` classes in `turbine.jar`, `195` in `jdk.compiler.jmod`) in `java.compiler.jmod`, and `javax.xml.parsers.*` / `org.w3c.dom.*` in `java.xml.jmod`. Hand-stubbing hundreds of these classes in C++ (`mcj_rt_*.cpp`) does not scale.
+- Two related `URLClassLoader` / baked-plugin edge cases also surfaced in `df1d454`:
+  1. `rt_ClassLoader_getResourceAsStream` (`src/native/runtime/mcj_rt_reflect.cpp:655`) ignores `self` and only reads embedded host resources — it does not read entries from `URLClassLoader` JARs, breaking bytecode-inspection tools like Chromium's `trace_event_adder` (`MethodCheckerClassAdapter.java:149`: `jarClassLoader.getResourceAsStream(desc + ".class")`).
+  2. Default-on sealed plugin baking (`9c8653f`, `src/native/aot_loader.cpp` `use_baked_jars`) retains **every** class of every secondary positional JAR whenever `URLClassLoader` is reachable. Passing a tiny wrapper + library JAR positionally (e.g., `mcj aot --main org.chromium.build.CustomD8 custom_d8.jar r8.jar`, where `r8.jar`'s `JdkClassFileProvider` references `URLClassLoader`) silently defeats tree-shaking on `r8.jar` unless `-cp r8.jar` or `--no-bake-plugins` is passed.
+
+**Acceptance criteria:**
+- Allow `mcj aot` to load and AOT-compile pure-Java (non-`native`) JDK classes on demand from `--jdk-home <JAVA_HOME>` (`jmods/java.{base,compiler,xml,...}.jmod`) as sealed core bytecode when not provided by `libmcj_rt.a`, while keeping `libmcj_rt.a` builtins authoritative for native/VM-intrinsic classes.
+- Verify that AOT-compiled Chromium `turbine.jar` (non-AP and `--open-world` AP modes) and `manifest-merger.jar` run cleanly with bit-exact / semantically identical output vs. JDK 23 (and document remaining native gaps, if any, for `jdk.compiler.jmod` `javac`).
+- Teach `rt_ClassLoader_getResourceAsStream` (and `getResource`) to look up entries in `McjUrlClassLoaderObj`'s JAR URLs before falling back to embedded resources.
+- Emit a clear diagnostic (or gate full-JAR retention on explicit opt-in / actual `URLClassLoader.loadClass` / `META-INF/services` usage) so multi-JAR builds like `custom_d8.jar r8.jar` do not silently disable tree-shaking without warning.
+
+---
+
+## FR-39 (P1): Eliminate Multi-Thousand-Entry ZIP / Thread-Sync `sys` Contention in AOT `CustomD8` DEX Merge (`final_dex`)
+
+**Current status:**
+- With `59cfd2b` `--aot-opt=all` and FR-26's THP/arena/runtime fixes, AOT `CustomD8` (`--gc=stw`) now **beats OpenJDK 23 `-XX:TieredStopAtLevel=1` on every `.class`/`.jar -> .dex` workload** in Chromium: 4-class incremental `153 ms` vs `1,224 ms` (`7.99×`), `kotlin-stdlib-jdk8.jar` (`1,020` cls) `3.81 s` vs `4.48 s` (`1.18×`, `−40%` user CPU), and XL `byte-buddy.jar` (`5,966` cls) `2.73 s` vs `2.92 s` (`1.07×`, `sys` dropped `15.65 -> 1.99 s`).
+- The **sole remaining workload** where AOT `CustomD8` trails JDK 23 is giant multi-thousand-DEX ZIP merges (`chrome_java.dex.jar`: 17 MB, `3,707` `.dex` entries -> single `classes.dex`, and `final_dex` `mergeddex.jar`):
+  - JDK 23 (`TieredStopAtLevel=1`): **`3,284 ms`** wall, `7.23 s` user, `1.27 s` sys, `64,690` vol_cs, `416 MiB` RSS.
+  - AOT `CustomD8` (`59cfd2b --aot-opt=all`, `--mcj-gc-arena=1G`): **`3,971 ms`** wall (**`−28%` LOWER user CPU: `5.19 s` vs `7.23 s`**), **but `5.04 s` sys (`4.0×` higher) and `341,747` voluntary context switches (`5.3×` higher)!**
+- Inspecting `rt_ZipFile_getInputStream` (`src/native/runtime/mcj_rt_math_zip.cpp:2459-2504`) shows every entry currently performs two `pread_all` syscalls (`lhdr` + payload) plus heap `std::vector<uint8_t>` + `inflateInit2`/`inflateEnd` allocation/teardown, alongside high futex/context-switch traffic (`~92` vol_cs/entry) across D8's concurrent merge worker threads (`ExecutorService` / `Future` / `ZipFile` / allocator locks).
+
+**Acceptance criteria:**
+- Profile AOT `CustomD8` merging a `3,000+`-entry `.dex.jar` (e.g., `chrome_java.dex.jar` or a synthetic 4,000-entry multi-DEX archive) to isolate the exact source of the `5.0 s` `sys` time and `342k` `vol_cs` (`rt_ZipFile_getInputStream` `pread`/zlib churn vs. `ExecutorService`/monitor/allocator futex contention).
+- Optimize `ZipFile` reading (e.g., read-only `mmap` backing for `ZipFile` + thread-local reusable `z_stream` / scratch buffer to eliminate per-entry `pread` syscalls and `inflateInit2`/`malloc` lock contention) and any hot thread-pool futex bottleneck identified by the profile.
+- Beat JDK 23 `-XX:TieredStopAtLevel=1` (`< 3.28 s` wall, `< 2.0 s` sys, `< 100k` vol_cs) on the `3,707`-entry `chrome_java.dex.jar` merge so AOT `CustomD8` wins **100% of all `1,036` Chromium DEX targets** (including `final_dex`) without requiring fallback routing.
