@@ -136,8 +136,9 @@ McjObj* mcj_array_clone(McjObj* arr) {
         }
         default: {
             auto* a = static_cast<McjObjArray*>(arr);
+            McjGcKeep _ka(a);
             auto* c = mcj_alloc<McjObjArray>(a->klass, a->length);
-            c->elems = a->elems;
+            { McjGcDeferGuard _gd; c->elems = a->elems; }
             return c;
         }
     }
@@ -821,11 +822,22 @@ void rt_Arrays_sort_Obj(McjObj* a) {
 void rt_Arrays_sort_Obj_range(McjObj* a, int32_t from, int32_t to) {
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(a));
     check_range(arr->length, from, to);
+#if MCJ_GC_MODE != 0
+    McjObjArray* volatile _keep = nullptr;
+    if (to - from > 1) {
+        auto* k = static_cast<McjObjArray*>(mcj_new_obj_array(&MCJ_CLS_java_lang_Object, to - from));
+        std::copy(arr->elems.begin() + from, arr->elems.begin() + to, k->elems.begin());
+        _keep = k;
+    }
+#endif
     std::stable_sort(arr->elems.begin() + from, arr->elems.begin() + to,
                      [](McjObj* x, McjObj* y) {
                          mcj_check_null(x);
                          return x->j_compareTo(y) < 0;
                      });
+#if MCJ_GC_MODE != 0
+    (void)_keep;
+#endif
 }
 void rt_Arrays_sort_Obj_Cmp(McjObj* a, McjObj* cmp) {
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(a));
@@ -838,10 +850,21 @@ void rt_Arrays_sort_Obj_range_Cmp(McjObj* a, int32_t from, int32_t to, McjObj* c
     }
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(a));
     check_range(arr->length, from, to);
+#if MCJ_GC_MODE != 0
+    McjObjArray* volatile _keep = nullptr;
+    if (to - from > 1) {
+        auto* k = static_cast<McjObjArray*>(mcj_new_obj_array(&MCJ_CLS_java_lang_Object, to - from));
+        std::copy(arr->elems.begin() + from, arr->elems.begin() + to, k->elems.begin());
+        _keep = k;
+    }
+#endif
     std::stable_sort(arr->elems.begin() + from, arr->elems.begin() + to,
                      [cmp](McjObj* x, McjObj* y) {
                          return cmp->j_compare(x, y) < 0;
                      });
+#if MCJ_GC_MODE != 0
+    (void)_keep;
+#endif
 }
 
 template <typename T, typename Cmp>

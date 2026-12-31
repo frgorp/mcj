@@ -1888,6 +1888,164 @@ void test_phase_b3_gc() {
 #undef MCJ_TEST_ASAN
 }
 
+void test_phase_b4() {
+    // 1. Flat open-addressing HashMap / IdentityHashMap / HashSet
+    McjObj* hm = mcj_new_HashMap(); rt_Map_init_I(hm, 16);
+    for (int i = 0; i < 2000; ++i) {
+        McjObj* prev = rt_Map_put(hm, mcj_str_from_utf8("k" + std::to_string(i)), mcj_box_int(i));
+        CHECK(prev == nullptr);
+    }
+    CHECK(rt_Map_size(hm) == 2000);
+    // Null key & null value
+    CHECK(rt_Map_put(hm, nullptr, nullptr) == nullptr);
+    CHECK(rt_Map_containsKey(hm, nullptr) == 1);
+    CHECK(rt_Map_get(hm, nullptr) == nullptr);
+    CHECK(rt_Map_putIfAbsent(hm, nullptr, S("nv")) == nullptr);
+    CHECK_EQ_STR(rt_Map_get(hm, nullptr), "nv");
+    CHECK_EQ_STR(rt_Map_putIfAbsent(hm, nullptr, S("nv2")), "nv");
+    CHECK(rt_Map_replace_KVV(hm, nullptr, S("wrong"), S("x")) == 0);
+    CHECK(rt_Map_replace_KVV(hm, nullptr, S("nv"), S("nv3")) == 1);
+    CHECK(rt_Map_remove_KV(hm, nullptr, S("wrong")) == 0);
+    CHECK(rt_Map_remove_KV(hm, nullptr, S("nv3")) == 1);
+    CHECK(rt_Map_size(hm) == 2000);
+    // Tombstone churn + re-insert
+    for (int i = 0; i < 1500; ++i) {
+        McjObj* old = rt_Map_remove(hm, mcj_str_from_utf8("k" + std::to_string(i)));
+        CHECK(old && mcj_unbox_int(old) == i);
+    }
+    CHECK(rt_Map_size(hm) == 500);
+    for (int i = 0; i < 1500; ++i) {
+        rt_Map_put(hm, mcj_str_from_utf8("k" + std::to_string(i)), mcj_box_int(i + 10));
+    }
+    CHECK(rt_Map_size(hm) == 2000);
+    CHECK(mcj_unbox_int(rt_Map_get(hm, S("k42"))) == 52);
+    CHECK(mcj_unbox_int(rt_Map_get(hm, S("k1999"))) == 1999);
+    // McjFastIter remove() on flat map + CME check
+    int removed = 0;
+    McjObj* kit = rt_Map_keySet(hm)->j_iterator();
+    while (rt_Iterator_hasNext(kit)) {
+        McjObj* k = rt_Iterator_next(kit);
+        if (mcj_obj_to_utf8(k) == "k10" || mcj_obj_to_utf8(k) == "k20") {
+            rt_Iterator_remove(kit);
+            ++removed;
+        }
+    }
+    CHECK(removed == 2);
+    CHECK(rt_Map_size(hm) == 1998);
+    CHECK(rt_Map_containsKey(hm, S("k10")) == 0);
+    McjObj* cme_it = rt_Map_keySet(hm)->j_iterator();
+    rt_Map_put(hm, S("brand_new"), mcj_box_int(999));
+    CHECK_THROWS(MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, rt_Iterator_next(cme_it));
+    // Updating existing key (entry.setValue / put) at exact 3/4 load factor must NOT rehash or throw CME
+    McjObj* fm = mcj_new_HashMap(); rt_Map_init_I(fm, 8);
+    for (int i = 0; i < 6; ++i) rt_Map_put(fm, mcj_box_int(i), mcj_box_int(i));
+    McjObj* fit = rt_Map_entrySet(fm)->j_iterator();
+    int seen = 0;
+    while (rt_Iterator_hasNext(fit)) {
+        McjObj* e = rt_Iterator_next(fit);
+        int32_t k = mcj_unbox_int(rt_MapEntry_getKey(e));
+        rt_MapEntry_setValue(e, mcj_box_int(k + 100));
+        rt_Map_put(fm, mcj_box_int(k), mcj_box_int(k + 200));
+        ++seen;
+    }
+    CHECK(seen == 6);
+    CHECK(mcj_unbox_int(rt_Map_get(fm, mcj_box_int(3))) == 203);
+    rt_Map_clear(hm);
+    CHECK(rt_Map_isEmpty(hm) == 1);
+
+    // IdentityHashMap distinguishes equal-but-distinct String objects
+    McjObj* ihm = mcj_new_IdentityHashMap(); rt_Map_init(ihm);
+    McjObj* s1 = S("same");
+    McjObj* s2 = S("same");
+    CHECK(s1 != s2);
+    rt_Map_put(ihm, s1, S("v1"));
+    rt_Map_put(ihm, s2, S("v2"));
+    CHECK(rt_Map_size(ihm) == 2);
+    CHECK_EQ_STR(rt_Map_get(ihm, s1), "v1");
+    CHECK_EQ_STR(rt_Map_get(ihm, s2), "v2");
+
+    // McjFastIter on ArrayList
+    McjObj* al = mcj_new_ArrayList(); rt_List_init(al);
+    rt_Collection_add(al, S("a"));
+    rt_Collection_add(al, S("b"));
+    rt_Collection_add(al, S("c"));
+    McjObj* ait = al->j_iterator();
+    CHECK_EQ_STR(rt_Iterator_next(ait), "a");
+    rt_Iterator_remove(ait);
+    CHECK(rt_Collection_size(al) == 2);
+    CHECK_EQ_STR(rt_Iterator_next(ait), "b");
+
+    // Duplicate detection in Map.of / Set.of
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_Set_of_2(S("dup"), S("dup")));
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_Map_of_3(S("a"), S("1"), S("a"), S("2"), S("b"), S("3")));
+
+    // 2. EnumSet ordinal-order iteration & complementOf (using java.util.concurrent.TimeUnit)
+    McjObj* tu_cls = mcj_get_class_obj(&MCJ_CLS_java_util_concurrent_TimeUnit);
+    McjObj* es_empty = rt_EnumSet_noneOf(tu_cls);
+    CHECK(rt_Collection_isEmpty(es_empty) == 1);
+    McjObj* es_all = rt_EnumSet_complementOf(es_empty);
+    McjObj* tu_vals = rt_Class_getEnumConstants(tu_cls);
+    int32_t tu_n = tu_vals ? static_cast<McjObjArray*>(tu_vals)->length : 0;
+    CHECK(tu_n == 7);
+    CHECK(rt_Collection_size(es_all) == 7);
+    // Insert out of order -> must iterate strictly in ordinal order
+    McjObj* es_pair = rt_EnumSet_of_2(mcj_time_unit(4), mcj_time_unit(1));
+    McjObj* eit = es_pair->j_iterator();
+    CHECK(static_cast<McjEnumBase*>(rt_Iterator_next(eit))->enum_ordinal == 1);
+    CHECK(static_cast<McjEnumBase*>(rt_Iterator_next(eit))->enum_ordinal == 4);
+    McjObj* es_comp = rt_EnumSet_complementOf(es_pair);
+    CHECK(rt_Collection_size(es_comp) == 5);
+    CHECK(rt_Collection_contains(es_comp, mcj_time_unit(1)) == 0);
+    CHECK(rt_Collection_contains(es_comp, mcj_time_unit(4)) == 0);
+    CHECK(rt_Collection_contains(es_comp, mcj_time_unit(0)) == 1);
+    // copyOf empty EnumSet succeeds & preserves element type; empty ArrayList throws IAE
+    McjObj* es_copy_empty = rt_EnumSet_copyOf(es_empty);
+    CHECK(rt_Collection_size(rt_EnumSet_complementOf(es_copy_empty)) == 7);
+    McjObj* empty_list = mcj_new_ArrayList(); rt_List_init(empty_list);
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_EnumSet_copyOf(empty_list));
+    // clone preserves element type
+    McjObj* es_cloned = es_empty->j_clone();
+    CHECK(rt_Collection_size(rt_EnumSet_complementOf(es_cloned)) == 7);
+
+    // 3. The 5 missing constructors from #207
+    McjObj* rng = mcj_new_Random(); rt_Random_init_J(rng, 12345LL);
+    McjObj* bi0 = mcj_new_BigInteger(); rt_BigInteger_init_IR(bi0, 0, rng);
+    CHECK_EQ_STR(bi0->j_toString(), "0");
+    McjObj* bi64 = mcj_new_BigInteger(); rt_BigInteger_init_IR(bi64, 64, rng);
+    CHECK(rt_BigInteger_signum(bi64) >= 0);
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_BigInteger_init_IR(mcj_new_BigInteger(), -1, rng));
+    CHECK_THROWS(MCJ_CID_NULL_POINTER_EXCEPTION, rt_BigInteger_init_IR(mcj_new_BigInteger(), 16, nullptr));
+
+    McjObj* chars = rt_String_toCharArray(S("hi!"));
+    McjObj* car = mcj_new_CharArrayReader(); rt_CharArrayReader_init_C(car, chars);
+    CHECK(rt_Reader_read(car) == 'h');
+    CHECK(rt_Reader_read(car) == 'i');
+    CHECK(rt_Reader_read(car) == '!');
+    CHECK(rt_Reader_read(car) == -1);
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_CharArrayReader_init_CII(mcj_new_CharArrayReader(), chars, -1, 1));
+
+    McjObj* car2 = mcj_new_CharArrayReader(); rt_CharArrayReader_init_C(car2, chars);
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_PushbackReader_init_I(mcj_new_PushbackReader(), car2, -1));
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_PushbackReader_init_I(mcj_new_PushbackReader(), car2, 0));
+    McjObj* pbr = mcj_new_PushbackReader(); rt_PushbackReader_init_I(pbr, car2, 2);
+    CHECK(rt_Reader_read(pbr) == 'h');
+    rt_PushbackReader_unread_I(pbr, 'Z');
+    CHECK(rt_Reader_read(pbr) == 'Z');
+    CHECK(rt_Reader_read(pbr) == 'i');
+
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_PushbackIS_init_I(mcj_new_PushbackInputStream(), nullptr, -1));
+
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_CharArrayWriter_init_I(mcj_new_CharArrayWriter(), -1));
+    McjObj* caw = mcj_new_CharArrayWriter(); rt_CharArrayWriter_init_I(caw, 8);
+    rt_Writer_write_S(caw, S("ok"));
+    CHECK(rt_CharArrayWriter_size(caw) == 2);
+    CHECK_EQ_STR(caw->j_toString(), "ok");
+    auto* caw_arr = static_cast<McjCharArray*>(rt_CharArrayWriter_toCharArray(caw));
+    CHECK(caw_arr->length == 2 && caw_arr->elems[0] == 'o' && caw_arr->elems[1] == 'k');
+    rt_CharArrayWriter_reset(caw);
+    CHECK(rt_CharArrayWriter_size(caw) == 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1909,6 +2067,7 @@ int main(int argc, char** argv) {
         test_llvm_cabi_and_hooks();
         test_phase_b_d8();
         test_phase_b3_gc();
+        test_phase_b4();
     } catch (McjObj* ex) {
         mcj_print_uncaught_exception(ex);
         return 2;

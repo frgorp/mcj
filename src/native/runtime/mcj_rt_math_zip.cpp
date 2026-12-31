@@ -468,14 +468,64 @@ struct BigVal {
         return static_cast<int64_t>(lo | (hi << 32));
     }
 
-    double to_double() const {
-        if (sign == 0) return 0.0;
-        double d = 0.0;
-        for (size_t i = mag.size(); i-- > 0;) {
-            d = std::ldexp(d, 32) + static_cast<double>(mag[i]);
+    template <typename FloatT, typename BitsT, int32_t MantBits, int32_t ExpBias>
+    FloatT to_ieee_float() const {
+        if (sign == 0 || mag.empty()) return static_cast<FloatT>(0);
+        int32_t bl = mag_bit_length(mag);
+        const int32_t prec = MantBits + 1; // including implicit leading 1
+        if (bl > ExpBias + 1) {
+            return sign < 0 ? -std::numeric_limits<FloatT>::infinity()
+                            : std::numeric_limits<FloatT>::infinity();
         }
-        return sign < 0 ? -d : d;
+        if (bl <= prec) {
+            uint64_t v = mag[0];
+            if (mag.size() > 1) v |= static_cast<uint64_t>(mag[1]) << 32;
+            FloatT f = static_cast<FloatT>(v);
+            return sign < 0 ? -f : f;
+        }
+        int32_t shift = bl - (prec + 1); // >= 0; keep prec bits + 1 round bit
+        size_t sw = static_cast<size_t>(shift) / 32;
+        int32_t sb = shift % 32;
+        auto word_at = [&](size_t i) -> uint64_t {
+            return i < mag.size() ? static_cast<uint64_t>(mag[i]) : 0ULL;
+        };
+        uint64_t top = 0;
+        if (sb == 0) {
+            top = word_at(sw) | (word_at(sw + 1) << 32);
+        } else {
+            top = (word_at(sw) >> sb) | (word_at(sw + 1) << (32 - sb));
+            if (sw + 2 < mag.size()) top |= word_at(sw + 2) << (64 - sb);
+        }
+        uint64_t sig = top >> 1;
+        bool round_bit = (top & 1ULL) != 0;
+        bool sticky = (sb > 0) && ((word_at(sw) & ((1ULL << sb) - 1ULL)) != 0);
+        if (!sticky) {
+            for (size_t i = 0; i < sw; ++i) {
+                if (mag[i] != 0) { sticky = true; break; }
+            }
+        }
+        if (round_bit && (sticky || (sig & 1ULL) != 0)) {
+            ++sig;
+            if (sig == (1ULL << prec)) {
+                sig >>= 1;
+                ++bl;
+                if (bl > ExpBias + 1) {
+                    return sign < 0 ? -std::numeric_limits<FloatT>::infinity()
+                                    : std::numeric_limits<FloatT>::infinity();
+                }
+            }
+        }
+        BitsT sign_bit = (sign < 0) ? (static_cast<BitsT>(1) << (sizeof(BitsT) * 8 - 1)) : 0;
+        BitsT exp_bits = static_cast<BitsT>(bl - 1 + ExpBias) << MantBits;
+        BitsT frac_bits = static_cast<BitsT>(sig & ((1ULL << MantBits) - 1ULL));
+        BitsT bits = sign_bit | exp_bits | frac_bits;
+        FloatT f = 0;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
     }
+
+    float to_float() const { return to_ieee_float<float, uint32_t, 23, 127>(); }
+    double to_double() const { return to_ieee_float<double, uint64_t, 52, 1023>(); }
 
     std::string to_string(int32_t radix) const {
         if (radix < 2 || radix > 36) radix = 10;
@@ -704,7 +754,7 @@ struct McjBigIntegerObj : McjNumber {
 
     int32_t num_int_value() const override { return static_cast<int32_t>(val.twos_word(0)); }
     int64_t num_long_value() const override { return val.to_i64(); }
-    float num_float_value() const override { return static_cast<float>(val.to_double()); }
+    float num_float_value() const override { return val.to_float(); }
     double num_double_value() const override { return val.to_double(); }
 
     McjString* j_toString() override { return mcj_str_from_utf8(val.to_string(10)); }
@@ -1044,6 +1094,20 @@ void rt_BigInteger_init_IB(McjObj* self, int32_t signum, McjObj* mag_obj) {
     bi->val.mag = std::move(words);
     bi->val.sign = signum;
     bi->val.normalize();
+}
+void rt_BigInteger_init_IR(McjObj* self, int32_t numBits, McjObj* rnd) {
+    (void)mcj_check_null(self);
+    if (numBits < 0) mcj_throw_iae("numBits must be non-negative");
+    mcj_check_null(rnd);
+    int32_t numBytes = static_cast<int32_t>((static_cast<int64_t>(numBits) + 7) / 8);
+    auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, numBytes);
+    if (numBytes > 0) {
+        rt_Random_nextBytes(rnd, arr);
+        int32_t excess = 8 * numBytes - numBits;
+        uint8_t mask = static_cast<uint8_t>((1u << (8 - excess)) - 1u);
+        arr->elems[0] = static_cast<int8_t>(static_cast<uint8_t>(arr->elems[0]) & mask);
+    }
+    rt_BigInteger_init_IB(self, 1, arr);
 }
 McjObj* rt_BigInteger_valueOf(int64_t val) {
     if (val == 0) return mcj_bigint_zero();

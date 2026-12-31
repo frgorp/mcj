@@ -353,6 +353,47 @@ struct McjStringWr : McjWriter {
     McjString* j_toString() override { return mcj_str_from_u16(buf); }
 };
 
+struct McjCharArrayRdr : McjReader {
+    McjCharArray* buf = nullptr;
+    int32_t pos = 0;
+    int32_t count = 0;
+    McjCharArrayRdr() : McjReader(&MCJ_CLS_java_io_CharArrayReader) {}
+    int32_t rdr_read() override {
+        if (!buf) mcj_throw_ioe("Stream closed");
+        return pos < count ? static_cast<uint16_t>(buf->elems[static_cast<size_t>(pos++)]) : -1;
+    }
+    bool rdr_ready() override { return buf != nullptr; }
+    void rdr_close() override { buf = nullptr; }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(buf); }
+};
+
+struct McjPushbackRdr : McjReader {
+    McjReader* in = nullptr;
+    std::vector<int32_t> pb;
+    int32_t cap = 1;
+    McjPushbackRdr() : McjReader(&MCJ_CLS_java_io_PushbackReader) {}
+    int32_t rdr_read() override {
+        if (!pb.empty()) {
+            int32_t c = pb.back();
+            pb.pop_back();
+            return c & 0xFFFF;
+        }
+        return in ? in->rdr_read() : -1;
+    }
+    void rdr_close() override { if (in) in->rdr_close(); }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(in); }
+};
+
+struct McjCharArrayWr : McjWriter {
+    std::u16string buf;
+    McjCharArrayWr() : McjWriter(&MCJ_CLS_java_io_CharArrayWriter) {}
+    void wr_write_char(int32_t c) override { buf.push_back(static_cast<char16_t>(c & 0xFFFF)); }
+    void wr_write_str(McjString* s, int32_t off, int32_t len) override {
+        buf.append(s->data, static_cast<size_t>(off), static_cast<size_t>(len));
+    }
+    McjString* j_toString() override { return mcj_str_from_u16(buf); }
+};
+
 struct McjPrintWr : McjWriter {
     McjWriter* out = nullptr;
     bool auto_flush = false;
@@ -2590,6 +2631,60 @@ void rt_PushbackIS_init_I(McjObj* self, McjObj* in, int32_t size) {
 }
 void rt_PushbackIS_unread_I(McjObj* self, int32_t b) {
     static_cast<McjPushbackIS*>(mcj_check_null(self))->pb.push_back(b & 0xFF);
+}
+McjObj* mcj_new_CharArrayReader() { return mcj_alloc<McjCharArrayRdr>(); }
+void rt_CharArrayReader_init_C(McjObj* self, McjObj* buf) {
+    auto* r = static_cast<McjCharArrayRdr*>(mcj_check_null(self));
+    auto* arr = static_cast<McjCharArray*>(mcj_check_null(buf));
+    r->buf = arr;
+    r->pos = 0;
+    r->count = arr->length;
+}
+void rt_CharArrayReader_init_CII(McjObj* self, McjObj* buf, int32_t off, int32_t len) {
+    auto* r = static_cast<McjCharArrayRdr*>(mcj_check_null(self));
+    auto* arr = static_cast<McjCharArray*>(mcj_check_null(buf));
+    if (off < 0 || off > arr->length || len < 0 || static_cast<int64_t>(off) + len < 0) {
+        mcj_throw_iae("Invalid CharArrayReader offset/length");
+    }
+    r->buf = arr;
+    r->pos = off;
+    int64_t end = static_cast<int64_t>(off) + len;
+    r->count = end > arr->length ? arr->length : static_cast<int32_t>(end);
+}
+McjObj* mcj_new_PushbackReader() { return mcj_alloc<McjPushbackRdr>(); }
+void rt_PushbackReader_init(McjObj* self, McjObj* in) { rt_PushbackReader_init_I(self, in, 1); }
+void rt_PushbackReader_init_I(McjObj* self, McjObj* in, int32_t size) {
+    auto* r = static_cast<McjPushbackRdr*>(mcj_check_null(self));
+    auto* inner = static_cast<McjReader*>(mcj_check_null(in));
+    if (size <= 0) mcj_throw_iae("size <= 0");
+    r->in = inner;
+    r->cap = size;
+    r->pb.clear();
+}
+void rt_PushbackReader_unread_I(McjObj* self, int32_t c) {
+    auto* r = static_cast<McjPushbackRdr*>(mcj_check_null(self));
+    if (static_cast<int32_t>(r->pb.size()) >= r->cap) mcj_throw_ioe("Pushback buffer overflow");
+    r->pb.push_back(c & 0xFFFF);
+}
+McjObj* mcj_new_CharArrayWriter() { return mcj_alloc<McjCharArrayWr>(); }
+void rt_CharArrayWriter_init(McjObj* self) { (void)mcj_check_null(self); }
+void rt_CharArrayWriter_init_I(McjObj* self, int32_t initialSize) {
+    auto* w = static_cast<McjCharArrayWr*>(mcj_check_null(self));
+    if (initialSize < 0) mcj_throw_iae("Negative initial size");
+    if (initialSize > 0 && initialSize <= (1 << 20)) w->buf.reserve(static_cast<size_t>(initialSize));
+}
+McjObj* rt_CharArrayWriter_toCharArray(McjObj* self) {
+    auto* w = static_cast<McjCharArrayWr*>(mcj_check_null(self));
+    int32_t n = static_cast<int32_t>(w->buf.size());
+    auto* arr = mcj_alloc<McjCharArray>(&MCJ_CLS_ARR_C, n);
+    for (int32_t i = 0; i < n; ++i) arr->elems[static_cast<size_t>(i)] = static_cast<uint16_t>(w->buf[static_cast<size_t>(i)]);
+    return arr;
+}
+int32_t rt_CharArrayWriter_size(McjObj* self) {
+    return static_cast<int32_t>(static_cast<McjCharArrayWr*>(mcj_check_null(self))->buf.size());
+}
+void rt_CharArrayWriter_reset(McjObj* self) {
+    static_cast<McjCharArrayWr*>(mcj_check_null(self))->buf.clear();
 }
 
 static std::shared_ptr<McjSharedFd> open_raf_fd(const std::string& path, const std::string& mode) {

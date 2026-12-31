@@ -553,6 +553,9 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_XML_INPUT_FACTORY = 569,
     MCJ_CID_XML_STREAM_READER = 570,
     MCJ_CID_UNSAFE = 571,
+    MCJ_CID_CHAR_ARRAY_READER = 572,
+    MCJ_CID_PUSHBACK_READER = 573,
+    MCJ_CID_CHAR_ARRAY_WRITER = 574,
 
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
@@ -733,6 +736,10 @@ struct [[maybe_unused]] McjGcDeferGuard {
     constexpr McjGcDeferGuard() noexcept {}
     ~McjGcDeferGuard() noexcept {}
 };
+struct [[maybe_unused]] McjGcKeep {
+    constexpr explicit McjGcKeep(const void*) noexcept {}
+    ~McjGcKeep() noexcept {}
+};
 #else
 // Arena-backed, segregated-size-class, lock-free thread-local allocator for --gc=stw.
 constexpr size_t kMcjGcNumClasses = 21;
@@ -801,6 +808,19 @@ struct McjGcDeferGuard {
     }
     McjGcDeferGuard(const McjGcDeferGuard&) = delete;
     McjGcDeferGuard& operator=(const McjGcDeferGuard&) = delete;
+};
+
+// Pins an owning GC object on the C++ stack for the entire scope so Clang -O3
+// cannot drop `self` while iterating its glibc-heap std::vector/u16string/PIMPL.
+struct [[maybe_unused]] McjGcKeep {
+    const void* volatile p;
+    explicit McjGcKeep(const void* o) noexcept : p(o) {}
+    ~McjGcKeep() noexcept {
+        asm volatile("" :: "m"(p) : "memory");
+        (void)p;
+    }
+    McjGcKeep(const McjGcKeep&) = delete;
+    McjGcKeep& operator=(const McjGcKeep&) = delete;
 };
 
 inline void* mcj_gc_alloc_fast(size_t size) {
@@ -1486,6 +1506,9 @@ extern const McjClassInfo MCJ_CLS_java_lang_reflect_Type;
 extern const McjClassInfo MCJ_CLS_java_util_concurrent_ConcurrentMap;
 extern const McjClassInfo MCJ_CLS_java_io_Console;
 extern const McjClassInfo MCJ_CLS_java_io_PushbackInputStream;
+extern const McjClassInfo MCJ_CLS_java_io_CharArrayReader;
+extern const McjClassInfo MCJ_CLS_java_io_PushbackReader;
+extern const McjClassInfo MCJ_CLS_java_io_CharArrayWriter;
 extern const McjClassInfo MCJ_CLS_java_io_RandomAccessFile;
 extern const McjClassInfo MCJ_CLS_java_lang_SecurityManager;
 extern const McjClassInfo MCJ_CLS_java_net_URL;
@@ -1972,6 +1995,17 @@ struct McjBoxDouble : McjNumber {
     int32_t j_compareTo(McjObj* other) override;
 };
 
+#if MCJ_GC_MODE != 0
+template <> struct McjGcTrivialPayload<McjBoxBool> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjBoxChar> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjBoxByte> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjBoxShort> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjBoxInt> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjBoxLong> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjBoxFloat> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjBoxDouble> : std::true_type {};
+#endif
+
 // Inheritable I/O & Thread base classes (user classes can extend Thread / InputStream / OutputStream / Reader / Writer!)
 struct McjInputStream : McjObj {
     explicit McjInputStream(const McjClassInfo* k = &MCJ_CLS_java_io_InputStream) : McjObj(k) {}
@@ -2150,6 +2184,9 @@ struct McjSetBase : McjObj {
     McjObj* j_clone() override;
     void mcj_trace(McjGcVisitor& v) override;
 };
+#if MCJ_GC_MODE != 0
+template <> struct McjGcTrivialPayload<McjSetBase> : std::true_type {};
+#endif
 
 // System.in / System.out / System.err & static singleton getters (extern "C" for LLVM IR)
 extern "C" {

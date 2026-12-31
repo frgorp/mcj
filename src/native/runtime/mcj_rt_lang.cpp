@@ -250,8 +250,8 @@ struct InternPool {
 };
 
 InternPool& intern_pool() {
-    static InternPool p;
-    return p;
+    static auto* p = new InternPool();
+    return *p;
 }
 
 static std::u16string obj_to_u16(McjObj* cs) {

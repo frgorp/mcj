@@ -81,10 +81,11 @@ ResourceStore& resource_store() {
     return s;
 }
 
-// GC root hooks for runtime subsystems (e.g. interned strings)
+// Immortal runtime registries so static destructors at process exit never race
+// with detached daemon / executor / GC threads (matches gc_global()).
 std::vector<void (*)(McjGcVisitor&)>& gc_root_callbacks() {
-    static std::vector<void (*)(McjGcVisitor&)> cbs;
-    return cbs;
+    static auto* cbs = new std::vector<void (*)(McjGcVisitor&)>();
+    return *cbs;
 }
 void register_gc_root_callback(void (*cb)(McjGcVisitor&)) {
     gc_root_callbacks().push_back(cb);
@@ -92,22 +93,22 @@ void register_gc_root_callback(void (*cb)(McjGcVisitor&)) {
 
 // Shutdown hooks
 std::mutex& shutdown_hooks_mu() {
-    static std::mutex m;
-    return m;
+    static auto* m = new std::mutex();
+    return *m;
 }
 std::vector<McjObj*>& shutdown_hooks() {
-    static std::vector<McjObj*> v;
-    return v;
+    static auto* v = new std::vector<McjObj*>();
+    return *v;
 }
 
 // System properties map
 std::mutex& sys_props_mu() {
-    static std::mutex m;
-    return m;
+    static auto* m = new std::mutex();
+    return *m;
 }
 std::unordered_map<std::string, std::string>& sys_props() {
-    static std::unordered_map<std::string, std::string> p;
-    return p;
+    static auto* p = new std::unordered_map<std::string, std::string>();
+    return *p;
 }
 
 // Global System.in / out / err pointers
@@ -429,6 +430,14 @@ struct MmapVec {
         if (len >= cap) [[unlikely]] grow();
         data[len++] = v;
     }
+
+    inline void push_batch(const T* src, size_t n) {
+        while (len + n > cap) grow();
+        if (n > 0) {
+            std::memcpy(data + len, src, n * sizeof(T));
+            len += n;
+        }
+    }
 };
 
 struct GcArena {
@@ -588,6 +597,38 @@ struct alignas(64) GcThreadSlot {
     bool sem_inited = false;
 };
 
+constexpr size_t kMaxMarkThreads = 8;
+
+inline void gc_cpu_relax_early() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+struct GcSpinLock {
+    std::atomic<uint32_t> flag{0};
+    void lock() noexcept {
+        while (flag.exchange(1u, std::memory_order_acquire) != 0u) {
+            while (flag.load(std::memory_order_relaxed) != 0u) gc_cpu_relax_early();
+        }
+    }
+    void unlock() noexcept { flag.store(0u, std::memory_order_release); }
+};
+
+struct alignas(64) GcMarkWorker {
+    MmapVec<McjObj*> local_stack;
+    MmapVec<McjObj*> local_weaks;
+    MmapVec<McjObj*> local_unmanaged;
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+    sem_t start_sem{};
+    sem_t done_sem{};
+#endif
+};
+
 struct GcGlobal {
     std::mutex stw_mu;   // serializes collectors & thread register/unregister
     std::mutex heap_mu;  // protects arenas, slab lists, large list, roots
@@ -646,6 +687,15 @@ struct GcGlobal {
     MmapVec<McjObj*> pending_dtors;
     MmapVec<GcLargeObj*> pending_large_dtors;
 
+    // Parallel STW marking pool (worker 0 = collector thread; 1..mark_helper_count = helper pthreads).
+    bool mark_pool_inited = false;
+    uint32_t mark_helper_count = 0;
+    uint32_t mark_total_threads = 1;
+    GcSpinLock mark_lock;
+    std::atomic<uint32_t> mark_active{0};
+    std::atomic<uint32_t> mark_work_nonempty{0};
+    GcMarkWorker mark_workers[kMaxMarkThreads]{};
+
     GcThreadSlot slots[kMaxThreads]{};
 };
 
@@ -697,6 +747,10 @@ void gc_suspend_handler(int /*sig*/) {
     uintptr_t rlo = reinterpret_cast<uintptr_t>(&regs);
     uintptr_t slo = reinterpret_cast<uintptr_t>(&sp_probe);
     slot->saved_sp = (rlo < slo) ? rlo : slo;
+    if (g.epoch.load(std::memory_order_acquire) != ep) {
+        errno = saved_errno;
+        return;
+    }
     slot->stop_epoch.store(ep, std::memory_order_relaxed);
     slot->state.store(2, std::memory_order_release);
     sem_post(&g.ack_sem);
@@ -864,10 +918,20 @@ void gc_rebuild_free_list(GcSlab* s) noexcept {
 }
 
 GcLargeObj* gc_find_large_locked(GcGlobal& g, uintptr_t addr) noexcept {
-    if (g.large_count == 0 || addr < g.large_min || addr > g.large_max) return nullptr;
+    if (g.large_count == 0 || addr < g.large_min || addr >= g.large_max) return nullptr;
     for (GcLargeObj* lo = g.large_head; lo; lo = lo->next) {
         uintptr_t obj_addr = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
         if (obj_addr == addr && lo->magic == kLargeMagic && lo->published && !lo->draining) return lo;
+    }
+    return nullptr;
+}
+
+GcLargeObj* gc_find_large_interior_locked(GcGlobal& g, uintptr_t addr) noexcept {
+    if (g.large_count == 0 || addr < g.large_min || addr >= g.large_max) return nullptr;
+    for (GcLargeObj* lo = g.large_head; lo; lo = lo->next) {
+        uintptr_t obj_addr = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
+        if (addr >= obj_addr && addr < obj_addr + lo->obj_size &&
+            lo->magic == kLargeMagic && lo->published && !lo->draining) return lo;
     }
     return nullptr;
 }
@@ -925,32 +989,280 @@ struct MarkVisitor : McjGcVisitor {
     }
 
     inline void visit_conservative(uintptr_t w) {
+        // Interior-pointer-safe (like Boehm GC_all_interior_pointers): Clang -O3 routinely
+        // keeps &obj->field (e.g. `add $0x20, %rax; jmp mcj_alloc`) and drops `obj`.
         if (w >= heap_lo && w < heap_hi) {
-            if ((w & (alignof(void*) - 1u)) == 0 && g.radix.test_stw(w)) {
+            if (g.radix.test_stw(w)) {
                 auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
                 if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
                     uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
                     if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
                         uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
                         uint32_t idx = mcj_gc_div_class(rel, s->size_class);
-                        if (idx < s->capacity && idx * s->slot_size == rel) {
-                            mark_slab_obj(s, reinterpret_cast<McjObj*>(w), idx);
+                        if (idx < s->capacity) {
+                            uintptr_t obj_addr = reinterpret_cast<uintptr_t>(s) + kMcjGcSlabDataOff +
+                                                 static_cast<size_t>(idx) * s->slot_size;
+                            mark_slab_obj(s, reinterpret_cast<McjObj*>(obj_addr), idx);
                         }
                     }
                 }
             }
             return;
         }
-        if (g.large_count != 0 && (w & (alignof(void*) - 1u)) == 0) {
-            if (GcLargeObj* lo = gc_find_large_locked(g, w)) {
+        if (g.large_count != 0) {
+            if (GcLargeObj* lo = gc_find_large_interior_locked(g, w)) {
                 if (!lo->marked) {
                     lo->marked = 1;
-                    g.mark_stack.push(reinterpret_cast<McjObj*>(w));
+                    g.mark_stack.push(reinterpret_cast<McjObj*>(reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj)));
                 }
             }
         }
     }
 };
+
+inline bool gc_is_leaf_class(const McjClassInfo* k) noexcept {
+    if (!k) return true;
+    int32_t cid = k->cls_id;
+    if (cid == MCJ_CID_STRING || (cid >= MCJ_CID_BOOLEAN && cid <= MCJ_CID_DOUBLE)) return true;
+    if (k->array_dims == 1 && k->component_type && k->component_type->prim_kind != MCJ_PRIM_REF) return true;
+    return false;
+}
+
+template <typename Visitor>
+inline void gc_trace_obj(McjObj* cur, Visitor& visitor, MmapVec<McjObj*>& weaks) {
+    const McjClassInfo* k = cur->klass;
+    if (gc_is_leaf_class(k)) return;
+    int32_t cid = k->cls_id;
+    if (cid == MCJ_CID_WEAK_REFERENCE || cid == MCJ_CID_SOFT_REFERENCE || cid == MCJ_CID_PHANTOM_REFERENCE) {
+        weaks.push(cur);
+    }
+    const McjObjHooks* h = k->hooks;
+    if (!h || h->base_kind != 0) {
+        cur->mcj_trace(visitor);
+    }
+    if (h && h->ref_offsets) {
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
+        uint32_t cnt = h->ref_offset_count;
+        const uint32_t* offs = h->ref_offsets;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            McjObj* ref = nullptr;
+            std::memcpy(&ref, base + offs[i], sizeof(ref));
+            if (ref) visitor.visit_nonnull(ref);
+        }
+    } else if (k->instance_size > sizeof(McjObj)) {
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
+        size_t sz = k->instance_size;
+        for (size_t off = sizeof(McjObj); off + sizeof(uintptr_t) <= sz; off += sizeof(uintptr_t)) {
+            uintptr_t word = 0;
+            std::memcpy(&word, base + off, sizeof(word));
+            visitor.visit_conservative(word);
+        }
+    }
+}
+
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+struct ParMarkVisitor : McjGcVisitor {
+    GcGlobal& g;
+    MmapVec<McjObj*>& stack;
+    MmapVec<McjObj*>& unmanaged;
+    uintptr_t heap_lo;
+    uintptr_t heap_hi;
+    ParMarkVisitor(GcGlobal& gg, MmapVec<McjObj*>& st, MmapVec<McjObj*>& unm)
+        : g(gg), stack(st), unmanaged(unm), heap_lo(gg.radix.min_addr), heap_hi(gg.radix.max_addr) {}
+
+    inline void mark_slab_obj(GcSlab* s, McjObj* obj, uint32_t idx) {
+        uint64_t bit = 1ULL << (idx & 63u);
+        uint32_t wi = idx >> 6;
+        if ((s->alloc_bits[wi] & bit) == 0) return;
+        if ((__atomic_load_n(&s->mark_bits[wi], __ATOMIC_RELAXED) & bit) != 0) return;
+        if ((__atomic_fetch_or(&s->mark_bits[wi], bit, __ATOMIC_RELAXED) & bit) != 0) return;
+        stack.push(obj);
+    }
+
+    inline void visit_nonnull(McjObj* obj) {
+        uintptr_t w = reinterpret_cast<uintptr_t>(obj);
+        if ((w & 7u) != 0) return;
+        if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
+            auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+            if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+                uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
+                if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
+                    uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
+                    uint32_t idx = mcj_gc_div_class(rel, s->size_class);
+                    if (idx < s->capacity && idx * s->slot_size == rel) {
+                        mark_slab_obj(s, obj, idx);
+                    }
+                }
+            }
+            return;
+        }
+        if (g.large_count != 0) {
+            if (GcLargeObj* lo = gc_find_large_locked(g, w)) {
+                if (!__atomic_load_n(&lo->marked, __ATOMIC_RELAXED) &&
+                    !__atomic_exchange_n(&lo->marked, uint8_t(1), __ATOMIC_RELAXED)) {
+                    stack.push(obj);
+                }
+                return;
+            }
+        }
+        if ((__atomic_load_n(&obj->gc_bits, __ATOMIC_RELAXED) & MCJ_GC_MARKED) == 0 &&
+            (__atomic_fetch_or(&obj->gc_bits, uint32_t(MCJ_GC_MARKED), __ATOMIC_RELAXED) & MCJ_GC_MARKED) == 0) {
+            unmanaged.push(obj);
+            stack.push(obj);
+        }
+    }
+
+    void visit(McjObj* obj) override {
+        if (obj) visit_nonnull(obj);
+    }
+
+    inline void visit_conservative(uintptr_t w) {
+        if (w >= heap_lo && w < heap_hi) {
+            if (g.radix.test_stw(w)) {
+                auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+                if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+                    uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
+                    if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
+                        uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
+                        uint32_t idx = mcj_gc_div_class(rel, s->size_class);
+                        if (idx < s->capacity) {
+                            uintptr_t obj_addr = reinterpret_cast<uintptr_t>(s) + kMcjGcSlabDataOff +
+                                                 static_cast<size_t>(idx) * s->slot_size;
+                            mark_slab_obj(s, reinterpret_cast<McjObj*>(obj_addr), idx);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (g.large_count != 0) {
+            if (GcLargeObj* lo = gc_find_large_interior_locked(g, w)) {
+                if (!__atomic_load_n(&lo->marked, __ATOMIC_RELAXED) &&
+                    !__atomic_exchange_n(&lo->marked, uint8_t(1), __ATOMIC_RELAXED)) {
+                    stack.push(reinterpret_cast<McjObj*>(reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj)));
+                }
+            }
+        }
+    }
+};
+
+void gc_run_mark_worker(GcGlobal& g, GcMarkWorker& w) {
+    w.local_stack.clear();
+    w.local_weaks.clear();
+    w.local_unmanaged.clear();
+    ParMarkVisitor vis(g, w.local_stack, w.local_unmanaged);
+    const uint32_t n_total = g.mark_total_threads;
+    bool active = true;
+    uint32_t idle_spins = 0;
+    while (true) {
+        while (!w.local_stack.empty()) {
+            McjObj* cur = w.local_stack.pop_back();
+            gc_trace_obj(cur, vis, w.local_weaks);
+            size_t llen = w.local_stack.len;
+            if (llen >= 2048u || (llen >= 256u && g.mark_active.load(std::memory_order_relaxed) < n_total)) {
+                size_t spill = llen / 2u;
+                if (spill > 1024u) spill = 1024u;
+                g.mark_lock.lock();
+                g.mark_stack.push_batch(w.local_stack.data + (llen - spill), spill);
+                g.mark_work_nonempty.store(1u, std::memory_order_release);
+                g.mark_lock.unlock();
+                w.local_stack.len = llen - spill;
+            }
+        }
+        if (active) {
+            g.mark_lock.lock();
+            if (!g.mark_stack.empty()) {
+                size_t avail = g.mark_stack.len;
+                size_t take = avail / n_total;
+                if (take < 1u) take = 1u;
+                if (take > 256u) take = 256u;
+                if (take > avail) take = avail;
+                w.local_stack.push_batch(g.mark_stack.data + (avail - take), take);
+                g.mark_stack.len = avail - take;
+                if (g.mark_stack.empty()) g.mark_work_nonempty.store(0u, std::memory_order_relaxed);
+                g.mark_lock.unlock();
+                idle_spins = 0;
+                continue;
+            }
+            active = false;
+            g.mark_active.fetch_sub(1u, std::memory_order_acq_rel);
+            g.mark_lock.unlock();
+            idle_spins = 0;
+        }
+        if (g.mark_active.load(std::memory_order_acquire) == 0u) return;
+        if (g.mark_work_nonempty.load(std::memory_order_acquire) != 0u) {
+            g.mark_lock.lock();
+            if (!g.mark_stack.empty()) {
+                size_t avail = g.mark_stack.len;
+                size_t take = avail / n_total;
+                if (take < 1u) take = 1u;
+                if (take > 256u) take = 256u;
+                if (take > avail) take = avail;
+                w.local_stack.push_batch(g.mark_stack.data + (avail - take), take);
+                g.mark_stack.len = avail - take;
+                if (g.mark_stack.empty()) g.mark_work_nonempty.store(0u, std::memory_order_relaxed);
+                g.mark_active.fetch_add(1u, std::memory_order_acq_rel);
+                active = true;
+                g.mark_lock.unlock();
+                idle_spins = 0;
+                continue;
+            }
+            g.mark_lock.unlock();
+        }
+        if (idle_spins < 256u) {
+            ++idle_spins;
+            gc_cpu_relax_early();
+        } else {
+            std::this_thread::yield();
+        }
+    }
+}
+
+void* gc_mark_helper_main(void* arg) {
+    // Never register in g.slots; block STW suspend signal on GC helper threads.
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, kGcSuspendSig);
+    pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+    auto* w = static_cast<GcMarkWorker*>(arg);
+    GcGlobal& g = gc_global();
+    while (true) {
+        while (sem_wait(&w->start_sem) != 0) {
+            if (errno != EINTR) return nullptr;
+        }
+        if (g.shutting_down.load(std::memory_order_acquire)) {
+            sem_post(&w->done_sem);
+            return nullptr;
+        }
+        gc_run_mark_worker(g, *w);
+        sem_post(&w->done_sem);
+    }
+}
+#endif
+
+void gc_ensure_mark_pool_locked(GcGlobal& g) {
+    if (g.mark_pool_inited) return;
+    g.mark_pool_inited = true;
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+    unsigned hc = std::thread::hardware_concurrency();
+    if (hc <= 1u) return;
+    uint32_t want = static_cast<uint32_t>(std::min<size_t>(kMaxMarkThreads, hc)) - 1u;
+    uint32_t started = 0;
+    for (uint32_t i = 0; i < want; ++i) {
+        GcMarkWorker& w = g.mark_workers[started + 1u];
+        sem_init(&w.start_sem, 0, 0);
+        sem_init(&w.done_sem, 0, 0);
+        pthread_t pt{};
+        if (pthread_create(&pt, nullptr, gc_mark_helper_main, &w) == 0) {
+            pthread_detach(pt);
+            ++started;
+        }
+    }
+    g.mark_helper_count = started;
+#else
+    (void)g;
+#endif
+}
 
 inline void gc_cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
@@ -1066,6 +1378,13 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         return;
     }
 
+    // Lazily spawn parallel mark helpers BEFORE stopping the world (pthread_create uses malloc).
+    if (!g.mark_pool_inited &&
+        (g.live_bytes.load(std::memory_order_relaxed) >= 4ULL * 1024ULL * 1024ULL ||
+         g.total_allocated.load(std::memory_order_relaxed) >= 32ULL * 1024ULL * 1024ULL)) {
+        gc_ensure_mark_pool_locked(g);
+    }
+
     auto t0 = std::chrono::steady_clock::now();
     GcThreadSlot* targets[kMaxThreads];
     size_t n_targets = 0;
@@ -1096,9 +1415,13 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
 
         n_targets = 0;
         uint32_t hi = g.max_slot.load(std::memory_order_acquire);
+        // g.stw_mu is held (blocking register/unregister), so every slot with state != 0
+        // is a live mutator thread — including one still transitioning out of a prior
+        // aborted attempt's gc_suspend_handler (state == 2 with stale stop_epoch).
+        // Checking == 1 would skip that thread and let it run concurrently during STW!
         for (uint32_t i = 0; i < hi; ++i) {
             GcThreadSlot* sl = &g.slots[i];
-            if (sl != self_slot && sl->state.load(std::memory_order_acquire) == 1) {
+            if (sl != self_slot && sl->state.load(std::memory_order_acquire) != 0) {
 #if defined(__linux__) || defined(__ANDROID__)
                 while (sem_trywait(&sl->resume_sem) == 0) {}
 #endif
@@ -1242,36 +1565,33 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         gc_scan_stack_range(visitor, targets[i]->saved_sp, targets[i]->stack_high);
     }
 
-    // 5. Mark closure
-    while (!g.mark_stack.empty()) {
-        McjObj* cur = g.mark_stack.pop_back();
-        const McjClassInfo* k = cur->klass;
-        if (!k || k == &MCJ_CLS_java_lang_String) continue;
-        int32_t cid = k->cls_id;
-        if (cid == MCJ_CID_WEAK_REFERENCE || cid == MCJ_CID_SOFT_REFERENCE || cid == MCJ_CID_PHANTOM_REFERENCE) {
-            g.marked_weaks.push(cur);
+    // 5. Mark closure (parallel across collector + helper pool for non-trivial heaps)
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+    const bool use_parallel = (g.mark_helper_count > 0 &&
+                               (g.mark_stack.len >= 512u || g.live_bytes.load(std::memory_order_relaxed) >= 4ULL * 1024ULL * 1024ULL));
+    if (use_parallel) {
+        uint32_t nh = g.mark_helper_count;
+        g.mark_total_threads = nh + 1u;
+        g.mark_active.store(nh + 1u, std::memory_order_release);
+        g.mark_work_nonempty.store(g.mark_stack.empty() ? 0u : 1u, std::memory_order_release);
+        for (uint32_t i = 1u; i <= nh; ++i) {
+            sem_post(&g.mark_workers[i].start_sem);
         }
-        const McjObjHooks* h = k->hooks;
-        if (!h || h->base_kind != 0) {
-            cur->mcj_trace(visitor);
+        gc_run_mark_worker(g, g.mark_workers[0]);
+        for (uint32_t i = 1u; i <= nh; ++i) {
+            while (sem_wait(&g.mark_workers[i].done_sem) != 0 && errno == EINTR) {}
         }
-        if (h && h->ref_offsets) {
-            const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
-            uint32_t cnt = h->ref_offset_count;
-            const uint32_t* offs = h->ref_offsets;
-            for (uint32_t i = 0; i < cnt; ++i) {
-                McjObj* ref = nullptr;
-                std::memcpy(&ref, base + offs[i], sizeof(ref));
-                if (ref) visitor.visit_nonnull(ref);
-            }
-        } else if (k->instance_size > sizeof(McjObj)) {
-            const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
-            size_t sz = k->instance_size;
-            for (size_t off = sizeof(McjObj); off + sizeof(uintptr_t) <= sz; off += sizeof(uintptr_t)) {
-                uintptr_t word = 0;
-                std::memcpy(&word, base + off, sizeof(word));
-                visitor.visit_conservative(word);
-            }
+        for (uint32_t i = 0u; i <= nh; ++i) {
+            auto& w = g.mark_workers[i];
+            if (!w.local_weaks.empty()) g.marked_weaks.push_batch(w.local_weaks.data, w.local_weaks.len);
+            if (!w.local_unmanaged.empty()) g.marked_unmanaged.push_batch(w.local_unmanaged.data, w.local_unmanaged.len);
+        }
+    } else
+#endif
+    {
+        while (!g.mark_stack.empty()) {
+            McjObj* cur = g.mark_stack.pop_back();
+            gc_trace_obj(cur, visitor, g.marked_weaks);
         }
     }
 
@@ -1369,7 +1689,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         if (!lo->published) {
             uintptr_t oa = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
             if (oa < new_min) new_min = oa;
-            if (oa > new_max) new_max = oa;
+            if (oa + lo->obj_size > new_max) new_max = oa + lo->obj_size;
             lo = nxt;
             continue;
         }
@@ -1378,7 +1698,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
             live_bytes += lo->obj_size;
             uintptr_t oa = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
             if (oa < new_min) new_min = oa;
-            if (oa > new_max) new_max = oa;
+            if (oa + lo->obj_size > new_max) new_max = oa + lo->obj_size;
         } else {
             if (lo->prev) lo->prev->next = lo->next;
             else g.large_head = lo->next;
@@ -1710,7 +2030,7 @@ void* mcj_gc_alloc_slow(size_t size) {
             g.large_bytes += size;
             uintptr_t oa = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
             if (oa < g.large_min) g.large_min = oa;
-            if (oa > g.large_max) g.large_max = oa;
+            if (oa + size > g.large_max) g.large_max = oa + size;
         }
         return reinterpret_cast<uint8_t*>(lo) + sizeof(GcLargeObj);
     }
@@ -1900,19 +2220,27 @@ void mcj_gc_register_object(McjObj* obj, size_t /*approx_bytes*/) {
 
 void mcj_gc_pin_object(McjObj* obj) {
     if (!obj) return;
+    McjObj* volatile keep = obj;
     uint32_t prev = __atomic_fetch_or(&obj->gc_bits, MCJ_GC_PINNED, __ATOMIC_ACQ_REL);
     if ((prev & MCJ_GC_PINNED) == 0) {
         GcGlobal& g = gc_global();
         std::lock_guard<std::mutex> hlk(g.heap_mu);
         g.pinned_roots.push(obj);
     }
+    (void)keep;
 }
 
 void mcj_register_static_root(McjObj** root_ptr) {
     if (!root_ptr) return;
+    // Pin *root_ptr on this thread's stack across the heap_mu lock (which may block
+    // during a STW GC): generated stateless-lambda factories cmpxchg the newly
+    // allocated singleton into *root_ptr and leave it only in a caller-saved register
+    // before calling us to add root_ptr to static_roots.
+    McjObj* volatile keep = __atomic_load_n(root_ptr, __ATOMIC_ACQUIRE);
     GcGlobal& g = gc_global();
     std::lock_guard<std::mutex> hlk(g.heap_mu);
     g.static_roots.push(root_ptr);
+    (void)keep;
 }
 
 __attribute__((noinline))
@@ -2053,8 +2381,8 @@ struct WaitQueue {
     }
 };
 WaitQueue& wait_queue() {
-    static WaitQueue wq;
-    return wq;
+    static auto* wq = new WaitQueue();
+    return *wq;
 }
 } // namespace
 
@@ -2129,12 +2457,12 @@ void mcj_object_notify_all(McjObj* obj) {
 // ===========================================================================
 namespace {
 std::mutex& clinit_mu() {
-    static std::mutex m;
-    return m;
+    static auto* m = new std::mutex();
+    return *m;
 }
 std::condition_variable& clinit_cv() {
-    static std::condition_variable cv;
-    return cv;
+    static auto* cv = new std::condition_variable();
+    return *cv;
 }
 } // namespace
 
@@ -2784,6 +3112,9 @@ static const McjClassInfo* const kIfCopyOpt[] = { &MCJ_CLS_java_nio_file_CopyOpt
 static const McjClassInfo* const kIfCloseablePA[] = { &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_lang_AutoCloseable };
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Console, MCJ_CID_CONSOLE, "java/io/Console", "java.io.Console", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_PushbackInputStream, MCJ_CID_PUSHBACK_INPUTSTREAM, "java/io/PushbackInputStream", "java.io.PushbackInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterInputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream), nullptr, mcj_new_PushbackInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_CharArrayReader, MCJ_CID_CHAR_ARRAY_READER, "java/io/CharArrayReader", "java.io.CharArrayReader", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Reader, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, mcj_new_CharArrayReader);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_PushbackReader, MCJ_CID_PUSHBACK_READER, "java/io/PushbackReader", "java.io.PushbackReader", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Reader, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, mcj_new_PushbackReader);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_CharArrayWriter, MCJ_CID_CHAR_ARRAY_WRITER, "java/io/CharArrayWriter", "java.io.CharArrayWriter", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Writer, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjWriter), nullptr, mcj_new_CharArrayWriter);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_RandomAccessFile, MCJ_CID_RANDOM_ACCESS_FILE, "java/io/RandomAccessFile", "java.io.RandomAccessFile", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfCloseablePA, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_RandomAccessFile);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_SecurityManager, MCJ_CID_SECURITY_MANAGER, "java/lang/SecurityManager", "java.lang.SecurityManager", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_net_URL, MCJ_CID_URL, "java/net/URL", "java.net.URL", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
@@ -3081,6 +3412,7 @@ struct ClassRegistry {
             &MCJ_CLS_java_lang_annotation_Annotation, &MCJ_CLS_java_lang_reflect_Type,
             &MCJ_CLS_java_util_concurrent_ConcurrentMap,
             &MCJ_CLS_java_io_Console, &MCJ_CLS_java_io_PushbackInputStream, &MCJ_CLS_java_io_RandomAccessFile,
+            &MCJ_CLS_java_io_CharArrayReader, &MCJ_CLS_java_io_PushbackReader, &MCJ_CLS_java_io_CharArrayWriter,
             &MCJ_CLS_java_lang_SecurityManager, &MCJ_CLS_java_net_URL, &MCJ_CLS_java_nio_channels_FileChannel,
             &MCJ_CLS_java_nio_file_CopyOption, &MCJ_CLS_java_nio_file_StandardCopyOption, &MCJ_CLS_java_nio_file_LinkOption,
             &MCJ_CLS_java_text_MessageFormat, &MCJ_CLS_java_time_Instant,
@@ -3138,8 +3470,8 @@ struct ClassRegistry {
 };
 
 ClassRegistry& class_registry() {
-    static ClassRegistry r;
-    return r;
+    static auto* r = new ClassRegistry();
+    return *r;
 }
 
 static const char* dup_cstr(const std::string& s) {
@@ -3318,14 +3650,15 @@ static bool mcj_is_assignable_iface_slow(const McjClassInfo* target, const McjCl
     return false;
 }
 
-bool mcj_is_assignable_from(const McjClassInfo* target, const McjClassInfo* src) {
-    if (!target || !src) return false;
-    if (target == src || target->cls_id == src->cls_id) return true;
-    // Primitives are only assignable to themselves (handled above)
+namespace {
+
+constexpr uint32_t kAssignCacheBits = 12u;
+constexpr uint32_t kAssignCacheSize = 1u << kAssignCacheBits; // 4096 * 8 B = 32 KiB
+thread_local uint64_t g_mcj_assign_cache[kAssignCacheSize];
+
+[[gnu::noinline, gnu::cold]] bool mcj_is_assignable_slow(const McjClassInfo* target, const McjClassInfo* src) {
+    // Primitives are only assignable to themselves
     if (target->prim_kind != MCJ_PRIM_REF || src->prim_kind != MCJ_PRIM_REF) return false;
-    // Everything non-primitive is assignable to java.lang.Object
-    if (target->cls_id == MCJ_CID_OBJECT) return true;
-    // Arrays (JVMS §6.5 instanceof / checkcast)
     if (src->array_dims > 0) {
         if (target->cls_id == MCJ_CID_CLONEABLE || target->cls_id == MCJ_CID_SERIALIZABLE) {
             return true;
@@ -3343,62 +3676,54 @@ bool mcj_is_assignable_from(const McjClassInfo* target, const McjClassInfo* src)
     }
     if (target->array_dims > 0) return false;
 
-    // Fast lock-free thread-local direct-mapped cache for non-array (src, target) pairs.
-    struct AssignSlot {
-        uint64_t key;
-        uint8_t val;
-    };
-    constexpr uint32_t kCacheMask = 4095u;
-    static thread_local AssignSlot cache[kCacheMask + 1u]{};
     int32_t scid = src->cls_id;
     int32_t tcid = target->cls_id;
-    if (scid != 0 && tcid != 0) {
-        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(scid)) << 32) |
-                       static_cast<uint64_t>(static_cast<uint32_t>(tcid));
-        uint32_t slot = static_cast<uint32_t>((key ^ (key >> 17) ^ (key >> 33)) * 2654435761u) & kCacheMask;
-        if (cache[slot].key == key) return cache[slot].val != 0;
-        bool res = false;
-        // Superclass chain first (avoids touching interfaces when target is a concrete class).
-        for (const McjClassInfo* cur = src->super_class; cur; cur = cur->super_class) {
-            if (cur == target || cur->cls_id == tcid) { res = true; break; }
-        }
-        if (!res && (tcid >= MCJ_CID_USER_BASE || (target->flags & MCJ_ACC_INTERFACE) != 0)) {
-            const McjClassInfo* seen[64];
-            uint32_t seen_n = 0;
-            for (const McjClassInfo* cur = src; cur && !res; cur = cur->super_class) {
-                for (uint32_t i = 0; i < cur->interface_count; ++i) {
-                    if (mcj_is_assignable_iface_slow(target, cur->interfaces[i], seen, seen_n, 64)) {
-                        res = true;
-                        break;
-                    }
+    bool res = false;
+    for (const McjClassInfo* cur = src->super_class; cur; cur = cur->super_class) {
+        if (cur == target || cur->cls_id == tcid) { res = true; break; }
+    }
+    if (!res && (tcid >= MCJ_CID_USER_BASE || (target->flags & MCJ_ACC_INTERFACE) != 0)) {
+        const McjClassInfo* seen[64];
+        uint32_t seen_n = 0;
+        for (const McjClassInfo* cur = src; cur && !res; cur = cur->super_class) {
+            for (uint32_t i = 0; i < cur->interface_count; ++i) {
+                if (mcj_is_assignable_iface_slow(target, cur->interfaces[i], seen, seen_n, 64)) {
+                    res = true;
+                    break;
                 }
             }
         }
-        cache[slot].key = key;
-        cache[slot].val = res ? 1u : 0u;
-        return res;
     }
-
-    // Fallback when either cls_id is 0.
-    const McjClassInfo* seen[64];
-    uint32_t seen_n = 0;
-    return mcj_is_assignable_iface_slow(target, src, seen, seen_n, 64);
+    if (scid > 0 && tcid > 0) {
+        uint32_t us = static_cast<uint32_t>(scid);
+        uint32_t ut = static_cast<uint32_t>(tcid);
+        uint32_t slot = ((us * 2654435761u) ^ (ut * 2246822519u)) >> (32u - kAssignCacheBits);
+        uint64_t key = (static_cast<uint64_t>(us) << 32) | (static_cast<uint64_t>(ut) << 1);
+        g_mcj_assign_cache[slot] = key | (res ? 1ULL : 0ULL);
+    }
+    return res;
 }
 
-int32_t mcj_instanceof(McjObj* obj, const McjClassInfo* target) {
-    if (!obj || !target) return 0;
-    return mcj_is_assignable_from(target, obj->klass) ? 1 : 0;
+[[gnu::always_inline]] inline bool mcj_is_assignable_ref_fast(const McjClassInfo* target, const McjClassInfo* src) {
+    if (__builtin_expect(src == target || src->super_class == target, 1)) return true;
+    int32_t tcid = target->cls_id;
+    int32_t scid = src->cls_id;
+    if (__builtin_expect(tcid == MCJ_CID_OBJECT || scid == tcid, 0)) return true;
+    if (__builtin_expect((src->array_dims | target->array_dims) != 0, 0)) {
+        return mcj_is_assignable_slow(target, src);
+    }
+    if (__builtin_expect((scid > 0) & (tcid > 0), 1)) {
+        uint32_t us = static_cast<uint32_t>(scid);
+        uint32_t ut = static_cast<uint32_t>(tcid);
+        uint32_t slot = ((us * 2654435761u) ^ (ut * 2246822519u)) >> (32u - kAssignCacheBits);
+        uint64_t key = (static_cast<uint64_t>(us) << 32) | (static_cast<uint64_t>(ut) << 1);
+        uint64_t entry = g_mcj_assign_cache[slot];
+        if (__builtin_expect((entry & ~1ULL) == key, 1)) return (entry & 1ULL) != 0;
+    }
+    return mcj_is_assignable_slow(target, src);
 }
 
-McjObj* mcj_checkcast(McjObj* obj, const McjClassInfo* target) {
-    if (!obj) return nullptr;
-    if (!target || mcj_is_assignable_from(target, obj->klass)) return obj;
-    mcj_throw_class_cast(obj->klass, target);
-}
-
-McjClass* mcj_get_class_obj(const McjClassInfo* ci) {
-    if (!ci) ci = &MCJ_CLS_java_lang_Object;
-    if (ci->java_class_obj) return ci->java_class_obj;
+[[gnu::noinline, gnu::cold]] McjClass* mcj_get_class_obj_slow(const McjClassInfo* ci) {
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
     if (!ci->java_class_obj) {
@@ -3407,6 +3732,33 @@ McjClass* mcj_get_class_obj(const McjClassInfo* ci) {
         ci->java_class_obj = c;
     }
     return ci->java_class_obj;
+}
+
+} // namespace
+
+bool mcj_is_assignable_from(const McjClassInfo* target, const McjClassInfo* src) {
+    if (__builtin_expect(!target || !src, 0)) return false;
+    if (__builtin_expect(target == src || target->cls_id == src->cls_id, 1)) return true;
+    if (__builtin_expect((target->prim_kind != MCJ_PRIM_REF) | (src->prim_kind != MCJ_PRIM_REF), 0)) return false;
+    return mcj_is_assignable_ref_fast(target, src);
+}
+
+int32_t mcj_instanceof(McjObj* obj, const McjClassInfo* target) {
+    if (__builtin_expect(!obj || !target, 0)) return 0;
+    return mcj_is_assignable_ref_fast(target, obj->klass) ? 1 : 0;
+}
+
+McjObj* mcj_checkcast(McjObj* obj, const McjClassInfo* target) {
+    if (__builtin_expect(!obj || !target, 0)) return obj;
+    const McjClassInfo* src = obj->klass;
+    if (__builtin_expect(mcj_is_assignable_ref_fast(target, src), 1)) return obj;
+    mcj_throw_class_cast(src, target);
+}
+
+McjClass* mcj_get_class_obj(const McjClassInfo* ci) {
+    if (__builtin_expect(!ci, 0)) ci = &MCJ_CLS_java_lang_Object;
+    if (__builtin_expect(ci->java_class_obj != nullptr, 1)) return ci->java_class_obj;
+    return mcj_get_class_obj_slow(ci);
 }
 
 // ===========================================================================
@@ -4569,6 +4921,10 @@ void mcj_rt_shutdown() {
     }
 #else
     gc_print_stats_if_enabled();
+    // Wait briefly for any in-flight STW cycle (e.g. step 11 dtors) to exit cleanly.
+    {
+        std::lock_guard<std::mutex> slk(gc_global().stw_mu);
+    }
     std::fflush(stderr);
 #endif
 }

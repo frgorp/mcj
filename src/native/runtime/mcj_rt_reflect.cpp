@@ -1255,8 +1255,8 @@ struct AnnotationRegistry {
     std::unordered_map<const McjClassInfo*, RepeatableInfo> repeatable;
 };
 AnnotationRegistry& ann_registry() {
-    static AnnotationRegistry reg;
-    return reg;
+    static auto* reg = new AnnotationRegistry();
+    return *reg;
 }
 
 std::vector<AnnEntry> snapshot_declared_anns(const void* target_key) {

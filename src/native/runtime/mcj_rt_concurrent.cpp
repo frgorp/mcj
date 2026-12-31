@@ -47,8 +47,8 @@ struct ThreadRegistry {
 };
 
 ThreadRegistry& thread_registry() {
-    static ThreadRegistry reg;
-    return reg;
+    static auto* reg = new ThreadRegistry();
+    return *reg;
 }
 
 void ensure_thread_gc_hook() {}
