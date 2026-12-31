@@ -1,66 +1,285 @@
 import java.io.*;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.*;
 import java.util.jar.Attributes;
-import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
-import javax.tools.JavaCompiler;
-import javax.tools.StandardJavaFileManager;
-import javax.tools.StandardLocation;
-import javax.tools.ToolProvider;
+import java.util.jar.Manifest;
+import java.util.zip.ZipFile;
+import javax.tools.*;
+import javax.tools.JavaFileObject.Kind;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static javax.tools.StandardLocation.CLASS_PATH;
 
 /**
  * Stock JDK 17 javac harness for mcj-nos pool. Checkpoint with --wait-stdin READY_FILE.
- * Each job supplies ordinary javac arguments, not a launcher or an @argfile. Use trusted
+ * Each job supplies ordinary javac arguments (including @argfiles). Use trusted
  * inputs only: processors/plugins run in this JVM. Their process cwd and environment are
  * those of the snapshot; we resolve javac paths and CLASSPATH explicitly per request.
  */
-public final class McjNosToolWorker implements Closeable {
+public final class McjNosToolWorker {
     private static final int MAX_FRAME = 64 << 20;
+    private static final Set<String> CACHED_FLAGS = Set.of(
+            "-proc:none", "-g", "-parameters", "-nowarn", "-Werror", "-Xlint");
     private final JavaCompiler javac = Objects.requireNonNull(ToolProvider.getSystemJavaCompiler());
-    private StandardJavaFileManager jars;
-    private List<Stamp> stamps;
+    private final JarCache cache;
 
-    // On Linux the JDK file key is (st_dev, st_ino); FileTime retains nanoseconds.
-    private record Stamp(Path path, Object key, FileTime mtime, long size) {}
+    private McjNosToolWorker(long maxBytes) { cache = new JarCache(maxBytes); }
 
-    @Override public void close() throws IOException {
-        if (jars != null) {
-            StandardJavaFileManager old = jars;
-            jars = null;
-            stamps = null;
-            old.close();
+    // A package index avoids scanning every entry of every archive for each javac list().
+    private static final class Index {
+        final Map<String, Map<String, Entry>> packages = new HashMap<>();
+
+        void put(String name, Entry entry) {
+            int split = name.lastIndexOf('/') + 1;
+            packages.computeIfAbsent(name.substring(0, split), k -> new LinkedHashMap<>())
+                    .put(name.substring(split), entry);
         }
     }
 
-    // One ordered, read-only classpath per worker. No directory indexes or implicit
-    // manifest dependencies: all retained archives must be restatted before each reuse.
-    private boolean openJars(List<Path> paths) throws IOException {
-        List<Stamp> next = new ArrayList<>();
-        for (Path p : paths) {
-            if (!p.toString().endsWith(".jar")) return false;
-            var stat = Files.readAttributes(p, BasicFileAttributes.class);
-            if (!stat.isRegularFile() || stat.fileKey() == null) return false;
-            next.add(new Stamp(p, stat.fileKey(), stat.lastModifiedTime(), stat.size()));
-        }
-        if (jars != null && next.equals(stamps)) return true;
-        close();
-        for (Path p : paths) {
-            try (var jar = new JarFile(p.toFile(), false)) {
-                var manifest = jar.getManifest();
-                if (manifest != null && manifest.getMainAttributes().containsKey(Attributes.Name.CLASS_PATH))
-                    return false;
+    private record Entry(byte[] data, long modified) {}
+    private record Archive(Index base, NavigableMap<Integer, Index> versions, long size) {
+        // Version selection belongs to the job, not to the file's cache key. Share
+        // byte arrays and copy only package maps affected by versioned overrides.
+        Index view(int release) {
+            if (versions.isEmpty() || versions.firstKey() > release) return base;
+            var view = new Index();
+            view.packages.putAll(base.packages);
+            for (Index index : versions.headMap(release, true).values()) {
+                index.packages.forEach((pkg, entries) -> {
+                    var merged = new LinkedHashMap<>(view.packages.getOrDefault(pkg, Map.of()));
+                    merged.putAll(entries);
+                    view.packages.put(pkg, merged);
+                });
             }
+            return view;
         }
-        jars = javac.getStandardFileManager(null, null, null);
-        jars.setLocationFromPaths(StandardLocation.CLASS_PATH, paths);
-        stamps = next;
-        return true;
+
+        static Archive read(Path path, long limit) throws IOException {
+            var base = new Index();
+            var versions = new TreeMap<Integer, Index>();
+            boolean multiRelease = false;
+            long size = 0;
+            try (var zip = new ZipFile(path.toFile())) {
+                var entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    var item = entries.nextElement();
+                    if (item.isDirectory()) continue;
+                    String name = item.getName();
+                    long length = item.getSize();
+                    if (length < 0 || length >= Integer.MAX_VALUE || length > limit - size) return null;
+                    byte[] data = new byte[(int) length];
+                    try (var input = zip.getInputStream(item)) {
+                        if (input.readNBytes(data, 0, data.length) != data.length || input.read() != -1)
+                            throw new IOException("bad entry: " + name);
+                    }
+                    size += length;
+                    if (name.equalsIgnoreCase("META-INF/MANIFEST.MF")) {
+                        var attrs = new Manifest(new ByteArrayInputStream(data)).getMainAttributes();
+                        // Delegate the entire search path to javac for implicit dependencies.
+                        if (attrs.containsKey(Attributes.Name.CLASS_PATH)) return null;
+                        multiRelease = Boolean.parseBoolean(attrs.getValue(Attributes.Name.MULTI_RELEASE));
+                    }
+                    var entry = new Entry(data, item.getTime());
+                    base.put(name, entry);
+                    String prefix = "META-INF/versions/";
+                    if (name.startsWith(prefix)) {
+                        int slash = name.indexOf('/', prefix.length());
+                        if (slash < 0) continue;
+                        int version;
+                        try { version = Integer.parseInt(name.substring(prefix.length(), slash)); }
+                        catch (NumberFormatException ignored) { continue; }
+                        String logical = name.substring(slash + 1);
+                        if (version >= 9 && !logical.startsWith("META-INF/"))
+                            versions.computeIfAbsent(version, k -> new Index()).put(logical, entry);
+                    }
+                }
+            }
+            if (!multiRelease) versions.clear();
+            return new Archive(base, versions, Math.max(size, 1));
+        }
+    }
+
+    // On Linux fileKey is (st_dev, st_ino); FileTime retains nanoseconds. Do
+    // not attach job paths, javac objects, file handles or diagnostics to entries.
+    private record Stamp(Object key, FileTime mtime, long size) {}
+    private static final class JarCache {
+        final LinkedHashMap<Stamp, Archive> jars = new LinkedHashMap<>(16, 0.75f, true);
+        final long limit;
+        long bytes, hits, misses, evictions;
+
+        JarCache(long limit) { this.limit = limit; }
+
+        Archive get(Path path, BasicFileAttributes stat) throws IOException {
+            Object key = stat.fileKey() != null ? stat.fileKey() : path.toRealPath();
+            var stamp = new Stamp(key, stat.lastModifiedTime(), stat.size());
+            var archive = jars.get(stamp);
+            if (archive != null) {
+                hits++;
+                return archive;
+            }
+            misses++;
+            archive = Archive.read(path, limit);
+            if (archive == null) return null;
+            var lru = jars.values().iterator();
+            while (archive.size > limit - bytes) {
+                bytes -= lru.next().size;
+                lru.remove();
+                evictions++;
+            }
+            jars.put(stamp, archive);
+            bytes += archive.size;
+            return archive;
+        }
+    }
+
+    private static Kind kind(String name) {
+        if (name.endsWith(".class")) return Kind.CLASS;
+        if (name.endsWith(".java")) return Kind.SOURCE;
+        if (name.endsWith(".html")) return Kind.HTML;
+        return Kind.OTHER;
+    }
+
+    private static final class JarInput extends SimpleJavaFileObject {
+        final String name;
+        final Entry entry;
+        final Charset charset;
+
+        JarInput(Path jar, String name, Entry entry, Charset charset) {
+            super(uri(jar, name), kind(name));
+            this.name = name;
+            this.entry = entry;
+            this.charset = charset;
+        }
+
+        private static URI uri(Path jar, String name) {
+            try { return new URI("archive", null, jar + "!/" + name, null); }
+            catch (URISyntaxException e) { throw new IllegalArgumentException(e); }
+        }
+
+        @Override public InputStream openInputStream() { return new ByteArrayInputStream(entry.data); }
+        @Override public long getLastModified() { return entry.modified; }
+        @Override public CharSequence getCharContent(boolean ignoreErrors) throws IOException {
+            if (ignoreErrors) return new String(entry.data, charset);
+            return charset.newDecoder().decode(java.nio.ByteBuffer.wrap(entry.data));
+        }
+    }
+
+    // Intercept CLASS_PATH before javac's SearchPath would open/examine each
+    // archive. Only directories are given to the delegate, always fresh per job.
+    private record Root(Path path, Index index) implements JavaFileManager.Location {
+        @Override public String getName() { return path.toString(); }
+        @Override public boolean isOutputLocation() { return false; }
+    }
+    private static final class ClassPath extends ForwardingJavaFileManager<StandardJavaFileManager> {
+        private final List<Root> roots;
+        private final Charset charset;
+
+        ClassPath(StandardJavaFileManager files, List<Root> roots, Charset charset) throws IOException {
+            super(files);
+            this.roots = roots;
+            this.charset = charset;
+            // Give each directory a location so javac handles symlinks, relative
+            // paths and recursive listings without changing classpath order.
+            var dirs = new ArrayList<Path>();
+            for (Root root : roots) {
+                if (root.index != null) continue;
+                files.setLocationFromPaths(root, List.of(root.path));
+                dirs.add(root.path);
+            }
+            files.setLocationFromPaths(CLASS_PATH, dirs);
+        }
+
+        @Override public boolean hasLocation(Location l) { return l == CLASS_PATH || super.hasLocation(l); }
+        @Override public boolean contains(Location l, FileObject file) throws IOException {
+            return file instanceof JarInput ? l == CLASS_PATH : super.contains(l, file);
+        }
+        @Override public boolean isSameFile(FileObject a, FileObject b) {
+            if (a instanceof JarInput x && b instanceof JarInput y) return x.entry == y.entry;
+            if (a instanceof JarInput || b instanceof JarInput) return false;
+            return super.isSameFile(a, b);
+        }
+        @Override public String inferBinaryName(Location l, JavaFileObject file) {
+            if (file instanceof JarInput f)
+                return f.name.substring(0, f.name.length() - f.getKind().extension.length()).replace('/', '.');
+            return super.inferBinaryName(l, file);
+        }
+
+        private static String prefix(String pkg) { return pkg.isEmpty() ? "" : pkg.replace('.', '/') + "/"; }
+
+        private JarInput lookup(Root root, String name) {
+            int split = name.lastIndexOf('/') + 1;
+            var pkg = root.index.packages.get(name.substring(0, split));
+            Entry entry = pkg == null ? null : pkg.get(name.substring(split));
+            return entry == null ? null : new JarInput(root.path, name, entry, charset);
+        }
+
+        @Override public JavaFileObject getJavaFileForInput(Location l, String name, Kind kind) throws IOException {
+            if (l != CLASS_PATH) return super.getJavaFileForInput(l, name, kind);
+            String path = name.replace('.', '/') + kind.extension;
+            for (Root root : roots) {
+                var file = root.index == null ? fileManager.getJavaFileForInput(root, name, kind) : lookup(root, path);
+                if (file != null) return file;
+            }
+            return null;
+        }
+        @Override public FileObject getFileForInput(Location l, String pkg, String name) throws IOException {
+            if (l != CLASS_PATH) return super.getFileForInput(l, pkg, name);
+            String path = prefix(pkg) + name;
+            for (Root root : roots) {
+                var file = root.index == null ? fileManager.getFileForInput(root, pkg, name) : lookup(root, path);
+                if (file != null) return file;
+            }
+            return null;
+        }
+
+        @Override public Iterable<JavaFileObject> list(Location l, String pkg, Set<Kind> kinds, boolean recurse)
+                throws IOException {
+            if (l != CLASS_PATH) return super.list(l, pkg, kinds, recurse);
+            String prefix = prefix(pkg);
+            var result = new ArrayList<JavaFileObject>();
+            for (Root root : roots) {
+                if (root.index == null) {
+                    fileManager.list(root, pkg, kinds, recurse).forEach(result::add);
+                } else if (!recurse) {
+                    listPackage(root, prefix, kinds, result);
+                } else {
+                    for (String sub : root.index.packages.keySet()) {
+                        if (sub.startsWith(prefix) && !sub.startsWith("META-INF/"))
+                            listPackage(root, sub, kinds, result);
+                    }
+                }
+            }
+            return result;
+        }
+
+        private void listPackage(Root root, String pkg, Set<Kind> kinds, List<JavaFileObject> result) {
+            var entries = root.index.packages.get(pkg);
+            if (entries != null) entries.forEach((name, entry) -> {
+                if (kinds.contains(kind(name))) result.add(new JarInput(root.path, pkg + name, entry, charset));
+            });
+        }
+    }
+
+    private List<Root> openJars(List<Path> paths, int release) throws IOException {
+        List<Root> roots = new ArrayList<>();
+        for (Path path : paths) {
+            var stat = Files.readAttributes(path, BasicFileAttributes.class);
+            if (stat.isDirectory()) {
+                roots.add(new Root(path, null));
+            } else if (stat.isRegularFile() && path.toString().endsWith(".jar")) {
+                var archive = cache.get(path, stat);
+                if (archive == null) return null;
+                roots.add(new Root(path, archive.view(release)));
+            } else return null;
+        }
+        return roots;
     }
 
     private static List<Path> paths(Path cwd, String value) {
@@ -75,89 +294,134 @@ public final class McjNosToolWorker implements Closeable {
         return result.toString();
     }
 
-    private int compile(Path cwd, String cp, List<String> args, boolean cache) throws IOException {
+    // javac command files: '#' starts a comment only between tokens. Backslash
+    // escapes (including line continuation) are interpreted only inside quotes.
+    private static List<String> tokenize(String text) {
+        var tokens = new ArrayList<String>();
+        String whitespace = " \t\f\r\n";
+        int i = 0;
+        while (i < text.length()) {
+            if (whitespace.indexOf(text.charAt(i)) >= 0) { i++; continue; }
+            if (text.charAt(i) == '#') {
+                while (i < text.length() && "\r\n".indexOf(text.charAt(i)) < 0) i++;
+                continue;
+            }
+            var token = new StringBuilder();
+            char quote = 0;
+            while (i < text.length()) {
+                char c = text.charAt(i++);
+                if (c == '\r' || c == '\n' || (quote == 0 && whitespace.indexOf(c) >= 0)) break;
+                if (quote == 0 && (c == '\'' || c == '"')) { quote = c; continue; }
+                if (quote != 0 && c == quote) { quote = 0; continue; }
+                if (quote != 0 && c == '\\' && i < text.length()) {
+                    c = text.charAt(i++);
+                    if (c == '\r' || c == '\n') {
+                        while (i < text.length() && whitespace.indexOf(text.charAt(i)) >= 0) i++;
+                        continue;
+                    }
+                    c = switch (c) {
+                        case 'n' -> '\n'; case 't' -> '\t'; case 'r' -> '\r'; case 'f' -> '\f'; default -> c;
+                    };
+                }
+                token.append(c);
+            }
+            tokens.add(token.toString());
+        }
+        return tokens;
+    }
+
+    private static void expand(Path cwd, List<String> args, Set<Path> active, List<String> result) throws IOException {
+        for (String arg : args) {
+            if (arg.startsWith("-J")) continue; // VM launcher flags do not apply to an already running JVM.
+            if (arg.startsWith("@@")) result.add(arg.substring(1));
+            else if (arg.startsWith("@") && arg.length() > 1) {
+                Path file = cwd.resolve(arg.substring(1)).toRealPath();
+                if (active.size() >= 32) throw new IOException("argfile depth exceeded: " + file);
+                if (!active.add(file)) throw new IOException("argfile cycle: " + file);
+                expand(cwd, tokenize(Files.readString(file, UTF_8)), active, result);
+                active.remove(file);
+            } else result.add(arg);
+        }
+    }
+
+    private int compile(Path cwd, String cp, List<String> args, boolean cached) throws IOException {
         List<String> cli = new ArrayList<>();
         List<String> options = new ArrayList<>();
         List<Path> sources = new ArrayList<>();
-        Path output = null;
+        int release = Runtime.version().feature();
+        Charset charset = Charset.defaultCharset();
         for (var it = args.iterator(); it.hasNext();) {
             String arg = it.next();
-            if (arg.startsWith("@")) throw new IllegalArgumentException("expand javac argfiles before submission");
-            if (arg.startsWith("--") && arg.contains("=")) {
-                int split = arg.indexOf('=');
-                String name = arg.substring(0, split);
-                if (name.equals("--class-path")) {
-                    cp = arg.substring(split + 1);
-                    continue;
-                }
-                if (name.endsWith("-path") || name.equals("--system") || name.equals("--patch-module")) {
-                    cli.add(name);
-                    arg = arg.substring(split + 1);
-                    cli.add(resolveOption(cwd, name, arg));
-                    cache = false;
-                    continue;
-                }
+            int split = arg.startsWith("--") ? arg.indexOf('=') : -1;
+            String name = split < 0 ? arg : arg.substring(0, split);
+            if (!arg.startsWith("-") && arg.endsWith(".java")) {
+                Path source = cwd.resolve(arg);
+                cli.add(source.toString());
+                sources.add(source);
+                if (!Files.isRegularFile(source) || source.endsWith("module-info.java")) cached = false;
+                continue;
             }
-            switch (arg) {
-                case "-cp", "-classpath", "--class-path" -> cp = it.next();
-                case "-d" -> {
-                    output = cwd.resolve(it.next());
-                    cli.add(arg);
-                    cli.add(output.toString());
-                }
-                case "-s", "-h", "-Xstdout", "--system", "--source-path", "-sourcepath",
+            switch (name) {
+                case "-cp", "-classpath", "--class-path" -> cp = split < 0 ? it.next() : arg.substring(split + 1);
+                case "-d", "-s", "-h", "-Xstdout", "--system", "--source-path", "-sourcepath",
                      "-p", "--module-path", "--upgrade-module-path", "--module-source-path",
                      "--processor-path", "-processorpath", "--processor-module-path", "--patch-module",
-                     "--boot-class-path", "-bootclasspath", "-extdirs", "-endorseddirs" -> {
-                    cli.add(arg);
-                    cli.add(resolveOption(cwd, arg, it.next()));
-                    cache = false;
-                }
-                case "-proc:none", "-g", "-g:none", "-parameters", "-nowarn", "-Werror" -> {
-                    cli.add(arg);
-                    options.add(arg);
+                     "--boot-class-path", "-bootclasspath", "-extdirs", "-endorseddirs",
+                     "--release", "-encoding", "--add-exports" -> {
+                    String value = split < 0 ? it.next() : arg.substring(split + 1);
+                    switch (name) {
+                        case "--release" -> release = Integer.parseInt(value);
+                        case "-encoding" -> charset = Charset.forName(value);
+                        case "--add-exports" -> { }
+                        case "-d" -> value = cwd.resolve(value).toString();
+                        case "--source-path", "-sourcepath" -> {
+                            if (!value.isEmpty()) value = pathList(cwd, value);
+                        }
+                        default -> {
+                            value = resolveOption(cwd, name, value);
+                            cached = false;
+                        }
+                    }
+                    cli.add(name);
+                    cli.add(value);
+                    options.add(name);
+                    options.add(value);
                 }
                 default -> {
-                    if (!arg.startsWith("-") && arg.endsWith(".java")) {
-                        Path source = cwd.resolve(arg);
-                        cli.add(source.toString());
-                        sources.add(source);
-                        if (!Files.isRegularFile(source) || source.endsWith("module-info.java")) cache = false;
-                    } else {
-                        cli.add(arg);
-                        cache = false;
+                    cli.add(arg);
+                    options.add(arg);
+                    if (!CACHED_FLAGS.contains(arg)
+                            && !arg.startsWith("-g:") && !arg.startsWith("-Xlint:") && !arg.startsWith("-XD"))
+                        cached = false;
+                }
+            }
+        }
+        if (cached && cp != null && !sources.isEmpty() && options.contains("-proc:none")) {
+            List<Root> roots;
+            try {
+                roots = openJars(paths(cwd, cp), release);
+            } catch (IOException e) {
+                roots = null; // Missing or malformed jar: use javac's ordinary CLI diagnostics.
+            }
+            if (roots != null) {
+                try (var files = javac.getStandardFileManager(null, null, charset)) {
+                    var manager = new ClassPath(files, roots, charset);
+                    var units = files.getJavaFileObjectsFromPaths(sources);
+                    var diagnostics = new PrintWriter(System.err, true, UTF_8);
+                    try {
+                        return javac.getTask(diagnostics, manager, null, options, null, units).call() ? 0 : 1;
+                    } finally {
+                        diagnostics.flush();
                     }
                 }
             }
         }
-        if (cache && !sources.isEmpty() && options.contains("-proc:none")) {
-            try {
-                cache = openJars(paths(cwd, cp));
-            } catch (IOException e) {
-                cache = false; // Missing or malformed jar: use javac's ordinary CLI diagnostics.
-            }
-            if (cache) {
-                // Never reuse source metadata. Reset the output location even if -d is omitted,
-                // resolving symlinks anew rather than relying on javac's canonical path cache.
-                try (var inputs = javac.getStandardFileManager(null, null, null)) {
-                    if (output == null) jars.setLocation(StandardLocation.CLASS_OUTPUT, null);
-                    else jars.setLocationFromPaths(StandardLocation.CLASS_OUTPUT,
-                            List.of(Files.createDirectories(output).toRealPath()));
-                    var units = inputs.getJavaFileObjectsFromPaths(sources);
-                    var diagnostics = new PrintWriter(System.err, true, UTF_8);
-                    var task = javac.getTask(diagnostics, jars, null, options, null, units);
-                    boolean ok;
-                    try { ok = task.call(); }
-                    finally { diagnostics.flush(); }
-                    if (ok) return 0;
-                    close();
-                    return 1;
-                }
-            }
+        if (cp != null) {
+            cli.add("-classpath");
+            cli.add(pathList(cwd, cp));
         }
-        close();
-        cli.add("-classpath");
-        cli.add(pathList(cwd, cp));
+        // javac.run expands command files itself. Preserve any escaped literal '@'.
+        cli.replaceAll(s -> s.startsWith("@") ? "@" + s : s);
         return javac.run(InputStream.nullInputStream(), System.out, System.err, cli.toArray(String[]::new));
     }
 
@@ -179,11 +443,12 @@ public final class McjNosToolWorker implements Closeable {
             Files.writeString(dir.resolve("Warm.java"), "class Warm { String f(int x) { return \"x=\" + x; } }");
             new JarOutputStream(Files.newOutputStream(dir.resolve("empty.jar"))).close();
             for (int i = 0; i < 6; i++) {
-                if (compile(dir, "empty.jar", List.of("-proc:none", "-d", ".", "Warm.java"), i >= 3) != 0)
+                var args = new ArrayList<>(List.of("-proc:none", "-d", ".", "Warm.java"));
+                if (i % 3 != 0) args.addAll(List.of("--release", i % 3 == 1 ? "11" : "17"));
+                if (compile(dir, "empty.jar", args, i >= 3) != 0)
                     throw new IOException("javac warmup failed");
             }
         } finally {
-            close();
             Files.deleteIfExists(dir.resolve("Warm.class"));
             Files.deleteIfExists(dir.resolve("Warm.java"));
             Files.deleteIfExists(dir.resolve("empty.jar"));
@@ -197,13 +462,13 @@ public final class McjNosToolWorker implements Closeable {
         return new String(in.readNBytes(n), UTF_8);
     }
 
-    private int job(byte[] frame, boolean cache) throws IOException {
+    private int job(byte[] frame, boolean cached) throws IOException {
         var in = new DataInputStream(new ByteArrayInputStream(frame));
         Path cwd = Path.of(string(in));
         if (!cwd.isAbsolute() || !Files.isDirectory(cwd)) throw new IOException("invalid cwd");
         int count = in.readInt();
         if (count < 0 || count > in.available() / 4) throw new IOException("bad env count");
-        String cp = ".";
+        String cp = null;
         while (count-- > 0) {
             String pair = string(in);
             if (pair.startsWith("CLASSPATH=")) cp = pair.substring("CLASSPATH=".length());
@@ -217,12 +482,15 @@ public final class McjNosToolWorker implements Closeable {
             }
         }
         if (start != frame.length) throw new IOException("unterminated argv");
-        return compile(cwd, cp, args, cache);
+        var expanded = new ArrayList<String>();
+        expand(cwd, args, new HashSet<>(), expanded);
+        return compile(cwd, cp, expanded, cached);
     }
 
     // Keep capturing both streams as bytes (including NUL), but do not buffer
     // unbounded compiler or processor output just to reject an oversize response.
     private static final class Capture extends ByteArrayOutputStream {
+        synchronized boolean needsNewline() { return count > 0 && buf[count - 1] != '\n'; }
         @Override public synchronized void write(int b) {
             if (count < MAX_FRAME) super.write(b);
         }
@@ -231,7 +499,7 @@ public final class McjNosToolWorker implements Closeable {
         }
     }
 
-    private void serve(boolean cache) throws IOException {
+    private void serve(boolean cached, boolean stats) throws IOException {
         var in = new DataInputStream(System.in);
         var wire = new DataOutputStream(System.out);
         // Keep the stream identities stable: javac's file manager may retain a diagnostic writer.
@@ -251,17 +519,27 @@ public final class McjNosToolWorker implements Closeable {
             err.reset();
             int status;
             try {
-                status = job(frame, cache);
+                status = job(frame, cached);
             } catch (IOException | RuntimeException e) {
-                close();
                 System.err.println("javac worker: " + e);
                 status = 2;
             }
-            if ((long) out.size() + err.size() > MAX_FRAME - 8) {
+            System.out.flush();
+            System.err.flush();
+            String trailer = stats ? "CACHE hits=" + cache.hits + " misses=" + cache.misses
+                    + " evictions=" + cache.evictions + " bytes=" + cache.bytes + "\n" : "";
+            boolean newline = stats && err.needsNewline();
+            if ((long) out.size() + err.size() + trailer.length() + (newline ? 1 : 0) > MAX_FRAME - 8) {
                 out.reset();
                 err.reset();
                 System.err.println("javac worker: response exceeds 64 MiB");
                 status = 3;
+                newline = false;
+            }
+            if (stats) {
+                if (newline) System.err.println();
+                System.err.print(trailer);
+                System.err.flush();
             }
             wire.writeInt(8 + out.size() + err.size());
             wire.writeInt(status);
@@ -273,14 +551,27 @@ public final class McjNosToolWorker implements Closeable {
     }
 
     public static void main(String[] args) throws IOException {
-        if (args.length != 1 && !(args.length == 2 && args[1].equals("--cache-jars")))
-            throw new IllegalArgumentException("usage: McjNosToolWorker READY_FILE [--cache-jars]");
-        try (var worker = new McjNosToolWorker()) {
-            var marker = Path.of(args[0]).toAbsolutePath();
-            worker.warmup(marker);
-            System.gc();
-            Files.createFile(marker);
-            worker.serve(args.length == 2);
+        boolean cached = false, stats = false;
+        long maxMb = 512;
+        String usage = "usage: McjNosToolWorker READY_FILE [--cache-jars] [--cache-max-mb N] [--cache-stats]";
+        if (args.length == 0) throw new IllegalArgumentException(usage);
+        for (int i = 1; i < args.length; i++) {
+            switch (args[i]) {
+                case "--cache-jars" -> cached = true;
+                case "--cache-stats" -> stats = true;
+                case "--cache-max-mb" -> {
+                    if (++i >= args.length || (maxMb = Long.parseLong(args[i])) <= 0)
+                        throw new IllegalArgumentException(usage);
+                }
+                default -> throw new IllegalArgumentException(usage);
+            }
         }
+        long limit = Math.multiplyExact(maxMb, 1L << 20);
+        var marker = Path.of(args[0]).toAbsolutePath();
+        new McjNosToolWorker(limit).warmup(marker);
+        var worker = new McjNosToolWorker(limit);
+        System.gc();
+        Files.createFile(marker);
+        worker.serve(cached, stats);
     }
 }

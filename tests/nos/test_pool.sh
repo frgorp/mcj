@@ -12,7 +12,7 @@ cc -Wall -Werror -static -O2 -o worker "$here/pool_worker.c"
 env -i PATH=/usr/bin:/bin HOME="$PWD" "$nos" checkpoint image --wait-stdin ready -- ./worker
 
 env -i PATH=/usr/bin:/bin HOME="$PWD" python3 - "$nos" <<'PY'
-import os, signal, struct, subprocess, sys, time
+import ctypes, os, signal, struct, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -25,15 +25,15 @@ pidfile = control / 'pid'
 ledger = Path('workers')
 
 
-def client(command, *args, data=b''):
-    return subprocess.run([*pool, command, image, *args], input=data,
-                          capture_output=True, timeout=10)
+def client(command, *args, data=b'', cwd=None, target=None):
+    return subprocess.run([*pool, command, target or image, *args], input=data,
+                          cwd=cwd, capture_output=True, timeout=10)
 
 
-def status(**expected):
+def status(*args, **expected):
     deadline = time.monotonic() + 8
     while True:
-        result = client('--status')
+        result = client('--status', *args)
         if not result.returncode:
             fields = dict(item.split('=') for item in result.stdout.decode().split())
             stats = {key: int(value) for key, value in fields.items()}
@@ -49,7 +49,7 @@ def server(*args):
     ledger.write_text('')
     proc = subprocess.Popen([*pool, 'start', image, *args], start_new_session=True)
     try:
-        status(pid=proc.pid, workers=0, active=0, idle=0, jobs=0, queued=0)
+        status(pid=proc.pid, workers=0, active=0, idle=0, jobs=0, queued=0, threads=1)
         assert int(pidfile.read_text()) == proc.pid
         assert control.stat().st_mode & 0o777 == 0o700
         assert sock.is_socket() and sock.stat().st_mode & 0o777 == 0o600
@@ -72,11 +72,12 @@ def field(value):
     return struct.pack('!I', len(raw)) + raw
 
 
-def job(tag, data=b'', fail=False):
+def job(tag, data=b'', fail=False, *, options=(), run_from=None):
     cwd = Path.cwd() / ('job ' + tag)
     cwd.mkdir()
     env = ['TAG=' + tag + ' = test', 'EMPTY=']
-    result = client('run', '--cwd', cwd, '--env', env[0], '--env', env[1], data=data)
+    result = client('run', *options, '--cwd', cwd, '--env', env[0], '--env', env[1],
+                    data=data, cwd=run_from)
     assert result.returncode == (23 if fail else 0), result
     assert result.stderr == (b'\0stderr\xff\n\0' if fail else b''), result.stderr
     assert result.stdout[4:] == field(cwd) + struct.pack('!I', 2) + b''.join(map(field, env)) + data, tag
@@ -85,7 +86,7 @@ def job(tag, data=b'', fail=False):
 
 with server('-W', '1', '--max-jobs', '2'):
     first = job('A')
-    status(max_workers=1, workers=1, active=0, idle=1, jobs=1, queued=0)
+    status(max_workers=1, workers=1, active=0, idle=1, jobs=1, queued=0, threads=2)
     # More than a pipe buffer, with every byte value and no trailing newline.
     assert job('B', bytes(range(256)) * 1024, fail=True) == first
     second = job('C')
@@ -102,7 +103,7 @@ with server('--workers', '2', '--max-jobs', '2'):
     with ThreadPoolExecutor(9) as clients:
         burst = [clients.submit(job, str(i), b'hold' + bytes([i])) for i in range(8)]
         try:
-            status(max_workers=2, workers=2, active=2, idle=0, queued=6)
+            status(max_workers=2, workers=2, active=2, idle=0, queued=6, threads=3)
             drain = clients.submit(client, '--shutdown')
             time.sleep(.1)
             assert not drain.done(), 'shutdown returned with work outstanding'
@@ -128,7 +129,7 @@ for sig in (signal.SIGINT, signal.SIGTERM):
         job(sig.name)
         with ThreadPoolExecutor(2) as clients:
             blocked = clients.submit(client, 'run', data=b'hold')
-            status(active=1)
+            status(active=1, threads=2)
             drain = clients.submit(client, '--shutdown')
             deadline = time.monotonic() + 5
             while client('--status').returncode == 0:
@@ -140,6 +141,138 @@ for sig in (signal.SIGINT, signal.SIGTERM):
 with server('--idle-timeout', '1'):
     job('idle')
     status(idle=1, jobs=1)
+
+# Adopt detached servers so we can wait for their exact exit status (even
+# under a PID 1 that doesn't reap) and clean up if an assertion fails.
+PR_SET_CHILD_SUBREAPER = 36
+assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+
+
+def wait_server(pid, workers=(), expected=0):
+    deadline = time.monotonic() + 8
+    while True:
+        done, code = os.waitpid(pid, os.WNOHANG)
+        if done:
+            assert os.waitstatus_to_exitcode(code) == expected, (pid, code)
+            break
+        assert time.monotonic() < deadline, f'server {pid} did not stop'
+        time.sleep(.02)
+    for p in (pid, *workers):
+        assert not Path(f'/proc/{p}').exists(), f'leaked PID {p}'
+
+
+@contextmanager
+def detached():
+    children = Path('/proc/thread-self/children')
+    try:
+        yield
+        assert not children.read_text().strip(), f'unexpected children: {children.read_text()}'
+    finally:
+        # All client threads have joined. Only kill our own unreaped children,
+        # including any workers subsequently reparented on supervisor exit.
+        while True:
+            pids = children.read_text().split()
+            if not pids:
+                break
+            for p in map(int, pids):
+                os.kill(p, signal.SIGKILL)
+                os.waitpid(p, 0)
+
+
+with detached():
+    # Kill an empty server so both custom endpoint files remain, then
+    # restart it. The daemon parent must only return success once ready.
+    base = Path.cwd() / 'custom'
+    base.mkdir()
+    custom = base / 'test.sock'
+    custom_pid = base / 'test.sock.pid'
+    opts = ('--socket', custom)
+    # A private regular file is not a socket or an orphaned PID file.
+    for unrelated in (custom, custom_pid):
+        unrelated.write_text('keep me')
+        assert client('start', '--daemon', *opts).returncode != 0
+        assert unrelated.read_text() == 'keep me'
+        unrelated.unlink()
+    client('start', '--daemon', *opts).check_returncode()
+    pid = int(custom_pid.read_text())
+    client('--status', *opts).check_returncode()
+    status(*opts, pid=pid, workers=0, threads=1)
+    assert os.getsid(pid) == pid
+    os.kill(pid, signal.SIGKILL)
+    wait_server(pid, expected=-signal.SIGKILL)
+    assert custom.is_socket() and int(custom_pid.read_text()) == pid
+    client('start', '--daemon', '--inherit-cwd', *opts, cwd=base).check_returncode()
+    restarted = int(custom_pid.read_text())
+    assert restarted != pid
+    duplicate = client('start', '--daemon', *opts)
+    assert duplicate.returncode != 0 and duplicate.stderr, duplicate
+    worker = job('restarted', options=opts)
+    # Distinguish the inherited server cwd from both the checkpoint cwd
+    # and the job's --cwd (which is just metadata in this fixture).
+    assert (base / 'workers').read_text() == f'{worker}\n'
+    status(*opts, pid=restarted, jobs=1, idle=1, threads=2)
+    client('--shutdown', *opts).check_returncode()
+    wait_server(restarted, [worker])
+    assert not custom.exists() and not custom_pid.exists()
+    client('--shutdown', *opts).check_returncode()
+
+# Force the default socket past sun_path. Both an owned XDG runtime dir
+# and the no-XDG fallback must use the same canonical image key.
+deep = Path.cwd() / ('long-' * 24)
+deep.mkdir()
+image = image.rename(deep / 'image')
+runtime = Path.cwd() / 'runtime'
+runtime.mkdir(mode=0o700)
+os.environ['XDG_RUNTIME_DIR'] = str(runtime)
+with detached():
+    client('start', '--daemon').check_returncode()
+    endpoint, = (runtime / 'mcj-nos').glob('*/control.sock')
+    assert endpoint.is_socket() and endpoint.stat().st_mode & 0o777 == 0o600
+    assert endpoint.parent.stat().st_mode & 0o777 == 0o700
+    alias = Path.cwd() / ('alias-' * 20)
+    alias.symlink_to(deep)
+    client('--status', target=alias / 'image').check_returncode()
+    worker = job('deep')
+    pid = status(jobs=1, idle=1, threads=2)['pid']
+    assert int((endpoint.parent / 'pid').read_text()) == pid
+    client('--shutdown').check_returncode()
+    wait_server(pid, [worker])
+    assert not endpoint.exists() and not (endpoint.parent / 'pid').exists()
+    client('--shutdown').check_returncode()
+
+del os.environ['XDG_RUNTIME_DIR']
+fallback = Path(f'/tmp/mcj-nos-{os.getuid()}') / endpoint.parent.name
+base = Path.cwd() / 'autostart'
+base.mkdir()
+barrier = threading.Barrier(16, timeout=8)
+
+
+def cold(i):
+    barrier.wait()
+    options = ('--autostart', '-W', '3', '--idle-timeout', '1', '--inherit-cwd')
+    return job(f'cold {i}', b'hold' + bytes([i]), options=options, run_from=base)
+
+
+with detached():
+    with ThreadPoolExecutor(16) as clients:
+        burst = [clients.submit(cold, i) for i in range(16)]
+        try:
+            pid = status(max_workers=3, active=3, queued=13, threads=4)['pid']
+            assert (fallback / 'control.sock').is_socket()
+            assert int((fallback / 'pid').read_text()) == pid
+            for directory in (fallback.parent, fallback):
+                assert directory.stat().st_uid == os.getuid()
+                assert directory.stat().st_mode & 0o777 == 0o700
+        finally:
+            (base / 'release').touch()
+        workers = {f.result() for f in burst}
+    assert len(workers) == 3 and workers == set(map(int, (base / 'workers').read_text().split()))
+    status(pid=pid, jobs=16, idle=3, threads=4)
+    wait_server(pid, workers)  # No explicit shutdown: exercise idle expiry.
+    assert not (fallback / 'control.sock').exists() and not (fallback / 'pid').exists()
+    client('--shutdown').check_returncode()
+    if fallback.exists():
+        fallback.rmdir()
 
 print('mcj-nos pool PASS')
 PY

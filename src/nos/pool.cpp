@@ -27,6 +27,7 @@ constexpr char RunJob = 'R', Status = 'S', Shutdown = 'Q';
 
 struct Config {
     string image, socket, key;
+    bool custom_socket = false, inherit_cwd = false, autostart = false;
     int workers = std::clamp<int>(sysconf(_SC_NPROCESSORS_ONLN) / 2, 1, 8);
     int max_jobs = 100, idle = 60, timeout = 300;
 };
@@ -130,6 +131,60 @@ bool same_user(int fd) {
     return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &n) == 0 && peer.uid == getuid();
 }
 
+// Each endpoint has its own private parent. Reject symlinks even when a
+// same-named directory already exists in the shared temporary directory.
+void ensure_private(const string& dir, bool create) {
+    if (create && mkdir(dir.c_str(), 0700) < 0 && errno != EEXIST) check(-1, dir);
+    struct stat st{};
+    if (!create && lstat(dir.c_str(), &st) < 0 && errno == ENOENT) return;
+    private_dir(dir);
+}
+
+string default_socket(const string& image, bool create) {
+    string path = image + "/.pool/control.sock";
+    if (path.size() < sizeof(sockaddr_un::sun_path)) return path;
+
+    // Use a stable hash of the canonical image path, not a PID or the cwd.
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char c : image) hash = (hash ^ c) * 1099511628211ULL;
+    const string suffix = "/" + to_string(hash) + "/control.sock";
+    string base = "/tmp/mcj-nos-" + to_string(getuid());
+    if (const char* xdg = getenv("XDG_RUNTIME_DIR"); xdg && *xdg == '/') {
+        struct stat st{};
+        string candidate = string(xdg) + "/mcj-nos";
+        if (candidate.size() + suffix.size() < sizeof(sockaddr_un::sun_path) &&
+            !lstat(xdg, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
+            (st.st_mode & 0777) == 0700) base = candidate;
+    }
+    ensure_private(base, create);
+    return base + suffix;
+}
+
+// Return false only when no listener is present. Never autostart on a
+// permission, identity or protocol error, nor replay a request after a send.
+bool connect_pool(const Config& cfg, Fd& fd) {
+    auto addr = address(cfg);
+    const string dir = fs::path(cfg.socket).parent_path();
+    struct stat st{};
+    if (lstat(dir.c_str(), &st) < 0 && errno == ENOENT) return false;
+    private_dir(dir);
+    if (lstat(cfg.socket.c_str(), &st) < 0) {
+        if (errno == ENOENT) return false;
+        check(-1, "stat pool socket");
+    }
+    require(S_ISSOCK(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0600,
+            "invalid pool socket owner, type or mode");
+    fd.reset(check(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), "socket"));
+    bool connected = blocking_io(fd.fd, POLLOUT, "connect pool", [&] {
+        int rc = connect(fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+        if (rc == 0 || errno == EISCONN) return 1;
+        return errno == ECONNREFUSED || errno == ENOENT ? 0 : -1;
+    });
+    if (!connected) { fd.reset(); return false; }
+    require(same_user(fd.fd), "pool is not owned by this user");
+    return true;
+}
+
 struct Endpoint {
     Fd lock, listener;
     string path, pidfile;
@@ -144,7 +199,7 @@ struct Endpoint {
     }
     void start(const Config& cfg) {
         string dir = fs::path(cfg.socket).parent_path();
-        if (mkdir(dir.c_str(), 0700) < 0 && errno != EEXIST) check(-1, dir);
+        ensure_private(dir, true);
         lock.reset(check(open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC), dir));
         check(flock(lock.fd, LOCK_EX | LOCK_NB), "pool directory in use");
         struct stat locked{};
@@ -155,17 +210,27 @@ struct Endpoint {
         auto addr = address(cfg);
         listener.reset(check(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), "socket"));
         struct stat st{};
-        if (!lstat(cfg.socket.c_str(), &st)) {
-            require(cfg.socket == cfg.image + "/.pool/control.sock" && S_ISSOCK(st.st_mode) &&
-                    st.st_uid == getuid(), "refusing to replace an existing custom endpoint");
+        bool stale = !lstat(cfg.socket.c_str(), &st);
+        if (stale) {
+            require(S_ISSOCK(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0600,
+                    "invalid stale pool socket");
+            // The directory lock excludes other pool servers. A custom path
+            // may also belong to an unrelated service; never displace it.
+            Fd probe(check(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), "socket"));
+            require(connect(probe.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0 &&
+                    errno == ECONNREFUSED, "pool socket still in use");
             check(unlink(cfg.socket.c_str()), "unlink stale socket");
         }
+        // Concurrent clients may observe the path between bind and listen.
+        // Create it private from the outset, not only after chmod.
+        umask(0177);
         check(bind(listener.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr), "bind pool");
+        umask(0077);
         path = cfg.socket;
         check(chmod(path.c_str(), 0600), "pool socket mode");
-        string pid = path == cfg.image + "/.pool/control.sock" ? dir + "/pid" : path + ".pid";
+        string pid = cfg.custom_socket ? path + ".pid" : dir + "/pid";
         if (!lstat(pid.c_str(), &st)) {
-            require(path == cfg.image + "/.pool/control.sock" && S_ISREG(st.st_mode) &&
+            require((stale || !cfg.custom_socket) && S_ISREG(st.st_mode) &&
                     st.st_uid == getuid() && st.st_nlink == 1 &&
                     st.st_size <= 12 && (st.st_mode & 0777) == 0600, "invalid pool pidfile");
             check(unlink(pid.c_str()), "unlink stale pidfile");
@@ -253,8 +318,11 @@ struct Worker {
         sigemptyset(&empty);
         sigprocmask(SIG_SETMASK, &empty, nullptr);
         signal(SIGPIPE, SIG_DFL);
-        execl("/proc/self/exe", "mcj-nos", "restore", cfg.image.c_str(),
-              cfg.key.empty() ? nullptr : "--key-file", cfg.key.c_str(), nullptr);
+        const char* args[7] = {"mcj-nos", "restore", cfg.image.c_str()};
+        int n = 3;
+        if (!cfg.key.empty()) { args[n++] = "--key-file"; args[n++] = cfg.key.c_str(); }
+        if (cfg.inherit_cwd) args[n++] = "--inherit-cwd";
+        execv("/proc/self/exe", const_cast<char* const*>(args));
         _exit(Failed);
     }
 };
@@ -272,9 +340,17 @@ class Pool {
     Fd shutdown_client;
 
     string status() const {
-        size_t active = 0, kib = 0;
+        auto threads = [](pid_t pid) -> size_t {
+            std::ifstream in(proc(pid) + "status");
+            for (string text; std::getline(in, text);) {
+                if (text.starts_with("Threads:")) return std::strtoul(text.c_str() + 8, nullptr, 10);
+            }
+            return 0; // worker exited while sampling
+        };
+        size_t active = 0, kib = 0, total_threads = threads(getpid());
         for (const auto& w : workers) {
             if (w.job) ++active;
+            total_threads += threads(w.pid);
             size_t pages, rss;
             if (std::ifstream(proc(w.pid) + "statm") >> pages >> rss) kib += rss * (Page / 1024);
         }
@@ -282,7 +358,7 @@ class Pool {
                " active=" + to_string(active) + " idle=" + to_string(workers.size() - active) +
                " max_workers=" + to_string(cfg.workers) + " jobs=" + to_string(jobs) +
                " queued=" + to_string(queue.size()) + " rss_kib=" + to_string(kib) +
-               " uptime_s=" + to_string((Clock::now() - started) / 1s) + "\n";
+               " threads=" + to_string(total_threads) + " uptime_s=" + to_string((Clock::now() - started) / 1s) + "\n";
     }
     void schedule() {
         while (!queue.empty()) {
@@ -348,7 +424,7 @@ class Pool {
     }
 public:
     explicit Pool(const Config& options) : cfg(options) {}
-    void serve() {
+    void serve(Fd* ready = nullptr) {
         umask(0077);
         sigset_t mask;
         sigemptyset(&mask);
@@ -362,6 +438,10 @@ public:
         signal(SIGCHLD, SIG_DFL);
         signals.reset(check(signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC), "signalfd"));
         endpoint.start(cfg);
+        if (ready) {
+            write_all(ready->fd, "1", 1); // bind, chmod, pidfile and listen succeeded
+            ready->reset();
+        }
         auto accept_at = Clock::time_point::min();
         bool interrupted = false;
         for (;;) {
@@ -429,15 +509,65 @@ public:
     }
 };
 
-int submit(const Config& cfg, char op, const string& body) {
-    private_dir(fs::path(cfg.socket).parent_path());
-    auto addr = address(cfg);
-    Fd socket_fd(check(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), "socket"));
-    blocking_io(socket_fd.fd, POLLOUT, "connect pool", [&] {
-        int rc = connect(socket_fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
-        return rc < 0 && errno == EISCONN ? 0 : rc;
+// A single fork is sufficient: setsid detaches the server, it never opens a
+// terminal, and the client waits for an explicit success byte or diagnostic.
+void daemonize(const Config& cfg) {
+    int pipe[2];
+    check(pipe2(pipe, O_CLOEXEC), "readiness pipe");
+    Fd reader(pipe[0]), writer(pipe[1]);
+    pid_t pid = check(fork(), "start pool");
+    if (!pid) {
+        reader.reset();
+        try {
+            check(setsid(), "setsid");
+            // Keep only fd 3 for startup. Do not retain an orchestrator's
+            // pipes, directory locks, log files or jobserver descriptors.
+            if (writer.fd != 3) {
+                check(dup3(writer.fd, 3, O_CLOEXEC), "move readiness pipe");
+                writer.reset(3);
+            }
+            check(syscall(SYS_close_range, 4, ~0u, 0), "close daemon descriptors");
+            int devnull = check(open("/dev/null", O_RDWR), "open /dev/null");
+            for (int n = 0; n <= 2; ++n) check(dup2(devnull, n), "redirect pool stdio");
+            if (devnull > 2) close(devnull);
+            Pool(cfg).serve(&writer);
+            _exit(0);
+        } catch (const std::exception& e) {
+            if (writer.fd >= 0) {
+                // A short startup error fits in one pipe write.
+                string error = "!" + string(e.what()).substr(0, 1024);
+                while (write(writer.fd, error.data(), error.size()) < 0 && errno == EINTR) {}
+            }
+            _exit(Failed);
+        }
+    }
+    writer.reset();
+    char message[1026];
+    ssize_t n = blocking_io(reader.fd, POLLIN, "pool readiness", [&] {
+        return read(reader.fd, message, sizeof message);
     });
-    require(same_user(socket_fd.fd), "pool is not owned by this user");
+    if (n == 1 && message[0] == '1') return;
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    throw std::runtime_error(n > 1 ? string(message + 1, n - 1) : "pool exited during startup");
+}
+
+int submit(const Config& cfg, char op, const string& body) {
+    Fd socket_fd;
+    if (!connect_pool(cfg, socket_fd)) {
+        if (op == Shutdown) return 0;
+        require(cfg.autostart, "no pool listening at " + cfg.socket);
+        // Use the immutable image metadata inode as a *startup-only* lock.
+        // No lockfile races, and no serialization once the endpoint is live.
+        Fd startup(check(open((cfg.image + "/meta.bin").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW),
+                         "open pool metadata"));
+        int rc;
+        do { rc = flock(startup.fd, LOCK_EX); } while (rc < 0 && errno == EINTR);
+        check(rc, "lock pool startup");
+        if (!connect_pool(cfg, socket_fd)) {
+            daemonize(cfg);
+            require(connect_pool(cfg, socket_fd), "pool exited before accepting request");
+        }
+    }
     write_all(socket_fd.fd, &op, 1);
     if (op == RunJob) {
         string frame;
@@ -457,9 +587,10 @@ int submit(const Config& cfg, char op, const string& body) {
 
 int pool_main(int argc, char** argv) {
     if (argc < 4 || !std::strcmp(argv[2], "--help")) {
-        std::fprintf(stderr, "usage: mcj-nos pool start IMAGE [-W N] [--max-jobs N] [--idle-timeout SEC] [--job-timeout SEC] [--key-file KEY]\n"
-                             "       mcj-nos pool run IMAGE [--cwd DIR] [--env K=V]... [-- ARG...]\n"
+        std::fprintf(stderr, "usage: mcj-nos pool start IMAGE [--daemon] [pool options]\n"
+                             "       mcj-nos pool run IMAGE [--autostart [pool options]] [--cwd DIR] [--env K=V]... [-- ARG...]\n"
                              "       mcj-nos pool --status|--shutdown IMAGE\n"
+                             "       pool options: [-W N] [--max-jobs N] [--idle-timeout SEC] [--job-timeout SEC] [--key-file KEY] [--inherit-cwd]\n"
                              "       all commands accept --socket PATH (private pool directory)\n");
         return argc == 3 && !std::strcmp(argv[2], "--help") ? 0 : 2;
     }
@@ -468,9 +599,9 @@ int pool_main(int argc, char** argv) {
     Config cfg;
     cfg.image = fs::absolute(argv[3]).string();
     private_dir(cfg.image);
-    cfg.socket = cfg.image + "/.pool/control.sock";
+    cfg.image = fs::canonical(cfg.image);
     string action = argv[2];
-    bool server = action == "start";
+    bool server = action == "start", daemon = false, server_options = false;
     char op = action == "run" || action == "exec" ? RunJob :
               action == "--status" ? Status : action == "--shutdown" ? Shutdown : 0;
     require(server || op, "unknown pool operation: " + action);
@@ -480,6 +611,9 @@ int pool_main(int argc, char** argv) {
     for (int i = 4; i < argc; ++i) {
         string arg = argv[i];
         if (op == RunJob && arg == "--") { first = i + 1; break; }
+        if (server && arg == "--daemon") { daemon = true; continue; }
+        if (op == RunJob && arg == "--autostart") { cfg.autostart = true; continue; }
+        if (arg == "--inherit-cwd") { cfg.inherit_cwd = server_options = true; continue; }
         require(i + 1 < argc, "missing value: " + arg);
         string val = argv[++i];
         auto positive = [&] {
@@ -489,24 +623,35 @@ int pool_main(int argc, char** argv) {
                     "expected positive integer: " + arg);
             return n;
         };
-        if (arg == "--socket") cfg.socket = fs::absolute(val).string();
-        else if (op == RunJob && arg == "--cwd") {
+        if (arg == "--socket") {
+            require(!val.empty(), "empty --socket path");
+            cfg.custom_socket = true;
+            cfg.socket = fs::absolute(val).string();
+        } else if (op == RunJob && arg == "--cwd") {
             require(!val.empty() && fs::is_directory(val), "invalid job cwd");
             cwd = fs::canonical(val);
         } else if (op == RunJob && arg == "--env") {
             require(val.find('=') != string::npos && val.front() != '=', "expected --env KEY=VALUE");
             env.push_back(val);
-        } else if (server && arg == "--key-file") cfg.key = val;
-        else if (server && (arg == "-W" || arg == "--workers")) cfg.workers = positive();
-        else if (server && arg == "--max-jobs") cfg.max_jobs = positive();
-        else if (server && arg == "--idle-timeout") cfg.idle = positive();
-        else if (server && arg == "--job-timeout") cfg.timeout = positive();
-        else throw std::runtime_error("unknown pool option: " + arg);
+        } else {
+            server_options = true;
+            if (arg == "--key-file") cfg.key = val;
+            else if (arg == "-W" || arg == "--workers") cfg.workers = positive();
+            else if (arg == "--max-jobs") cfg.max_jobs = positive();
+            else if (arg == "--idle-timeout") cfg.idle = positive();
+            else if (arg == "--job-timeout") cfg.timeout = positive();
+            else throw std::runtime_error("unknown pool option: " + arg);
+        }
     }
-    if (server) {
+    require(!server_options || server || cfg.autostart, "pool options require start or run --autostart");
+    if (server || cfg.autostart) {
         require(fs::is_regular_file(cfg.image + "/meta.bin") && fs::is_regular_file(cfg.image + "/pages.bin"),
                 "pool requires a checkpoint image");
-        Pool(cfg).serve();
+    }
+    if (!cfg.custom_socket) cfg.socket = default_socket(cfg.image, server || cfg.autostart);
+    if (server) {
+        if (daemon) daemonize(cfg);
+        else Pool(cfg).serve();
         return 0;
     }
     string body;

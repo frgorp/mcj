@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Compare eight stateless restores vs an elastic eight-worker javac pool."""
+"""Compare stateless restores and a pool across overlapping javac classpaths."""
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
-import os, resource, struct, subprocess, tempfile, threading, time
+import os, resource, struct, subprocess, tempfile, threading, time, zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 NOS = Path(os.environ.get('NOS', ROOT / 'build/mcj-nos')).resolve()
@@ -11,6 +11,7 @@ JDK = Path(os.environ.get('JAVA_HOME', Path.home() / '.cache/mulingo-toolchain/j
 FLAGS = ['-XX:-UsePerfData', '-XX:+DisableAttachMechanism', '-XX:+UseParallelGC',
          '-XX:ParallelGCThreads=2', '-XX:CICompilerCount=2', '-Xms32m', '-Xmx256m']
 W, COUNT = 8, 240
+CLASSPATHS = ("AB", "BC", "AC")
 
 
 def frame(data):
@@ -62,7 +63,10 @@ def benchmark(directory, pooled):
 
     def compile_one(i):
         cwd = directory / f'job{i}'
-        argv = ['-proc:none', '-cp', '../dependency.jar', '-d', mode, f'Job{i}.java']
+        deps = CLASSPATHS[i % len(CLASSPATHS)]
+        cp = os.pathsep.join(f'../{name}.jar' for name in deps)
+        argv = ['--release', '17', '-proc:none', '-encoding', 'UTF-8',
+                '-cp', cp, '-d', mode, f'Job{i}.java']
         if pooled:
             cmd = [*pool, 'run', 'image', '--cwd', cwd, '--', *argv]
             data = b''
@@ -123,19 +127,25 @@ with tempfile.TemporaryDirectory(prefix='nos-fanout-') as t:
     directory = Path(t).resolve()
     os.chdir(directory)
     env = {'HOME': t, 'PATH': '/usr/bin:/bin'}
-    Path('Dep.java').write_text('package lib; public class Dep {public static int f(int x){return x*3;}}')
-    subprocess.run([JDK/'bin/javac', *['-J'+f for f in FLAGS], '-d', 'worker',
-                    ROOT/'runner/McjNosToolWorker.java', 'Dep.java'], env=env, check=True)
-    subprocess.run([JDK/'bin/jar', 'cf', 'dependency.jar', '-C', 'worker', 'lib'], env=env, check=True)
-    Path('worker/lib/Dep.class').unlink()
+    for n, name in enumerate('ABC'):
+        Path(name + '.java').write_text(f'package lib; public class {name} '
+                                       f'{{public static int f(int x){{return x*{n+2};}}}}')
+    subprocess.run([JDK/'bin/javac', *['-J'+f for f in FLAGS], '--release', '17', '-d', 'worker',
+                    ROOT/'runner/McjNosToolWorker.java', 'A.java', 'B.java', 'C.java'], env=env, check=True)
+    for name in 'ABC':
+        cls = Path(f'worker/lib/{name}.class')
+        with zipfile.ZipFile(f'{name}.jar', 'w', compression=zipfile.ZIP_DEFLATED) as jar:
+            jar.write(cls, f'lib/{name}.class')
+        cls.unlink()
     for i in range(COUNT):
         d = Path(f'job{i}')
         d.mkdir()
+        a, b = CLASSPATHS[i % len(CLASSPATHS)]
         (d/f'Job{i}.java').write_text(f'''import java.util.List;
 public class Job{i} {{
     public static int sum(List<Integer> values) {{
         int result = {i};
-        for (int v : values) result += lib.Dep.f(v);
+        for (int v : values) result += lib.{a}.f(v) + lib.{b}.f(v);
         return result;
     }}
 }}''')

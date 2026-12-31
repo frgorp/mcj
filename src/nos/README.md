@@ -75,7 +75,7 @@ while it is in use.
 
 ## Opt-in worker pool
 
-A pool runs in the foreground until shutdown. Ordinary `mcj build`, `checkpoint`
+A pool runs in the foreground unless explicitly detached. Ordinary `mcj build`, `checkpoint`
 and `restore` never start one. Use one dedicated, immutable image per tool and
 trusted build. The image must implement the **looping binary protocol** below:
 a one-shot program that waits for EOF before answering is not a pool worker.
@@ -90,26 +90,31 @@ env -i PATH=/usr/bin:/bin HOME="$work" "$nos" checkpoint "$work/image" \
   --wait-stdin "$work/ready" -- "$JAVA_HOME/bin/java" -Xms32m -Xmx256m \
   -XX:+UseParallelGC -XX:ParallelGCThreads=2 -XX:CICompilerCount=2 \
   -XX:-UsePerfData -XX:+DisableAttachMechanism -cp "$work" \
-  McjNosToolWorker "$work/ready" --cache-jars
-"$nos" pool start "$work/image" -W 8 --idle-timeout 60 --max-jobs 100 &
-server=$!
-# Wait for the endpoint before submitting the first job.
-until "$nos" pool --status "$work/image" 2>/dev/null; do
-  kill -0 "$server" || exit 1
-  sleep 0.05
-done
-"$nos" pool run "$work/image" --cwd "$PWD" -- -proc:none -d "$work/out" tests/fixtures/CoreTest.java
+  McjNosToolWorker "$work/ready" --cache-jars --cache-max-mb 64
+"$nos" pool start "$work/image" --daemon -W 8 --idle-timeout 60 --max-jobs 100
+"$nos" pool --status "$work/image"
+"$nos" pool run "$work/image" --cwd "$PWD" -- -proc:none --release 17 -d "$work/out" tests/fixtures/CoreTest.java
 "$nos" pool --shutdown "$work/image"
-wait "$server"
 ```
 
 Pass GC/JIT flags explicitly as above: `checkpoint` launches arbitrary commands
 and never alters their arguments. A pool starts empty and restores workers on
 demand, up to `-W` / `--workers` (default half the online CPUs, clamped to
 1–8). Each worker serves at most `--max-jobs` requests (100 by default).
+`pool start IMAGE --daemon` detaches with `setsid`, redirects stdio to
+`/dev/null`, and returns success only after the socket is listening. To launch
+lazily use `pool run IMAGE --autostart -W 8 -- ...`. Concurrent first clients
+serialize startup using a short-lived lock on the image metadata. Startup
+options are used only by the first client; later ones reuse that pool. `run`
+without `--autostart` never starts a server. `--inherit-cwd` on `start` or
+`run --autostart` passes the supervisor's initial working directory to each
+restore, independently of subsequent per-job `--cwd` metadata.
+
 `--status` reports the server PID, worker counts, successful framed replies
-(including tool errors), queued requests, summed worker RSS in KiB and uptime.
-`--shutdown` stops accepting requests, drains accepted jobs and reaps workers.
+(including tool errors), queued requests, summed worker RSS in KiB, uptime,
+and total OS threads across the supervisor and workers. `--shutdown` stops
+accepting requests, drains accepted jobs and reaps workers. Calling it again
+when no server is listening succeeds.
 SIGINT or SIGTERM instead cancels outstanding work and returns 125 to an
 in-progress `--shutdown` client. The server exits after
 `--idle-timeout` seconds without work (60 by default); `--job-timeout` bounds
@@ -119,9 +124,13 @@ replacement. Each client receives the tool's exit status and exact output bytes.
 
 Default endpoint: `IMAGE/.pool/control.sock` (0600). The server holds an
 exclusive `flock` on the private 0700 directory itself, checks peer UIDs and
-removes socket and PID file on exit. For long image paths pass the same
-`--socket /short/private/worker.sock` to every command. Use a dedicated private
-parent directory for that socket and keep it exclusive to this image.
+removes the socket and PID file on exit. If the default name would exceed the
+Unix socket limit, all commands use a hash of the canonical image path under
+`$XDG_RUNTIME_DIR/mcj-nos/` (owned, mode 0700) or `/tmp/mcj-nos-<uid>/`.
+Use the same runtime directory for all clients. Alternatively pass the same
+`--socket /short/private/worker.sock` to every command, in a dedicated private
+directory exclusive to this image. After an unclean exit, startup can replace
+an owned, private socket with no listener and its private PID file.
 
 ### Binary protocol
 
@@ -144,18 +153,34 @@ the caller's current directory. Only explicit `--env KEY=VALUE` entries are
 sent. Cwd and environment are UTF-8 **job metadata**: the worker interprets
 them, not a process-wide `chdir` or `setenv` in the restored VM.
 
-The optional source-only javac harness resolves ordinary javac path arguments
-against that cwd, honors explicit `CLASSPATH`, and requires expanded argfiles.
-Processors and plugins execute inside the VM with its original environment;
-use trusted inputs only. `--cache-jars` reuses one file manager only for simple
-`-proc:none` jobs with an immutable JAR-only classpath. Each request checks the
-ordered paths, device, inode, nanosecond modification time and size; any change
-closes and replaces the manager. Directories, manifest classpaths and unsupported
-options fall back to a fresh javac invocation. As with any metadata cache, do
-not modify a JAR in place while compiling or deliberately preserve every stamp.
+The optional source-only javac harness resolves ordinary javac paths and UTF-8
+`@argfiles` against the job directory, including quoted paths, comments,
+escapes and nesting up to 32 files. `@@` escapes a literal `@`. It strips `-J`
+launcher arguments: set actual VM options when taking the checkpoint. With no
+explicit classpath argument or `CLASSPATH` entry, javac chooses its default.
+Processors and plugins run with the VM's original cwd and environment; use only
+trusted inputs.
+
+`--cache-jars` enables a per-worker LRU of indexed, decompressed JAR contents.
+Every job checks device, inode (or canonical path if unavailable), nanosecond
+modification time and size. JARs close immediately and compilation errors do
+not invalidate the cache. Classpath ordering and directory entries are resolved
+anew for each request. Multi-release entries are selected per `--release`.
+Cached jobs require an explicit classpath, `-proc:none` and non-module Java
+sources. `-encoding`, `-sourcepath`, `-Xlint:*`, `-XD*` and `--add-exports`
+are supported subject to ordinary javac restrictions. Missing, oversized or
+unsupported archives, manifest `Class-Path` dependencies, processors and other
+unsupported options delegate the job to ordinary javac.
+
+Use `--cache-max-mb N` at checkpoint time to bound cached uncompressed bytes
+(default 512 MiB per worker, excluding index overhead and in-flight jobs).
+Choose a budget well below the VM heap limit; the example's small heap is for
+small jobs. `--cache-stats` appends cumulative hit/miss, eviction and byte
+counts to each job's stderr, excluding warmup. Do not modify JARs during
+compilation or preserve every metadata stamp when rewriting an input.
 
 Run `tests/nos/test_pool.sh` for native lifecycle checks,
 `tests/nos/test_pool_jars.sh` for file replacement/invalidation, and
-`tests/nos/bench_pool.py` for a 240-job, eight-way comparison with stateless
-restore. The benchmark checks each exit and output and hashes all class files;
+`tests/nos/bench_pool.py` for 240 jobs rotating through overlapping JAR subsets
+with eight-way parallelism, compared to stateless restore. The benchmark checks each exit and output and hashes all class files;
 reported memory is sampled aggregate process RSS (shared pages counted per PID).
