@@ -617,13 +617,104 @@ struct McjReentrantLockObj : McjObj {
 };
 
 McjObj* mcj_new_ReentrantLock() { return mcj_alloc<McjReentrantLockObj>(); }
+struct McjRWLockObj;
+struct McjRWSubLockObj : McjObj {
+    McjRWLockObj* parent = nullptr;
+    bool is_write = false;
+    McjRWSubLockObj(const McjClassInfo* k, McjRWLockObj* p, bool w)
+        : McjObj(k), parent(p), is_write(w) {}
+    void mcj_trace(McjGcVisitor& v) override;
+};
+
+struct McjRWLockObj : McjObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::pair<std::thread::id, int32_t>> reader_holds;
+    int32_t total_readers = 0;
+    std::thread::id writer_owner{};
+    int32_t writer_holds = 0;
+    int32_t waiting_writers = 0;
+    McjObj* rlock = nullptr;
+    McjObj* wlock = nullptr;
+    McjRWLockObj() : McjObj(&MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock) {
+        McjGcKeep _kself(this);
+        rlock = mcj_alloc<McjRWSubLockObj>(
+            &MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_ReadLock, this, false);
+        wlock = mcj_alloc<McjRWSubLockObj>(
+            &MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_WriteLock, this, true);
+    }
+    int32_t get_reader_hold_locked(std::thread::id me) const {
+        for (const auto& p : reader_holds) {
+            if (p.first == me) return p.second;
+        }
+        return 0;
+    }
+    void inc_reader_hold_locked(std::thread::id me) {
+        for (auto& p : reader_holds) {
+            if (p.first == me) {
+                ++p.second;
+                ++total_readers;
+                return;
+            }
+        }
+        { McjGcDeferGuard _gd; reader_holds.push_back({me, 1}); }
+        ++total_readers;
+    }
+    bool dec_reader_hold_locked(std::thread::id me) {
+        for (size_t i = 0; i < reader_holds.size(); ++i) {
+            if (reader_holds[i].first == me) {
+                --reader_holds[i].second;
+                --total_readers;
+                if (reader_holds[i].second == 0) {
+                    McjGcDeferGuard _gd;
+                    reader_holds[i] = reader_holds.back();
+                    reader_holds.pop_back();
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(rlock); v.visit(wlock); }
+};
+void McjRWSubLockObj::mcj_trace(McjGcVisitor& v) { v.visit(parent); }
+
+static bool is_rw_sublock(McjObj* o) {
+    return o && (o->klass == &MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_ReadLock ||
+                 o->klass == &MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_WriteLock);
+}
+
 void rt_ReentrantLock_init(McjObj* self) { mcj_check_null(self); }
 void rt_ReentrantLock_init_Z(McjObj* self, int32_t fair) {
     static_cast<McjReentrantLockObj*>(mcj_check_null(self))->fair = (fair != 0);
 }
 void rt_ReentrantLock_lock(McjObj* self) {
-    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    mcj_check_null(self);
     auto me = std::this_thread::get_id();
+    if (is_rw_sublock(self)) {
+        auto* sub = static_cast<McjRWSubLockObj*>(self);
+        auto* rw = sub->parent;
+        std::unique_lock<std::mutex> lk(rw->mu);
+        if (!sub->is_write) {
+            rw->cv.wait(lk, [&]() {
+                if (rw->writer_holds > 0) return rw->writer_owner == me;
+                return rw->waiting_writers == 0 || rw->get_reader_hold_locked(me) > 0;
+            });
+            rw->inc_reader_hold_locked(me);
+        } else {
+            if (rw->writer_holds > 0 && rw->writer_owner == me) {
+                ++rw->writer_holds;
+                return;
+            }
+            ++rw->waiting_writers;
+            rw->cv.wait(lk, [&]() { return rw->writer_holds == 0 && rw->total_readers == 0; });
+            --rw->waiting_writers;
+            rw->writer_owner = me;
+            rw->writer_holds = 1;
+        }
+        return;
+    }
+    auto* rl = static_cast<McjReentrantLockObj*>(self);
     std::unique_lock<std::mutex> lk(rl->mu);
     if (rl->hold_count > 0 && rl->owner == me) {
         ++rl->hold_count;
@@ -634,8 +725,32 @@ void rt_ReentrantLock_lock(McjObj* self) {
     rl->hold_count = 1;
 }
 int32_t rt_ReentrantLock_tryLock(McjObj* self) {
-    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    mcj_check_null(self);
     auto me = std::this_thread::get_id();
+    if (is_rw_sublock(self)) {
+        auto* sub = static_cast<McjRWSubLockObj*>(self);
+        auto* rw = sub->parent;
+        std::lock_guard<std::mutex> lk(rw->mu);
+        if (!sub->is_write) {
+            if (rw->writer_holds == 0 || rw->writer_owner == me) {
+                rw->inc_reader_hold_locked(me);
+                return 1;
+            }
+            return 0;
+        } else {
+            if (rw->writer_holds > 0 && rw->writer_owner == me) {
+                ++rw->writer_holds;
+                return 1;
+            }
+            if (rw->writer_holds == 0 && rw->total_readers == 0) {
+                rw->writer_owner = me;
+                rw->writer_holds = 1;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    auto* rl = static_cast<McjReentrantLockObj*>(self);
     std::lock_guard<std::mutex> lk(rl->mu);
     if (rl->hold_count == 0) {
         rl->owner = me;
@@ -649,8 +764,34 @@ int32_t rt_ReentrantLock_tryLock(McjObj* self) {
     return 0;
 }
 void rt_ReentrantLock_unlock(McjObj* self) {
-    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    mcj_check_null(self);
     auto me = std::this_thread::get_id();
+    if (is_rw_sublock(self)) {
+        auto* sub = static_cast<McjRWSubLockObj*>(self);
+        auto* rw = sub->parent;
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lk(rw->mu);
+            if (!sub->is_write) {
+                if (!rw->dec_reader_hold_locked(me)) {
+                    mcj_throw_illegal_monitor_state("attempt to unlock read lock, not locked by current thread");
+                }
+                if (rw->total_readers == 0) notify = true;
+            } else {
+                if (rw->writer_holds == 0 || rw->writer_owner != me) {
+                    mcj_throw_illegal_monitor_state("current thread is not write lock owner");
+                }
+                --rw->writer_holds;
+                if (rw->writer_holds == 0) {
+                    rw->writer_owner = std::thread::id{};
+                    notify = true;
+                }
+            }
+        }
+        if (notify) rw->cv.notify_all();
+        return;
+    }
+    auto* rl = static_cast<McjReentrantLockObj*>(self);
     bool notify = false;
     {
         std::lock_guard<std::mutex> lk(rl->mu);
@@ -666,17 +807,41 @@ void rt_ReentrantLock_unlock(McjObj* self) {
     if (notify) rl->cv.notify_one();
 }
 int32_t rt_ReentrantLock_isHeldByCurrentThread(McjObj* self) {
-    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    mcj_check_null(self);
+    if (is_rw_sublock(self)) {
+        auto* sub = static_cast<McjRWSubLockObj*>(self);
+        auto* rw = sub->parent;
+        std::lock_guard<std::mutex> lk(rw->mu);
+        return (sub->is_write && rw->writer_holds > 0 && rw->writer_owner == std::this_thread::get_id()) ? 1 : 0;
+    }
+    auto* rl = static_cast<McjReentrantLockObj*>(self);
     std::lock_guard<std::mutex> lk(rl->mu);
     return (rl->hold_count > 0 && rl->owner == std::this_thread::get_id()) ? 1 : 0;
 }
 int32_t rt_ReentrantLock_isLocked(McjObj* self) {
-    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    mcj_check_null(self);
+    if (is_rw_sublock(self)) {
+        auto* sub = static_cast<McjRWSubLockObj*>(self);
+        auto* rw = sub->parent;
+        std::lock_guard<std::mutex> lk(rw->mu);
+        return sub->is_write ? (rw->writer_holds > 0 ? 1 : 0) : (rw->total_readers > 0 ? 1 : 0);
+    }
+    auto* rl = static_cast<McjReentrantLockObj*>(self);
     std::lock_guard<std::mutex> lk(rl->mu);
     return rl->hold_count > 0 ? 1 : 0;
 }
 int32_t rt_ReentrantLock_getHoldCount(McjObj* self) {
-    auto* rl = static_cast<McjReentrantLockObj*>(mcj_check_null(self));
+    mcj_check_null(self);
+    if (is_rw_sublock(self)) {
+        auto* sub = static_cast<McjRWSubLockObj*>(self);
+        auto* rw = sub->parent;
+        std::lock_guard<std::mutex> lk(rw->mu);
+        if (sub->is_write) {
+            return (rw->writer_holds > 0 && rw->writer_owner == std::this_thread::get_id()) ? rw->writer_holds : 0;
+        }
+        return rw->get_reader_hold_locked(std::this_thread::get_id());
+    }
+    auto* rl = static_cast<McjReentrantLockObj*>(self);
     std::lock_guard<std::mutex> lk(rl->mu);
     return (rl->hold_count > 0 && rl->owner == std::this_thread::get_id()) ? rl->hold_count : 0;
 }
@@ -690,20 +855,36 @@ int32_t rt_Lock_tryLock_JTU(McjObj* self, int64_t /*time*/, McjObj* unit) {
     return rt_ReentrantLock_tryLock(self);
 }
 
-struct McjRWLockObj : McjObj {
-    McjObj* rlock = nullptr;
-    McjObj* wlock = nullptr;
-    McjRWLockObj() : McjObj(&MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock) {
-        rlock = mcj_alloc<McjReentrantLockObj>();
-        wlock = mcj_alloc<McjReentrantLockObj>();
-    }
-    void mcj_trace(McjGcVisitor& v) override { v.visit(rlock); v.visit(wlock); }
-};
 McjObj* mcj_new_ReentrantReadWriteLock() { return mcj_alloc<McjRWLockObj>(); }
 void rt_RRWL_init(McjObj* self) { mcj_check_null(self); }
 void rt_RRWL_init_Z(McjObj* self, int32_t /*fair*/) { mcj_check_null(self); }
 McjObj* rt_RRWL_readLock(McjObj* self) { return static_cast<McjRWLockObj*>(mcj_check_null(self))->rlock; }
 McjObj* rt_RRWL_writeLock(McjObj* self) { return static_cast<McjRWLockObj*>(mcj_check_null(self))->wlock; }
+int32_t rt_RRWL_isWriteLocked(McjObj* self) {
+    auto* rw = static_cast<McjRWLockObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(rw->mu);
+    return rw->writer_holds > 0 ? 1 : 0;
+}
+int32_t rt_RRWL_isWriteLockedByCurrentThread(McjObj* self) {
+    auto* rw = static_cast<McjRWLockObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(rw->mu);
+    return (rw->writer_holds > 0 && rw->writer_owner == std::this_thread::get_id()) ? 1 : 0;
+}
+int32_t rt_RRWL_getWriteHoldCount(McjObj* self) {
+    auto* rw = static_cast<McjRWLockObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(rw->mu);
+    return (rw->writer_holds > 0 && rw->writer_owner == std::this_thread::get_id()) ? rw->writer_holds : 0;
+}
+int32_t rt_RRWL_getReadLockCount(McjObj* self) {
+    auto* rw = static_cast<McjRWLockObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(rw->mu);
+    return rw->total_readers;
+}
+int32_t rt_RRWL_getReadHoldCount(McjObj* self) {
+    auto* rw = static_cast<McjRWLockObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(rw->mu);
+    return rw->get_reader_hold_locked(std::this_thread::get_id());
+}
 
 struct McjCountDownLatchObj : McjObj {
     std::mutex mu;
@@ -871,6 +1052,29 @@ int64_t rt_TimeUnit_toSeconds(McjObj* self, int64_t d) {
         case 6: return sat_mul_i64(d, 86400LL);
         default: return d;
     }
+}
+static int64_t timeunit_convert_ord(int64_t d, int32_t src, int32_t dst) {
+    static constexpr int64_t kScale[7] = {
+        1LL, 1000LL, 1000000LL, 1000000000LL,
+        60000000000LL, 3600000000000LL, 86400000000000LL
+    };
+    if (src < 0 || src >= 7 || dst < 0 || dst >= 7 || src == dst) return d;
+    if (src > dst) return sat_mul_i64(d, kScale[src] / kScale[dst]);
+    return d / (kScale[dst] / kScale[src]);
+}
+int64_t rt_TimeUnit_toMinutes(McjObj* self, int64_t d) {
+    return timeunit_convert_ord(d, static_cast<McjEnumBase*>(mcj_check_null(self))->enum_ordinal, 4);
+}
+int64_t rt_TimeUnit_toHours(McjObj* self, int64_t d) {
+    return timeunit_convert_ord(d, static_cast<McjEnumBase*>(mcj_check_null(self))->enum_ordinal, 5);
+}
+int64_t rt_TimeUnit_toDays(McjObj* self, int64_t d) {
+    return timeunit_convert_ord(d, static_cast<McjEnumBase*>(mcj_check_null(self))->enum_ordinal, 6);
+}
+int64_t rt_TimeUnit_convert(McjObj* self, int64_t d, McjObj* src) {
+    int32_t dst_ord = static_cast<McjEnumBase*>(mcj_check_null(self))->enum_ordinal;
+    int32_t src_ord = static_cast<McjEnumBase*>(mcj_check_null(src))->enum_ordinal;
+    return timeunit_convert_ord(d, src_ord, dst_ord);
 }
 void rt_TimeUnit_sleep(McjObj* self, int64_t timeout) {
     if (timeout <= 0) return;

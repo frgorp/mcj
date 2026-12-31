@@ -3252,6 +3252,10 @@ MCJ_DEF_EX(MCJ_CLS_java_nio_file_FileSystemNotFoundException, 576, "java/nio/fil
 MCJ_DEF_EX(MCJ_CLS_java_nio_file_ClosedFileSystemException, 577, "java/nio/file/ClosedFileSystemException", "java.nio.file.ClosedFileSystemException", MCJ_CLS_java_lang_IllegalStateException, mcj_new_ClosedFileSystemException);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_DirectoryStream, 578, "java/nio/file/DirectoryStream", "java.nio.file.DirectoryStream", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfDirStream, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_attribute_BasicFileAttributes, 579, "java/nio/file/attribute/BasicFileAttributes", "java.nio.file.attribute.BasicFileAttributes", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet, 580, "java/util/concurrent/CopyOnWriteArraySet", "java.util.concurrent.CopyOnWriteArraySet", MCJ_ACC_PUBLIC, &MCJ_CLS_java_util_AbstractSet, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjSetBase), nullptr, mcj_new_CopyOnWriteArraySet);
+static const McjClassInfo* const kIfRWSubLock[] = { &MCJ_CLS_java_util_concurrent_locks_Lock, &MCJ_CLS_java_io_Serializable };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_ReadLock, 581, "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock", "java.util.concurrent.locks.ReentrantReadWriteLock$ReadLock", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, kIfRWSubLock, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_WriteLock, 582, "java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock", "java.util.concurrent.locks.ReentrantReadWriteLock$WriteLock", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, kIfRWSubLock, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 #undef MCJ_DEF_EX
 
 #undef MCJ_DEFINE_CLASS_INFO
@@ -3481,6 +3485,9 @@ struct ClassRegistry {
             &MCJ_CLS_java_nio_file_ClosedFileSystemException,
             &MCJ_CLS_java_nio_file_DirectoryStream,
             &MCJ_CLS_java_nio_file_attribute_BasicFileAttributes,
+            &MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet,
+            &MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_ReadLock,
+            &MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_WriteLock,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }

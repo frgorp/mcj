@@ -1436,13 +1436,30 @@ void McjMapBase::mcj_trace(McjGcVisitor& v) {
     if (impl) impl->trace(v);
 }
 
+static bool is_cow_set(const McjClassInfo* k) {
+    for (const McjClassInfo* p = k; p; p = p->super_class) {
+        if (p == &MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet) return true;
+    }
+    return false;
+}
+
 McjSetBase::McjSetBase(const McjClassInfo* k) : McjObj(k) {
     const McjClassInfo* mcls = &MCJ_CLS_java_util_HashMap;
+    bool sync = false;
     for (const McjClassInfo* p = k; p; p = p->super_class) {
         if (p->cls_id == MCJ_CID_LINKEDHASHSET) { mcls = &MCJ_CLS_java_util_LinkedHashMap; break; }
         if (p->cls_id == MCJ_CID_TREESET) { mcls = &MCJ_CLS_java_util_TreeMap; break; }
+        if (p == &MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet) {
+            mcls = &MCJ_CLS_java_util_LinkedHashMap;
+            sync = true;
+            break;
+        }
     }
     backing = mcj_alloc<McjMapBase>(mcls);
+    if (sync) {
+        synchronized_ops = true;
+        backing->impl->synchronized_ops = true;
+    }
 }
 McjString* McjSetBase::j_toString() {
     McjGcKeep _mcj_kthis(this);
@@ -1520,7 +1537,9 @@ McjObj* McjSetBase::j_iterator() {
         backing->impl->for_each_kv([&](McjObj* k, McjObj*) { it->snapshot.push_back(k); });
         mod = backing->impl->mod_count;
     }
-    if (!unmodifiable) {
+    if (is_cow_set(klass)) {
+        it->map_unmod = true;
+    } else if (!unmodifiable) {
         it->live_map = backing;
         it->is_map_keys = true;
         it->check_map_mod = false;
@@ -1532,6 +1551,7 @@ McjObj* McjSetBase::j_clone() {
     McjGcKeep _mcj_kthis(this);
     if (klass && klass->hooks && klass->hooks->j_clone) return klass->hooks->j_clone(this);
     auto* c = mcj_alloc<McjSetBase>(klass, static_cast<McjMapBase*>(backing->j_clone()));
+    c->synchronized_ops = synchronized_ops;
     return c;
 }
 void McjSetBase::mcj_trace(McjGcVisitor& v) { v.visit(backing); }
@@ -1613,6 +1633,9 @@ McjObj* mcj_new_CopyOnWriteArrayList() {
     l->synchronized_ops = true;
     return l;
 }
+McjObj* mcj_new_CopyOnWriteArraySet() {
+    return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet);
+}
 McjObj* mcj_new_HashSet() { return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_HashSet); }
 McjObj* mcj_new_LinkedHashSet() { return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_LinkedHashSet); }
 McjObj* mcj_new_TreeSet() { return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_TreeSet); }
@@ -1677,6 +1700,7 @@ void rt_Iterator_remove(McjObj* self) {
         }
         mcj_throw_uoe();
     }
+    if (it->map_unmod && !it->live_map) mcj_throw_uoe();
     if (it->last_ret < 0) mcj_throw_ise();
     if (it->dyn_list) {
         auto rem_fn = find_user_method_rec(it->dyn_list->klass, "remove", "(I)Ljava/lang/Object;");
@@ -1812,7 +1836,8 @@ void rt_ListIterator_set(McjObj* self, McjObj* e) {
         mcj_throw_uoe("ListIterator.set");
     }
     if (it->dyn_list) {
-        if (it->last_ret < 0) mcj_throw_ise();
+        if (it->map_unmod && !it->live_map) mcj_throw_uoe();
+    if (it->last_ret < 0) mcj_throw_ise();
         auto set_fn = find_user_method_rec(it->dyn_list->klass, "set", "(ILjava/lang/Object;)Ljava/lang/Object;");
         if (!set_fn) mcj_throw_uoe();
         McjSlot a[2]{}; a[0].i = it->last_ret; a[1].r = e;
@@ -1820,6 +1845,7 @@ void rt_ListIterator_set(McjObj* self, McjObj* e) {
         return;
     }
     if (!it->live_list || it->live_list->unmodifiable) mcj_throw_uoe();
+    if (it->map_unmod && !it->live_map) mcj_throw_uoe();
     if (it->last_ret < 0) mcj_throw_ise();
     list_root(it->live_list)->items[static_cast<size_t>(list_off(it->live_list) + it->last_ret)] = e;
 }
@@ -2199,41 +2225,64 @@ int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
     return 0;
 }
 int32_t rt_Collection_removeAll(McjObj* self, McjObj* col) {
+    McjGcKeep _mcj_kself(self), _mcj_kcol(col);
     mcj_check_null(self);
     mcj_check_null(col);
     bool mod = false;
+    bool cow = is_cow_set(self->klass) || self->klass->cls_id == MCJ_CID_COPY_ON_WRITE_ARRAYLIST;
     McjObj* it = self->j_iterator();
+    McjGcKeep _mcj_kit(it);
     while (it->j_hasNext()) {
-        if (rt_Collection_contains(col, it->j_next())) {
-            rt_Iterator_remove(it);
-            mod = true;
+        McjObj* e = it->j_next();
+        if (rt_Collection_contains(col, e)) {
+            if (cow) {
+                if (rt_Collection_remove_Obj(self, e)) mod = true;
+            } else {
+                rt_Iterator_remove(it);
+                mod = true;
+            }
         }
     }
     return mod ? 1 : 0;
 }
 int32_t rt_Collection_retainAll(McjObj* self, McjObj* col) {
+    McjGcKeep _mcj_kself(self), _mcj_kcol(col);
     mcj_check_null(self);
     mcj_check_null(col);
     bool mod = false;
+    bool cow = is_cow_set(self->klass) || self->klass->cls_id == MCJ_CID_COPY_ON_WRITE_ARRAYLIST;
     McjObj* it = self->j_iterator();
+    McjGcKeep _mcj_kit(it);
     while (it->j_hasNext()) {
-        if (!rt_Collection_contains(col, it->j_next())) {
-            rt_Iterator_remove(it);
-            mod = true;
+        McjObj* e = it->j_next();
+        if (!rt_Collection_contains(col, e)) {
+            if (cow) {
+                if (rt_Collection_remove_Obj(self, e)) mod = true;
+            } else {
+                rt_Iterator_remove(it);
+                mod = true;
+            }
         }
     }
     return mod ? 1 : 0;
 }
 int32_t rt_Collection_removeIf(McjObj* self, McjObj* pred) {
-    McjGcKeep _mcj_kself(self);
+    McjGcKeep _mcj_kself(self), _mcj_kpred(pred);
     mcj_check_null(self);
     mcj_check_null(pred);
     bool mod = false;
+    bool cow = is_cow_set(self->klass) || self->klass->cls_id == MCJ_CID_COPY_ON_WRITE_ARRAYLIST;
     McjObj* it = self->j_iterator();
+    McjGcKeep _mcj_kit(it);
     while (it->j_hasNext()) {
-        if (pred->j_test(it->j_next())) {
-            rt_Iterator_remove(it);
-            mod = true;
+        McjObj* e = it->j_next();
+        if (pred->j_test(e)) {
+            if (cow) {
+                if (rt_Collection_remove_Obj(self, e)) mod = true;
+            } else {
+                rt_Iterator_remove(it);
+                mod = true;
+            }
         }
     }
     return mod ? 1 : 0;
