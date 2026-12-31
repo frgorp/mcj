@@ -2319,6 +2319,7 @@ static McjMonitor* get_or_create_monitor(McjObj* obj) {
 
 void mcj_monitorenter(McjObj* obj) {
     mcj_check_null(obj);
+    McjGcKeep _ko(obj);
     McjMonitor* m = get_or_create_monitor(obj);
     std::thread::id self = std::this_thread::get_id();
     std::unique_lock<std::mutex> lk(m->mu);
@@ -2333,6 +2334,7 @@ void mcj_monitorenter(McjObj* obj) {
 
 void mcj_monitorexit(McjObj* obj) {
     mcj_check_null(obj);
+    McjGcKeep _ko(obj);
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
     if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
     std::thread::id self = std::this_thread::get_id();
@@ -2350,6 +2352,7 @@ void mcj_monitorexit(McjObj* obj) {
 
 bool mcj_monitor_is_held_by_current_thread(McjObj* obj) {
     if (!obj) return false;
+    McjGcKeep _ko(obj);
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
     if (!m) return false;
     std::lock_guard<std::mutex> lk(m->mu);
@@ -2384,6 +2387,7 @@ WaitQueue& wait_queue() {
 
 void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
     mcj_check_null(obj);
+    McjGcKeep _ko(obj);
     if (timeout_ms < 0) mcj_throw_iae("timeout value is negative");
     if (nanos < 0 || nanos > 999999) mcj_throw_iae("nanosecond timeout value out of range");
 
@@ -2428,6 +2432,7 @@ void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
 
 void mcj_object_notify(McjObj* obj) {
     mcj_check_null(obj);
+    McjGcKeep _ko(obj);
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
     if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
     std::lock_guard<std::mutex> lk(m->mu);
@@ -2439,6 +2444,7 @@ void mcj_object_notify(McjObj* obj) {
 
 void mcj_object_notify_all(McjObj* obj) {
     mcj_check_null(obj);
+    McjGcKeep _ko(obj);
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
     if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
     std::lock_guard<std::mutex> lk(m->mu);

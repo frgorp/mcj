@@ -822,22 +822,20 @@ void rt_Arrays_sort_Obj(McjObj* a) {
 void rt_Arrays_sort_Obj_range(McjObj* a, int32_t from, int32_t to) {
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(a));
     check_range(arr->length, from, to);
+    McjGcKeep _ka(arr);
 #if MCJ_GC_MODE != 0
-    McjObjArray* volatile _keep = nullptr;
+    McjObjArray* keep_arr = nullptr;
     if (to - from > 1) {
-        auto* k = static_cast<McjObjArray*>(mcj_new_obj_array(&MCJ_CLS_java_lang_Object, to - from));
-        std::copy(arr->elems.begin() + from, arr->elems.begin() + to, k->elems.begin());
-        _keep = k;
+        keep_arr = static_cast<McjObjArray*>(mcj_new_obj_array(&MCJ_CLS_java_lang_Object, to - from));
+        std::copy(arr->elems.begin() + from, arr->elems.begin() + to, keep_arr->elems.begin());
     }
+    McjGcKeep _kk(keep_arr);
 #endif
     std::stable_sort(arr->elems.begin() + from, arr->elems.begin() + to,
                      [](McjObj* x, McjObj* y) {
                          mcj_check_null(x);
                          return x->j_compareTo(y) < 0;
                      });
-#if MCJ_GC_MODE != 0
-    (void)_keep;
-#endif
 }
 void rt_Arrays_sort_Obj_Cmp(McjObj* a, McjObj* cmp) {
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(a));
@@ -850,21 +848,19 @@ void rt_Arrays_sort_Obj_range_Cmp(McjObj* a, int32_t from, int32_t to, McjObj* c
     }
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(a));
     check_range(arr->length, from, to);
+    McjGcKeep _ka(arr), _kc(cmp);
 #if MCJ_GC_MODE != 0
-    McjObjArray* volatile _keep = nullptr;
+    McjObjArray* keep_arr = nullptr;
     if (to - from > 1) {
-        auto* k = static_cast<McjObjArray*>(mcj_new_obj_array(&MCJ_CLS_java_lang_Object, to - from));
-        std::copy(arr->elems.begin() + from, arr->elems.begin() + to, k->elems.begin());
-        _keep = k;
+        keep_arr = static_cast<McjObjArray*>(mcj_new_obj_array(&MCJ_CLS_java_lang_Object, to - from));
+        std::copy(arr->elems.begin() + from, arr->elems.begin() + to, keep_arr->elems.begin());
     }
+    McjGcKeep _kk(keep_arr);
 #endif
     std::stable_sort(arr->elems.begin() + from, arr->elems.begin() + to,
                      [cmp](McjObj* x, McjObj* y) {
                          return cmp->j_compare(x, y) < 0;
                      });
-#if MCJ_GC_MODE != 0
-    (void)_keep;
-#endif
 }
 
 template <typename T, typename Cmp>

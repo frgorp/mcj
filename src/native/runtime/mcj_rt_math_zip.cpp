@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -2332,6 +2333,7 @@ static bool pread_all(int fd, uint8_t* dst, size_t len, uint64_t off) {
     size_t got = 0;
     while (got < len) {
         ssize_t r = ::pread(fd, dst + got, len - got, static_cast<off_t>(off + got));
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return false;
         got += static_cast<size_t>(r);
     }
@@ -2439,6 +2441,7 @@ void rt_ZipFile_init_FCs(McjObj* self, McjObj* file_obj, McjObj* /*cs*/) { rt_Zi
 void rt_ZipFile_init_FI(McjObj* self, McjObj* file_obj, int32_t /*mode*/) { rt_ZipFile_init_S(self, rt_File_getPath(file_obj)); }
 McjObj* rt_ZipFile_entries(McjObj* self) {
     auto* zf = static_cast<McjZipFileObj*>(mcj_check_null(self));
+    McjGcKeep _kzf(zf);
     if (zf->fd < 0) mcj_throw_ise("zip file closed");
     McjObj* list = mcj_new_ArrayList();
     for (const auto& r : zf->records) rt_Collection_add(list, record_to_entry(r));
@@ -2446,6 +2449,7 @@ McjObj* rt_ZipFile_entries(McjObj* self) {
 }
 McjObj* rt_ZipFile_getEntry(McjObj* self, McjObj* name_obj) {
     auto* zf = static_cast<McjZipFileObj*>(mcj_check_null(self));
+    McjGcKeep _kzf(zf);
     if (zf->fd < 0) mcj_throw_ise("zip file closed");
     if (!name_obj) return nullptr;
     auto it = zf->index.find(static_cast<McjString*>(name_obj)->to_utf8());
@@ -2455,6 +2459,7 @@ McjObj* rt_ZipFile_getEntry(McjObj* self, McjObj* name_obj) {
 McjObj* rt_ZipFile_getInputStream(McjObj* self, McjObj* entry_obj) {
     auto* zf = static_cast<McjZipFileObj*>(mcj_check_null(self));
     auto* ze = static_cast<McjZipEntryObj*>(mcj_check_null(entry_obj));
+    McjGcKeep _kzf(zf);
     if (zf->fd < 0) mcj_throw_ise("zip file closed");
     if (!ze->name) return nullptr;
     auto it = zf->index.find(ze->name->to_utf8());
@@ -2493,6 +2498,7 @@ McjObj* rt_ZipFile_getInputStream(McjObj* self, McjObj* entry_obj) {
     } else {
         mcj_throw_zip("Unsupported ZIP compression method");
     }
+    McjGcKeep _ko(out_arr);
     McjObj* bais = mcj_new_ByteArrayInputStream();
     rt_BAIS_init_B(bais, out_arr);
     return bais;

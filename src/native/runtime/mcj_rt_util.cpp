@@ -1011,6 +1011,7 @@ struct McjMapKeySetObj : McjSetBase {
 struct McjMapEntrySetObj : McjSetBase {
     explicit McjMapEntrySetObj(McjMapBase* m) : McjSetBase(&MCJ_CLS_java_util_Set, m) {}
     int32_t j_hashCode() override {
+        McjGcKeep _kself(this), _kb(backing);
         ColDepthGuard dg;
         std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
         if (synchronized_ops || backing->impl->synchronized_ops) lk.lock();
@@ -1068,6 +1069,7 @@ struct McjMapEntrySetObj : McjSetBase {
         return it;
     }
     McjString* j_toString() override {
+        McjGcKeep _kself(this), _kb(backing);
         std::string out = "[";
         bool first = true;
         backing->impl->for_each_kv([&](McjObj* k, McjObj* v) {
@@ -1126,6 +1128,7 @@ struct McjMapValuesObj : McjObj {
         return it;
     }
     McjString* j_toString() override {
+        McjGcKeep _kself(this), _kb(backing);
         std::string out = "[";
         bool first = true;
         backing->impl->for_each_kv([&](McjObj*, McjObj* v) {
@@ -1699,10 +1702,11 @@ void rt_Iterator_remove(McjObj* self) {
     if (it->live_pq) {
         if (it->live_pq->mod_count != it->expected_mod) mcj_throw_cme();
         McjObj* target = it->snapshot[static_cast<size_t>(it->last_ret)];
+        McjGcKeep _kpq(it->live_pq), _kt(target);
         auto& h = it->live_pq->heap;
         for (size_t i = 0; i < h.size(); ++i) {
             if (h[i] == target || java_eq(h[i], target)) {
-                h.erase(h.begin() + static_cast<ptrdiff_t>(i));
+                { McjGcDeferGuard _gd; h.erase(h.begin() + static_cast<ptrdiff_t>(i)); }
                 std::make_heap(h.begin(), h.end(),
                                [cmp = it->live_pq->comparator](McjObj* a, McjObj* b) { return cmp_objs(a, b, cmp) > 0; });
                 ++it->live_pq->mod_count;
@@ -2522,18 +2526,16 @@ void rt_List_sort(McjObj* self, McjObj* cmp) {
         auto* snap = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
         McjObj* it = self->j_iterator();
         while (it->j_hasNext()) { McjObj* e = it->j_next(); McjGcDeferGuard _gd; snap->items.push_back(e); }
+        McjGcKeep _ksnap(snap), _kc(cmp);
 #if MCJ_GC_MODE != 0
-        McjListBase* volatile _keep = nullptr;
+        McjListBase* keep_list = nullptr;
         if (snap->items.size() > 1u) {
-            auto* k = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
-            { McjGcDeferGuard _gd; k->items = snap->items; }
-            _keep = k;
+            keep_list = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+            { McjGcDeferGuard _gd; keep_list->items = snap->items; }
         }
+        McjGcKeep _kk(keep_list);
 #endif
         std::stable_sort(snap->items.begin(), snap->items.end(), [cmp](McjObj* a, McjObj* b) { return cmp_objs(a, b, cmp) < 0; });
-#if MCJ_GC_MODE != 0
-        (void)_keep;
-#endif
         for (size_t i = 0; i < snap->items.size(); ++i) rt_List_set(self, static_cast<int32_t>(i), snap->items[i]);
         return;
     }
@@ -2542,19 +2544,17 @@ void rt_List_sort(McjObj* self, McjObj* cmp) {
     int32_t n = list_len(l);
     int32_t off = list_off(l);
     McjListBase* r = list_root(l);
+    McjGcKeep _kr(r), _kc(cmp);
 #if MCJ_GC_MODE != 0
-    McjListBase* volatile _keep = nullptr;
+    McjListBase* keep_list = nullptr;
     if (n > 1) {
-        auto* k = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
-        { McjGcDeferGuard _gd; k->items.assign(r->items.begin() + off, r->items.begin() + off + n); }
-        _keep = k;
+        keep_list = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+        { McjGcDeferGuard _gd; keep_list->items.assign(r->items.begin() + off, r->items.begin() + off + n); }
     }
+    McjGcKeep _kk(keep_list);
 #endif
     std::stable_sort(r->items.begin() + off, r->items.begin() + off + n,
                      [cmp](McjObj* a, McjObj* b) { return cmp_objs(a, b, cmp) < 0; });
-#if MCJ_GC_MODE != 0
-    (void)_keep;
-#endif
     // Per JDK-8340572, sorting the root list increments modCount; sorting a subList does not.
     if (!l->sub_root) ++l->mod_count;
 }
@@ -3041,6 +3041,7 @@ void rt_Map_putAll(McjObj* self, McjObj* other) {
             }
         } else {
             MCJ_MAP_LOCK(m);
+            McjGcKeep _ko(om);
             om->impl->for_each_kv([&](McjObj* k, McjObj* v) { m->impl->put(k, v); });
         }
         return;
@@ -5320,6 +5321,7 @@ McjObj* rt_Map_comparator(McjObj* self) {
 }
 McjObj* rt_Map_subMap(McjObj* self, McjObj* from, McjObj* to) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    McjGcKeep _km(m), _kf(from), _kt(to);
     if (cmp_objs(from, to, m->impl->comparator) > 0) mcj_throw_iae("fromKey > toKey");
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
     out->impl->comparator = m->impl->comparator;
@@ -5340,6 +5342,7 @@ McjObj* rt_Map_subMap(McjObj* self, McjObj* from, McjObj* to) {
 }
 McjObj* rt_Map_headMap(McjObj* self, McjObj* to) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    McjGcKeep _km(m), _kt(to);
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
     out->impl->comparator = m->impl->comparator;
     if (m->impl->mode == MapMode::TREE) {
@@ -5357,6 +5360,7 @@ McjObj* rt_Map_headMap(McjObj* self, McjObj* to) {
 }
 McjObj* rt_Map_tailMap(McjObj* self, McjObj* from) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    McjGcKeep _km(m), _kf(from);
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
     out->impl->comparator = m->impl->comparator;
     if (m->impl->mode == MapMode::TREE) {

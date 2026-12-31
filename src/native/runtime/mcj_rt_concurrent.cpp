@@ -124,6 +124,8 @@ struct McjThreadImpl {
     bool started = false;
     bool alive = false;
     bool finished = false;
+    bool joining = false;
+    bool joined = false;
     std::atomic<bool> interrupted_shadow{false};
     std::atomic<bool>* interrupt_flag_ptr = nullptr;
     std::atomic<std::condition_variable*>* waiting_cv_ptr = nullptr;
@@ -158,6 +160,7 @@ void McjThread::j_run() {
 }
 
 McjString* McjThread::j_toString() {
+    McjGcKeep _kt(this);
     if (klass && klass->hooks && klass->hooks->j_toString) return static_cast<McjString*>(klass->hooks->j_toString(this));
     std::string nm = "Thread";
     int32_t prio = 5;
@@ -183,12 +186,14 @@ void rt_Thread_init(McjObj* self) {
 
 void rt_Thread_init_R(McjObj* self, McjObj* target) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     std::lock_guard<std::mutex> lk(t->impl->mu);
     t->impl->target = target;
 }
 
 void rt_Thread_init_S(McjObj* self, McjObj* name) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     if (!name) mcj_throw_npe("name cannot be null");
     std::lock_guard<std::mutex> lk(t->impl->mu);
     t->impl->name = static_cast<McjString*>(name);
@@ -196,6 +201,7 @@ void rt_Thread_init_S(McjObj* self, McjObj* name) {
 
 void rt_Thread_init_RS(McjObj* self, McjObj* target, McjObj* name) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     if (!name) mcj_throw_npe("name cannot be null");
     std::lock_guard<std::mutex> lk(t->impl->mu);
     t->impl->target = target;
@@ -204,6 +210,7 @@ void rt_Thread_init_RS(McjObj* self, McjObj* target, McjObj* name) {
 
 void rt_Thread_start(McjObj* self) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     McjThreadImpl* imp = t->impl;
     {
         std::lock_guard<std::mutex> lk(imp->mu);
@@ -269,38 +276,58 @@ void rt_Thread_run(McjObj* self) {
 
 void rt_Thread_join_J(McjObj* self, int64_t ms) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     if (ms < 0) mcj_throw_iae("timeout value is negative");
     if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
         mcj_throw_interrupted();
     }
+    const bool timed = (ms > 0);
+    const auto deadline = timed ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(ms))
+                                : std::chrono::steady_clock::time_point{};
     McjThreadImpl* imp = t->impl;
     std::unique_lock<std::mutex> lk(imp->mu);
-    if (!imp->started || imp->finished) {
-        if (imp->worker.joinable() && imp->worker.get_id() != std::this_thread::get_id()) {
-            lk.unlock();
-            imp->worker.join();
+    if (!imp->started) return;
+
+    bool interrupted = false;
+    if (!imp->finished) {
+        mcj_rt_internal::thread_set_waiting_cv(&imp->done_cv);
+        auto pred = [&]() {
+            return imp->finished || mcj_rt_internal::thread_is_interrupted();
+        };
+        if (!timed) {
+            imp->done_cv.wait(lk, pred);
+        } else {
+            imp->done_cv.wait_until(lk, deadline, pred);
         }
-        return;
+        mcj_rt_internal::thread_set_waiting_cv(nullptr);
+        interrupted = mcj_rt_internal::thread_check_and_clear_interrupt();
     }
 
-    mcj_rt_internal::thread_set_waiting_cv(&imp->done_cv);
-    if (ms == 0) {
-        imp->done_cv.wait(lk, [&]() {
-            return imp->finished || mcj_rt_internal::thread_is_interrupted();
-        });
-    } else {
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-        imp->done_cv.wait_until(lk, deadline, [&]() {
-            return imp->finished || mcj_rt_internal::thread_is_interrupted();
-        });
+    if (imp->finished && !interrupted && imp->worker.get_id() != std::this_thread::get_id()) {
+        if (imp->worker.joinable()) {
+            std::thread w = std::move(imp->worker);
+            imp->joining = true;
+            lk.unlock();
+            w.join();
+            lk.lock();
+            imp->joining = false;
+            imp->joined = true;
+            imp->done_cv.notify_all();
+        } else if (imp->joining && !imp->joined && !interrupted) {
+            mcj_rt_internal::thread_set_waiting_cv(&imp->done_cv);
+            auto jpred = [&]() {
+                return imp->joined || mcj_rt_internal::thread_is_interrupted();
+            };
+            if (!timed) {
+                imp->done_cv.wait(lk, jpred);
+            } else {
+                imp->done_cv.wait_until(lk, deadline, jpred);
+            }
+            mcj_rt_internal::thread_set_waiting_cv(nullptr);
+            interrupted = mcj_rt_internal::thread_check_and_clear_interrupt();
+        }
     }
-    mcj_rt_internal::thread_set_waiting_cv(nullptr);
-
-    bool interrupted = mcj_rt_internal::thread_check_and_clear_interrupt();
-    bool can_join = imp->finished && imp->worker.joinable() &&
-                    imp->worker.get_id() != std::this_thread::get_id();
     lk.unlock();
-    if (can_join) imp->worker.join();
     if (interrupted) mcj_throw_interrupted();
 }
 
@@ -308,6 +335,7 @@ void rt_Thread_join(McjObj* self) { rt_Thread_join_J(self, 0); }
 
 void rt_Thread_interrupt(McjObj* self) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     McjThreadImpl* imp = t->impl;
     std::condition_variable* cv_to_wake = nullptr;
     {
@@ -327,6 +355,7 @@ void rt_Thread_interrupt(McjObj* self) {
 
 int32_t rt_Thread_isInterrupted(McjObj* self) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     std::lock_guard<std::mutex> lk(t->impl->mu);
     if (t->impl->interrupt_flag_ptr) {
         return t->impl->interrupt_flag_ptr->load(std::memory_order_acquire) ? 1 : 0;
@@ -340,18 +369,21 @@ int32_t rt_Thread_interrupted() {
 
 int32_t rt_Thread_isAlive(McjObj* self) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     std::lock_guard<std::mutex> lk(t->impl->mu);
     return t->impl->alive ? 1 : 0;
 }
 
 McjObj* rt_Thread_getName(McjObj* self) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     std::lock_guard<std::mutex> lk(t->impl->mu);
     return t->impl->name;
 }
 
 void rt_Thread_setName(McjObj* self, McjObj* name) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     if (!name) mcj_throw_npe("name cannot be null");
     std::lock_guard<std::mutex> lk(t->impl->mu);
     t->impl->name = static_cast<McjString*>(name);
@@ -364,6 +396,7 @@ int64_t rt_Thread_getId(McjObj* self) {
 
 void rt_Thread_setDaemon(McjObj* self, int32_t on) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     std::lock_guard<std::mutex> lk(t->impl->mu);
     if (t->impl->alive) mcj_throw_iae("cannot setDaemon on active thread");
     t->impl->daemon = (on != 0);
@@ -371,12 +404,14 @@ void rt_Thread_setDaemon(McjObj* self, int32_t on) {
 
 int32_t rt_Thread_isDaemon(McjObj* self) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     std::lock_guard<std::mutex> lk(t->impl->mu);
     return t->impl->daemon ? 1 : 0;
 }
 
 void rt_Thread_setPriority(McjObj* self, int32_t p) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     if (p < 1 || p > 10) mcj_throw_iae("priority out of range");
     std::lock_guard<std::mutex> lk(t->impl->mu);
     t->impl->priority = p;
@@ -384,6 +419,7 @@ void rt_Thread_setPriority(McjObj* self, int32_t p) {
 
 int32_t rt_Thread_getPriority(McjObj* self) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
     std::lock_guard<std::mutex> lk(t->impl->mu);
     return t->impl->priority;
 }
