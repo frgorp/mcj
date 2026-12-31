@@ -6,6 +6,7 @@
 #include "java/codegen.h"
 #include "java/parser.h"
 #include "java/sema.h"
+#include "native/aot_types.h"
 
 #include <algorithm>
 #include <cctype>
@@ -454,13 +455,44 @@ bool mcj_supports_gc_flag(const std::string& self_exe) {
     return cached == 1;
 }
 
+std::string host_cpu_sig() {
+    std::ifstream f("/proc/cpuinfo");
+    if (!f) return "unknown";
+    std::string line, sig;
+    while (std::getline(f, line)) {
+        if (line.empty() && !sig.empty()) break; // stop after processor 0
+        if (line.rfind("model name", 0) == 0 || line.rfind("flags", 0) == 0 ||
+            line.rfind("Features", 0) == 0 || line.rfind("CPU part", 0) == 0) {
+            sig += line;
+            sig.push_back('\n');
+        }
+    }
+    return sig.empty() ? "unknown" : hex64(fnv1a_64(sig));
+}
+
+std::string aot_opts_cache_sig() {
+    AotOptFlags flags{};
+    const char* env_opts = std::getenv("MCJ_AOT_OPTS");
+    if (env_opts && *env_opts) {
+        bool list = false;
+        std::string parse_err;
+        if (!parse_aot_opt_spec(env_opts, /*host=*/true, flags, list, parse_err) || list) {
+            return "opt_raw=" + std::string(env_opts);
+        }
+    }
+    std::string sig = "opt=" + std::to_string(flags.mask());
+    if (flags.native_cpu) sig += "|cpu=" + host_cpu_sig();
+    return sig;
+}
+
 // Execute an Android SDK Java tool (`apksigner`, `d8`, `r8`) by dogfooding `mcj aot` (using its
 // default optimization level, `-O3`) into a cached native ELF under
 // `~/.cache/mcj/native-tools/<name>-<hash>` (or `MCJ_NATIVE_TOOLS_DIR`), keyed by JAR + main class
-// + gc mode + mcj binary. Auto-compiles on demand by default; falls back cleanly to `jvm_cmd`
-// (recording a `.fail` marker so subsequent builds skip native with ~0 ms overhead) unless
-// `MCJ_NO_JAVA_FALLBACK=1` is set. Set `MCJ_NATIVE_TOOLS=0` to force JVM directly, or
-// `MCJ_NATIVE_TOOLS=1` to ignore a cached `.fail` marker and force native retry.
+// + gc mode + resolved MCJ_AOT_OPTS (+ host CPU when native-cpu is enabled) + mcj binary.
+// Auto-compiles on demand by default; falls back cleanly to `jvm_cmd` (recording a `.fail` marker
+// so subsequent builds skip native with ~0 ms overhead) unless `MCJ_NO_JAVA_FALLBACK=1` is set.
+// Set `MCJ_NATIVE_TOOLS=0` to force JVM directly, or `MCJ_NATIVE_TOOLS=1` to ignore a cached
+// `.fail` marker and force native retry.
 bool run_sdk_tool_aot_or_jvm(
     const std::string& tool_name,
     const std::string& jar_path,
@@ -483,8 +515,9 @@ bool run_sdk_tool_aot_or_jvm(
         if (!self_exe.empty() && fs::is_regular_file(self_exe, ec)) {
             bool has_gc = mcj_supports_gc_flag(self_exe);
             std::ostringstream key_ss;
-            key_ss << "v2|" << tool_name << "|" << jar_path << "|" << file_stat_sig(jar_path)
+            key_ss << "v3|" << tool_name << "|" << jar_path << "|" << file_stat_sig(jar_path)
                    << "|" << main_class << "|" << (has_gc ? gc_mode : "default")
+                   << "|" << aot_opts_cache_sig()
                    << "|" << file_stat_sig(self_exe);
             std::string key = hex64(fnv1a_64(key_ss.str()));
 
