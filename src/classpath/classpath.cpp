@@ -156,7 +156,7 @@ void Classpath::save_index_cache(const std::string& cache_file, uint64_t sig, co
         put_u16(b, uint16_t(c.inner_classes.size()));
         for (const auto& in : c.inner_classes) put_str(b, in);
     }
-    write_file_bytes(cache_file, b);
+    write_file_bytes_atomic(cache_file, b);
 }
 
 void Classpath::insert_all(std::vector<ClassSummary>&& list) {

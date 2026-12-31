@@ -11,6 +11,8 @@
 #include <thread>
 #include <atomic>
 #include <unordered_set>
+#include <fcntl.h>
+#include <functional>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -94,6 +96,43 @@ bool write_file_bytes(const std::string& path, const uint8_t* data, size_t len) 
 
 bool write_file_bytes(const std::string& path, const std::vector<uint8_t>& data) {
     return write_file_bytes(path, data.data(), data.size());
+}
+
+bool write_file_bytes_atomic(const std::string& path, const uint8_t* data, size_t len) {
+    fs::path p(path);
+    if (p.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        if (!fs::is_directory(p.parent_path(), ec)) return false;
+    }
+    static std::atomic<uint64_t> s_tmp_seq{0};
+    size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    std::string tmp = path + ".tmp." + std::to_string(getpid()) + "." +
+                      std::to_string(tid_hash) + "." + std::to_string(seq);
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) return false;
+    FILE* f = ::fdopen(fd, "wb");
+    if (!f) {
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    bool write_ok = (len == 0) || (std::fwrite(data, 1, len, f) == len);
+    bool close_ok = (std::fclose(f) == 0);
+    if (!write_ok || !close_ok) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool write_file_bytes_atomic(const std::string& path, const std::vector<uint8_t>& data) {
+    return write_file_bytes_atomic(path, data.data(), data.size());
 }
 
 uint64_t fnv1a_64(const void* data, size_t len, uint64_t seed) {

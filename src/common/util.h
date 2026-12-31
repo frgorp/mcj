@@ -48,6 +48,8 @@ bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out);
 bool read_file_string(const std::string& path, std::string& out);
 bool write_file_bytes(const std::string& path, const uint8_t* data, size_t len);
 bool write_file_bytes(const std::string& path, const std::vector<uint8_t>& data);
+bool write_file_bytes_atomic(const std::string& path, const uint8_t* data, size_t len);
+bool write_file_bytes_atomic(const std::string& path, const std::vector<uint8_t>& data);
 
 // Hashing
 uint64_t fnv1a_64(const void* data, size_t len, uint64_t seed = 14695981039346656037ULL);
