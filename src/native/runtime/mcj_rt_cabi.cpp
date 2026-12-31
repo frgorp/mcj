@@ -148,6 +148,9 @@ const void* mcjc_mcjobj_ptr_typeinfo() { return &typeid(McjObj*); }
 McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_size) {
     if (base_kind == MCJ_BASE_OBJ) [[likely]] return alloc_subobj_impl<McjObj>(ci, total_size);
     switch (base_kind) {
+#ifdef MCJ_PLUGIN_HOST
+        case MCJ_BASE_URL_LOADER:           return alloc_subobj_impl<McjUrlClassLoaderObj>(ci, total_size);
+#endif
         case MCJ_BASE_OBJ:                  return alloc_subobj_impl<McjObj>(ci, total_size);
         case MCJ_BASE_THROWABLE:            return alloc_subobj_impl<McjThrowable>(ci, total_size);
         case MCJ_BASE_ENUM:                 return alloc_subobj_impl<McjEnumBase>(ci, total_size);

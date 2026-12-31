@@ -193,6 +193,19 @@ AotContext::AotContext(const AotProgram& program, AotOptFlags flags) : opts(flag
     init_builtins();
 }
 
+void AotContext::enable_plugin_builtins() {
+    builtin_classes_.at("java/net/URLClassLoader").cpp_struct = "McjUrlClassLoaderObj";
+    auto add = [&](const char* cls, const char* name, const char* desc, const char* sym, uint32_t flags) {
+        builtin_methods_by_sig_[std::string(name) + "#" + desc].push_back(builtin_methods_.size());
+        builtin_methods_.push_back({cls, name, desc, sym, flags});
+    };
+    add("java/lang/ClassLoader", "<init>", "()V", "rt_ClassLoader_init", MCJ_BM_CTOR);
+    add("java/lang/ClassLoader", "<init>", "(Ljava/lang/ClassLoader;)V", "rt_ClassLoader_init_CL", MCJ_BM_CTOR);
+    add("java/lang/ClassLoader", "defineClass", "(Ljava/lang/String;[BII)Ljava/lang/Class;",
+        "rt_ClassLoader_defineClass", MCJ_BM_VIRTUAL);
+    add("java/net/URLClassLoader", "addURL", "(Ljava/net/URL;)V", "rt_URLClassLoader_addURL", MCJ_BM_VIRTUAL);
+}
+
 void AotContext::init_builtins() {
     auto add_cls = [&](const char* name, const char* cpp_s, const char* ci_s,
                        const char* sup, const char* alloc_f) {

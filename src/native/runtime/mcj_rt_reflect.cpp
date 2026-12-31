@@ -513,6 +513,9 @@ McjObj* rt_Class_getResourceAsStream(McjObj* self, McjObj* name_obj) {
 McjObj* rt_Class_getClassLoader(McjObj* self) {
     const McjClassInfo* ci = as_ci(self);
     if (ci->cls_id < MCJ_CID_USER_BASE) return nullptr;
+#ifdef MCJ_PLUGIN_HOST
+    if (auto* loader = mcj_plugin_defining_loader(ci)) return loader;
+#endif
     return rt_ClassLoader_getSystemClassLoader();
 }
 
@@ -642,7 +645,7 @@ McjObj* rt_ClassLoader_getSystemResourceAsStream(McjObj* name_obj) {
 
 #ifdef MCJ_PLUGIN_HOST
 McjObj* rt_ClassLoader_loadClass(McjObj* self, McjObj* name_obj) {
-    if (self && self->klass == &MCJ_CLS_java_net_URLClassLoader)
+    if (dynamic_cast<McjUrlClassLoaderObj*>(self) || mcj_has_plugin_classes(self))
         return rt_URLClassLoader_loadClass(self, name_obj);
     return registered_class(name_obj);
 }

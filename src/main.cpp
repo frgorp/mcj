@@ -52,9 +52,10 @@ void print_usage() {
         "  --native <out>             AOT-compile to native ELF binary (or .so with --shared)\n"
         "  --target <arch>            AOT target: host (default) or android-arm64 (NDK)\n"
         "  --shared                   AOT-compile as shared library (.so) instead of executable\n"
-        "  --allow-plugins            mcj aot: trusted Linux plugin host (experimental; retains all classes)\n"
+        "  --open-world, --allow-plugins  mcj aot: trusted Linux plugin host (retains all classes)\n"
+        "  --open-pkg PREFIX          Open only this host package and descendants (repeatable)\n"
         "  --emit-host-manifest PATH  Host ABI manifest (default: <output>.mcjhost)\n"
-        "  --plugin-host PATH         mcj aot --shared: import host ABI instead of linking runtime\n"
+        "  --plugin-host PATH         --shared: import host ABI, then ordered parent ABIs (repeatable)\n"
         "  --main <class>             Explicit main class for AOT entry point (overrides MANIFEST.MF)\n"
         "  --keep <class|glob>        Preserve class/package pattern during AOT tree-shaking (repeatable)\n"
         "  --all-classes              Disable AOT reachability tree-shaking\n"
@@ -507,9 +508,20 @@ int run_aot_subcommand(int argc, char** argv) {
         else if (a == "--main" && i + 1 < args.size()) opts.main_class = args[++i];
         else if (a == "--target" && i + 1 < args.size()) opts.target = args[++i];
         else if (a == "--shared") opts.shared_lib = true;
-        else if (a == "--allow-plugins") opts.allow_plugins = true;
+        else if (a == "--allow-plugins" || a == "--open-world") opts.allow_plugins = true;
+        else if (a == "--open-pkg" && i + 1 < args.size()) {
+            auto prefix = mcj::dot_to_slash(args[++i]);
+            if (prefix.empty() || prefix.front() == '/' || prefix.back() == '/' ||
+                prefix.find("//") != std::string::npos || prefix.find_first_of("*;[ ") != std::string::npos) {
+                std::cerr << "mcj aot: --open-pkg expects a package prefix (e.g. app.api)\n";
+                return 1;
+            }
+            opts.allow_plugins = true;
+            opts.open_packages.push_back(prefix);
+            keep_patterns.push_back(prefix + "/**");
+        }
         else if (a == "--emit-host-manifest" && i + 1 < args.size()) opts.host_manifest = args[++i];
-        else if (a == "--plugin-host" && i + 1 < args.size()) opts.plugin_host = args[++i];
+        else if (a == "--plugin-host" && i + 1 < args.size()) opts.plugin_hosts.push_back(args[++i]);
         else if (a == "--emit-llvm" || a == "--emit-ir") opts.emit_llvm_only = true;
         else if (a == "--keep-ir") opts.keep_ir = true;
         else if (a == "--stats") opts.stats = true;
@@ -552,17 +564,33 @@ int run_aot_subcommand(int argc, char** argv) {
         opts.output_path = opts.emit_llvm_only ? "a.out.ll" : (opts.shared_lib ? "libmcj_app.so" : "a.out");
     }
 
-    if (opts.allow_plugins || !opts.plugin_host.empty() || !opts.host_manifest.empty()) {
+    const bool plugin = !opts.plugin_hosts.empty();
+    if (opts.allow_plugins || plugin || !opts.host_manifest.empty()) {
         if (opts.target != "host" || opts.opt_flags.thinlto || opts.emit_llvm_only ||
-            opts.allow_plugins == opts.shared_lib || opts.plugin_host.empty() == opts.shared_lib ||
-            (!opts.host_manifest.empty() && !opts.allow_plugins)) {
-            std::cerr << "mcj aot: use --allow-plugins [--emit-host-manifest PATH] or "
-                         "--shared --plugin-host PATH; requires native host link without ThinLTO\n";
+            opts.allow_plugins == plugin || opts.shared_lib != plugin) {
+            std::cerr << "mcj aot: use --open-world [--open-pkg PREFIX] or --shared --plugin-host PATH; "
+                         "requires native host link without ThinLTO\n";
             return 1;
         }
-        if (opts.allow_plugins && opts.host_manifest.empty()) opts.host_manifest = opts.output_path + ".mcjhost";
-        all_classes = true;
-        shake_methods = false;
+        if (opts.host_manifest.empty()) {
+            opts.host_manifest = plugin ? fs::path(opts.output_path).replace_extension(".mcjhost").string()
+                                        : opts.output_path + ".mcjhost";
+        }
+        const auto manifest = fs::absolute(opts.host_manifest).lexically_normal();
+        if (manifest == fs::absolute(opts.output_path).lexically_normal()) {
+            std::cerr << "mcj aot: manifest must not overwrite output\n";
+            return 1;
+        }
+        for (const auto& parent : opts.plugin_hosts) {
+            if (parent.empty() || manifest == fs::absolute(parent).lexically_normal()) {
+                std::cerr << "mcj aot: --plugin-host must name a distinct input manifest\n";
+                return 1;
+            }
+        }
+        if (opts.open_packages.empty()) {
+            all_classes = true;
+            shake_methods = false;
+        }
     }
 
     mcj::AotLoadOptions load_opts;

@@ -594,6 +594,7 @@ enum McjBaseKind : int32_t {
     MCJ_BASE_SET = 14,
     MCJ_BASE_MAP = 15,
     MCJ_BASE_THREAD = 16,
+    MCJ_BASE_URL_LOADER = 17,
     MCJ_BASE_COUNT = 17,
 };
 
@@ -2970,6 +2971,20 @@ McjObj* mcjc_obj_base_clone(McjObj* o);
 
 // Runtime factory & method API declarations
 #include "mcj_rt_api.h"
+
+#ifdef MCJ_PLUGIN_HOST
+// Subclasses need a real native URLClassLoader prefix, including GC tracing.
+struct McjUrlClassLoaderObj : McjObj {
+    McjObjArray* urls = nullptr;
+    McjObj* parent = nullptr;
+    std::atomic<bool> closed{false};
+    explicit McjUrlClassLoaderObj(const McjClassInfo* ci = &MCJ_CLS_java_net_URLClassLoader) : McjObj(ci) {}
+    void j_close() override { closed = true; }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(urls); v.visit(parent); }
+};
+bool mcj_has_plugin_classes(McjObj* loader);
+McjObj* mcj_plugin_defining_loader(const McjClassInfo* ci);
+#endif
 
 // Compatibility symbol aliases expected by generated AOT code (aot_dispatch / aot_indy / aot_bytecode)
 #define g_rt_cls_Z MCJ_CLS_PRIM_Z

@@ -7,7 +7,13 @@ namespace mcj {
 // Experimental Linux ABI for trusted plugin JARs. Imported declarations take
 // part in verification, resolution and layout but are never emitted into a DSO.
 struct AotPluginAbi {
-    std::string manifest, hash;
+    struct Layer {
+        std::string contents;
+        size_t begin, end;
+        std::string prefix;
+    };
+    std::string manifest, hash, clang_path, linker_path, toolchain;
+    std::vector<Layer> layers;
     std::unordered_map<std::string, int32_t> host_ids;
     int32_t limit = 0;
 

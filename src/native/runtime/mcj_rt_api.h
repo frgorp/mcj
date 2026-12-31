@@ -1850,6 +1850,12 @@ McjObj* rt_Class_getDeclaredMethod(McjObj* self, McjObj* name, McjObj* param_typ
 int32_t rt_Class_desiredAssertionStatus(McjObj* self);
 McjObj* rt_Class_getPackageName(McjObj* self);
 
+#ifdef MCJ_PLUGIN_HOST
+void rt_ClassLoader_init(McjObj* self);
+void rt_ClassLoader_init_CL(McjObj* self, McjObj* parent);
+McjObj* rt_ClassLoader_defineClass(McjObj* self, McjObj* name, McjObj* bytes, int32_t off, int32_t len);
+void rt_URLClassLoader_addURL(McjObj* self, McjObj* url);
+#endif
 McjObj* rt_ClassLoader_getSystemClassLoader();
 McjObj* rt_ClassLoader_getResourceAsStream(McjObj* self, McjObj* name);
 McjObj* rt_ClassLoader_getSystemResourceAsStream(McjObj* name);

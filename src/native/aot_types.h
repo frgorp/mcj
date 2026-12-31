@@ -168,7 +168,8 @@ struct AotOptions {
     std::string gc_mode = "stw";     // "stw" (-DMCJ_GC_MODE=1) or "none" (-DMCJ_GC_MODE=0)
     bool allow_plugins = false;       // trusted, open-world host executable
     std::string host_manifest;        // host ABI output
-    std::string plugin_host;          // host ABI input for a loadable plugin
+    std::vector<std::string> plugin_hosts; // root ABI, then parent DSO ABIs
+    std::vector<std::string> open_packages; // slash-separated host extension prefixes
     bool shared_lib = false;         // emit .so instead of executable
     bool emit_llvm_only = false;     // write merged generated LLVM IR (.ll) directly to output_path
     bool keep_ir = false;            // keep intermediate generated .ll files alongside binary

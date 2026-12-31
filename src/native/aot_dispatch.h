@@ -265,6 +265,8 @@ public:
     // Collect direct superinterfaces of a class that have default methods (for JVMS 5.5 <clinit>).
     std::vector<std::string> default_method_superinterfaces(const ParsedClass& c) const;
 
+    void enable_plugin_builtins();
+
     // Dispatch tracking & synthetic IndyLambda classes.
     std::vector<IndyLambdaClass>& indy_lambdas() { return indy_lambdas_; }
     const std::vector<IndyLambdaClass>& indy_lambdas() const { return indy_lambdas_; }

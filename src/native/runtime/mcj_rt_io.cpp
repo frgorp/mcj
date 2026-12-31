@@ -20,14 +20,7 @@
 #include <zlib.h>
 
 #ifdef MCJ_PLUGIN_HOST
-#include <dlfcn.h>
-#include <openssl/evp.h>
-#include <spawn.h>
-#include <sys/wait.h>
-
-extern "C" const char* mcj_host_manifest();
-extern "C" const char* mcj_host_compiler();
-extern "C" const char* mcj_host_abi();
+#include "mcj_rt_plugin.h"
 extern "C" int32_t mcj_host_class_limit();
 const McjClassInfo* mcj_find_class_info_exact(const char* name);
 #endif
@@ -3373,17 +3366,15 @@ struct JrtState {
     }
 };
 
+#ifndef MCJ_PLUGIN_HOST
 struct McjUrlClassLoaderObj : McjObj {
     McjObjArray* urls = nullptr;
     bool closed = false;
-#ifdef MCJ_PLUGIN_HOST
-    using ClassMap = std::unordered_map<std::string, const McjClassInfo*>;
-    std::unordered_map<std::string, const ClassMap*> loaded;
-#endif
     McjUrlClassLoaderObj() : McjObj(&MCJ_CLS_java_net_URLClassLoader) {}
     void j_close() override { closed = true; }
     void mcj_trace(McjGcVisitor& v) override { v.visit(urls); }
 };
+#endif
 
 struct McjDirectoryStreamObj : McjObj {
     McjObj* list = nullptr;
@@ -4025,99 +4016,6 @@ McjObj* rt_File_toURI(McjObj* self) {
 
 #ifdef MCJ_PLUGIN_HOST
 namespace {
-// Plugin JARs and the compiler are trusted, just like the host executable.
-// Cache entries are executable code; never use a shared writable directory.
-static fs::path plugin_cache_dir() {
-    fs::path dir;
-    if (const char* cache = std::getenv("MCJ_PLUGIN_CACHE"); cache && *cache) dir = cache;
-    else if (const char* base = std::getenv("MCJ_CACHE_DIR"); base && *base) dir = fs::path(base) / "plugin-cache";
-    else if (const char* home = std::getenv("HOME"); home && *home) dir = fs::path(home) / ".cache/mcj/plugin-cache";
-    else mcj_throw_unsatisfied_link("No MCJ_PLUGIN_CACHE, MCJ_CACHE_DIR or HOME");
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-    struct stat st {};
-    if (ec || ::lstat(dir.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid() ||
-        (st.st_mode & (S_IWGRP | S_IWOTH))) {
-        mcj_throw_unsatisfied_link(("Unsafe or unavailable plugin cache: " + dir.string()).c_str());
-    }
-    return dir;
-}
-
-static std::string plugin_sha256(const std::string& jar) {
-    std::ifstream in(jar, std::ios::binary);
-    if (!in) mcj_throw_fnfe(jar.c_str());
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
-        mcj_throw_unsatisfied_link("Cannot initialize SHA-256");
-    char buf[16384];
-    while (in.read(buf, sizeof(buf)) || in.gcount()) {
-        if (EVP_DigestUpdate(ctx.get(), buf, in.gcount()) != 1) mcj_throw_ioe("Plugin digest failed");
-    }
-    unsigned char hash[32];
-    if (in.bad() || EVP_DigestFinal_ex(ctx.get(), hash, nullptr) != 1) mcj_throw_ioe(jar.c_str());
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string result;
-    result.reserve(64);
-    for (auto b : hash) { result += hex[b >> 4]; result += hex[b & 15]; }
-    return result;
-}
-
-static void compile_plugin(const std::string& jar, const std::string& digest, const fs::path& so,
-                           const std::string& opt) {
-    // Separate staging dirs let concurrent processes race to publish complete
-    // DSOs by rename. Never run a shell on Java-supplied paths.
-    std::string tmp = (so.parent_path() / ".build-XXXXXX").string();
-    if (!::mkdtemp(tmp.data())) mcj_throw_ioe(std::strerror(errno));
-    struct Cleanup {
-        fs::path path;
-        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
-    } cleanup{tmp};
-    const std::string output = tmp + "/plugin.so";
-    const char* args[] = {mcj_host_compiler(), "aot", "--shared", "--plugin-host", mcj_host_manifest(),
-                          "--all-classes", "--jobs=16", MCJ_GC_MODE ? "--gc=stw" : "--gc=none",
-                          opt.c_str(), "-o", output.c_str(), jar.c_str(), nullptr};
-    pid_t child;
-    int rc = ::posix_spawn(&child, args[0], nullptr, nullptr, const_cast<char**>(args), environ);
-    if (rc) mcj_throw_unsatisfied_link((std::string(args[0]) + ": " + std::strerror(rc)).c_str());
-    int status;
-    while (::waitpid(child, &status, 0) < 0) {
-        if (errno != EINTR) mcj_throw_unsatisfied_link(std::strerror(errno));
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        mcj_throw_unsatisfied_link(("Failed to compile plugin: " + jar).c_str());
-    if (digest != plugin_sha256(jar)) mcj_throw_ioe("Plugin changed during compilation");
-    if (::rename(output.c_str(), so.c_str()) != 0) mcj_throw_ioe(std::strerror(errno));
-}
-
-// Both the host registry and the GC keep pointers into registered DSOs.
-// Keep handles alive until process exit and register each DSO only once.
-static std::mutex plugin_mu;
-using PluginClasses = McjUrlClassLoaderObj::ClassMap;
-static const PluginClasses* load_plugin(const std::string& jar) {
-    static std::unordered_map<std::string, PluginClasses> plugins;
-    const char* level = std::getenv("MCJ_PLUGIN_OPT");
-    std::string opt = level && !std::strcmp(level, "3") ? "-O3" : "-O1";
-    std::string digest = plugin_sha256(jar);
-    std::string key = std::string(mcj_host_abi()) + "_" + digest + opt + ".so";
-    if (auto it = plugins.find(key); it != plugins.end()) return &it->second;
-    fs::path so = plugin_cache_dir() / key;
-    std::error_code ec;
-    if (!fs::is_regular_file(so, ec)) compile_plugin(jar, digest, so, opt);
-    void* handle = ::dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!handle) mcj_throw_unsatisfied_link(::dlerror());
-    auto abi = reinterpret_cast<const char* (*)()>(::dlsym(handle, "mcj_plugin_abi"));
-    auto reg = reinterpret_cast<void (*)()>(::dlsym(handle, "mcj_plugin_register"));
-    auto classes = reinterpret_cast<const McjClassInfo* const* (*)()>(::dlsym(handle, "mcj_plugin_classes"));
-    if (!abi || !reg || !classes || std::strcmp(abi(), mcj_host_abi())) {
-        ::dlclose(handle);
-        mcj_throw_unsatisfied_link(("Incompatible plugin ABI: " + so.string()).c_str());
-    }
-    reg();
-    auto& index = plugins[key];
-    for (auto p = classes(); *p; ++p) index.emplace((*p)->name, *p);
-    return &index;
-}
-
 static std::string local_plugin_jar(McjObj* elem) {
     auto* url = dynamic_cast<McjUrlObj*>(elem);
     if (!url) return {};
@@ -4128,44 +4026,161 @@ static std::string local_plugin_jar(McjObj* elem) {
     return jar;
 }
 
+// Both the host registry and the GC keep pointers into registered DSOs. Keep
+// their defining loaders resident too: a pointer reused after GC must never
+// accidentally acquire another loader's class identity. Serialize all changes
+// (including addURL) with first load and registration.
+struct LoaderState {
+    McjObj* parent = nullptr; // explicit parent of a non-URL ClassLoader
+    std::vector<McjPluginLayer> layers;
+};
+static std::mutex plugin_mu;
+static std::unordered_map<McjObj*, LoaderState> plugin_loaders;
+static std::unordered_map<const McjClassInfo*, McjObj*> defining_loaders;
+
+static LoaderState& retain_loader(McjObj* loader) {
+    auto [it, inserted] = plugin_loaders.try_emplace(loader);
+    if (inserted) mcj_gc_pin_object(loader);
+    return it->second;
+}
+
+static std::vector<McjObj*> loader_chain(McjObj* loader) {
+    std::vector<McjObj*> chain;
+    while (loader) {
+        chain.push_back(loader);
+        if (auto* ucl = dynamic_cast<McjUrlClassLoaderObj*>(loader)) loader = ucl->parent;
+        else if (auto it = plugin_loaders.find(loader); it != plugin_loaders.end()) loader = it->second.parent;
+        else break;
+    }
+    std::reverse(chain.begin(), chain.end());
+    return chain;
+}
+
+static std::vector<std::string> loader_jars(McjUrlClassLoaderObj* ucl) {
+    std::vector<std::string> jars;
+    if (ucl && !ucl->closed && ucl->urls) {
+        for (auto* elem : ucl->urls->elems) {
+            auto jar = local_plugin_jar(elem);
+            if (!jar.empty() && std::find(jars.begin(), jars.end(), jar) == jars.end())
+                jars.push_back(std::move(jar));
+        }
+    }
+    return jars;
+}
+
+static const McjPluginLayer& add_layer(McjObj* loader, McjPluginLayer layer) {
+    for (const auto& entry : layer.classes) defining_loaders.emplace(entry.second, loader);
+    return retain_loader(loader).layers.emplace_back(std::move(layer));
+}
+
+// Materialize ancestors in delegation order. A lookup satisfied by a parent
+// does not freeze the child's URLs. findClass still needs the parent manifests
+// for linking, but only returns a class from its own loader.
+static const McjClassInfo* load_layers(McjObj* self, std::vector<std::string>& manifests,
+                                       const std::string* name, bool parent_first) {
+    for (auto* loader : loader_chain(self)) {
+        auto it = plugin_loaders.find(loader);
+        if (it == plugin_loaders.end()) {
+            auto jars = loader_jars(dynamic_cast<McjUrlClassLoaderObj*>(loader));
+            if (jars.empty()) continue;
+            add_layer(loader, mcj_load_plugin(manifests, jars));
+            it = plugin_loaders.find(loader);
+        }
+        for (const auto& layer : it->second.layers) {
+            if (name && (parent_first || loader == self)) {
+                auto found = layer.classes.find(*name);
+                if (found != layer.classes.end()) return found->second;
+            }
+            manifests.push_back(layer.manifest);
+        }
+    }
+    return nullptr;
+}
+
 static McjObj* plugin_load_class(McjObj* self, McjObj* name, bool parent_first) {
-    auto* loader = static_cast<McjUrlClassLoaderObj*>(mcj_check_null(self));
-    McjGcKeep keep(loader);
+    McjGcKeep keep(mcj_check_null(self));
     auto dot = static_cast<McjString*>(mcj_check_null(name))->to_utf8();
     std::string internal = dot;
     std::replace(internal.begin(), internal.end(), '.', '/');
     if (parent_first) {
         auto* ci = mcj_find_class_info_exact(internal.c_str());
-        if (ci && ci->cls_id < mcj_host_class_limit()) return mcj_get_class_obj(ci);
+        // Primitive descriptor aliases (e.g. B and C) are also legal class names.
+        if (ci && ci->prim_kind == MCJ_PRIM_REF && ci->cls_id < mcj_host_class_limit())
+            return mcj_get_class_obj(ci);
     }
-    if (loader->urls) {
-        std::lock_guard<std::mutex> lock(plugin_mu);
-        for (auto* elem : loader->urls->elems) {
-            auto jar = local_plugin_jar(elem);
-            if (jar.empty()) continue;
-            auto it = loader->loaded.find(jar);
-            if (it == loader->loaded.end()) {
-                if (loader->closed) continue;
-                it = loader->loaded.emplace(jar, load_plugin(jar)).first;
-            }
-            auto found = it->second->find(internal);
-            if (found != it->second->end()) return mcj_get_class_obj(found->second);
-        }
-    }
+    std::lock_guard<std::mutex> lock(plugin_mu);
+    std::vector<std::string> manifests;
+    if (auto* ci = load_layers(self, manifests, &internal, parent_first)) return mcj_get_class_obj(ci);
     mcj_throw_cnfe(dot.c_str());
 }
 } // namespace
 
-// Read descriptors from this loader's URLs, not the process-wide resource
-// registry, where two plugins may register the same META-INF/services path.
+McjObj* mcj_plugin_defining_loader(const McjClassInfo* ci) {
+    std::lock_guard<std::mutex> lock(plugin_mu);
+    auto it = defining_loaders.find(ci);
+    return it != defining_loaders.end() ? it->second : nullptr;
+}
+
+bool mcj_has_plugin_classes(McjObj* loader) {
+    std::lock_guard<std::mutex> lock(plugin_mu);
+    return plugin_loaders.count(loader) != 0;
+}
+
+extern "C" void rt_ClassLoader_init(McjObj* self) { mcj_check_null(self); }
+extern "C" void rt_ClassLoader_init_CL(McjObj* self, McjObj* parent) {
+    mcj_check_null(self);
+    if (!parent) return;
+    std::lock_guard<std::mutex> lock(plugin_mu);
+    mcj_gc_pin_object(parent);
+    retain_loader(self).parent = parent;
+}
+
+extern "C" McjObj* rt_ClassLoader_defineClass(McjObj* self, McjObj* name, McjObj* bytes,
+                                              int32_t off, int32_t len) {
+    McjGcKeep keep_loader(mcj_check_null(self)), keep_bytes(mcj_check_null(bytes));
+    const auto& data = static_cast<McjByteArray*>(bytes)->elems;
+    if (off < 0 || len < 0 || static_cast<size_t>(off) + len > data.size()) mcj_throw_ioobe();
+    if (!len) mcj_throw(mcj_new_ClassFormatError());
+    std::string_view definition(reinterpret_cast<const char*>(data.data() + off), len);
+    std::string internal = name ? static_cast<McjString*>(name)->to_utf8() : "";
+    std::replace(internal.begin(), internal.end(), '.', '/');
+    std::lock_guard<std::mutex> lock(plugin_mu);
+    std::vector<std::string> manifests;
+    if (load_layers(self, manifests, name ? &internal : nullptr, false)) mcj_throw(mcj_new_LinkageError());
+    const auto& layer = add_layer(self, mcj_load_plugin(manifests, {}, &definition, name ? &internal : nullptr));
+    return mcj_get_class_obj(layer.classes.begin()->second);
+}
+
+extern "C" void rt_URLClassLoader_addURL(McjObj* self, McjObj* url) {
+    auto* ucl = static_cast<McjUrlClassLoaderObj*>(mcj_check_null(self));
+    McjGcKeep keep_loader(ucl), keep_url(url);
+    std::lock_guard<std::mutex> lock(plugin_mu);
+    if (ucl->closed || !url) return;
+    auto& urls = mcj_check_null(ucl->urls)->elems;
+    for (auto* elem : urls) {
+        if (elem && static_cast<McjUrlObj*>(elem)->spec == static_cast<McjUrlObj*>(url)->spec) return;
+    }
+    if (plugin_loaders.count(self)) mcj_throw_uoe("Cannot addURL after plugin bundle has loaded");
+    auto* copy = mcj_new_obj_array(&MCJ_CLS_java_net_URL, static_cast<int32_t>(urls.size() + 1));
+    std::copy(urls.begin(), urls.end(), copy->elems.begin());
+    copy->elems[urls.size()] = url;
+    ucl->urls = copy;
+}
+
+// Read descriptors from this loader chain, never the process-wide registry
+// where unrelated plugins may have registered the same META-INF/services path.
 bool mcj_plugin_services(McjObj* cl, const std::string& path, std::string& text) {
-    auto* loader = dynamic_cast<McjUrlClassLoaderObj*>(cl);
-    if (!loader) return false;
-    if (loader->closed || !loader->urls) return true;
-    McjGcKeep keep(loader);
-    for (auto* elem : loader->urls->elems) {
-        auto jar = local_plugin_jar(elem);
-        if (jar.empty()) continue;
+    McjGcKeep keep(cl);
+    std::vector<std::string> jars;
+    {
+        std::lock_guard<std::mutex> lock(plugin_mu);
+        if (!dynamic_cast<McjUrlClassLoaderObj*>(cl) && !plugin_loaders.count(cl)) return false;
+        for (auto* loader : loader_chain(cl)) {
+            auto paths = loader_jars(dynamic_cast<McjUrlClassLoaderObj*>(loader));
+            jars.insert(jars.end(), paths.begin(), paths.end());
+        }
+    }
+    for (const auto& jar : jars) {
         auto* zip = mcj_new_ZipFile();
         McjGcKeep keep_zip(zip);
         rt_ZipFile_init_S(zip, mcj_str_from_utf8(jar));
@@ -4191,12 +4206,23 @@ void rt_URLClassLoader_init_U(McjObj* self, McjObj* urls_obj) {
     for (size_t i = 0; i < src->elems.size(); ++i) copy->elems[i] = src->elems[i];
     ucl->urls = copy;
 }
-void rt_URLClassLoader_init_UCL(McjObj* self, McjObj* urls_obj, McjObj* /*parent*/) {
+void rt_URLClassLoader_init_UCL(McjObj* self, McjObj* urls_obj, McjObj* parent) {
+#ifdef MCJ_PLUGIN_HOST
+    McjGcKeep keep(parent);
+#else
+    (void)parent;
+#endif
     rt_URLClassLoader_init_U(self, urls_obj);
+#ifdef MCJ_PLUGIN_HOST
+    static_cast<McjUrlClassLoaderObj*>(self)->parent = parent;
+#endif
 }
 McjObj* rt_URLClassLoader_getURLs(McjObj* self) {
     auto* ucl = static_cast<McjUrlClassLoaderObj*>(mcj_check_null(self));
     McjGcKeep _ku(ucl);
+#ifdef MCJ_PLUGIN_HOST
+    std::lock_guard<std::mutex> lock(plugin_mu);
+#endif
     if (!ucl->urls) return mcj_new_obj_array(&MCJ_CLS_java_net_URL, 0);
     auto* copy = mcj_new_obj_array(&MCJ_CLS_java_net_URL, static_cast<int32_t>(ucl->urls->elems.size()));
     for (size_t i = 0; i < ucl->urls->elems.size(); ++i) copy->elems[i] = ucl->urls->elems[i];

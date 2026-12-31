@@ -330,6 +330,7 @@ int32_t LlvmLayoutTable::base_kind_from_cpp_struct(std::string_view s) {
     if (s == "McjSetBase") return MCJ_BK_SET;
     if (s == "McjMapBase") return MCJ_BK_MAP;
     if (s == "McjThread") return MCJ_BK_THREAD;
+    if (s == "McjUrlClassLoaderObj") return MCJ_BK_URL_LOADER;
     return MCJ_BK_OBJ;
 }
 
@@ -418,15 +419,15 @@ uint32_t LlvmLayoutTable::field_offset(const std::string& owner_internal,
 // ============================================================================
 
 bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, std::string& err_out) {
-    // Locate `@mcj_rt_layout_info = ... [30 x i32] [ ... ]`
+    // Locate `@mcj_rt_layout_info = ... [31 x i32] [ ... ]`
     size_t pos = ll_text.find("@mcj_rt_layout_info");
     if (pos == std::string::npos) {
         err_out = "mcj_rt_layout_info symbol not found in layout probe LLVM IR";
         return false;
     }
-    size_t arr_pos = ll_text.find("[30 x i32]", pos);
+    size_t arr_pos = ll_text.find("[31 x i32]", pos);
     if (arr_pos == std::string::npos) {
-        err_out = "[30 x i32] initializer not found in layout probe LLVM IR";
+        err_out = "[31 x i32] initializer not found in layout probe LLVM IR";
         return false;
     }
     size_t lb = ll_text.find('[', arr_pos + 10);
@@ -449,11 +450,12 @@ bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, 
         vals.push_back(static_cast<uint32_t>(v));
         p = static_cast<size_t>(endp - inner.c_str());
     }
-    if (vals.size() != 30) {
-        err_out = "expected 30 values in mcj_rt_layout_info, parsed " + std::to_string(vals.size());
+    if (vals.size() != 31) {
+        err_out = "expected 31 values in mcj_rt_layout_info, parsed " + std::to_string(vals.size());
         return false;
     }
-    for (int i = 0; i < MCJ_BK_COUNT; ++i) out.base_user_offset[i] = vals[i];
+    for (int i = 0; i < MCJ_BK_URL_LOADER; ++i) out.base_user_offset[i] = vals[i];
+    out.base_user_offset[MCJ_BK_URL_LOADER] = vals[30];
     out.off_obj_klass     = vals[17];
     out.off_ci_cls_id     = vals[18];
     out.off_ci_array_dims = vals[19];

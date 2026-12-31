@@ -25,6 +25,15 @@ namespace mcj {
 
 namespace {
 
+std::string shell_arg(std::string_view value) {
+    std::string result = "'";
+    for (char c : value) {
+        if (c == '\'') result += "'\\''";
+        else result += c;
+    }
+    return result + "'";
+}
+
 bool run_shell_cmd(const std::string& cmd, std::string& out_log) {
     FILE* p = popen(("( " + cmd + " ) 2>&1").c_str(), "r");
     if (!p) {
@@ -691,7 +700,7 @@ bool compile_program_to_native(
         return false;
     }
 
-    const bool plugin = !opts.plugin_host.empty();
+    const bool plugin = !opts.plugin_hosts.empty();
     const bool open_world = opts.allow_plugins || plugin;
     AotPluginAbi abi;
     AotProgram combined;
@@ -712,6 +721,8 @@ bool compile_program_to_native(
     // Pass 1 (early, fail-fast): Context, Indy discovery, closed-world forbidden API refusal & dep detection
     AotContext ctx(program, opts.opt_flags);
     ctx.open_world = open_world;
+    ctx.open_packages = opts.open_packages;
+    if (open_world) ctx.enable_plugin_builtins();
     for (const auto& [name, id] : abi.host_ids) ctx.imports.emplace(name);
     auto report_passes = [&] {
         if (!opts.stats) return;
@@ -831,9 +842,22 @@ bool compile_program_to_native(
         }
     }
     std::string layout_def_flags = gc_flag + (has_openssl ? " -DMCJ_HAS_OPENSSL=1" : " -DMCJ_HAS_OPENSSL=0");
+    if (open_world) {
+        layout_def_flags += " -DMCJ_PLUGIN_HOST=1";
+        abi.clang_path = fs::absolute(clang_bin).string();
+        abi.linker_path = find_in_path("ld");
+        if (abi.linker_path.empty()) { err_out = "plugin linking requires a native ld on PATH"; return false; }
+        abi.linker_path = fs::absolute(abi.linker_path).string();
+    }
     std::string rt_def_flags = layout_def_flags + ossl_inc_flag + cc_extra;
     if (opts.allow_plugins) {
-        rt_def_flags += " -DMCJ_PLUGIN_HOST=1";
+        std::string clang_version, ld_version;
+        if (!run_shell_cmd(shell_arg(abi.clang_path) + " --version", clang_version) ||
+            !run_shell_cmd(shell_arg(abi.linker_path) + " --version", ld_version)) {
+            err_out = "cannot identify plugin compiler and linker versions";
+            return false;
+        }
+        abi.toolchain = clang_version + "\n" + ld_version;
         ld_extra += " -rdynamic -ldl";
     }
 
@@ -1229,18 +1253,25 @@ bool compile_program_to_native(
         // of their own. Avoid starting another Clang driver; resolve imports
         // against the host, but bind same-name definitions within each DSO.
         ld_name = "ld";
-        ld_cmd << "ld -shared -Bsymbolic --eh-frame-hdr -z relro -z now -z noexecstack";
+        ld_cmd << shell_arg(abi.linker_path) << " -shared -Bsymbolic --eh-frame-hdr -z relro -z now -z noexecstack";
     } else {
         ld_cmd << "\"" << clangxx_bin << "\"" << gcc_dir_flag;
     }
-    for (const auto& tu : tus) ld_cmd << " \"" << tu.obj_path << "\"";
-    if (!plugin) {
+    for (const auto& tu : tus) ld_cmd << " " << shell_arg(tu.obj_path);
+    if (plugin) {
+        // A local parent DSO is not visible through RTLD_DEFAULT. Explicit
+        // absolute DT_NEEDED entries give the child its own dependency scope.
+        for (size_t i = 1; i < opts.plugin_hosts.size(); ++i) {
+            auto so = fs::absolute(opts.plugin_hosts[i]).replace_extension(".so");
+            ld_cmd << " --no-as-needed " << shell_arg(so.string());
+        }
+    } else {
         if (opts.allow_plugins) ld_cmd << " -Wl,--whole-archive";
         ld_cmd << " \"" << rt_lib_path << "\"";
         if (opts.allow_plugins) ld_cmd << " -Wl,--no-whole-archive";
         ld_cmd << ld_extra;
     }
-    ld_cmd << " -o \"" << opts.output_path << "\"";
+    ld_cmd << " -o " << shell_arg(opts.output_path);
     std::string ld_out;
     bool ok = run_shell_cmd(ld_cmd.str(), ld_out);
     double ms_link = t_link.elapsed_ms();
@@ -1257,7 +1288,7 @@ bool compile_program_to_native(
         return false;
     }
 
-    if (opts.allow_plugins && !write_file_bytes_atomic(opts.host_manifest,
+    if (open_world && !write_file_bytes_atomic(opts.host_manifest,
             reinterpret_cast<const uint8_t*>(abi.manifest.data()), abi.manifest.size())) {
         err_out = "cannot write host manifest: " + opts.host_manifest;
         return false;
