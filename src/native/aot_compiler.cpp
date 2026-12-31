@@ -852,6 +852,7 @@ bool compile_program_to_native(
     }
     std::string rt_def_flags = layout_def_flags + ossl_inc_flag + cc_extra;
     if (!program.baked_plugins.empty()) rt_def_flags += " -DMCJ_BAKED_PLUGINS=1";
+    if (ctx.uses_proxy() || opts.allow_plugins) rt_def_flags += " -DMCJ_PROXY=1";
     if (opts.allow_plugins) {
         std::string clang_version, ld_version;
         if (!run_shell_cmd(shell_arg(abi.clang_path) + " --version", clang_version) ||

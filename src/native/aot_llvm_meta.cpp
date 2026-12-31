@@ -862,7 +862,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
 
         std::string methods = "null";
         size_t method_count = 0;
-        if (ctx.open_world) {
+        if (ctx.dynamic_dispatch()) {
             method_count = 1 + lam.bridges.size();
             methods = "@g_methods_lam_" + std::to_string(lam.id);
             std::ostringstream entries;
@@ -1084,22 +1084,28 @@ void emit_dispatch_tail(LlvmTuEmitter& em, const std::string& rty, const std::st
     }
 }
 
-// A dynamically loaded receiver may override any user or builtin method. Use
-// the reflection trampoline ABI (one 8-byte slot per argument, not per JVM
-// stack word), then fall through to the builtin paths for inherited methods.
-void emit_plugin_fallback(LlvmTuEmitter& em, const AotContext& ctx, const ScopedVdispKey& vk,
-                          const std::vector<std::string>& params, const std::string& rty) {
-    const int32_t limit = ctx.is_plugin() ? AotContext::first_user_cid : ctx.class_id_limit();
-    em.decl_fn("mcjc_plugin_lookup", "ptr", "ptr, ptr, ptr");
+// A dynamic receiver may override a user or builtin method. Use the reflection
+// ABI (one 8-byte slot per argument, not per JVM stack word). A proxy only
+// forwards interface methods and Object.equals/hashCode/toString.
+bool proxy_dispatchable(const ScopedVdispKey& vk) {
+    if (!vk.scope_pkg.empty()) return false;
+    if (vk.name == "getClass" && vk.desc == "()Ljava/lang/Class;") return false;
+    if (vk.name == "clone" && vk.desc == "()Ljava/lang/Object;") return false;
+    if ((vk.name == "notify" || vk.name == "notifyAll" || vk.name == "finalize") && vk.desc == "()V") return false;
+    return vk.name != "wait" || (vk.desc != "()V" && vk.desc != "(J)V" && vk.desc != "(JI)V");
+}
+
+void emit_dynamic_fallback(LlvmTuEmitter& em, const AotContext& ctx, const ScopedVdispKey& vk,
+                           const std::vector<std::string>& params, const std::string& rty) {
+    const bool proxy = proxy_dispatchable(vk);
+    if (!ctx.open_world && !proxy) return;
+    constexpr int32_t first_proxy_cid = 1 << 30; // reserved by the Proxy runtime
+    const int32_t limit = !ctx.open_world ? first_proxy_cid :
+                          ctx.is_plugin() ? AotContext::first_user_cid : ctx.class_id_limit();
     // Keep the test on the default edge, after every compiled host case.
     em.body() << "  %dynamic = icmp sge i32 %cid, " << limit << "\n"
-              << "  br i1 %dynamic, label %plugin_lookup, label %builtin" << (ctx.is_plugin() ? "" : em.cold_edge(true)) << "\n"
-              << "plugin_lookup:\n"
-              << "  %trampoline = call ptr @mcjc_plugin_lookup(ptr %self, ptr " << em.intern_cstr(vk.name)
-              << ", ptr " << em.intern_cstr(vk.desc) << ")\n"
-              << "  %resolved = icmp ne ptr %trampoline, null\n"
-              << "  br i1 %resolved, label %plugin_call, label %builtin\n"
-              << "plugin_call:\n";
+              << "  br i1 %dynamic, label %dynamic_call, label %builtin"
+              << (ctx.is_plugin() ? "" : em.cold_edge(true)) << "\ndynamic_call:\n";
     if (!params.empty()) {
         em.body() << "  %args = alloca i64, i32 " << params.size() << ", align 8\n";
         for (size_t i = 0; i < params.size(); ++i) {
@@ -1108,8 +1114,29 @@ void emit_plugin_fallback(LlvmTuEmitter& em, const AotContext& ctx, const Scoped
                       << "  store " << llvm_type_for_desc(params[i]) << " %a" << i << ", ptr " << p << ", align 8\n";
         }
     }
-    em.body() << "  %raw = call i64 %trampoline(ptr %self, ptr " << (params.empty() ? "null" : "%args")
-              << ", i32 " << params.size() << ")\n";
+    const auto sig = "ptr %self, ptr " + em.intern_cstr(vk.name) + ", ptr " + em.intern_cstr(vk.desc);
+    const auto args = std::string("ptr ") + (params.empty() ? "null" : "%args") + ", i32 " + std::to_string(params.size());
+    if (proxy) {
+        em.decl_fn("mcjc_proxy_invoke", "i64", "ptr, ptr, ptr, ptr, i32");
+        if (ctx.open_world) {
+            em.body() << "  %proxy = icmp sge i32 %cid, " << first_proxy_cid << "\n"
+                      << "  br i1 %proxy, label %proxy_call, label %plugin_lookup\nproxy_call:\n";
+        }
+        em.body() << (ctx.open_world ? "  %proxy_raw" : "  %raw") << " = call i64 @mcjc_proxy_invoke("
+                  << sig << ", " << args << ")\n";
+        if (ctx.open_world) em.body() << "  br label %converted\nplugin_lookup:\n";
+    }
+    if (ctx.open_world) {
+        em.decl_fn("mcjc_plugin_lookup", "ptr", "ptr, ptr, ptr");
+        em.body() << "  %trampoline = call ptr @mcjc_plugin_lookup(" << sig << ")\n"
+                  << "  %resolved = icmp ne ptr %trampoline, null\n"
+                  << "  br i1 %resolved, label %plugin_call, label %builtin\nplugin_call:\n"
+                  << (proxy ? "  %plugin_raw" : "  %raw") << " = call i64 %trampoline(ptr %self, " << args << ")\n";
+        if (proxy) {
+            em.body() << "  br label %converted\nconverted:\n"
+                      << "  %raw = phi i64 [ %proxy_raw, %proxy_call ], [ %plugin_raw, %plugin_call ]\n";
+        }
+    }
     if (rty == "void") em.body() << "  ret void\n";
     else if (rty == "i64") em.body() << "  ret i64 %raw\n";
     else {
@@ -1363,7 +1390,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
 
         // Default: builtin polymorphic fallbacks
         if (!cases.empty()) em.body() << "def:\n";
-        if (ctx.open_world) emit_plugin_fallback(em, ctx, vk, params, rty);
+        if (ctx.dynamic_dispatch()) emit_dynamic_fallback(em, ctx, vk, params, rty);
         auto bms = ctx.find_all_builtin_virtuals(vk.name, vk.desc);
         // Overloaded collection signatures (e.g. size, isEmpty) can require
         // dozens of instanceof probes. Cache only successful builtin fallback
@@ -1398,7 +1425,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string ci_p = llvm_emit_ci_ptr(em, ctx, bm->owner, "");
                 em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr");
                 std::string inst = llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr %self, ptr " + ci_p, "");
-                if (ctx.open_world && bm->owner == "java/util/Enumeration") {
+                if (ctx.dynamic_dispatch() && bm->owner == "java/util/Enumeration") {
                     // The runtime represents ZipFile.entries(), Hashtable.keys(),
                     // etc. with an Iterator, and the Enumeration adapters consume
                     // precisely that representation. It lacks an Enumeration CI.

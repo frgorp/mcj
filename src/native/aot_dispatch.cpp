@@ -589,6 +589,9 @@ int32_t AotContext::user_cid(const std::string& internal_name) const {
 }
 
 bool AotContext::is_sealed(const ParsedClass& cls) const {
+    // Proxies may implement any interface, including interfaces outside the
+    // plugin package allowlist, but cannot extend arbitrary concrete classes.
+    if (dynamic_dispatch() && (cls.access_flags & ACC_INTERFACE)) return false;
     if (!open_world || (cls.access_flags & ACC_FINAL)) return true;
     // Plugin classes may be extended by another loader and their local IDs
     // are not runtime IDs. Keep all non-final types open there.
@@ -804,7 +807,7 @@ std::vector<const BuiltinMethodSpec*> AotContext::find_all_builtin_virtuals(cons
         // Open-world virtual calls include builtin-only signatures. Ensure
         // URLClassLoader.loadClass precedes ClassLoader.loadClass, etc.
         int rank = 2;
-        if (open_world) {
+        if (dynamic_dispatch()) {
             for (auto* c = find_builtin_class(bm->owner); c && !c->super_internal.empty();
                  c = find_builtin_class(c->super_internal)) ++rank;
         }
@@ -1364,7 +1367,7 @@ void AotContext::build_dispatch_tables() {
                             ScopedVdispKey sk{pp_owner, n, dc};
                             vdisp_keys_.insert(sk);
                             vdisp_declared_owner_[sk] = pp_owner;
-                        } else if (open_world || user_virtual_sigs_.count(sig) || find_class(o) != nullptr) {
+                        } else if (dynamic_dispatch() || user_virtual_sigs_.count(sig) || find_class(o) != nullptr) {
                             vdisp_keys_.insert({"", n, dc});
                         }
                     }
@@ -1384,7 +1387,7 @@ void AotContext::build_dispatch_tables() {
                 ScopedVdispKey sk{pp_owner, lam.impl_name, lam.impl_desc};
                 vdisp_keys_.insert(sk);
                 vdisp_declared_owner_[sk] = pp_owner;
-            } else if (open_world || user_virtual_sigs_.count(sig) || find_class(lam.impl_owner)) {
+            } else if (dynamic_dispatch() || user_virtual_sigs_.count(sig) || find_class(lam.impl_owner)) {
                 vdisp_keys_.insert({"", lam.impl_name, lam.impl_desc});
             }
         }
@@ -1696,7 +1699,10 @@ bool AotContext::needs_vdisp(const std::string& owner, const std::string& name, 
     return false;
 }
 
-bool AotContext::check_forbidden_apis(std::string& err_out) const {
+bool AotContext::check_forbidden_apis(std::string& err_out) {
+    auto proxy_type = [](std::string_view cls) {
+        return cls == "java/lang/reflect/Proxy" || cls == "java/lang/reflect/InvocationHandler";
+    };
     auto is_forbidden = [&](const std::string& owner, const std::string& name, const std::string& desc) -> bool {
         if (name == "defineClass" && ends_with(desc, ")Ljava/lang/Class;")) {
             if (owner == "java/lang/ClassLoader" ||
@@ -1716,10 +1722,6 @@ bool AotContext::check_forbidden_apis(std::string& err_out) const {
             (name == "defineClass" || name == "defineAnonymousClass")) {
             return true;
         }
-        if (owner == "java/lang/reflect/Proxy" &&
-            (name == "newProxyInstance" || name == "getProxyClass")) {
-            return true;
-        }
         return false;
     };
 
@@ -1735,7 +1737,10 @@ bool AotContext::check_forbidden_apis(std::string& err_out) const {
         }
     };
 
+    uses_proxy_ = false;
     for (const ParsedClass* c : topo_order_) {
+        if (proxy_type(c->super_name) || std::any_of(c->interfaces.begin(), c->interfaces.end(), proxy_type))
+            uses_proxy_ = true;
         for (const auto& m : c->methods) {
             if (!is_method_compiled(*c, m) || !m.has_code || m.code.bytecode.empty()) continue;
             const auto& bc = m.code.bytecode;
@@ -1746,9 +1751,16 @@ bool AotContext::check_forbidden_apis(std::string& err_out) const {
                 if ((op == 0xB6 || op == 0xB7 || op == 0xB8 || op == 0xB9) && pc + 3 <= bc.size()) {
                     uint16_t idx = (uint16_t(bc[pc + 1]) << 8) | bc[pc + 2];
                     CpMemberRef ref = c->cp_member_ref(idx);
+                    if (proxy_type(ref.owner)) uses_proxy_ = true;
                     if (ref.valid() && is_forbidden(ref.owner, ref.name, ref.desc)) {
                         record_hit(c->name + "." + m.name + m.descriptor, ref.owner, ref.name, ref.desc);
                     }
+                } else if (!uses_proxy_ && (op == 0x12 || op == 0x13 || op == 0xbb || op == 0xbd ||
+                                             op == 0xc0 || op == 0xc1) && pc + len <= bc.size()) {
+                    // ldc(_w) class literals, new/anewarray, checkcast and instanceof.
+                    uint16_t idx = op == 0x12 ? bc[pc+1] : (uint16_t(bc[pc+1]) << 8) | bc[pc+2];
+                    if (idx < c->cp.size() && c->cp[idx].tag == CP_CLASS && proxy_type(c->cp_class(idx)))
+                        uses_proxy_ = true;
                 }
                 pc += len;
             }
@@ -1756,6 +1768,7 @@ bool AotContext::check_forbidden_apis(std::string& err_out) const {
     }
 
     for (const auto& lam : indy_lambdas_) {
+        if (proxy_type(lam.impl_owner) || proxy_type(lam.iface_internal)) uses_proxy_ = true;
         if (is_forbidden(lam.impl_owner, lam.impl_name, lam.impl_desc)) {
             record_hit(lam.owner_class + " (lambda)", lam.impl_owner, lam.impl_name, lam.impl_desc);
         }
@@ -1764,7 +1777,7 @@ bool AotContext::check_forbidden_apis(std::string& err_out) const {
     if (hits.empty()) return true;
 
     std::ostringstream oss;
-    oss << "closed-world AOT compilation refused: reachable bytecode invokes unsupported dynamic classloading/proxy API"
+    oss << "closed-world AOT compilation refused: reachable bytecode invokes unsupported dynamic classloading API"
         << (hits.size() == 1 ? "" : "s") << ":\n";
     size_t shown = std::min(hits.size(), kMaxShown);
     for (size_t i = 0; i < shown; ++i) {
@@ -1774,7 +1787,7 @@ bool AotContext::check_forbidden_apis(std::string& err_out) const {
         oss << "  ... and " << (hits.size() - shown) << " more\n";
     }
     oss << "Runtime bytecode generation (ClassLoader.defineClass, Lookup.defineClass, Unsafe.defineClass) "
-        << "and dynamic proxies (java.lang.reflect.Proxy) are not supported in mcj's closed-world AOT compiler.";
+        << "is not supported for these calls in mcj's AOT compiler.";
     err_out = oss.str();
     return false;
 }

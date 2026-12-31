@@ -557,6 +557,9 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_PUSHBACK_READER = 573,
     MCJ_CID_CHAR_ARRAY_WRITER = 574,
 
+    MCJ_CID_REFLECT_PROXY = 583,
+    MCJ_CID_INVOCATION_HANDLER = 584,
+
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
 };
@@ -1543,6 +1546,8 @@ extern const McjClassInfo MCJ_CLS_java_util_zip_ZipOutputStream;
 
 // Reflect & Invoke
 extern const McjClassInfo MCJ_CLS_java_lang_reflect_Field;
+extern const McjClassInfo MCJ_CLS_java_lang_reflect_Proxy;
+extern const McjClassInfo MCJ_CLS_java_lang_reflect_InvocationHandler;
 extern const McjClassInfo MCJ_CLS_java_lang_reflect_Method;
 extern const McjClassInfo MCJ_CLS_java_lang_reflect_Constructor;
 extern const McjClassInfo MCJ_CLS_java_lang_reflect_Array;

@@ -1906,6 +1906,11 @@ void rt_Field_set(McjObj* self, McjObj* obj, McjObj* val);
 int32_t rt_Field_getInt(McjObj* self, McjObj* obj);
 void rt_Field_setInt(McjObj* self, McjObj* obj, int32_t val);
 
+McjObj* rt_Proxy_newProxyInstance(McjObj* loader, McjObj* interfaces, McjObj* handler);
+McjObj* rt_Proxy_getProxyClass(McjObj* loader, McjObj* interfaces);
+int32_t rt_Proxy_isProxyClass(McjObj* cls);
+McjObj* rt_Proxy_getInvocationHandler(McjObj* proxy);
+
 McjObj* rt_Method_getName(McjObj* self);
 int32_t rt_Method_getModifiers(McjObj* self);
 McjObj* rt_Method_getReturnType(McjObj* self);

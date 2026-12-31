@@ -3199,6 +3199,10 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_ZipOutputStream, MCJ_CID_ZIP_OUTPUTS
 
 // Reflect & Invoke
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Field, MCJ_CID_REFLECT_FIELD, "java/lang/reflect/Field", "java.lang.reflect.Field", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+#ifdef MCJ_PROXY
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Proxy, MCJ_CID_REFLECT_PROXY, "java/lang/reflect/Proxy", "java.lang.reflect.Proxy", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_InvocationHandler, MCJ_CID_INVOCATION_HANDLER, "java/lang/reflect/InvocationHandler", "java.lang.reflect.InvocationHandler", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+#endif
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Method, MCJ_CID_REFLECT_METHOD, "java/lang/reflect/Method", "java.lang.reflect.Method", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Constructor, MCJ_CID_REFLECT_CONSTRUCTOR, "java/lang/reflect/Constructor", "java.lang.reflect.Constructor", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Array, MCJ_CID_REFLECT_ARRAY, "java/lang/reflect/Array", "java.lang.reflect.Array", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
@@ -3566,6 +3570,9 @@ struct ClassRegistry {
             &MCJ_CLS_java_util_zip_GZIPOutputStream, &MCJ_CLS_java_util_zip_GZIPInputStream,
             &MCJ_CLS_java_util_zip_ZipEntry, &MCJ_CLS_java_util_zip_ZipInputStream,
             &MCJ_CLS_java_util_zip_ZipOutputStream,
+#ifdef MCJ_PROXY
+            &MCJ_CLS_java_lang_reflect_Proxy, &MCJ_CLS_java_lang_reflect_InvocationHandler,
+#endif
             &MCJ_CLS_java_lang_reflect_Field, &MCJ_CLS_java_lang_reflect_Method,
             &MCJ_CLS_java_lang_reflect_Constructor, &MCJ_CLS_java_lang_reflect_Array,
             &MCJ_CLS_java_lang_reflect_Modifier, &MCJ_CLS_java_lang_invoke_MethodType,

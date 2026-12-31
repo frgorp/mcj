@@ -344,6 +344,12 @@ struct ListLockGuard {
 // Forward-declare LBQ internal hook from mcj_rt_concurrent.cpp
 } // namespace
 
+#ifdef MCJ_PROXY
+McjTrampolineFn mcj_proxy_lookup(const McjClassInfo* ci, const char* name, const char* desc) {
+    return find_user_method_rec(ci, name, desc);
+}
+#endif
+
 #ifdef MCJ_PLUGIN_HOST
 extern "C" McjTrampolineFn mcjc_plugin_lookup(McjObj* recv, const char* name, const char* desc) {
     if (!recv) mcj_throw_npe();

@@ -1028,6 +1028,8 @@ struct LoaderState {
             {"getValue", "()Ljava/lang/Object;"},
             {"setValue", "(Ljava/lang/Object;)Ljava/lang/Object;"},
             {"comparator", "()Ljava/util/Comparator;"},
+            // Proxy invokes handlers from native code, not an invokeinterface instruction.
+            {"invoke", "(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;"},
             {"read", "(Ljava/nio/CharBuffer;)I"},
         };
         static constexpr size_t kNumHooks = sizeof(kRuntimeHooks) / sizeof(kRuntimeHooks[0]);

@@ -304,9 +304,11 @@ public:
     const std::vector<AnnoBindingSpec>& anno_bindings() const { return anno_bindings_; }
     const std::unordered_map<std::string, std::vector<size_t>>& anno_bindings_by_class() const { return anno_bindings_by_class_; }
 
-    // Closed-world compile-time check: reject RTA-reachable calls to unsupported
-    // runtime dynamic bytecode generation / proxy APIs with clear diagnostics.
-    bool check_forbidden_apis(std::string& err_out) const;
+    // Reject unsupported dynamic class generation and discover proxy support
+    // before runtime selection and dispatch planning.
+    bool check_forbidden_apis(std::string& err_out);
+    bool uses_proxy() const { return uses_proxy_; }
+    bool dynamic_dispatch() const { return open_world || uses_proxy_; }
 
     // Detect whether reachable program bytecode references OpenSSL-backed JCA/crypto APIs
     // (MessageDigest, Signature, KeyFactory, KeyStore, X509Certificate, javax.crypto, etc.).
@@ -336,6 +338,7 @@ private:
     std::vector<IndyLambdaClass> indy_lambdas_;
     std::unordered_map<std::string, int32_t> indy_site_map_;
 
+    bool uses_proxy_ = false;
     bool uses_annotations_ = false;
     std::vector<AnnoTypeSpec> anno_types_;
     std::unordered_map<std::string, int32_t> anno_type_map_;

@@ -264,6 +264,9 @@ MCJ_BUILTIN_CLASS("java/util/zip/ZipOutputStream", "McjFilterOutputStream", "MCJ
 
 // Reflect & Invoke
 MCJ_BUILTIN_CLASS("java/lang/reflect/Field", "McjObj", "MCJ_CLS_java_lang_reflect_Field", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/lang/reflect/Proxy", "McjObj", "MCJ_CLS_java_lang_reflect_Proxy", "java/lang/Object", "")
+MCJ_BUILTIN_IFACE("java/lang/reflect/Proxy", "java/io/Serializable")
+MCJ_BUILTIN_CLASS("java/lang/reflect/InvocationHandler", "McjObj", "MCJ_CLS_java_lang_reflect_InvocationHandler", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/lang/reflect/Method", "McjObj", "MCJ_CLS_java_lang_reflect_Method", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/lang/reflect/Constructor", "McjObj", "MCJ_CLS_java_lang_reflect_Constructor", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/lang/reflect/Array", "McjObj", "MCJ_CLS_java_lang_reflect_Array", "java/lang/Object", "")
@@ -2452,6 +2455,11 @@ MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "get", "(Ljava/lang/Object;)Ljava/
 MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "set", "(Ljava/lang/Object;Ljava/lang/Object;)V", "rt_Field_set", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "getInt", "(Ljava/lang/Object;)I", "rt_Field_getInt", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Field", "setInt", "(Ljava/lang/Object;I)V", "rt_Field_setInt", MCJ_BM_VIRTUAL)
+
+MCJ_BUILTIN_METHOD("java/lang/reflect/Proxy", "newProxyInstance", "(Ljava/lang/ClassLoader;[Ljava/lang/Class;Ljava/lang/reflect/InvocationHandler;)Ljava/lang/Object;", "rt_Proxy_newProxyInstance", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Proxy", "getProxyClass", "(Ljava/lang/ClassLoader;[Ljava/lang/Class;)Ljava/lang/Class;", "rt_Proxy_getProxyClass", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Proxy", "isProxyClass", "(Ljava/lang/Class;)Z", "rt_Proxy_isProxyClass", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Proxy", "getInvocationHandler", "(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;", "rt_Proxy_getInvocationHandler", MCJ_BM_STATIC)
 
 MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getName", "()Ljava/lang/String;", "rt_Method_getName", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getModifiers", "()I", "rt_Method_getModifiers", MCJ_BM_VIRTUAL)
