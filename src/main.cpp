@@ -27,7 +27,7 @@ namespace {
 
 void print_usage() {
     std::cout <<
-        "mcj (my crappy javac) v0.4 — standalone native Android Java/Kotlin -> .class, .dex, APK & AOT compiler\n"
+        "mcj (my could-be-better java) v0.4 — standalone native Android Java/Kotlin -> .class, .dex, APK & AOT compiler\n"
         "\n"
         "Usage:\n"
         "  mcj [options] <source.java|source.kt ...>\n"

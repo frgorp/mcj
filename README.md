@@ -1,4 +1,4 @@
-# mcj (my crappy javac)
+# mcj (my could-be-better java)
 
 > **AI-Authored & Experimental Disclaimer**
 >

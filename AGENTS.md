@@ -1,4 +1,4 @@
-# AGENTS.md — mcj (my crappy javac)
+# AGENTS.md — mcj (my could-be-better java)
 
 ## Mission
 
