@@ -38,6 +38,7 @@ run_case SubListClearTest SUBLIST_CLEAR_OK
 run_case TreeMapIterRemoveTest TREEMAP_ITER_REMOVE_OK
 run_case ConcurrentJoinTest CONCURRENT_JOIN_OK
 run_case CollectionSuperclassTest COLLECTION_SUPERCLASS_OK
+run_case ArraysRangeTest ARRAYS_RANGE_OK
 
 # C++ STW GC regression test: GcLargeObj landing between two arenas.
 rt_stw=$(ls -t "$MCJ_CACHE_DIR"/aot-rt/libmcj_rt_llvm_host_O1_gcstw_*.a 2>/dev/null | head -n1 || true)
