@@ -284,6 +284,85 @@ void test_monitors_clinit_stack() {
 
     // StackOverflowError guard
     CHECK_THROWS(MCJ_CID_STACK_OVERFLOW_ERROR, recurse_stack_frames(5000));
+
+    // b6b-2: Contended 8-thread thin-lock monitor stress (mutual exclusion,
+    // recursion, waiter-gated wakeups, IllegalMonitorStateException, wait/notifyAll).
+    {
+        McjObj* mlock = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+        McjGcKeep _km(mlock);
+        CHECK(rt_Thread_holdsLock(mlock) == 0);
+        CHECK_THROWS(MCJ_CID_ILLEGAL_MONITOR_STATE_EXCEPTION, mcj_monitorexit(mlock));
+        CHECK_THROWS(MCJ_CID_ILLEGAL_MONITOR_STATE_EXCEPTION, rt_Object_notify(mlock));
+        CHECK_THROWS(MCJ_CID_ILLEGAL_MONITOR_STATE_EXCEPTION, rt_Object_notifyAll(mlock));
+
+        constexpr int kThreads = 8;
+        constexpr int kIters = 10000;
+        int64_t counter = 0;
+        int64_t in_cs = 0;
+        std::atomic<int> overlap{0};
+        std::atomic<int> bad_exit{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&]() {
+                for (int i = 0; i < kIters; ++i) {
+                    mcj_monitorenter(mlock);
+                    if ((i & 7) == 0) mcj_monitorenter(mlock);
+                    if (in_cs != 0) overlap.fetch_add(1, std::memory_order_relaxed);
+                    ++in_cs;
+                    ++counter;
+                    --in_cs;
+                    if ((i & 7) == 0) {
+                        if (!rt_Thread_holdsLock(mlock)) bad_exit.fetch_add(1);
+                        mcj_monitorexit(mlock);
+                        if (!rt_Thread_holdsLock(mlock)) bad_exit.fetch_add(1);
+                    }
+                    mcj_monitorexit(mlock);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        CHECK(counter == static_cast<int64_t>(kThreads) * kIters);
+        CHECK(overlap.load() == 0);
+        CHECK(bad_exit.load() == 0);
+        CHECK(rt_Thread_holdsLock(mlock) == 0);
+
+        // 8-thread wait/notifyAll wave with recursion depth preserved across wait.
+        McjObj* wlock = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+        McjGcKeep _kw(wlock);
+        int ready = 0;
+        bool go = false;
+        int woke = 0;
+        std::atomic<int> rec_ok{0};
+        workers.clear();
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&]() {
+                mcj_monitorenter(wlock);
+                mcj_monitorenter(wlock);
+                mcj_monitorenter(wlock);
+                ++ready;
+                if (ready == kThreads) rt_Object_notifyAll(wlock);
+                while (!go) rt_Object_wait(wlock);
+                ++woke;
+                mcj_monitorexit(wlock);
+                bool still1 = rt_Thread_holdsLock(wlock) != 0;
+                mcj_monitorexit(wlock);
+                bool still2 = rt_Thread_holdsLock(wlock) != 0;
+                mcj_monitorexit(wlock);
+                bool still3 = rt_Thread_holdsLock(wlock) != 0;
+                if (still1 && still2 && !still3) rec_ok.fetch_add(1);
+            });
+        }
+        {
+            McjMonitorGuard g(wlock);
+            while (ready < kThreads) rt_Object_wait(wlock);
+            go = true;
+            rt_Object_notifyAll(wlock);
+        }
+        for (auto& w : workers) w.join();
+        CHECK(woke == kThreads);
+        CHECK(rec_ok.load() == kThreads);
+        CHECK(rt_Thread_holdsLock(wlock) == 0);
+    }
 }
 
 void test_collections_and_utils() {

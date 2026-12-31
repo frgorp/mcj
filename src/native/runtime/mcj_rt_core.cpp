@@ -2309,12 +2309,37 @@ double mcj_drem(double a, double b) { return std::fmod(a, b); }
 // ===========================================================================
 // 2. Monitors (JVMS monitorenter / monitorexit / Object.wait / notify)
 // ===========================================================================
+// Thin-lock monitor: fast uncontended CAS on owner (non-zero monotonic tid,
+// never recycled), brief adaptive spin on contention, and waiter-gated
+// mutex/condvar sleep so uncontended exits avoid mutex and futex_wake.
 struct McjMonitor {
+    std::atomic<uint64_t> owner{0};
+    std::atomic<uint32_t> waiters{0};
+    uint32_t recursion_count = 0;
     std::mutex mu;
     std::condition_variable cv;
-    std::thread::id owner{};
-    uint32_t recursion_count = 0;
 };
+
+static uint64_t alloc_mon_tid() noexcept {
+    static std::atomic<uint64_t> g_next_tid{1};
+    return g_next_tid.fetch_add(1, std::memory_order_relaxed);
+}
+
+static inline uint64_t current_mon_tid() noexcept {
+    thread_local uint64_t tid = 0;
+    if (tid == 0) [[unlikely]] tid = alloc_mon_tid();
+    return tid;
+}
+
+static inline void mon_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
 
 static McjMonitor* get_or_create_monitor(McjObj* obj) {
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
@@ -2333,36 +2358,75 @@ static McjMonitor* get_or_create_monitor(McjObj* obj) {
     return expected;
 }
 
+[[gnu::noinline]] static void monitorenter_slow(McjMonitor* m, uint64_t self) {
+    for (int i = 0; i < 64; ++i) {
+        if (m->owner.load(std::memory_order_relaxed) == 0) {
+            uint64_t expected = 0;
+            if (m->owner.compare_exchange_weak(expected, self,
+                                               std::memory_order_acquire,
+                                               std::memory_order_relaxed)) {
+                m->recursion_count = 1;
+                return;
+            }
+        }
+        mon_cpu_relax();
+    }
+    std::unique_lock<std::mutex> lk(m->mu);
+    // seq_cst pairs with monitorexit's seq_cst store(owner=0) + load(waiters)
+    // (Dekker) so no waiter can sleep without being woken.
+    m->waiters.fetch_add(1, std::memory_order_seq_cst);
+    for (;;) {
+        uint64_t expected = 0;
+        if (m->owner.compare_exchange_strong(expected, self,
+                                             std::memory_order_seq_cst,
+                                             std::memory_order_seq_cst)) {
+            m->waiters.fetch_sub(1, std::memory_order_release);
+            m->recursion_count = 1;
+            return;
+        }
+        m->cv.wait(lk);
+    }
+}
+
+[[gnu::noinline]] static void monitorexit_wake(McjMonitor* m) {
+    std::lock_guard<std::mutex> lk(m->mu);
+    m->cv.notify_one();
+}
+
 void mcj_monitorenter(McjObj* obj) {
     mcj_check_null(obj);
     McjGcKeep _ko(obj);
     McjMonitor* m = get_or_create_monitor(obj);
-    std::thread::id self = std::this_thread::get_id();
-    std::unique_lock<std::mutex> lk(m->mu);
-    if (m->recursion_count > 0 && m->owner == self) {
+    const uint64_t self = current_mon_tid();
+    uint64_t cur = m->owner.load(std::memory_order_relaxed);
+    if (cur == self) [[unlikely]] {
         ++m->recursion_count;
         return;
     }
-    m->cv.wait(lk, [&] { return m->recursion_count == 0; });
-    m->owner = self;
-    m->recursion_count = 1;
+    if (cur == 0 &&
+        m->owner.compare_exchange_strong(cur, self,
+                                         std::memory_order_acquire,
+                                         std::memory_order_relaxed)) [[likely]] {
+        m->recursion_count = 1;
+        return;
+    }
+    monitorenter_slow(m, self);
 }
 
 void mcj_monitorexit(McjObj* obj) {
     mcj_check_null(obj);
     McjGcKeep _ko(obj);
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
-    if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
-    std::thread::id self = std::this_thread::get_id();
-    std::unique_lock<std::mutex> lk(m->mu);
-    if (m->recursion_count == 0 || m->owner != self) {
+    const uint64_t self = current_mon_tid();
+    if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) [[unlikely]] {
         mcj_throw_illegal_monitor_state("current thread is not owner");
     }
-    --m->recursion_count;
-    if (m->recursion_count == 0) {
-        m->owner = std::thread::id{};
-        lk.unlock();
-        m->cv.notify_one();
+    if (--m->recursion_count > 0) [[unlikely]] {
+        return;
+    }
+    m->owner.store(0, std::memory_order_seq_cst);
+    if (m->waiters.load(std::memory_order_seq_cst) > 0) [[unlikely]] {
+        monitorexit_wake(m);
     }
 }
 
@@ -2370,9 +2434,7 @@ bool mcj_monitor_is_held_by_current_thread(McjObj* obj) {
     if (!obj) return false;
     McjGcKeep _ko(obj);
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
-    if (!m) return false;
-    std::lock_guard<std::mutex> lk(m->mu);
-    return m->recursion_count > 0 && m->owner == std::this_thread::get_id();
+    return m && m->owner.load(std::memory_order_relaxed) == current_mon_tid();
 }
 
 // Separate waiter condvar per monitor for wait/notify vs mutex contention
@@ -2408,15 +2470,13 @@ void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
     if (nanos < 0 || nanos > 999999) mcj_throw_iae("nanosecond timeout value out of range");
 
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
-    if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
-
-    std::thread::id self = std::this_thread::get_id();
-    std::condition_variable* wcv = wait_queue().get(m);
-
-    std::unique_lock<std::mutex> lk(m->mu);
-    if (m->recursion_count == 0 || m->owner != self) {
+    const uint64_t self = current_mon_tid();
+    if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) {
         mcj_throw_illegal_monitor_state("current thread is not owner");
     }
+
+    std::condition_variable* wcv = wait_queue().get(m);
+    std::unique_lock<std::mutex> lk(m->mu);
 
     if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
         mcj_throw_interrupted();
@@ -2424,8 +2484,10 @@ void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
 
     uint32_t saved_count = m->recursion_count;
     m->recursion_count = 0;
-    m->owner = std::thread::id{};
-    m->cv.notify_one(); // release monitor for other threads
+    m->owner.store(0, std::memory_order_seq_cst);
+    if (m->waiters.load(std::memory_order_seq_cst) > 0) {
+        m->cv.notify_one(); // release monitor for other threads
+    }
 
     mcj_rt_internal::thread_set_waiting_cv(wcv);
     if (timeout_ms == 0 && nanos == 0) {
@@ -2437,9 +2499,19 @@ void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
     mcj_rt_internal::thread_set_waiting_cv(nullptr);
 
     // Reacquire monitor with exact saved recursion depth
-    m->cv.wait(lk, [&] { return m->recursion_count == 0; });
-    m->owner = self;
+    m->waiters.fetch_add(1, std::memory_order_seq_cst);
+    for (;;) {
+        uint64_t expected = 0;
+        if (m->owner.compare_exchange_strong(expected, self,
+                                             std::memory_order_seq_cst,
+                                             std::memory_order_seq_cst)) {
+            m->waiters.fetch_sub(1, std::memory_order_release);
+            break;
+        }
+        m->cv.wait(lk);
+    }
     m->recursion_count = saved_count;
+    lk.unlock();
 
     if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
         mcj_throw_interrupted();
@@ -2450,11 +2522,11 @@ void mcj_object_notify(McjObj* obj) {
     mcj_check_null(obj);
     McjGcKeep _ko(obj);
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
-    if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
-    std::lock_guard<std::mutex> lk(m->mu);
-    if (m->recursion_count == 0 || m->owner != std::this_thread::get_id()) {
+    const uint64_t self = current_mon_tid();
+    if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) {
         mcj_throw_illegal_monitor_state("current thread is not owner");
     }
+    std::lock_guard<std::mutex> lk(m->mu);
     wait_queue().get(m)->notify_one();
 }
 
@@ -2462,11 +2534,11 @@ void mcj_object_notify_all(McjObj* obj) {
     mcj_check_null(obj);
     McjGcKeep _ko(obj);
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
-    if (!m) mcj_throw_illegal_monitor_state("current thread is not owner");
-    std::lock_guard<std::mutex> lk(m->mu);
-    if (m->recursion_count == 0 || m->owner != std::this_thread::get_id()) {
+    const uint64_t self = current_mon_tid();
+    if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) {
         mcj_throw_illegal_monitor_state("current thread is not owner");
     }
+    std::lock_guard<std::mutex> lk(m->mu);
     wait_queue().get(m)->notify_all();
 }
 
