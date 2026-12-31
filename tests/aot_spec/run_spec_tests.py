@@ -104,6 +104,38 @@ def find_maven_jar(group: str, artifact: str) -> str | None:
     return candidates[-1]
 
 
+def find_kotlin_stdlib() -> Path | None:
+    """Locate kotlin-stdlib (preferring 2.0.21, else latest 2.*.jar), matching tests/run_tests.sh Test 7."""
+    mcj_cache = Path(os.environ.get("MCJ_CACHE_DIR", str(Path.home() / ".cache" / "mcj")))
+    roots = [
+        mcj_cache / "maven",
+        Path.home() / ".gradle" / "caches",
+        Path.home() / ".m2" / "repository",
+    ]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for jar in root.rglob("kotlin-stdlib-2.0.21.jar"):
+            if jar.is_file():
+                return jar
+    def ver_key(p: Path) -> tuple:
+        m = re.search(r"kotlin-stdlib-([0-9]+(?:\.[0-9]+)*)\.jar$", p.name)
+        if not m:
+            return ()
+        return tuple(int(x) for x in m.group(1).split("."))
+    for root in roots:
+        if not root.is_dir():
+            continue
+        cands = [
+            j for j in root.rglob("kotlin-stdlib-2.*.jar")
+            if j.is_file() and "-sources." not in j.name and "-javadoc." not in j.name
+        ]
+        if cands:
+            cands.sort(key=ver_key)
+            return cands[-1]
+    return None
+
+
 def get_javac_version() -> str:
     try:
         r = subprocess.run(["javac", "-version"], capture_output=True, text=True, timeout=10)
@@ -285,7 +317,12 @@ class SpecRunner:
             if spec.get("resources_dir"):
                 resources_dir = SCRIPT_DIR / spec["resources_dir"]
         elif kind == "kotlin_jar":
+            mode = "multi_jar_cp_explicit"
             src_files = [SCRIPT_DIR / s for s in spec["sources"]]
+            stdlib = find_kotlin_stdlib()
+            if not stdlib:
+                return None, "missing kotlin-stdlib-2.*.jar in maven/gradle caches", None
+            dep_jars.append(stdlib)
         elif kind == "multi_jar_cp":
             mode = "multi_jar_cp"
             src_files = [SCRIPT_DIR / s for s in spec["lib_sources"] + spec["app_sources"]]
@@ -328,14 +365,10 @@ class SpecRunner:
         extra_dep_jars = [str(d) for d in dep_jars]
 
         if kind == "kotlin_jar":
-            # Compile Kotlin via mcj native frontend -> .class -> .jar
-            env = os.environ.copy()
-            if not env.get("JAVA_HOME"):
-                jc_bin = shutil.which("javac")
-                if jc_bin:
-                    env["JAVA_HOME"] = str(Path(jc_bin).resolve().parent.parent)
+            # Compile Kotlin via mcj (K2 runner) -> .class -> .jar.
+            # Leave JAVA_HOME unset/as-is so mcj auto-selects a K2-compatible JDK (17-21).
             cmd = [str(self.mcj_bin), "--no-android", "-d", str(cls_dir)] + [str(s) for s in src_files]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
             if r.returncode != 0:
                 return None, None, f"mcj kotlin compile failed: {r.stderr.strip()[:200]}"
             create_jar(app_jar, cls_dir, main_class=main_class)
@@ -438,7 +471,7 @@ class SpecRunner:
             for extra_flag in (self.args.aot_flag or []):
                 cmd.append(extra_flag)
             cmd.append(app_jar)
-            if mode == "multi_jar_cp":
+            if mode in ("multi_jar_cp", "multi_jar_cp_explicit"):
                 cmd += ["-cp", os.pathsep.join(dep_jars)]
             elif mode == "multi_jar_pos":
                 cmd += dep_jars
@@ -446,7 +479,7 @@ class SpecRunner:
             # Pass --main for multi-JAR third-party bundles or explicit multi-main tests (e.g. OmnibusPureMain)
             explicit_main = (
                 self.args.always_pass_main
-                or mode == "multi_jar_pos"
+                or mode in ("multi_jar_pos", "multi_jar_cp_explicit")
                 or bool(spec.get("extra_sources"))
             ) and not spec.get("test_manifest_auto_main", False)
             if explicit_main:
