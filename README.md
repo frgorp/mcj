@@ -146,6 +146,7 @@ Verified on a live Android 16 (API 36 `x86_64`) emulator (`cmd package compile -
 | Cold library pre-dexing (156 Maven JARs, 40,566 classes, non-transitive `R`) | ~51 s (`d8`) | **5.6–6.0 s** (**~9× faster**, native C++ `mcj dex`, `-97.0%` `R$*` fields) | — |
 | Clean build (`--clean`) library DEX via global cache (`~/.cache/mcj/lib-dex/`) | ~51 s (`d8`) | **74–105 ms** (hardlink hit, `--clean-global-cache` purges) | — |
 | No-op check (`UP-TO-DATE`) | ~3–5 s | **24.5 ms** | — |
+| Incremental app DEX (1,703 classes, 1-file body edit via `dex-cache/` + SHA-NI + parallel writer) | ~6.8 s (`d8`) | **`37.9 ms`** median (**18×** vs `683 ms` prior cold; **`131 ms`** cold incl. cache write; bit-exact SHA-256, `dexdump -d` OK) | — |
 | Hot APK repack + zipalign + **native `apksigner`** (`--no-java-fallback`) | ~15–30 s | **898–914 ms** (zero JVM!) | — |
 | Release ABI switch / repack (`--release --abi ...`, cached `r8-output.sig`) | ~90–98 s | — | **`1.09–1.24 s`** (**80× faster**, skips R8, bit-identical `classes.dex` & `resources.arsc`) |
 | Clean build (`--clean`, warm global `cp-snaps/` + `nos-proj/` key reuse, deterministic `threads=1`) | ~45–60 s | **`15.6–16.3 s`** K2 / **`20.4–21.4 s`** full signed Debug APK (0 rewarm across `--clean`, `R.jar`/`BuildConfig` regen; opt-in `MCJ_K2_BACKEND_THREADS=0`: `12.1 s` K2 / `17.4 s` APK; `-Xbackend-threads` kept off by default due to upstream Kotlin 2.0.21 `@kotlin.Metadata.d1` race) | — |
