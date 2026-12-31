@@ -124,6 +124,7 @@ struct McjVecIterator : McjObj {
     McjTrampolineFn dyn_get = nullptr;
     McjMapBase* live_map = nullptr;
     std::list<std::pair<McjObj*, McjObj*>>::iterator map_it{};
+    std::list<std::pair<McjObj*, McjObj*>>::iterator last_map_it{};
     McjObj* last_map_key = nullptr;
     McjPriorityQueueObj* live_pq = nullptr;
     size_t cursor = 0;
@@ -133,6 +134,7 @@ struct McjVecIterator : McjObj {
     bool is_map_entries = false;
     bool is_map_values = false;
     bool use_map_it = false;
+    bool has_last_map_it = false;
     bool map_unmod = false;
     bool check_map_mod = false;
     bool is_empty_singleton = false;
@@ -641,18 +643,24 @@ struct McjMapImpl {
                 // Validate key comparability/nullability against itself (JDK-5045147)
                 (void)cmp_objs(k, k, comparator);
             }
-            auto tit = ord->tree_index.lower_bound(k);
-            if (tit != ord->tree_index.end() && cmp_objs(tit->first, k, comparator) == 0) {
+            // Pass a prvalue value_type&& so overload resolution selects std::map::insert(value_type&&)
+            // -> _M_insert_unique, NOT emplace_hint()/emplace()/insert(_Pair&&). In libstdc++ 15
+            // (C++17+), the hint-based paths check key_comp(p, k) and then _M_insert_ re-checks
+            // key_comp(k, p); with non-asymmetric overflowing comparators (e.g. `0 - MIN < 0 &&
+            // MIN - 0 < 0`), that overwrites an existing left subtree and causes a heap-UAF on
+            // erase/iteration. Also guarantees a 1:1 bijection between tree_index and entries.
+            using TreeVal = std::pair<McjObj* const, Iter>;
+            auto [tit, inserted] = ord->tree_index.insert(TreeVal{k, ord->entries.end()});
+            if (!inserted) {
                 McjObj* old = tit->second->second;
                 if (existed) *existed = true;
                 if (only_if_absent_or_null && old != nullptr) return old;
                 tit->second->second = v;
                 return old;
             }
-            Iter pos = (tit == ord->tree_index.end()) ? ord->entries.end() : tit->second;
-            Iter ins;
-            { McjGcDeferGuard _gd; ins = ord->entries.emplace(pos, k, v); }
-            ord->tree_index.emplace_hint(tit, k, ins);
+            auto nxt = std::next(tit);
+            Iter pos = (nxt == ord->tree_index.end()) ? ord->entries.end() : nxt->second;
+            { McjGcDeferGuard _gd; tit->second = ord->entries.emplace(pos, k, v); }
             ++mod_count;
             if (existed) *existed = false;
             return nullptr;
@@ -680,6 +688,48 @@ struct McjMapImpl {
         return nullptr;
     }
 
+    McjObj* remove_ordered_iter(Iter eit) {
+        if (unmodifiable) mcj_throw_uoe();
+        McjObj* k = eit->first;
+        McjObj* old = eit->second;
+        // Fast path: O(log N) / O(1) index lookup checking the exact entry iterator (guards
+        // against non-transitive/overflowing comparators such as `a - b` with Integer.MIN_VALUE,
+        // equal_range duplicates, or mutated hash codes). Never hold McjGcDeferGuard across
+        // find() because Java compareTo/hashCode/equals may allocate and trigger STW GC.
+        if (mode == MapMode::TREE) {
+            auto tit = ord->tree_index.find(k);
+            if (tit != ord->tree_index.end() && tit->second == eit) {
+                McjGcDeferGuard _gd;
+                ord->tree_index.erase(tit);
+            } else {
+                for (auto it = ord->tree_index.begin(); it != ord->tree_index.end(); ++it) {
+                    if (it->second == eit) {
+                        McjGcDeferGuard _gd;
+                        ord->tree_index.erase(it);
+                        break;
+                    }
+                }
+            }
+        } else {
+            auto hit = ord->index.find(k);
+            if (hit != ord->index.end() && hit->second == eit) {
+                McjGcDeferGuard _gd;
+                ord->index.erase(hit);
+            } else {
+                for (auto it = ord->index.begin(); it != ord->index.end(); ++it) {
+                    if (it->second == eit) {
+                        McjGcDeferGuard _gd;
+                        ord->index.erase(it);
+                        break;
+                    }
+                }
+            }
+        }
+        { McjGcDeferGuard _gd; ord->entries.erase(eit); }
+        ++mod_count;
+        return old;
+    }
+
     McjObj* remove_key(McjObj* k, bool* existed = nullptr) {
         if (unmodifiable) mcj_throw_uoe();
         if (!allow_null_key && !k) mcj_throw_npe();
@@ -704,13 +754,8 @@ struct McjMapImpl {
             if (existed) *existed = false;
             return nullptr;
         }
-        McjObj* old = eit->second;
-        if (mode == MapMode::TREE) ord->tree_index.erase(eit->first);
-        else ord->index.erase(eit->first);
-        { McjGcDeferGuard _gd; ord->entries.erase(eit); }
-        ++mod_count;
         if (existed) *existed = true;
-        return old;
+        return remove_ordered_iter(eit);
     }
 
     bool remove_if_eq(McjObj* k, McjObj* v) {
@@ -727,10 +772,7 @@ struct McjMapImpl {
         }
         auto eit = find_key_ordered(k);
         if (eit == ord->entries.end() || !java_eq(eit->second, v)) return false;
-        if (mode == MapMode::TREE) ord->tree_index.erase(eit->first);
-        else ord->index.erase(eit->first);
-        { McjGcDeferGuard _gd; ord->entries.erase(eit); }
-        ++mod_count;
+        remove_ordered_iter(eit);
         return true;
     }
 
@@ -885,9 +927,12 @@ McjObj* McjVecIterator_next_impl(McjVecIterator* it) {
     if (it->use_map_it) {
         if (it->check_map_mod && it->live_map->impl->mod_count != it->expected_mod) mcj_throw_cme();
         if (it->map_it == it->live_map->impl->ord->entries.end()) mcj_throw_nsee();
-        McjObj* k = it->map_it->first;
-        McjObj* v = it->map_it->second;
+        auto cur = it->map_it;
+        McjObj* k = cur->first;
+        McjObj* v = cur->second;
         ++it->map_it;
+        it->last_map_it = cur;
+        it->has_last_map_it = true;
         it->last_map_key = k;
         it->last_ret = 1;
         if (it->is_map_keys) return k;
@@ -1669,21 +1714,38 @@ void rt_Iterator_remove(McjObj* self) {
         return;
     }
     if (it->live_map && (it->is_map_keys || it->is_map_entries || it->is_map_values)) {
-        if (it->map_unmod || it->live_map->impl->unmodifiable) mcj_throw_uoe();
-        if (it->check_map_mod && it->live_map->impl->mod_count != it->expected_mod) mcj_throw_cme();
-        McjObj* k = nullptr;
-        if (it->use_map_it) {
-            k = it->last_map_key;
-        } else if (it->is_map_values) {
-            k = it->value_keys[static_cast<size_t>(it->last_ret)];
+        McjGcKeep _mcj_km(it->live_map);
+        auto& impl = it->live_map->impl;
+        std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+        if (impl->synchronized_ops) lk.lock();
+        if (it->map_unmod || impl->unmodifiable) mcj_throw_uoe();
+        if (it->check_map_mod && impl->mod_count != it->expected_mod) mcj_throw_cme();
+        if (it->use_map_it && it->has_last_map_it && impl->mod_count == it->expected_mod) {
+            impl->remove_ordered_iter(it->last_map_it);
         } else {
-            McjObj* item = it->snapshot[static_cast<size_t>(it->last_ret)];
-            k = it->is_map_entries ? static_cast<McjMapEntryObj*>(item)->key : item;
+            McjObj* k = nullptr;
+            if (it->use_map_it) {
+                k = it->last_map_key;
+            } else if (it->is_map_values) {
+                k = it->value_keys[static_cast<size_t>(it->last_ret)];
+            } else {
+                McjObj* item = it->snapshot[static_cast<size_t>(it->last_ret)];
+                k = it->is_map_entries ? static_cast<McjMapEntryObj*>(item)->key : item;
+            }
+            bool existed = false;
+            impl->remove_key(k, &existed);
+            if (!existed && !impl->is_flat() && impl->mode == MapMode::TREE) {
+                for (auto eit = impl->ord->entries.begin(); eit != impl->ord->entries.end(); ++eit) {
+                    if (eit->first == k) {
+                        impl->remove_ordered_iter(eit);
+                        break;
+                    }
+                }
+            }
         }
-        std::unique_lock<std::recursive_mutex> lk(it->live_map->impl->mu, std::defer_lock);
-        if (it->live_map->impl->synchronized_ops) lk.lock();
-        it->live_map->impl->remove_key(k);
-        it->expected_mod = it->live_map->impl->mod_count;
+        it->expected_mod = impl->mod_count;
+        it->has_last_map_it = false;
+        it->last_map_it = {};
         it->last_map_key = nullptr;
         it->last_ret = -1;
         return;
@@ -2920,10 +2982,17 @@ McjObj* rt_Map_put(McjObj* self, McjObj* k, McjObj* v) {
     size_t before = m->impl->ord->entries.size();
     McjObj* old = m->impl->put(k, v);
     if (m->impl->ord->entries.size() > before && !m->impl->ord->entries.empty()) {
-        auto& front = m->impl->ord->entries.front();
-        auto* eldest = mcj_alloc<McjMapEntryObj>(front.first, front.second, m);
+        auto front_it = m->impl->ord->entries.begin();
+        McjObj* fk = front_it->first;
+        McjGcKeep _mcj_kfk(fk);
+        uint32_t mod_before = m->impl->mod_count;
+        auto* eldest = mcj_alloc<McjMapEntryObj>(fk, front_it->second, m);
         if (m->j_removeEldestEntry(eldest)) {
-            m->impl->remove_key(front.first);
+            if (m->impl->mod_count == mod_before && !m->impl->ord->entries.empty()) {
+                m->impl->remove_ordered_iter(front_it);
+            } else {
+                m->impl->remove_key(fk);
+            }
         }
     }
     return old;
@@ -3289,11 +3358,16 @@ McjObj* rt_Map_lastEntry(McjObj* self) {
 }
 McjObj* rt_Map_pollFirstEntry(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
     if (m->impl->empty()) return nullptr;
     if (!m->impl->is_flat()) {
-        auto kv = m->impl->ord->entries.front();
-        m->impl->remove_key(kv.first);
-        return mcj_alloc<McjMapEntryObj>(kv.first, kv.second, nullptr);
+        auto eit = m->impl->ord->entries.begin();
+        McjObj* k = eit->first;
+        McjObj* v = eit->second;
+        McjGcKeep _mcj_kk(k);
+        McjGcKeep _mcj_kv(v);
+        m->impl->remove_ordered_iter(eit);
+        return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
     }
     uint32_t i = m->impl->flat_next_full(0u);
     McjObj* k = m->impl->flat_slots[i].key;
@@ -3303,11 +3377,16 @@ McjObj* rt_Map_pollFirstEntry(McjObj* self) {
 }
 McjObj* rt_Map_pollLastEntry(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
     if (m->impl->empty()) return nullptr;
     if (!m->impl->is_flat()) {
-        auto kv = m->impl->ord->entries.back();
-        m->impl->remove_key(kv.first);
-        return mcj_alloc<McjMapEntryObj>(kv.first, kv.second, nullptr);
+        auto eit = std::prev(m->impl->ord->entries.end());
+        McjObj* k = eit->first;
+        McjObj* v = eit->second;
+        McjGcKeep _mcj_kk(k);
+        McjGcKeep _mcj_kv(v);
+        m->impl->remove_ordered_iter(eit);
+        return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
     }
     for (uint32_t i = m->impl->flat_cap; i > 0; --i) {
         if (m->impl->flat_slots[i - 1u].state == 1u) {

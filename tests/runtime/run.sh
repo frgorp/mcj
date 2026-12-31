@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regression tests for mcj AOT runtime (FR-24: List.subList().clear()).
+# Regression tests for mcj AOT runtime.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 mcj=${MCJ:-$root/build/mcj}
@@ -7,22 +7,32 @@ t=$(mktemp -d "${TMPDIR:-/tmp}/mcj-rt-test.XXXXXXXX")
 trap 'rm -rf "$t"' EXIT
 export MCJ_CACHE_DIR="${MCJ_CACHE_DIR:-$t/cache}"
 
-src="$root/tests/runtime/SubListClearTest.java"
 java_bin="${JAVA_HOME:+$JAVA_HOME/bin/java}"
 if [[ -z "$java_bin" || ! -x "$java_bin" ]]; then
   java_bin=$(command -v java || true)
 fi
 
-if [[ -n "$java_bin" ]]; then
-  ref=$("$java_bin" "$src")
-  [[ "$ref" == "SUBLIST_CLEAR_OK" ]] || { echo "FAIL (JVM ref): $ref"; exit 1; }
-  echo "JVM ref: $ref"
-fi
+run_case() {
+  local name=$1
+  local expected=$2
+  local src="$root/tests/runtime/${name}.java"
 
-for gc in stw none; do
-  bin="$t/sublist_$gc"
-  "$mcj" aot --no-android --gc="$gc" -O1 "$src" -o "$bin"
-  out=$("$bin")
-  [[ "$out" == "SUBLIST_CLEAR_OK" ]] || { echo "FAIL (--gc=$gc): $out"; exit 1; }
-  echo "AOT --gc=$gc: $out"
-done
+  if [[ -n "$java_bin" ]]; then
+    local ref
+    ref=$("$java_bin" "$src")
+    [[ "$ref" == "$expected" ]] || { echo "FAIL ($name JVM ref): $ref"; exit 1; }
+    echo "$name JVM ref: $ref"
+  fi
+
+  for gc in stw none; do
+    local bin="$t/${name}_${gc}"
+    "$mcj" aot --no-android --gc="$gc" -O1 "$src" -o "$bin"
+    local out
+    out=$("$bin")
+    [[ "$out" == "$expected" ]] || { echo "FAIL ($name --gc=$gc): $out"; exit 1; }
+    echo "$name AOT --gc=$gc: $out"
+  done
+}
+
+run_case SubListClearTest SUBLIST_CLEAR_OK
+run_case TreeMapIterRemoveTest TREEMAP_ITER_REMOVE_OK
