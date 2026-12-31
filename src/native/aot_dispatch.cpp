@@ -635,6 +635,17 @@ AotContext::CallTargets AotContext::analyze_virtual_targets(const std::string& o
         MethodSigKey key{name, desc};
         if ((declared->access_flags & ACC_ANNOTATION) || sig_indy_lambdas_.count(key) ||
             sig_indy_defaults_.count(key) || sig_anno_attrs_.count(key)) return {};
+        // A JDK interface loaded via --jdk-home may be implemented at runtime by a
+        // libmcj_rt.a builtin class that does not list MCJ_BUILTIN_IFACE for it
+        // (e.g. DataInputStream -> java/io/DataInput). Keep dynamic vdisp whenever
+        // any builtin defines the same signature.
+        if ((starts_with(owner, "java/") || starts_with(owner, "javax/") ||
+             starts_with(owner, "jdk/") || starts_with(owner, "sun/") ||
+             starts_with(owner, "org/w3c/") || starts_with(owner, "org/xml/") ||
+             starts_with(owner, "com/sun/")) &&
+            builtin_methods_by_sig_.count(name + "#" + desc)) {
+            return {};
+        }
     }
     auto found = concrete_subtypes_of_.find(owner);
     if (found == concrete_subtypes_of_.end() || found->second.size() > 16) return {};

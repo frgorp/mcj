@@ -44,6 +44,7 @@ run_case ReadWriteLockTest RWLOCK_OK
 run_case ListDispatchTest LIST_DISPATCH_OK
 run_case ZipFileConcurrentTest ZIPFILE_CONCURRENT_OK
 run_case MonitorContentionTest MONITOR_CONTENTION_OK
+run_case ByteArrayStreamSubTest BYTE_ARRAY_STREAM_SUB_OK
 run_case TurbineStdlibTest TURBINE_STDLIB_OK
 
 # TurbineStdlibJdk21Test uses JDK 21 APIs (SequencedSet, StringBuilder.repeat,
