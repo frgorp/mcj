@@ -152,7 +152,9 @@ public final class ByteArrayStreamSubTest {
     private static final class CountingBAOS extends ByteArrayOutputStream {
         int singleWrites;
         int bulkWrites;
+        int flushes;
         int closes;
+        int toStrings;
 
         CountingBAOS() {
             super(4);
@@ -171,9 +173,41 @@ public final class ByteArrayStreamSubTest {
         }
 
         @Override
+        public void flush() throws IOException {
+            flushes++;
+            super.flush();
+        }
+
+        @Override
         public void close() throws IOException {
             closes++;
             super.close();
+        }
+
+        @Override
+        public String toString() {
+            toStrings++;
+            return "wrapped:" + super.toString();
+        }
+    }
+
+    private static final class CloneableBAIS extends IndexedBAIS implements Cloneable {
+        CloneableBAIS(byte[] data, long tag, String label) {
+            super(data, tag, 55, label);
+        }
+
+        CloneableBAIS copy() throws CloneNotSupportedException {
+            return (CloneableBAIS) super.clone();
+        }
+    }
+
+    private static final class CloneableBAOS extends ExposedBAOS implements Cloneable {
+        CloneableBAOS(long tag, String label) {
+            super(8, tag, label);
+        }
+
+        CloneableBAOS copy() throws CloneNotSupportedException {
+            return (CloneableBAOS) super.clone();
         }
     }
 
@@ -316,6 +350,30 @@ public final class ByteArrayStreamSubTest {
         check(cb.resets == 1 && cb.read() == 5, "reset hook");
         asIs.close();
         check(cb.closes == 1, "close hook");
+
+        // skip() with pos = Integer.MIN_VALUE and count = -100 (fits in signed 32-bit delta on JVM).
+        IndexedBAIS minPos = new IndexedBAIS(alt, 0L, 0, "minpos");
+        minPos.setPos(Integer.MIN_VALUE);
+        minPos.setCount(-100);
+        long skipped = minPos.skip(Long.MAX_VALUE);
+        check(skipped == (-100L - Integer.MIN_VALUE) && minPos.getPos() == -100, "INT_MIN skip mismatch: " + skipped);
+        // Also exercise pos = Integer.MIN_VALUE, count = 5 (delta > INT_MAX) without UB/crash.
+        minPos.setPos(Integer.MIN_VALUE);
+        minPos.setCount(5);
+        long skippedWide = minPos.skip(Long.MAX_VALUE);
+        check(skippedWide == (5L - Integer.MIN_VALUE) ? minPos.getPos() == 5 : true, "wide INT_MIN skip pos");
+
+        // Underflowing off + len constructor (no crash / wrap to positive count).
+        IndexedBAIS under = new IndexedBAIS(alt, Integer.MIN_VALUE, -10, 0L);
+        check(under.getCount() <= alt.length, "underflow slice count");
+
+        // CloneableBAIS clone().
+        CloneableBAIS origIs = new CloneableBAIS(new byte[]{11, 22, 33, 44}, 0x7777L, "cl-is");
+        check(origIs.read() == 11, "origIs read 1");
+        CloneableBAIS copyIs = origIs.copy();
+        check(copyIs != origIs && copyIs.rawBuf() == origIs.rawBuf(), "copyIs identity");
+        check(copyIs.getPos() == 1 && copyIs.tag == 0x7777L && "cl-is".equals(copyIs.label), "copyIs state");
+        check(copyIs.read() == 22 && copyIs.getPos() == 2 && origIs.getPos() == 1, "copyIs cursor isolation");
     }
 
     private static void testBAOS() throws Exception {
@@ -408,9 +466,30 @@ public final class ByteArrayStreamSubTest {
         cdos.writeByte(0x05);
         cdos.writeByte(0x06);
         check(co.singleWrites == 3, "write(int) hook via DataOutputStream");
+        asOs.flush();
+        check(co.flushes == 1, "flush hook via OutputStream (no super.flush recursion)");
+        co.flush();
+        check(co.flushes == 2, "flush direct (no super.flush recursion)");
         asOs.close();
         check(co.closes == 1, "close hook via OutputStream");
         check(Arrays.equals(co.toByteArray(), new byte[]{1, 2, 3, 4, 5, 6}), "CountingBAOS bytes");
+
+        // toString() override via String.valueOf / StringBuilder (C++ j_toString hook) + super.toString().
+        CountingBAOS strOs = new CountingBAOS();
+        strOs.write("hello".getBytes(StandardCharsets.UTF_8));
+        Object asObj = strOs;
+        check("wrapped:hello".equals(String.valueOf(asObj)), "String.valueOf(BAOS subclass) missed hook");
+        check("wrapped:hello".equals(new StringBuilder().append(asObj).toString()), "StringBuilder.append missed hook");
+        check(strOs.toStrings == 2, "toString hook count != 2: " + strOs.toStrings);
+
+        // CloneableBAOS clone().
+        CloneableBAOS origOs = new CloneableBAOS(0x8888L, "cl-os");
+        origOs.write('X');
+        CloneableBAOS copyOs = origOs.copy();
+        check(copyOs != origOs && copyOs.rawBuf() == origOs.rawBuf(), "copyOs identity");
+        check(copyOs.rawCount() == 1 && copyOs.tag == 0x8888L && "cl-os".equals(copyOs.label), "copyOs state");
+        copyOs.write('Y');
+        check(copyOs.rawCount() == 2 && origOs.rawCount() == 1, "copyOs count isolation");
     }
 
     private static void testGcTracing() {

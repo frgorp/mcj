@@ -2201,6 +2201,7 @@ void rt_BAIS_reset(McjObj* self);
 int32_t rt_BAIS_markSupported(McjObj* self);
 void rt_BAOS_write_I(McjObj* self, int32_t b);
 void rt_BAOS_write_BII(McjObj* self, McjObj* b, int32_t off, int32_t len);
+void rt_BAOS_flush(McjObj* self);
 void rt_BAOS_close(McjObj* self);
 McjObj* rt_BAIS_get_buf(McjObj* self);
 void rt_BAIS_set_buf(McjObj* self, McjObj* v);

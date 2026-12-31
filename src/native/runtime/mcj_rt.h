@@ -2359,6 +2359,7 @@ struct McjByteArrayOS : McjOutputStream {
     void baos_write_buf(McjByteArray* b, int32_t off, int32_t len);
     void os_write(int32_t b) override;
     void os_write_buf(McjByteArray* b, int32_t off, int32_t len) override;
+    McjString* baos_to_string() const;
     McjString* j_toString() override;
     void mcj_trace(McjGcVisitor& v) override;
 };

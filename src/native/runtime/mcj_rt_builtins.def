@@ -1788,7 +1788,7 @@ MCJ_BUILTIN_METHOD("java/io/OutputStream", "<init>", "()V", "rt_OutputStream_ini
 MCJ_BUILTIN_METHOD("java/io/ByteArrayOutputStream", "write", "(I)V", "rt_BAOS_write_I", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ByteArrayOutputStream", "write", "([B)V", "rt_OutputStream_write_B", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ByteArrayOutputStream", "write", "([BII)V", "rt_BAOS_write_BII", MCJ_BM_VIRTUAL)
-MCJ_BUILTIN_METHOD("java/io/ByteArrayOutputStream", "flush", "()V", "rt_OutputStream_flush", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/io/ByteArrayOutputStream", "flush", "()V", "rt_BAOS_flush", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ByteArrayOutputStream", "close", "()V", "rt_BAOS_close", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ByteArrayOutputStream", "<init>", "()V", "rt_BAOS_init", MCJ_BM_CTOR)
 MCJ_BUILTIN_METHOD("java/io/ByteArrayOutputStream", "<init>", "(I)V", "rt_BAOS_init_I", MCJ_BM_CTOR)

@@ -667,7 +667,7 @@ int32_t McjByteArrayIS::bais_read_buf(McjByteArray* b, int32_t off, int32_t len)
 int64_t McjByteArrayIS::bais_skip(int64_t n) {
     int64_t k = std::max<int64_t>(0, static_cast<int64_t>(count) - static_cast<int64_t>(pos));
     if (n < k) k = (n < 0) ? 0 : n;
-    pos += static_cast<int32_t>(k);
+    pos = static_cast<int32_t>(static_cast<int64_t>(pos) + k);
     return k;
 }
 int32_t McjByteArrayIS::bais_available() const {
@@ -748,10 +748,16 @@ void McjByteArrayOS::os_write_buf(McjByteArray* b, int32_t off, int32_t len) {
     if (klass && klass->hooks && klass->hooks->os_write_buf) { klass->hooks->os_write_buf(this, b, off, len); return; }
     baos_write_buf(b, off, len);
 }
-McjString* McjByteArrayOS::j_toString() {
+McjString* McjByteArrayOS::baos_to_string() const {
     if (!buf || count <= 0) return mcj_str_literal("", 0);
     size_t n = static_cast<size_t>(std::min(count, buf->length));
     return mcj_str_from_utf8(reinterpret_cast<const char*>(buf->elems.data()), n);
+}
+McjString* McjByteArrayOS::j_toString() {
+    if (klass && klass->hooks && klass->hooks->j_toString) {
+        return static_cast<McjString*>(klass->hooks->j_toString(this));
+    }
+    return baos_to_string();
 }
 void McjByteArrayOS::mcj_trace(McjGcVisitor& v) { v.visit(buf); }
 
@@ -994,6 +1000,7 @@ void rt_BAIS_init_BII(McjObj* self, McjObj* buf, int32_t off, int32_t len) {
     is->pos = off;
     is->mark_pos = off;
     int64_t end = static_cast<int64_t>(off) + static_cast<int64_t>(len);
+    end = std::max<int64_t>(end, INT32_MIN);
     is->count = static_cast<int32_t>(std::min<int64_t>(end, arr->length));
 }
 void rt_FIS_init_S(McjObj* self, McjObj* path) {
@@ -1164,18 +1171,20 @@ McjObj* rt_BAOS_toByteArray(McjObj* self) {
 }
 int32_t rt_BAOS_size(McjObj* self) { return static_cast<McjByteArrayOS*>(mcj_check_null(self))->count; }
 void rt_BAOS_reset(McjObj* self) { static_cast<McjByteArrayOS*>(mcj_check_null(self))->count = 0; }
-McjObj* rt_BAOS_toString(McjObj* self) { return static_cast<McjByteArrayOS*>(mcj_check_null(self))->j_toString(); }
+McjObj* rt_BAOS_toString(McjObj* self) { return static_cast<McjByteArrayOS*>(mcj_check_null(self))->baos_to_string(); }
 McjObj* rt_BAOS_toString_Cs(McjObj* self, McjObj* cs) {
+    McjGcKeep _kc(cs);
     McjObj* bytes = rt_BAOS_toByteArray(self);
-    McjGcKeep _kb(bytes), _kc(cs);
+    McjGcKeep _kb(bytes);
     McjObj* s = mcj_new_String();
     McjGcKeep _ks(s);
     rt_String_init_BCs(s, bytes, cs);
     return s;
 }
 McjObj* rt_BAOS_toString_S(McjObj* self, McjObj* cs_name) {
+    McjGcKeep _kc(cs_name);
     McjObj* bytes = rt_BAOS_toByteArray(self);
-    McjGcKeep _kb(bytes), _kc(cs_name);
+    McjGcKeep _kb(bytes);
     McjObj* s = mcj_new_String();
     McjGcKeep _ks(s);
     rt_String_init_BS(s, bytes, cs_name);
@@ -1294,9 +1303,10 @@ McjObj* rt_FilterOS_get_out(McjObj* self) { return static_cast<McjFilterOutputSt
 void rt_FilterOS_set_out(McjObj* self, McjObj* v) { static_cast<McjFilterOutputStream*>(mcj_check_null(self))->out = static_cast<McjOutputStream*>(v); }
 int32_t rt_BAIS_read(McjObj* self) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_read(); }
 int32_t rt_BAIS_read_BII(McjObj* self, McjObj* b, int32_t off, int32_t len) {
+    auto* is = static_cast<McjByteArrayIS*>(mcj_check_null(self));
     auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
     check_buf_range(arr->length, off, len);
-    return static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_read_buf(arr, off, len);
+    return is->bais_read_buf(arr, off, len);
 }
 int64_t rt_BAIS_skip(McjObj* self, int64_t n) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_skip(n); }
 int32_t rt_BAIS_available(McjObj* self) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_available(); }
@@ -1306,10 +1316,12 @@ void rt_BAIS_reset(McjObj* self) { static_cast<McjByteArrayIS*>(mcj_check_null(s
 int32_t rt_BAIS_markSupported(McjObj* self) { mcj_check_null(self); return 1; }
 void rt_BAOS_write_I(McjObj* self, int32_t b) { static_cast<McjByteArrayOS*>(mcj_check_null(self))->baos_write(b); }
 void rt_BAOS_write_BII(McjObj* self, McjObj* b, int32_t off, int32_t len) {
+    auto* os = static_cast<McjByteArrayOS*>(mcj_check_null(self));
     auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
     check_buf_range(arr->length, off, len);
-    static_cast<McjByteArrayOS*>(mcj_check_null(self))->baos_write_buf(arr, off, len);
+    os->baos_write_buf(arr, off, len);
 }
+void rt_BAOS_flush(McjObj* self) { mcj_check_null(self); }
 void rt_BAOS_close(McjObj* self) { mcj_check_null(self); }
 McjObj* rt_BAIS_get_buf(McjObj* self) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->buf; }
 void rt_BAIS_set_buf(McjObj* self, McjObj* v) { static_cast<McjByteArrayIS*>(mcj_check_null(self))->buf = static_cast<McjByteArray*>(v); }

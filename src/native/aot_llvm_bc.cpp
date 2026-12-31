@@ -1316,6 +1316,13 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
                     return false;
                 }
             }
+            if (bm->owner == "java/io/OutputStream" && n == "flush" && dc == "()V") {
+                // OutputStream.flush() is a no-op; avoid re-entering hooks->os_flush on super.flush()
+                // when invokespecial targets the declaring OutputStream class directly.
+                em.decl_fn("rt_BAOS_flush", "void", "ptr");
+                llvm_emit_call(em, "void", "rt_BAOS_flush", load_args_ir(true, true), unwind_lpad);
+                return false;
+            }
             em.decl_fn(bm->cpp_fn, ret_ty, llvm_params_sig(mp, true));
             store_ret(llvm_emit_call(em, ret_ty, bm->cpp_fn, load_args_ir(true, true), unwind_lpad));
             return false;
