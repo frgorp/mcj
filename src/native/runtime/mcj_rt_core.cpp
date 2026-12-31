@@ -3240,6 +3240,14 @@ const McjClassInfo MCJ_CLS_sun_misc_Unsafe = {
     &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj),
     nullptr, nullptr, kUnsafeFields, 1, nullptr, 0, nullptr, nullptr
 };
+static const McjClassInfo* const kIfDirStream[] = {
+    &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_lang_AutoCloseable, &MCJ_CLS_java_lang_Iterable
+};
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_net_URLClassLoader, 575, "java/net/URLClassLoader", "java.net.URLClassLoader", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ClassLoader, kIfCloseablePA, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_URLClassLoader);
+MCJ_DEF_EX(MCJ_CLS_java_nio_file_FileSystemNotFoundException, 576, "java/nio/file/FileSystemNotFoundException", "java.nio.file.FileSystemNotFoundException", MCJ_CLS_java_lang_RuntimeException, mcj_new_FileSystemNotFoundException);
+MCJ_DEF_EX(MCJ_CLS_java_nio_file_ClosedFileSystemException, 577, "java/nio/file/ClosedFileSystemException", "java.nio.file.ClosedFileSystemException", MCJ_CLS_java_lang_IllegalStateException, mcj_new_ClosedFileSystemException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_DirectoryStream, 578, "java/nio/file/DirectoryStream", "java.nio.file.DirectoryStream", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfDirStream, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_attribute_BasicFileAttributes, 579, "java/nio/file/attribute/BasicFileAttributes", "java.nio.file.attribute.BasicFileAttributes", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 #undef MCJ_DEF_EX
 
 #undef MCJ_DEFINE_CLASS_INFO
@@ -3464,6 +3472,11 @@ struct ClassRegistry {
             &MCJ_CLS_java_util_stream_StreamSupport, &MCJ_CLS_java_util_zip_ZipFile,
             &MCJ_CLS_javax_xml_stream_XMLInputFactory, &MCJ_CLS_javax_xml_stream_XMLStreamReader,
             &MCJ_CLS_sun_misc_Unsafe,
+            &MCJ_CLS_java_net_URLClassLoader,
+            &MCJ_CLS_java_nio_file_FileSystemNotFoundException,
+            &MCJ_CLS_java_nio_file_ClosedFileSystemException,
+            &MCJ_CLS_java_nio_file_DirectoryStream,
+            &MCJ_CLS_java_nio_file_attribute_BasicFileAttributes,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }
@@ -3922,6 +3935,8 @@ MCJ_PA_EX_FAC(InternalError, MCJ_CLS_java_lang_InternalError)
 MCJ_PA_EX_FAC(TypeNotPresentException, MCJ_CLS_java_lang_TypeNotPresentException)
 MCJ_PA_EX_FAC(GenericSignatureFormatError, MCJ_CLS_java_lang_reflect_GenericSignatureFormatError)
 MCJ_PA_EX_FAC(FileSystemException, MCJ_CLS_java_nio_file_FileSystemException)
+MCJ_PA_EX_FAC(FileSystemNotFoundException, MCJ_CLS_java_nio_file_FileSystemNotFoundException)
+MCJ_PA_EX_FAC(ClosedFileSystemException, MCJ_CLS_java_nio_file_ClosedFileSystemException)
 MCJ_PA_EX_FAC(CancellationException, MCJ_CLS_java_util_concurrent_CancellationException)
 MCJ_PA_EX_FAC(RejectedExecutionException, MCJ_CLS_java_util_concurrent_RejectedExecutionException)
 #undef MCJ_PA_EX_FAC

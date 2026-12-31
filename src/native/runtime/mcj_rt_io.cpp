@@ -11,9 +11,13 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#include <zlib.h>
 
 namespace fs = std::filesystem;
 
@@ -415,12 +419,21 @@ struct McjFileObj : McjObj {
     int32_t j_compareTo(McjObj* o) override { return path.compare(static_cast<McjFileObj*>(mcj_check_null(o))->path); }
 };
 
+struct McjFileSystemObj;
+
 struct McjPathObj : McjObj {
     std::string path;
-    explicit McjPathObj(std::string p = "") : McjObj(&MCJ_CLS_java_nio_file_Path), path(std::move(p)) {}
+    McjFileSystemObj* fs_obj = nullptr; // nullptr for default host filesystem
+    explicit McjPathObj(std::string p = "", McjFileSystemObj* fs = nullptr)
+        : McjObj(&MCJ_CLS_java_nio_file_Path), path(std::move(p)), fs_obj(fs) {}
     McjString* j_toString() override { return mcj_str_from_utf8(path); }
-    bool j_equals(McjObj* o) override { return o && o->klass->cls_id == MCJ_CID_PATH && static_cast<McjPathObj*>(o)->path == path; }
+    bool j_equals(McjObj* o) override {
+        if (!o || o->klass->cls_id != MCJ_CID_PATH) return false;
+        auto* other = static_cast<McjPathObj*>(o);
+        return path == other->path && fs_obj == other->fs_obj;
+    }
     int32_t j_hashCode() override { return mcj_str_from_utf8(path)->j_hashCode(); }
+    void mcj_trace(McjGcVisitor& v) override;
 };
 
 // Buffers
@@ -1920,6 +1933,17 @@ McjObj* rt_IntBuffer_get_arr(McjObj* self, McjObj* dst) {
     return rt_IntBuffer_get_arr_II(self, dst, 0, a->length);
 }
 
+// Forward declarations for jrt:/ virtual filesystem dispatch (defined below with McjFileSystemObj).
+static bool path_is_jrt(const McjPathObj* p);
+static std::string jrt_abs_path(const std::string& raw);
+static std::string path_normalize_str(const std::string& raw);
+static std::vector<std::string> path_split_parts(const std::string& raw);
+static std::string path_join_str(const std::string& base, const std::string& other);
+static bool jrt_stat(McjFileSystemObj* fs_obj, const std::string& raw, bool& is_dir, bool& is_reg, uint64_t& size_out);
+static McjObj* jrt_read_all_bytes(McjFileSystemObj* fs_obj, const std::string& raw);
+static std::vector<std::string> jrt_list_paths(McjFileSystemObj* fs_obj, const std::string& raw);
+static std::vector<std::string> jrt_walk_paths(McjFileSystemObj* fs_obj, const std::string& raw);
+
 // Paths & Files
 McjObj* rt_Paths_get(McjObj* first, McjObj* more) {
     fs::path p(static_cast<McjString*>(mcj_check_null(first))->to_utf8());
@@ -1931,24 +1955,97 @@ McjObj* rt_Paths_get(McjObj* first, McjObj* more) {
 }
 McjObj* rt_Path_of(McjObj* first, McjObj* more) { return rt_Paths_get(first, more); }
 McjObj* rt_Path_resolve(McjObj* self, McjObj* other) {
-    return mcj_alloc<McjPathObj>((fs::path(static_cast<McjPathObj*>(mcj_check_null(self))->path) /
-                                  static_cast<McjString*>(mcj_check_null(other))->to_utf8()).string());
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    std::string o = static_cast<McjString*>(mcj_check_null(other))->to_utf8();
+    if (o.empty()) return self;
+    if (o[0] == '/') return mcj_alloc<McjPathObj>(o, p->fs_obj);
+    return mcj_alloc<McjPathObj>(path_join_str(p->path, o), p->fs_obj);
+}
+McjObj* rt_Path_resolve_P(McjObj* self, McjObj* other) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    auto* o = static_cast<McjPathObj*>(mcj_check_null(other));
+    if (o->path.empty()) return self;
+    if (o->path[0] == '/') return mcj_alloc<McjPathObj>(o->path, p->fs_obj);
+    return mcj_alloc<McjPathObj>(path_join_str(p->path, o->path), p->fs_obj);
 }
 McjObj* rt_Path_getParent(McjObj* self) {
-    fs::path p(static_cast<McjPathObj*>(mcj_check_null(self))->path);
-    return (p.has_parent_path() && p.parent_path() != p) ? mcj_alloc<McjPathObj>(p.parent_path().string()) : nullptr;
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    std::string s = normalize_path(p->path);
+    if (s.empty() || s == "/") return nullptr;
+    size_t sl = s.rfind('/');
+    if (sl == std::string::npos) return nullptr;
+    if (sl == 0) return mcj_alloc<McjPathObj>("/", p->fs_obj);
+    return mcj_alloc<McjPathObj>(s.substr(0, sl), p->fs_obj);
 }
 McjObj* rt_Path_getFileName(McjObj* self) {
-    fs::path p(static_cast<McjPathObj*>(mcj_check_null(self))->path);
-    return mcj_alloc<McjPathObj>(p.filename().string());
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    std::string s = normalize_path(p->path);
+    if (s == "/") return nullptr;
+    if (s.empty()) return mcj_alloc<McjPathObj>("", p->fs_obj);
+    size_t sl = s.rfind('/');
+    return mcj_alloc<McjPathObj>(sl == std::string::npos ? s : s.substr(sl + 1), p->fs_obj);
 }
-McjObj* rt_Path_toFile(McjObj* self) { return mcj_alloc<McjFileObj>(static_cast<McjPathObj*>(mcj_check_null(self))->path); }
+McjObj* rt_Path_getRoot(McjObj* self) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    return (!p->path.empty() && p->path[0] == '/') ? mcj_alloc<McjPathObj>("/", p->fs_obj) : nullptr;
+}
+int32_t rt_Path_getNameCount(McjObj* self) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    return static_cast<int32_t>(path_split_parts(p->path).size());
+}
+McjObj* rt_Path_getName(McjObj* self, int32_t index) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    auto parts = path_split_parts(p->path);
+    if (index < 0 || static_cast<size_t>(index) >= parts.size()) mcj_throw_iae("Invalid path name index");
+    return mcj_alloc<McjPathObj>(parts[static_cast<size_t>(index)], p->fs_obj);
+}
+McjObj* rt_Path_subpath(McjObj* self, int32_t begin, int32_t end) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    auto parts = path_split_parts(p->path);
+    if (begin < 0 || end <= begin || static_cast<size_t>(end) > parts.size()) mcj_throw_iae("Invalid subpath range");
+    std::string out;
+    for (int32_t i = begin; i < end; ++i) {
+        if (i > begin) out.push_back('/');
+        out += parts[static_cast<size_t>(i)];
+    }
+    return mcj_alloc<McjPathObj>(out, p->fs_obj);
+}
+McjObj* rt_Path_normalize(McjObj* self) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    return mcj_alloc<McjPathObj>(path_normalize_str(p->path), p->fs_obj);
+}
+int32_t rt_Path_isAbsolute(McjObj* self) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    return (!p->path.empty() && p->path[0] == '/') ? 1 : 0;
+}
+int32_t rt_Path_endsWith_S(McjObj* self, McjObj* other_s) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    std::string o = static_cast<McjString*>(mcj_check_null(other_s))->to_utf8();
+    if (!o.empty() && o[0] == '/') return normalize_path(p->path) == normalize_path(o) ? 1 : 0;
+    auto a_parts = path_split_parts(p->path);
+    auto b_parts = path_split_parts(o);
+    if (b_parts.size() > a_parts.size()) return 0;
+    size_t off = a_parts.size() - b_parts.size();
+    for (size_t i = 0; i < b_parts.size(); ++i) {
+        if (a_parts[off + i] != b_parts[i]) return 0;
+    }
+    return 1;
+}
+McjObj* rt_Path_toFile(McjObj* self) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    if (path_is_jrt(p)) mcj_throw_uoe("Path not associated with default file system");
+    return mcj_alloc<McjFileObj>(p->path);
+}
 McjObj* rt_Path_toAbsolutePath(McjObj* self) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    if (path_is_jrt(p)) return mcj_alloc<McjPathObj>(jrt_abs_path(p->path), p->fs_obj);
     std::error_code ec;
-    return mcj_alloc<McjPathObj>(fs::absolute(static_cast<McjPathObj*>(mcj_check_null(self))->path, ec).string());
+    return mcj_alloc<McjPathObj>(fs::absolute(p->path, ec).string(), p->fs_obj);
 }
 McjObj* rt_Files_readAllBytes(McjObj* path) {
-    const auto& p = static_cast<McjPathObj*>(mcj_check_null(path))->path;
+    auto* po = static_cast<McjPathObj*>(mcj_check_null(path));
+    if (path_is_jrt(po)) return jrt_read_all_bytes(po->fs_obj, po->path);
+    const auto& p = po->path;
     FILE* f = std::fopen(p.c_str(), "rb");
     if (!f) mcj_throw_ioe(p.c_str());
     std::vector<int8_t> data;
@@ -1990,9 +2087,36 @@ McjObj* rt_Files_write(McjObj* path, McjObj* bytes, McjObj*) {
 McjObj* rt_Files_writeString(McjObj* path, McjObj* cs, McjObj* opts) {
     return rt_Files_write(path, rt_String_getBytes(mcj_val_str_r(mcj_check_null(cs))), opts);
 }
-int32_t rt_Files_exists(McjObj* path, McjObj*) { std::error_code ec; return fs::exists(static_cast<McjPathObj*>(mcj_check_null(path))->path, ec) ? 1 : 0; }
-int32_t rt_Files_isDirectory(McjObj* path, McjObj*) { std::error_code ec; return fs::is_directory(static_cast<McjPathObj*>(mcj_check_null(path))->path, ec) ? 1 : 0; }
-int32_t rt_Files_isRegularFile(McjObj* path, McjObj*) { std::error_code ec; return fs::is_regular_file(static_cast<McjPathObj*>(mcj_check_null(path))->path, ec) ? 1 : 0; }
+int32_t rt_Files_exists(McjObj* path, McjObj*) {
+    auto* po = static_cast<McjPathObj*>(mcj_check_null(path));
+    if (path_is_jrt(po)) {
+        bool is_dir = false, is_reg = false;
+        uint64_t sz = 0;
+        return jrt_stat(po->fs_obj, po->path, is_dir, is_reg, sz) ? 1 : 0;
+    }
+    std::error_code ec;
+    return fs::exists(po->path, ec) ? 1 : 0;
+}
+int32_t rt_Files_isDirectory(McjObj* path, McjObj*) {
+    auto* po = static_cast<McjPathObj*>(mcj_check_null(path));
+    if (path_is_jrt(po)) {
+        bool is_dir = false, is_reg = false;
+        uint64_t sz = 0;
+        return (jrt_stat(po->fs_obj, po->path, is_dir, is_reg, sz) && is_dir) ? 1 : 0;
+    }
+    std::error_code ec;
+    return fs::is_directory(po->path, ec) ? 1 : 0;
+}
+int32_t rt_Files_isRegularFile(McjObj* path, McjObj*) {
+    auto* po = static_cast<McjPathObj*>(mcj_check_null(path));
+    if (path_is_jrt(po)) {
+        bool is_dir = false, is_reg = false;
+        uint64_t sz = 0;
+        return (jrt_stat(po->fs_obj, po->path, is_dir, is_reg, sz) && is_reg) ? 1 : 0;
+    }
+    std::error_code ec;
+    return fs::is_regular_file(po->path, ec) ? 1 : 0;
+}
 McjObj* rt_Files_createDirectories(McjObj* path, McjObj*) {
     std::error_code ec;
     fs::create_directories(static_cast<McjPathObj*>(mcj_check_null(path))->path, ec);
@@ -2021,8 +2145,19 @@ int32_t rt_Files_deleteIfExists(McjObj* path) {
     return fs::remove(static_cast<McjPathObj*>(mcj_check_null(path))->path, ec) ? 1 : 0;
 }
 int64_t rt_Files_size(McjObj* path) {
+    auto* po = static_cast<McjPathObj*>(mcj_check_null(path));
+    if (path_is_jrt(po)) {
+        bool is_dir = false, is_reg = false;
+        uint64_t sz = 0;
+        if (!jrt_stat(po->fs_obj, po->path, is_dir, is_reg, sz)) {
+            McjObj* ex = mcj_new_NoSuchFileException();
+            rt_Throwable_init_S(ex, mcj_str_from_utf8(jrt_abs_path(po->path)));
+            mcj_throw(ex);
+        }
+        return static_cast<int64_t>(sz);
+    }
     std::error_code ec;
-    auto sz = fs::file_size(static_cast<McjPathObj*>(mcj_check_null(path))->path, ec);
+    auto sz = fs::file_size(po->path, ec);
     if (ec) mcj_throw_ioe(ec.message().c_str());
     return static_cast<int64_t>(sz);
 }
@@ -2913,11 +3048,359 @@ struct McjUriObj : McjObj {
     }
 };
 
+[[noreturn]] void throw_fs_not_found(const std::string& msg) {
+    McjObj* ex = mcj_new_FileSystemNotFoundException();
+    rt_Throwable_init_S(ex, mcj_str_from_utf8(msg));
+    mcj_throw(ex);
+}
+
+[[noreturn]] void throw_closed_fs() {
+    McjObj* ex = mcj_new_ClosedFileSystemException();
+    rt_Throwable_init(ex);
+    mcj_throw(ex);
+}
+
+[[noreturn]] void throw_no_such_file(const std::string& path) {
+    McjObj* ex = mcj_new_NoSuchFileException();
+    rt_Throwable_init_S(ex, mcj_str_from_utf8(path));
+    mcj_throw(ex);
+}
+
+uint16_t jrt_u16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+uint32_t jrt_u32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+uint64_t jrt_u64(const uint8_t* p) {
+    return static_cast<uint64_t>(jrt_u32(p)) | (static_cast<uint64_t>(jrt_u32(p + 4)) << 32);
+}
+
+bool jrt_pread_all(int fd, uint8_t* dst, size_t len, uint64_t off) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = ::pread(fd, dst + got, len - got, static_cast<off_t>(off + got));
+        if (r > 0) got += static_cast<size_t>(r);
+        else if (r < 0 && errno == EINTR) continue;
+        else return false;
+    }
+    return true;
+}
+
+struct JrtEntry {
+    uint16_t method = 0;
+    uint64_t csize = 0;
+    uint64_t usize = 0;
+    uint64_t local_off = 0; // includes zip_base_offset (e.g. 4 for JM\x01\x00)
+};
+
+struct JrtModule {
+    std::string name;
+    std::string jmod_path;
+    int fd = -1;
+    uint64_t file_size = 0;
+    bool loaded = false;
+    std::unordered_map<std::string, JrtEntry> files;
+    std::unordered_set<std::string> dirs;
+    std::vector<std::string> sorted_files;
+    std::vector<std::string> sorted_dirs;
+    ~JrtModule() {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+};
+
+struct JrtState {
+    std::string jdk_home;
+    mutable std::shared_mutex mu;
+    bool closed = false;
+    bool all_loaded = false;
+    bool packages_loaded = false;
+    std::unordered_map<std::string, std::shared_ptr<JrtModule>> modules;
+    std::vector<std::string> module_names;
+    std::unordered_map<std::string, std::vector<std::string>> packages;
+    std::vector<std::string> sorted_packages;
+
+    void close() {
+        std::unique_lock<std::shared_mutex> lk(mu);
+        closed = true;
+        for (auto& kv : modules) {
+            if (kv.second && kv.second->fd >= 0) {
+                ::close(kv.second->fd);
+                kv.second->fd = -1;
+            }
+        }
+    }
+
+    static bool load_module_locked(JrtModule& mod, std::string& err_out) {
+        if (mod.loaded) return true;
+        int fd = ::open(mod.jmod_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            err_out = "cannot open jmod " + mod.jmod_path + ": " + std::strerror(errno);
+            return false;
+        }
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || st.st_size < 22) {
+            ::close(fd);
+            err_out = "jmod too small: " + mod.jmod_path;
+            return false;
+        }
+        uint64_t fsz = static_cast<uint64_t>(st.st_size);
+        uint8_t magic[4] = {};
+        if (!jrt_pread_all(fd, magic, 4, 0)) {
+            ::close(fd);
+            err_out = "failed to read jmod header: " + mod.jmod_path;
+            return false;
+        }
+        uint64_t base_hint = (fsz > 26 && magic[0] == 'J' && magic[1] == 'M' && magic[2] == 1 && magic[3] == 0) ? 4 : 0;
+
+        size_t tail_len = static_cast<size_t>(std::min<uint64_t>(fsz, 65557));
+        uint64_t tail_off = fsz - tail_len;
+        std::vector<uint8_t> tail(tail_len);
+        if (!jrt_pread_all(fd, tail.data(), tail_len, tail_off)) {
+            ::close(fd);
+            err_out = "failed to read jmod EOCD: " + mod.jmod_path;
+            return false;
+        }
+        int64_t eocd_pos = -1;
+        int64_t fallback_eocd = -1;
+        for (int64_t i = static_cast<int64_t>(tail_len) - 22; i >= 0; --i) {
+            if (jrt_u32(tail.data() + i) == 0x06054b50u) {
+                uint16_t clen = jrt_u16(tail.data() + i + 20);
+                if (static_cast<size_t>(i) + 22 + clen == tail_len) { eocd_pos = i; break; }
+                if (fallback_eocd < 0) fallback_eocd = i;
+            }
+        }
+        if (eocd_pos < 0) eocd_pos = fallback_eocd;
+        if (eocd_pos < 0) {
+            ::close(fd);
+            err_out = "jmod EOCD not found: " + mod.jmod_path;
+            return false;
+        }
+        uint64_t eocd_abs = tail_off + static_cast<uint64_t>(eocd_pos);
+        uint64_t cd_size = jrt_u32(tail.data() + eocd_pos + 12);
+        uint64_t cd_off = jrt_u32(tail.data() + eocd_pos + 16);
+        uint64_t cd_end_ref = eocd_abs;
+
+        if ((cd_off == 0xFFFFFFFFu || cd_size == 0xFFFFFFFFu) && eocd_pos >= 20 &&
+            jrt_u32(tail.data() + eocd_pos - 20) == 0x07064b50u) {
+            uint64_t rel_z64 = jrt_u64(tail.data() + eocd_pos - 12);
+            auto try_z64 = [&](uint64_t cand) -> bool {
+                uint8_t z64[56];
+                if (cand <= fsz && fsz - cand >= 56 && jrt_pread_all(fd, z64, 56, cand) &&
+                    jrt_u32(z64) == 0x06064b50u) {
+                    cd_end_ref = cand;
+                    if (cd_size == 0xFFFFFFFFu) cd_size = jrt_u64(z64 + 40);
+                    if (cd_off == 0xFFFFFFFFu) cd_off = jrt_u64(z64 + 48);
+                    return true;
+                }
+                return false;
+            };
+            if (!(rel_z64 <= fsz - base_hint && try_z64(base_hint + rel_z64))) {
+                (void)try_z64(rel_z64);
+            }
+        }
+
+        auto has_cd_sig = [&](uint64_t p) -> bool {
+            if (cd_size > fsz || p > fsz - cd_size) return false;
+            if (cd_size == 0) return true;
+            uint8_t sig[4];
+            return cd_size >= 4 && jrt_pread_all(fd, sig, 4, p) && jrt_u32(sig) == 0x02014b50u;
+        };
+
+        uint64_t zip_base = base_hint;
+        uint64_t cd_abs = UINT64_MAX;
+        if (cd_off <= fsz - base_hint && has_cd_sig(base_hint + cd_off)) {
+            cd_abs = base_hint + cd_off;
+            zip_base = base_hint;
+        } else if (has_cd_sig(cd_off)) {
+            cd_abs = cd_off;
+            zip_base = 0;
+        } else if (cd_size <= cd_end_ref && has_cd_sig(cd_end_ref - cd_size) && cd_end_ref - cd_size >= cd_off) {
+            cd_abs = cd_end_ref - cd_size;
+            zip_base = cd_abs - cd_off;
+        }
+        if (cd_abs == UINT64_MAX || cd_size > 256ULL * 1024 * 1024) {
+            ::close(fd);
+            err_out = "invalid jmod central directory bounds: " + mod.jmod_path;
+            return false;
+        }
+
+        std::vector<uint8_t> cd(static_cast<size_t>(cd_size));
+        if (cd_size > 0 && !jrt_pread_all(fd, cd.data(), cd.size(), cd_abs)) {
+            ::close(fd);
+            err_out = "failed to read jmod central directory: " + mod.jmod_path;
+            return false;
+        }
+
+        size_t pos = 0;
+        while (pos + 46 <= cd.size() && jrt_u32(cd.data() + pos) == 0x02014b50u) {
+            uint16_t method = jrt_u16(cd.data() + pos + 10);
+            uint64_t csize = jrt_u32(cd.data() + pos + 20);
+            uint64_t usize = jrt_u32(cd.data() + pos + 24);
+            uint16_t nlen = jrt_u16(cd.data() + pos + 28);
+            uint16_t elen = jrt_u16(cd.data() + pos + 30);
+            uint16_t clen = jrt_u16(cd.data() + pos + 32);
+            uint64_t local_off = jrt_u32(cd.data() + pos + 42);
+            if (pos + 46 + nlen + elen + clen > cd.size()) break;
+            if (usize == 0xFFFFFFFFu || csize == 0xFFFFFFFFu || local_off == 0xFFFFFFFFu) {
+                size_t ep = pos + 46 + nlen, eend = ep + elen;
+                while (ep + 4 <= eend) {
+                    uint16_t eid = jrt_u16(cd.data() + ep);
+                    uint16_t esz = jrt_u16(cd.data() + ep + 2);
+                    ep += 4;
+                    if (eid == 0x0001u && ep + esz <= eend) {
+                        size_t zp = ep;
+                        if (usize == 0xFFFFFFFFu && zp + 8 <= ep + esz) { usize = jrt_u64(cd.data() + zp); zp += 8; }
+                        if (csize == 0xFFFFFFFFu && zp + 8 <= ep + esz) { csize = jrt_u64(cd.data() + zp); zp += 8; }
+                        if (local_off == 0xFFFFFFFFu && zp + 8 <= ep + esz) { local_off = jrt_u64(cd.data() + zp); }
+                    }
+                    ep += esz;
+                }
+            }
+            std::string_view name(reinterpret_cast<const char*>(cd.data() + pos + 46), nlen);
+            pos += 46 + nlen + elen + clen;
+
+            if (name.rfind("classes/", 0) != 0) continue;
+            std::string rel(name.substr(8));
+            if (rel.empty()) continue;
+            if (rel.back() == '/') {
+                while (!rel.empty() && rel.back() == '/') rel.pop_back();
+                if (!rel.empty()) {
+                    size_t sl = rel.find('/');
+                    while (sl != std::string::npos) {
+                        mod.dirs.insert(rel.substr(0, sl));
+                        sl = rel.find('/', sl + 1);
+                    }
+                    mod.dirs.insert(rel);
+                }
+            } else if (local_off <= fsz - zip_base) {
+                mod.files.emplace(rel, JrtEntry{method, csize, usize, zip_base + local_off});
+                size_t sl = rel.find('/');
+                while (sl != std::string::npos) {
+                    mod.dirs.insert(rel.substr(0, sl));
+                    sl = rel.find('/', sl + 1);
+                }
+            }
+        }
+
+        mod.sorted_dirs.assign(mod.dirs.begin(), mod.dirs.end());
+        std::sort(mod.sorted_dirs.begin(), mod.sorted_dirs.end());
+        mod.sorted_files.reserve(mod.files.size());
+        for (const auto& kv : mod.files) mod.sorted_files.push_back(kv.first);
+        std::sort(mod.sorted_files.begin(), mod.sorted_files.end());
+
+        mod.fd = fd;
+        mod.file_size = fsz;
+        mod.loaded = true;
+        return true;
+    }
+
+    std::shared_ptr<JrtModule> ensure_module(const std::string& mod_name) {
+        {
+            std::shared_lock<std::shared_mutex> lk(mu);
+            if (closed) throw_closed_fs();
+            auto it = modules.find(mod_name);
+            if (it == modules.end()) return nullptr;
+            if (it->second->loaded) return it->second;
+        }
+        std::unique_lock<std::shared_mutex> lk(mu);
+        if (closed) throw_closed_fs();
+        auto it = modules.find(mod_name);
+        if (it == modules.end()) return nullptr;
+        std::string err;
+        if (!load_module_locked(*it->second, err)) mcj_throw_ioe(err.c_str());
+        return it->second;
+    }
+
+    void ensure_all_loaded() {
+        {
+            std::shared_lock<std::shared_mutex> lk(mu);
+            if (closed) throw_closed_fs();
+            if (all_loaded) return;
+        }
+        std::unique_lock<std::shared_mutex> lk(mu);
+        if (closed) throw_closed_fs();
+        if (all_loaded) return;
+        std::string err;
+        for (const auto& mn : module_names) {
+            if (!load_module_locked(*modules[mn], err)) mcj_throw_ioe(err.c_str());
+        }
+        all_loaded = true;
+    }
+
+    void ensure_packages_loaded() {
+        ensure_all_loaded();
+        {
+            std::shared_lock<std::shared_mutex> lk(mu);
+            if (closed) throw_closed_fs();
+            if (packages_loaded) return;
+        }
+        std::unique_lock<std::shared_mutex> lk(mu);
+        if (closed) throw_closed_fs();
+        if (packages_loaded) return;
+        for (const auto& mn : module_names) {
+            const auto& mod = *modules[mn];
+            for (const auto& d : mod.sorted_dirs) {
+                std::string pkg = d;
+                std::replace(pkg.begin(), pkg.end(), '/', '.');
+                packages[pkg].push_back(mn);
+            }
+        }
+        sorted_packages.reserve(packages.size());
+        for (auto& kv : packages) {
+            std::sort(kv.second.begin(), kv.second.end());
+            kv.second.erase(std::unique(kv.second.begin(), kv.second.end()), kv.second.end());
+            sorted_packages.push_back(kv.first);
+        }
+        std::sort(sorted_packages.begin(), sorted_packages.end());
+        packages_loaded = true;
+    }
+};
+
+struct McjUrlClassLoaderObj : McjObj {
+    McjObjArray* urls = nullptr;
+    bool closed = false;
+    McjUrlClassLoaderObj() : McjObj(&MCJ_CLS_java_net_URLClassLoader) {}
+    void j_close() override { closed = true; }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(urls); }
+};
+
+struct McjDirectoryStreamObj : McjObj {
+    McjObj* list = nullptr;
+    bool closed = false;
+    explicit McjDirectoryStreamObj(McjObj* l) : McjObj(&MCJ_CLS_java_nio_file_DirectoryStream), list(l) {}
+    McjObj* j_iterator() override { return list ? list->j_iterator() : mcj_new_ArrayList()->j_iterator(); }
+    void j_close() override { closed = true; }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(list); }
+};
+
+struct McjBasicFileAttrsObj : McjObj {
+    bool is_reg = false;
+    bool is_dir = false;
+    bool is_sym = false;
+    int64_t size = 0;
+    McjBasicFileAttrsObj(bool r, bool d, bool s, int64_t sz)
+        : McjObj(&MCJ_CLS_java_nio_file_attribute_BasicFileAttributes),
+          is_reg(r), is_dir(d), is_sym(s), size(sz) {}
+};
+
 struct McjFileSystemObj : McjObj {
     std::string root;
-    explicit McjFileSystemObj(std::string r = "") : McjObj(&MCJ_CLS_java_nio_file_FileSystem), root(std::move(r)) {}
-    void j_close() override {}
+    std::shared_ptr<JrtState> jrt;
+    bool closable = true;
+    bool closed = false;
+    explicit McjFileSystemObj(std::string r = "", std::shared_ptr<JrtState> j = nullptr, bool can_close = true)
+        : McjObj(&MCJ_CLS_java_nio_file_FileSystem), root(std::move(r)), jrt(std::move(j)), closable(can_close) {}
+    bool is_jrt() const { return jrt != nullptr; }
+    void j_close() override {
+        if (!closable) mcj_throw_uoe("Cannot close default file system");
+        if (jrt) jrt->close();
+        closed = true;
+    }
 };
+
+void McjPathObj::mcj_trace(McjGcVisitor& v) { v.visit(fs_obj); }
 
 struct XmlAttr {
     std::string ns;
@@ -3038,6 +3521,444 @@ struct McjXmlStreamReaderObj : McjObj {
 };
 } // namespace
 
+static std::string file_uri_to_path(const std::string& spec) {
+    std::string raw;
+    if (spec.rfind("file://", 0) == 0) {
+        raw = spec.substr(7);
+        if (raw.rfind("localhost/", 0) == 0) raw = raw.substr(9);
+    } else if (spec.rfind("file:/", 0) == 0) {
+        raw = spec.substr(5);
+    } else {
+        return "";
+    }
+    size_t q = raw.find_first_of("?#");
+    if (q != std::string::npos) raw.resize(q);
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size()) {
+            int hi = hex(raw[i + 1]), lo = hex(raw[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
+static bool path_is_jrt(const McjPathObj* p) {
+    return p && p->fs_obj && p->fs_obj->is_jrt();
+}
+
+static std::string path_join_str(const std::string& base, const std::string& other) {
+    if (base.empty()) return other;
+    if (other.empty()) return base;
+    if (base.back() == '/') return base + other;
+    return base + "/" + other;
+}
+
+static std::vector<std::string> path_split_parts(const std::string& raw) {
+    std::vector<std::string> parts;
+    if (raw.empty()) {
+        parts.push_back("");
+        return parts;
+    }
+    size_t i = 0, n = raw.size();
+    while (i < n) {
+        while (i < n && raw[i] == '/') ++i;
+        size_t s = i;
+        while (i < n && raw[i] != '/') ++i;
+        if (i > s) parts.emplace_back(raw.substr(s, i - s));
+    }
+    return parts;
+}
+
+static std::string path_normalize_str(const std::string& raw) {
+    bool abs = !raw.empty() && raw[0] == '/';
+    std::vector<std::string> stack;
+    size_t i = 0, n = raw.size();
+    while (i < n) {
+        while (i < n && raw[i] == '/') ++i;
+        size_t s = i;
+        while (i < n && raw[i] != '/') ++i;
+        if (i == s) break;
+        std::string_view seg(raw.data() + s, i - s);
+        if (seg == ".") continue;
+        if (seg == "..") {
+            if (!stack.empty() && stack.back() != "..") stack.pop_back();
+            else if (!abs) stack.emplace_back("..");
+        } else {
+            stack.emplace_back(seg);
+        }
+    }
+    if (stack.empty()) return abs ? "/" : "";
+    std::string out = abs ? "/" : "";
+    for (size_t k = 0; k < stack.size(); ++k) {
+        if (k > 0) out.push_back('/');
+        out += stack[k];
+    }
+    return out;
+}
+
+static std::string jrt_abs_path(const std::string& raw) {
+    if (raw.empty() || raw[0] == '/') return path_normalize_str(raw.empty() ? "/" : raw);
+    return path_normalize_str("/" + raw);
+}
+
+static std::shared_ptr<JrtState> open_jrt_state(const std::string& jdk_home) {
+    if (jdk_home.empty()) {
+        throw_fs_not_found("jrt:/ filesystem requires java.home, JAVA_HOME, or a jrt-fs.jar URLClassLoader");
+    }
+    std::error_code ec;
+    fs::path jmods_dir = fs::path(jdk_home) / "jmods";
+    if (!fs::is_directory(jmods_dir, ec)) {
+        throw_fs_not_found("jrt:/ filesystem requires jmods/ directory under JDK home (missing: " +
+                           jmods_dir.string() + ")");
+    }
+    auto state = std::make_shared<JrtState>();
+    state->jdk_home = jdk_home;
+    for (const auto& entry : fs::directory_iterator(jmods_dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string fname = entry.path().filename().string();
+        if (fname.size() <= 5 || fname.compare(fname.size() - 5, 5, ".jmod") != 0) continue;
+        std::string mod_name = fname.substr(0, fname.size() - 5);
+        auto mod = std::make_shared<JrtModule>();
+        mod->name = mod_name;
+        mod->jmod_path = entry.path().string();
+        state->modules.emplace(mod_name, std::move(mod));
+        state->module_names.push_back(std::move(mod_name));
+    }
+    if (state->module_names.empty()) {
+        throw_fs_not_found("jrt:/ filesystem requires .jmod files under jmods/ (none found in: " +
+                           jmods_dir.string() + ")");
+    }
+    std::sort(state->module_names.begin(), state->module_names.end());
+    return state;
+}
+
+static std::string resolve_jrt_jdk_home(McjObj* env_obj, McjObj* cl_obj) {
+    if (env_obj) {
+        McjObj* v = rt_Map_get(env_obj, mcj_str_literal("java.home", 9));
+        if (v) {
+            std::string s = mcj_val_str_r(v)->to_utf8();
+            if (!s.empty()) return s;
+        }
+    }
+    if (auto* ucl = dynamic_cast<McjUrlClassLoaderObj*>(cl_obj)) {
+        if (ucl->urls) {
+            std::string fallback_dir;
+            std::error_code ec;
+            for (McjObj* elem : ucl->urls->elems) {
+                auto* u = dynamic_cast<McjUrlObj*>(elem);
+                if (!u) continue;
+                std::string p = file_uri_to_path(u->spec);
+                if (p.empty()) continue;
+                fs::path jp(p);
+                if (jp.filename() == "jrt-fs.jar" && jp.parent_path().filename() == "lib") {
+                    return jp.parent_path().parent_path().string();
+                }
+                if (fallback_dir.empty() && fs::is_directory(jp / "jmods", ec)) {
+                    fallback_dir = jp.string();
+                }
+            }
+            if (!fallback_dir.empty()) return fallback_dir;
+        }
+    }
+    if (McjObj* prop = rt_System_getProperty(mcj_str_literal("java.home", 9))) {
+        std::string s = static_cast<McjString*>(prop)->to_utf8();
+        if (!s.empty()) return s;
+    }
+    if (const char* eh = std::getenv("JAVA_HOME"); eh && *eh) {
+        return eh;
+    }
+    return "";
+}
+
+static McjFileSystemObj* default_host_fs() {
+    static std::once_flag once;
+    static McjFileSystemObj* inst = nullptr;
+    std::call_once(once, []() {
+        inst = new McjFileSystemObj("", nullptr, /*can_close=*/false);
+        mcj_gc_pin_object(inst);
+    });
+    return inst;
+}
+
+static McjFileSystemObj* default_jrt_fs() {
+    static std::mutex mu;
+    static McjFileSystemObj* inst = nullptr;
+    std::lock_guard<std::mutex> lk(mu);
+    if (inst) return inst;
+    auto state = open_jrt_state(resolve_jrt_jdk_home(nullptr, nullptr));
+    inst = new McjFileSystemObj("/", std::move(state), /*can_close=*/false);
+    mcj_gc_pin_object(inst);
+    return inst;
+}
+
+// Parse /modules/<mod>[/<rel>] -> returns true if under /modules/ with non-empty mod.
+static bool split_jrt_modules_path(const std::string& norm, std::string& mod, std::string& rel) {
+    if (norm.rfind("/modules/", 0) != 0) return false;
+    size_t sl = norm.find('/', 9);
+    if (sl == std::string::npos) {
+        mod = norm.substr(9);
+        rel.clear();
+    } else {
+        mod = norm.substr(9, sl - 9);
+        rel = norm.substr(sl + 1);
+    }
+    return !mod.empty();
+}
+
+static bool jrt_stat(McjFileSystemObj* fs_obj, const std::string& raw, bool& is_dir, bool& is_reg, uint64_t& size_out) {
+    auto state = fs_obj->jrt;
+    std::string norm = jrt_abs_path(raw);
+    is_dir = false;
+    is_reg = false;
+    size_out = 0;
+    {
+        std::shared_lock<std::shared_mutex> lk(state->mu);
+        if (state->closed) throw_closed_fs();
+    }
+    if (norm == "/" || norm == "/modules" || norm == "/packages") {
+        is_dir = true;
+        return true;
+    }
+    std::string mod_name, rel;
+    if (split_jrt_modules_path(norm, mod_name, rel)) {
+        auto mod = state->ensure_module(mod_name);
+        if (!mod) return false;
+        if (rel.empty()) { is_dir = true; return true; }
+        auto fit = mod->files.find(rel);
+        if (fit != mod->files.end()) {
+            is_reg = true;
+            size_out = fit->second.usize;
+            return true;
+        }
+        if (mod->dirs.count(rel)) {
+            is_dir = true;
+            return true;
+        }
+        return false;
+    }
+    if (norm.rfind("/packages/", 0) == 0) {
+        state->ensure_packages_loaded();
+        size_t sl = norm.find('/', 10);
+        std::string pkg = (sl == std::string::npos) ? norm.substr(10) : norm.substr(10, sl - 10);
+        std::shared_lock<std::shared_mutex> lk(state->mu);
+        if (state->closed) throw_closed_fs();
+        auto pit = state->packages.find(pkg);
+        if (pit == state->packages.end()) return false;
+        if (sl == std::string::npos) { is_dir = true; return true; }
+        std::string rest = norm.substr(sl + 1);
+        size_t sl2 = rest.find('/');
+        std::string mn = (sl2 == std::string::npos) ? rest : rest.substr(0, sl2);
+        if (std::find(pit->second.begin(), pit->second.end(), mn) == pit->second.end()) return false;
+        if (sl2 == std::string::npos) { is_dir = true; return true; }
+        return false;
+    }
+    return false;
+}
+
+static McjObj* jrt_read_all_bytes(McjFileSystemObj* fs_obj, const std::string& raw) {
+    auto state = fs_obj->jrt;
+    std::string norm = jrt_abs_path(raw);
+    std::string mod_name, rel;
+    if (!split_jrt_modules_path(norm, mod_name, rel) || rel.empty()) {
+        throw_no_such_file(norm);
+    }
+    auto mod = state->ensure_module(mod_name);
+    if (!mod) throw_no_such_file(norm);
+    auto fit = mod->files.find(rel);
+    if (fit == mod->files.end()) throw_no_such_file(norm);
+    const JrtEntry entry = fit->second;
+    if (entry.usize > static_cast<uint64_t>(INT32_MAX)) mcj_throw_ioe("jrt entry too large");
+
+    std::vector<uint8_t> raw_bytes;
+    {
+        std::shared_lock<std::shared_mutex> lk(state->mu);
+        if (state->closed || mod->fd < 0) throw_closed_fs();
+        if (entry.local_off > mod->file_size || mod->file_size - entry.local_off < 30) {
+            mcj_throw_ioe("invalid jmod local header offset");
+        }
+        uint8_t lhdr[30];
+        if (!jrt_pread_all(mod->fd, lhdr, 30, entry.local_off) || jrt_u32(lhdr) != 0x04034b50u) {
+            mcj_throw_ioe("invalid jmod local file header");
+        }
+        uint64_t hdr_len = 30 + static_cast<uint64_t>(jrt_u16(lhdr + 26)) + static_cast<uint64_t>(jrt_u16(lhdr + 28));
+        uint64_t data_off = entry.local_off + hdr_len;
+        uint64_t to_read = (entry.method == 0) ? entry.usize : entry.csize;
+        if (data_off > mod->file_size || to_read > mod->file_size - data_off) {
+            mcj_throw_ioe("jmod entry exceeds file size");
+        }
+        raw_bytes.resize(static_cast<size_t>(to_read));
+        if (to_read > 0 && !jrt_pread_all(mod->fd, raw_bytes.data(), raw_bytes.size(), data_off)) {
+            mcj_throw_ioe("failed to read jmod entry payload");
+        }
+    }
+
+    auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(entry.usize)));
+    if (entry.usize == 0) return arr;
+    if (entry.method == 0) {
+        std::memcpy(arr->elems.data(), raw_bytes.data(), static_cast<size_t>(entry.usize));
+        return arr;
+    }
+    if (entry.method == 8) {
+        z_stream zs {};
+        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) mcj_throw_ioe("inflateInit2 failed for jmod entry");
+        zs.next_in = raw_bytes.data();
+        zs.avail_in = static_cast<uInt>(raw_bytes.size());
+        zs.next_out = reinterpret_cast<Bytef*>(arr->elems.data());
+        zs.avail_out = static_cast<uInt>(entry.usize);
+        int rc = inflate(&zs, Z_FINISH);
+        uLong produced = zs.total_out;
+        inflateEnd(&zs);
+        if ((rc != Z_STREAM_END && rc != Z_OK) || produced != entry.usize) {
+            mcj_throw_ioe("inflate failed for jmod entry");
+        }
+        return arr;
+    }
+    mcj_throw_ioe("unsupported jmod compression method");
+}
+
+static std::vector<std::string> jrt_list_paths(McjFileSystemObj* fs_obj, const std::string& raw) {
+    auto state = fs_obj->jrt;
+    std::string norm = jrt_abs_path(raw);
+    {
+        std::shared_lock<std::shared_mutex> lk(state->mu);
+        if (state->closed) throw_closed_fs();
+    }
+    if (norm == "/") return {"/modules", "/packages"};
+    if (norm == "/modules") {
+        std::vector<std::string> out;
+        out.reserve(state->module_names.size());
+        for (const auto& mn : state->module_names) out.push_back("/modules/" + mn);
+        return out;
+    }
+    std::string mod_name, rel;
+    if (split_jrt_modules_path(norm, mod_name, rel)) {
+        auto mod = state->ensure_module(mod_name);
+        if (!mod) throw_no_such_file(norm);
+        if (!rel.empty() && !mod->dirs.count(rel)) {
+            if (mod->files.count(rel)) mcj_throw_ioe(("Not a directory: " + norm).c_str());
+            throw_no_such_file(norm);
+        }
+        std::string pfx = rel.empty() ? "" : (rel + "/");
+        std::string base = "/modules/" + mod_name + "/";
+        std::vector<std::string> out;
+        auto collect_direct = [&](const std::vector<std::string>& items) {
+            for (const auto& it : items) {
+                if (!pfx.empty() && it.compare(0, pfx.size(), pfx) != 0) continue;
+                if (it.find('/', pfx.size()) == std::string::npos) out.push_back(base + it);
+            }
+        };
+        collect_direct(mod->sorted_dirs);
+        collect_direct(mod->sorted_files);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+    if (norm == "/packages") {
+        state->ensure_packages_loaded();
+        std::vector<std::string> out;
+        for (const auto& pkg : state->sorted_packages) out.push_back("/packages/" + pkg);
+        return out;
+    }
+    if (norm.rfind("/packages/", 0) == 0 && norm.find('/', 10) == std::string::npos) {
+        state->ensure_packages_loaded();
+        std::string pkg = norm.substr(10);
+        auto pit = state->packages.find(pkg);
+        if (pit == state->packages.end()) throw_no_such_file(norm);
+        std::vector<std::string> out;
+        for (const auto& mn : pit->second) out.push_back("/packages/" + pkg + "/" + mn);
+        return out;
+    }
+    throw_no_such_file(norm);
+}
+
+static void append_jrt_module_walk(const JrtModule& mod, const std::string& rel, std::vector<std::string>& out) {
+    std::string base = "/modules/" + mod.name;
+    if (rel.empty()) {
+        out.push_back(base);
+        out.reserve(out.size() + mod.sorted_dirs.size() + mod.sorted_files.size());
+        for (const auto& d : mod.sorted_dirs) out.push_back(base + "/" + d);
+        for (const auto& f : mod.sorted_files) out.push_back(base + "/" + f);
+    } else {
+        out.push_back(base + "/" + rel);
+        std::string pfx = rel + "/";
+        for (const auto& d : mod.sorted_dirs) {
+            if (d.compare(0, pfx.size(), pfx) == 0) out.push_back(base + "/" + d);
+        }
+        for (const auto& f : mod.sorted_files) {
+            if (f.compare(0, pfx.size(), pfx) == 0) out.push_back(base + "/" + f);
+        }
+    }
+}
+
+static std::vector<std::string> jrt_walk_paths(McjFileSystemObj* fs_obj, const std::string& raw) {
+    auto state = fs_obj->jrt;
+    std::string norm = jrt_abs_path(raw);
+    std::vector<std::string> out;
+    if (norm == "/") {
+        state->ensure_packages_loaded();
+        out.push_back("/");
+        out.push_back("/modules");
+        for (const auto& mn : state->module_names) append_jrt_module_walk(*state->modules[mn], "", out);
+        out.push_back("/packages");
+        for (const auto& pkg : state->sorted_packages) {
+            out.push_back("/packages/" + pkg);
+            for (const auto& mn : state->packages[pkg]) out.push_back("/packages/" + pkg + "/" + mn);
+        }
+        return out;
+    }
+    if (norm == "/modules") {
+        state->ensure_all_loaded();
+        out.push_back("/modules");
+        for (const auto& mn : state->module_names) append_jrt_module_walk(*state->modules[mn], "", out);
+        return out;
+    }
+    std::string mod_name, rel;
+    if (split_jrt_modules_path(norm, mod_name, rel)) {
+        auto mod = state->ensure_module(mod_name);
+        if (!mod) throw_no_such_file(norm);
+        if (rel.empty() || mod->dirs.count(rel)) {
+            append_jrt_module_walk(*mod, rel, out);
+            return out;
+        }
+        if (mod->files.count(rel)) {
+            out.push_back(norm);
+            return out;
+        }
+        throw_no_such_file(norm);
+    }
+    if (norm == "/packages") {
+        state->ensure_packages_loaded();
+        out.push_back("/packages");
+        for (const auto& pkg : state->sorted_packages) {
+            out.push_back("/packages/" + pkg);
+            for (const auto& mn : state->packages[pkg]) out.push_back("/packages/" + pkg + "/" + mn);
+        }
+        return out;
+    }
+    if (norm.rfind("/packages/", 0) == 0 && norm.find('/', 10) == std::string::npos) {
+        state->ensure_packages_loaded();
+        std::string pkg = norm.substr(10);
+        auto pit = state->packages.find(pkg);
+        if (pit == state->packages.end()) throw_no_such_file(norm);
+        out.push_back(norm);
+        for (const auto& mn : pit->second) out.push_back(norm + "/" + mn);
+        return out;
+    }
+    throw_no_such_file(norm);
+}
+
 McjObj* rt_URI_create(McjObj* s) {
     return mcj_alloc<McjUriObj>(static_cast<McjString*>(mcj_check_null(s))->to_utf8());
 }
@@ -3047,13 +3968,74 @@ McjObj* rt_URI_toURL(McjObj* self) {
 }
 McjObj* rt_URI_getPath(McjObj* self) {
     auto* u = static_cast<McjUriObj*>(mcj_check_null(self));
-    if (u->spec.rfind("file://", 0) == 0) return mcj_str_from_utf8(u->spec.substr(7));
+    std::string fp = file_uri_to_path(u->spec);
+    if (!fp.empty()) return mcj_str_from_utf8(fp);
+    if (u->spec.rfind("jrt:/", 0) == 0) return mcj_str_from_utf8(u->spec.substr(4));
     return mcj_str_from_utf8(u->spec);
 }
 McjObj* rt_URI_getScheme(McjObj* self) {
     auto* u = static_cast<McjUriObj*>(mcj_check_null(self));
     size_t c = u->spec.find(':');
     return c == std::string::npos ? nullptr : mcj_str_from_utf8(u->spec.substr(0, c));
+}
+McjObj* rt_URL_toURI(McjObj* self) {
+    auto* u = static_cast<McjUrlObj*>(mcj_check_null(self));
+    return mcj_alloc<McjUriObj>(u->spec);
+}
+McjObj* rt_URL_getProtocol(McjObj* self) {
+    auto* u = static_cast<McjUrlObj*>(mcj_check_null(self));
+    size_t c = u->spec.find(':');
+    return mcj_str_from_utf8(c == std::string::npos ? "" : u->spec.substr(0, c));
+}
+McjObj* rt_URL_getPath(McjObj* self) {
+    auto* u = static_cast<McjUrlObj*>(mcj_check_null(self));
+    std::string fp = file_uri_to_path(u->spec);
+    if (!fp.empty()) return mcj_str_from_utf8(fp);
+    if (u->spec.rfind("jrt:/", 0) == 0) return mcj_str_from_utf8(u->spec.substr(4));
+    size_t c = u->spec.find(':');
+    return mcj_str_from_utf8(c == std::string::npos ? u->spec : u->spec.substr(c + 1));
+}
+McjObj* rt_File_toURI(McjObj* self) {
+    auto* f = static_cast<McjFileObj*>(mcj_check_null(self));
+    std::error_code ec;
+    fs::path ap = fs::absolute(f->path, ec);
+    std::string s = ec ? f->path : ap.string();
+    if (fs::is_directory(s, ec) && !s.empty() && s.back() != '/') s.push_back('/');
+    return mcj_alloc<McjUriObj>("file://" + s);
+}
+
+McjObj* mcj_new_URLClassLoader() { return mcj_alloc<McjUrlClassLoaderObj>(); }
+void rt_URLClassLoader_init_U(McjObj* self, McjObj* urls_obj) {
+    auto* ucl = static_cast<McjUrlClassLoaderObj*>(mcj_check_null(self));
+    auto* src = static_cast<McjObjArray*>(mcj_check_null(urls_obj));
+    McjGcKeep _ku(ucl);
+    McjGcKeep _ks(src);
+    auto* copy = mcj_new_obj_array(&MCJ_CLS_java_net_URL, static_cast<int32_t>(src->elems.size()));
+    for (size_t i = 0; i < src->elems.size(); ++i) copy->elems[i] = src->elems[i];
+    ucl->urls = copy;
+}
+void rt_URLClassLoader_init_UCL(McjObj* self, McjObj* urls_obj, McjObj* /*parent*/) {
+    rt_URLClassLoader_init_U(self, urls_obj);
+}
+McjObj* rt_URLClassLoader_getURLs(McjObj* self) {
+    auto* ucl = static_cast<McjUrlClassLoaderObj*>(mcj_check_null(self));
+    McjGcKeep _ku(ucl);
+    if (!ucl->urls) return mcj_new_obj_array(&MCJ_CLS_java_net_URL, 0);
+    auto* copy = mcj_new_obj_array(&MCJ_CLS_java_net_URL, static_cast<int32_t>(ucl->urls->elems.size()));
+    for (size_t i = 0; i < ucl->urls->elems.size(); ++i) copy->elems[i] = ucl->urls->elems[i];
+    return copy;
+}
+void rt_URLClassLoader_close(McjObj* self) { mcj_check_null(self)->j_close(); }
+McjObj* rt_URLClassLoader_findClass(McjObj* self, McjObj* name) {
+    mcj_check_null(self);
+    std::string n = name ? static_cast<McjString*>(name)->to_utf8() : "null";
+    mcj_throw_cnfe(n.c_str());
+}
+McjObj* rt_URLClassLoader_loadClass(McjObj* self, McjObj* name) {
+    return rt_URLClassLoader_findClass(self, name);
+}
+McjObj* rt_URLClassLoader_loadClass_Z(McjObj* self, McjObj* name, int32_t /*resolve*/) {
+    return rt_URLClassLoader_findClass(self, name);
 }
 
 McjObj* mcj_standard_open_option(int32_t ord) {
@@ -3099,29 +4081,76 @@ McjObj* mcj_map_mode(int32_t ord) {
     return vals[ord];
 }
 
-McjObj* rt_FileSystems_newFileSystem_3(McjObj* uri_obj, McjObj* /*env*/, McjObj* /*cl*/) {
+McjObj* rt_FileSystems_getDefault() { return default_host_fs(); }
+McjObj* rt_FileSystems_getFileSystem(McjObj* uri_obj) {
     auto* u = static_cast<McjUriObj*>(mcj_check_null(uri_obj));
+    if (u->spec.rfind("jrt:", 0) == 0) return default_jrt_fs();
+    if (u->spec.rfind("file:", 0) == 0) return default_host_fs();
+    throw_fs_not_found("Unsupported FileSystem URI: " + u->spec);
+}
+McjObj* rt_FileSystems_newFileSystem_2(McjObj* uri_obj, McjObj* env) {
+    return rt_FileSystems_newFileSystem_3(uri_obj, env, nullptr);
+}
+McjObj* rt_FileSystems_newFileSystem_3(McjObj* uri_obj, McjObj* env, McjObj* cl) {
+    auto* u = static_cast<McjUriObj*>(mcj_check_null(uri_obj));
+    if (u->spec.rfind("jrt:", 0) == 0) {
+        std::string jdk_home = resolve_jrt_jdk_home(env, cl);
+        auto state = open_jrt_state(jdk_home);
+        return mcj_alloc<McjFileSystemObj>("/", std::move(state), /*can_close=*/true);
+    }
     std::string r = u->spec;
-    if (r.rfind("file://", 0) == 0) r = r.substr(7);
+    std::string fp = file_uri_to_path(r);
+    if (!fp.empty()) r = fp;
     return mcj_alloc<McjFileSystemObj>(r);
 }
 McjObj* rt_FileSystem_getPath(McjObj* self, McjObj* first, McjObj* more) {
     auto* fs_obj = static_cast<McjFileSystemObj*>(mcj_check_null(self));
+    McjGcKeep _kf(fs_obj);
     std::string p = static_cast<McjString*>(mcj_check_null(first))->to_utf8();
     if (more) {
         auto* arr = static_cast<McjObjArray*>(more);
         for (size_t i = 0; i < arr->elems.size(); ++i) {
             if (arr->elems[i]) {
                 std::string part = static_cast<McjString*>(arr->elems[i])->to_utf8();
-                if (!p.empty() && p.back() != '/' && !part.empty() && part[0] != '/') p.push_back('/');
-                p += part;
+                p = path_join_str(p, part);
             }
         }
     }
+    if (fs_obj->is_jrt()) {
+        return mcj_alloc<McjPathObj>(path_normalize_str(p), fs_obj);
+    }
     if (!fs_obj->root.empty() && !p.empty() && p[0] != '/') p = fs_obj->root + "/" + p;
-    return mcj_alloc<McjPathObj>(p);
+    return mcj_alloc<McjPathObj>(p, fs_obj == default_host_fs() ? nullptr : fs_obj);
 }
-void rt_FileSystem_close(McjObj* self) { mcj_check_null(self); }
+McjObj* rt_FileSystem_getRootDirectories(McjObj* self) {
+    auto* fs_obj = static_cast<McjFileSystemObj*>(mcj_check_null(self));
+    McjGcKeep _kf(fs_obj);
+    McjObj* list = mcj_new_ArrayList();
+    McjGcKeep _kl(list);
+    rt_Collection_add(list, mcj_alloc<McjPathObj>("/", fs_obj->is_jrt() ? fs_obj : nullptr));
+    return list;
+}
+void rt_FileSystem_close(McjObj* self) { mcj_check_null(self)->j_close(); }
+int32_t rt_FileSystem_isOpen(McjObj* self) {
+    auto* fs_obj = static_cast<McjFileSystemObj*>(mcj_check_null(self));
+    if (fs_obj->jrt) {
+        std::shared_lock<std::shared_mutex> lk(fs_obj->jrt->mu);
+        return fs_obj->jrt->closed ? 0 : 1;
+    }
+    return fs_obj->closed ? 0 : 1;
+}
+int32_t rt_FileSystem_isReadOnly(McjObj* self) {
+    auto* fs_obj = static_cast<McjFileSystemObj*>(mcj_check_null(self));
+    return fs_obj->is_jrt() ? 1 : 0;
+}
+McjObj* rt_FileSystem_getSeparator(McjObj* self) {
+    mcj_check_null(self);
+    return mcj_str_literal("/", 1);
+}
+McjObj* rt_Path_getFileSystem(McjObj* self) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    return p->fs_obj ? p->fs_obj : default_host_fs();
+}
 
 static void parse_open_options(McjObj* opts_obj, bool& read, bool& write, bool& append, bool& trunc, bool& create, bool& create_new) {
     if (!opts_obj) return;
@@ -3187,6 +4216,13 @@ McjObj* rt_FileChannel_map(McjObj* self, McjObj* mode, int64_t pos, int64_t size
 
 McjObj* rt_Files_newInputStream(McjObj* path_obj, McjObj* /*opts*/) {
     auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    if (path_is_jrt(p)) {
+        McjObj* arr = jrt_read_all_bytes(p->fs_obj, p->path);
+        McjGcKeep _ka(arr);
+        McjObj* bais = mcj_new_ByteArrayInputStream();
+        rt_BAIS_init_B(bais, arr);
+        return bais;
+    }
     McjObj* fis = mcj_new_FileInputStream();
     rt_FIS_init_S(fis, mcj_str_from_utf8(p->path));
     return fis;
@@ -3220,8 +4256,18 @@ McjObj* rt_Files_newBufferedWriter(McjObj* path_obj, McjObj* cs_obj, McjObj* opt
 }
 McjObj* rt_Files_list(McjObj* path_obj) {
     auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    if (path_is_jrt(p)) {
+        McjFileSystemObj* fs_obj = p->fs_obj;
+        McjGcKeep _kf(fs_obj);
+        auto entries = jrt_list_paths(fs_obj, p->path);
+        McjObj* list = mcj_new_ArrayList();
+        McjGcKeep _kl(list);
+        for (const auto& s : entries) rt_Collection_add(list, mcj_alloc<McjPathObj>(s, fs_obj));
+        return mcj_rt_internal::make_stream_from_list(list);
+    }
     std::error_code ec;
     McjObj* list = mcj_new_ArrayList();
+    McjGcKeep _kl(list);
     for (const auto& e : fs::directory_iterator(p->path, ec)) {
         rt_Collection_add(list, mcj_alloc<McjPathObj>(e.path().string()));
     }
@@ -3230,8 +4276,18 @@ McjObj* rt_Files_list(McjObj* path_obj) {
 }
 McjObj* rt_Files_walk(McjObj* path_obj, McjObj* /*opts*/) {
     auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    if (path_is_jrt(p)) {
+        McjFileSystemObj* fs_obj = p->fs_obj;
+        McjGcKeep _kf(fs_obj);
+        auto entries = jrt_walk_paths(fs_obj, p->path);
+        McjObj* list = mcj_new_ArrayList();
+        McjGcKeep _kl(list);
+        for (const auto& s : entries) rt_Collection_add(list, mcj_alloc<McjPathObj>(s, fs_obj));
+        return mcj_rt_internal::make_stream_from_list(list);
+    }
     std::error_code ec;
     McjObj* list = mcj_new_ArrayList();
+    McjGcKeep _kl(list);
     rt_Collection_add(list, mcj_alloc<McjPathObj>(p->path));
     if (fs::is_directory(p->path, ec)) {
         for (const auto& e : fs::recursive_directory_iterator(p->path, ec)) {
@@ -3241,12 +4297,74 @@ McjObj* rt_Files_walk(McjObj* path_obj, McjObj* /*opts*/) {
     if (ec) mcj_throw_ioe(ec.message().c_str());
     return mcj_rt_internal::make_stream_from_list(list);
 }
+McjObj* rt_Files_newDirectoryStream(McjObj* dir_obj) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(dir_obj));
+    if (path_is_jrt(p)) {
+        McjFileSystemObj* fs_obj = p->fs_obj;
+        McjGcKeep _kf(fs_obj);
+        auto entries = jrt_list_paths(fs_obj, p->path);
+        McjObj* list = mcj_new_ArrayList();
+        McjGcKeep _kl(list);
+        for (const auto& s : entries) rt_Collection_add(list, mcj_alloc<McjPathObj>(s, fs_obj));
+        return mcj_alloc<McjDirectoryStreamObj>(list);
+    }
+    std::error_code ec;
+    McjObj* list = mcj_new_ArrayList();
+    McjGcKeep _kl(list);
+    for (const auto& e : fs::directory_iterator(p->path, ec)) {
+        rt_Collection_add(list, mcj_alloc<McjPathObj>(e.path().string()));
+    }
+    if (ec) mcj_throw_ioe(ec.message().c_str());
+    return mcj_alloc<McjDirectoryStreamObj>(list);
+}
+McjObj* rt_DirectoryStream_iterator(McjObj* self) {
+    return mcj_check_null(self)->j_iterator();
+}
+void rt_DirectoryStream_close(McjObj* self) {
+    mcj_check_null(self)->j_close();
+}
+McjObj* rt_Files_readAttributes(McjObj* path_obj, McjObj* /*type*/, McjObj* /*opts*/) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    if (path_is_jrt(p)) {
+        bool is_dir = false, is_reg = false;
+        uint64_t sz = 0;
+        if (!jrt_stat(p->fs_obj, p->path, is_dir, is_reg, sz)) throw_no_such_file(jrt_abs_path(p->path));
+        return mcj_alloc<McjBasicFileAttrsObj>(is_reg, is_dir, false, static_cast<int64_t>(sz));
+    }
+    struct stat st {};
+    if (::stat(p->path.c_str(), &st) != 0) {
+        if (errno == ENOENT) throw_no_such_file(p->path);
+        mcj_throw_ioe(std::strerror(errno));
+    }
+    return mcj_alloc<McjBasicFileAttrsObj>(S_ISREG(st.st_mode), S_ISDIR(st.st_mode), S_ISLNK(st.st_mode),
+                                           static_cast<int64_t>(st.st_size));
+}
+int32_t rt_BasicFileAttributes_isRegularFile(McjObj* self) {
+    return static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self))->is_reg ? 1 : 0;
+}
+int32_t rt_BasicFileAttributes_isDirectory(McjObj* self) {
+    return static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self))->is_dir ? 1 : 0;
+}
+int32_t rt_BasicFileAttributes_isSymbolicLink(McjObj* self) {
+    return static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self))->is_sym ? 1 : 0;
+}
+int32_t rt_BasicFileAttributes_isOther(McjObj* self) {
+    auto* a = static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self));
+    return (!a->is_reg && !a->is_dir && !a->is_sym) ? 1 : 0;
+}
+int64_t rt_BasicFileAttributes_size(McjObj* self) {
+    return static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self))->size;
+}
+McjObj* rt_BasicFileAttributes_fileKey(McjObj* self) {
+    mcj_check_null(self);
+    return nullptr;
+}
 McjObj* rt_Path_relativize(McjObj* self, McjObj* other) {
     auto* a = static_cast<McjPathObj*>(mcj_check_null(self));
     auto* b = static_cast<McjPathObj*>(mcj_check_null(other));
     std::error_code ec;
     fs::path rel = fs::relative(b->path, a->path, ec);
-    return mcj_alloc<McjPathObj>(ec ? b->path : rel.string());
+    return mcj_alloc<McjPathObj>(ec ? b->path : rel.string(), a->fs_obj);
 }
 int32_t rt_Path_startsWith_S(McjObj* self, McjObj* other_s) {
     auto* a = static_cast<McjPathObj*>(mcj_check_null(self));
@@ -3258,6 +4376,12 @@ int32_t rt_Path_startsWith_S(McjObj* self, McjObj* other_s) {
 }
 McjObj* rt_Path_toUri(McjObj* self) {
     auto* a = static_cast<McjPathObj*>(mcj_check_null(self));
+    if (path_is_jrt(a)) {
+        std::string norm = jrt_abs_path(a->path);
+        if (norm == "/modules") return mcj_alloc<McjUriObj>("jrt:/");
+        if (norm.rfind("/modules/", 0) == 0) return mcj_alloc<McjUriObj>("jrt:" + norm.substr(8));
+        return mcj_alloc<McjUriObj>("jrt:" + norm);
+    }
     std::error_code ec;
     fs::path ap = fs::absolute(a->path, ec);
     return mcj_alloc<McjUriObj>("file://" + (ec ? a->path : ap.string()));
