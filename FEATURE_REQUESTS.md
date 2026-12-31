@@ -84,3 +84,28 @@
 **Acceptance criteria:**
 - Profile AOT `apksigner sign` (v2 + v4) on a 300 MB APK against OpenJDK 23 to pinpoint whether time goes to `MessageDigest` hashing, `FileChannel`/`ByteBuffer` I/O copies, or AOT dispatch/allocation in `apksig` loops.
 - Close the throughput gap so AOT `apksigner` matches or beats JDK 23 on ~300 MB APKs (while preserving bit-for-bit identical APK and `.idsig` output).
+
+---
+
+## FR-36 (P1): Eliminate `mcj-nos` First-Build Double-Compile Penalty (Piggyback Snapshot on First Real Build + Reusable Warm Snapshot)
+
+**Context / current gap:**
+- Currently (`src/kotlin/kotlin_runner.cpp:1149`, `runner/McjKotlinRunner.java`), when no project zygote exists yet in `~/.cache/mcj/nos-proj/<hash>/`, `mcj-nos` performs a throwaway scratch warmup before running the real compilation:
+  1. `run_nos_checkpoint` launches `McjKotlinRunner` in `/tmp/mcj-nos-warm-*`, runs **1 full compile of all project `.kt` files + 2 incremental edits**, deletes `/tmp/mcj-nos-warm-*` (discarding all compiled `.class` outputs), runs GC, and checkpoints.
+  2. Immediately afterward, `run_nos_restore` restores that snapshot and runs **a second full compile** of the project to write the real `.class` outputs.
+- Because the scratch compile is thrown away, the very first build of a project/variant pays **~2× full Kotlin K2 compilation cost** (plus 2 warmup incremental edits) and feels painfully slow.
+- Similarly, switching to a new project/variant or updating a dependency invalidates `~/.cache/mcj/nos-proj/<hash>/` and triggers a cold JVM startup + throwaway warmup all over again, even if a warm generic/previous Kotlin+plugins snapshot already exists on disk.
+
+**Requested behavior:**
+1. **Piggyback snapshot on the first real build (single compile, zero throwaway work):**
+   - When no exact project zygote exists yet, run the **real** first compilation inside `mcj-nos checkpoint` (writing real `.class` outputs and `ic-work` caches directly to the project's output/build directories), then release/close any FDs and mmaps referencing mutable project build directories, run GC/settle, and checkpoint the already-warmed JVM into `~/.cache/mcj/nos-proj/<hash>/` at the end of that single run.
+   - If the first real compile fails with user syntax/type errors, report the errors normally and skip checkpointing (without poisoning `.fail`).
+2. **Reuse an existing warm snapshot even for the first build:**
+   - Support bootstrapping a first build from an existing compatible warm snapshot (e.g., a shared Kotlin+Compose+plugins zygote in `~/.cache/mcj/nos/`, or a pre-built / prior-project snapshot matching the same Kotlin/JVM/plugin toolchain) rather than starting a cold JVM from scratch — ideally restoring that base snapshot to execute the real first build faster and saving the resulting project-warmed snapshot for subsequent builds (restore-then-checkpoint / layered reuse, or a shared warm base image).
+3. **Preserve `--clean` / mutable-file safety (FR-20):**
+   - Ensure the saved checkpoint holds zero open FDs or file-backed VMAs pointing into mutable project output/build directories (`R.jar`, `BuildConfig`, `ic-work`, `classes/`) so `--clean` and subsequent builds never fail on missing/mutated files.
+
+**Acceptance criteria:**
+- First build of `memories` with an empty `~/.cache/mcj/nos-proj/` compiles `app/src/main` only **once** (no throwaway scratch full compile), produces valid `.class` outputs and APK, and saves a reusable `~/.cache/mcj/nos-proj/<hash>/` snapshot in that same run.
+- Subsequent builds (including after `--clean`) restore directly from the saved snapshot with zero re-warm.
+- When a compatible shared/previous snapshot exists, even the first build of a new project/variant reuses it so first-build wall time is strictly faster than cold one-shot `MCJ_NOS=0` (and never ~2× slower).
