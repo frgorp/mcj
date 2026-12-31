@@ -757,20 +757,23 @@ int build_android_project(const AndroidBuildOptions& opts) {
     size_t dex_size = 0;
     fs::path dex_path = out_base / "classes.dex";
     fs::path dex_sig_path = out_base / "dex.sig";
-    const std::string want_dex_sig = "mcj-dex-v5";
+    const std::string want_dex_sig = "mcj-dex-v6";
     std::string prev_dex_sig;
     bool dex_stale = !read_file_string(dex_sig_path.string(), prev_dex_sig) || prev_dex_sig != want_dex_sig;
     bool need_app_dex = opts.emit_dex && !(opts.variant == "release" && cfg.minify && !opts.apk_out.empty());
+    // A prior --no-dex compile or an interrupted emission must not leave a
+    // valid signature pointing at an older app DEX.
+    if (any_compiled) fs::remove(dex_sig_path, ec);
     if (need_app_dex && (any_compiled || dex_stale || !fs::is_regular_file(dex_path, ec))) {
         Timer t_dex;
-        std::vector<std::string> cls_files;
+        std::vector<DexClassFile> cls_files;
         std::unordered_set<std::string> rel_seen;
         auto collect_classes = [&](const fs::path& root) {
             if (!fs::is_directory(root, ec)) return;
             for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
                 if (entry.is_regular_file() && ends_with(entry.path().string(), ".class")) {
-                    std::string rel = fs::relative(entry.path(), root, ec).string();
-                    if (rel_seen.insert(rel).second) cls_files.push_back(entry.path().string());
+                    std::string rel = entry.path().lexically_relative(root).string();
+                    if (rel_seen.insert(rel).second) cls_files.push_back({entry.path().string(), std::move(rel)});
                 }
             }
         };
@@ -780,12 +783,17 @@ int build_android_project(const AndroidBuildOptions& opts) {
         if (!opts.quiet) {
             std::cout << "==> Emitting classes.dex (" << class_count << " classes)..." << std::endl;
         }
-        std::vector<std::vector<uint8_t>> bufs(cls_files.size());
-        parallel_for(cls_files.size(), [&](size_t i) { read_file_bytes(cls_files[i], bufs[i]); });
         std::vector<uint8_t> dex_bytes;
-        if (!compile_classes_to_dex(bufs, dex_bytes) || !write_file_bytes(dex_path.string(), dex_bytes)) {
+        DexCacheStats dex_stats;
+        if (!compile_class_files_to_dex_incremental(cls_files, (out_base / "dex-cache").string(),
+                                                    dex_bytes, &dex_stats) ||
+            !write_file_bytes(dex_path.string(), dex_bytes)) {
             std::cerr << "mcj build: failed to emit " << dex_path.string() << "\n";
             return 1;
+        }
+        if (!opts.quiet && dex_stats.reused) {
+            std::cout << "[mcj/dex] reused " << dex_stats.reused << "/" << class_count << " class records"
+                      << (dex_stats.reused_layout ? " and DEX layout" : "") << "\n";
         }
         dex_size = dex_bytes.size();
         write_file_bytes(dex_sig_path.string(), reinterpret_cast<const uint8_t*>(want_dex_sig.data()), want_dex_sig.size());

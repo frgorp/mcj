@@ -1,8 +1,10 @@
 #include "dex/class_to_dex.h"
+#include "dex/dex_cache.h"
 #include "common/util.h"
 #include "java/sema.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -2481,17 +2483,19 @@ ClassRefFingerprints collect_class_refs(const DexClassBuild& cb) {
         }
         h_str(shorty);
         fp.protos.push_back(fnv1a_64(key));
+        return key;
     };
     auto h_field = [&](const std::string& cls, const std::string& name, const std::string& type) {
         h_type(cls); h_str(name); h_type(type);
         fp.fields.push_back(fnv1a_64(cls + '\0' + name + '\0' + type));
     };
-    auto h_method = [&](const std::string& cls, const std::string& name, const std::string& ret, const std::vector<std::string>& params) {
-        h_type(cls); h_str(name); h_proto(ret, params);
-        std::string key = cls + '\0' + name + '\0' + ret + "(";
-        for (const auto& p : params) key += p;
-        fp.methods.push_back(fnv1a_64(key));
+    auto h_method = [&](const std::string& cls, const std::string& name, const std::string& proto) {
+        h_type(cls); h_str(name);
+        auto h = fnv1a_64(cls.c_str(), cls.size() + 1);
+        h = fnv1a_64(name.c_str(), name.size() + 1, h);
+        fp.methods.push_back(fnv1a_64(std::string_view(proto), h));
     };
+    std::unordered_map<std::string_view, std::string> proto_keys;
     std::function<void(const ParsedAnnoValue&)> h_av;
     std::function<void(const ParsedAnnotation&)> h_an = [&](const ParsedAnnotation& a) {
         h_type(a.type_desc);
@@ -2525,7 +2529,7 @@ ClassRefFingerprints collect_class_refs(const DexClassBuild& cb) {
     }
     auto scan_m = [&](const std::vector<DexMethodDef>& ms, const std::vector<std::vector<DexIdPatch>>& ps) {
         for (size_t i = 0; i < ms.size(); ++i) {
-            h_method(c.class_desc, ms[i].name, ms[i].return_desc, ms[i].param_descs);
+            h_method(c.class_desc, ms[i].name, h_proto(ms[i].return_desc, ms[i].param_descs));
             for (const auto& a : ms[i].annotations) h_an(a);
             for (const auto& pal : ms[i].param_annotations) for (const auto& a : pal) h_an(a);
             for (const auto& tr : ms[i].code.tries) for (const auto& cp : tr.catches) h_type(cp.type_desc);
@@ -2535,7 +2539,9 @@ ClassRefFingerprints collect_class_refs(const DexClassBuild& cb) {
                     else if (p.kind == DexIdPatch::TYPE) h_type(p.s1);
                     else if (p.kind == DexIdPatch::FIELD) h_field(p.s1, p.s2, p.s3);
                     else if (p.kind == DexIdPatch::METHOD) {
-                        h_method(p.s1, p.s2, parse_method_return_desc(p.s3), parse_method_param_descs(p.s3));
+                        auto [it, added] = proto_keys.try_emplace(p.s3);
+                        if (added) it->second = h_proto(parse_method_return_desc(p.s3), parse_method_param_descs(p.s3));
+                        h_method(p.s1, p.s2, it->second);
                     }
                 }
             }
@@ -2559,8 +2565,7 @@ bool emit_shard_with_split(
     std::string& err_out) {
     if (items.empty()) return true;
     DexBuilder builder;
-    for (const auto& it : items) builder.add_class(it);
-    auto dex = builder.build(limit);
+    auto dex = builder.build_classes(items, limit);
     if (!dex.empty()) {
         out_shards.push_back(std::move(dex));
         return true;
@@ -2577,6 +2582,181 @@ bool emit_shard_with_split(
     for (size_t i = mid; i < items.size(); ++i) right.push_back(std::move(items[i]));
     return emit_shard_with_split(std::move(left), limit, out_shards, err_out) &&
            emit_shard_with_split(std::move(right), limit, out_shards, err_out);
+}
+
+struct PerClassOut {
+    DexClassBuild primary;
+    std::vector<DexClassBuild> synthetics;
+    std::string err;
+    uint8_t ok = 0;
+    uint8_t skipped = 0;
+    bool cached = false;
+};
+
+void translate_class(const std::vector<uint8_t>& buf, size_t index, PerClassOut& result) {
+    ParsedClass pc;
+    if (!parse_class_full(buf.data(), buf.size(), pc)) {
+        result.err = "failed to parse .class buffer #" + std::to_string(index);
+        return;
+    }
+    if ((pc.access_flags & ACC_MODULE) != 0 || pc.name == "module-info") {
+        result.skipped = 1;
+        result.ok = 1;
+        return;
+    }
+
+    ClassIndyContext indy_ctx(pc);
+    DexClassBuild cb;
+    cb.def.access_flags = jvm_to_dex_class_flags(pc.access_flags);
+    cb.def.class_desc = class_to_descriptor(pc.name);
+    cb.def.super_desc = pc.super_name.empty() ? "" : class_to_descriptor(pc.super_name);
+    cb.def.source_file = pc.source_file;
+    cb.def.annotations = pc.annotations;
+    for (const auto& inf : pc.interfaces) cb.def.interface_descs.push_back(class_to_descriptor(inf));
+
+    for (const auto& f : pc.fields) {
+        DexFieldDef df{f.access_flags, f.name, f.descriptor, f.const_value, f.annotations};
+        if (f.access_flags & ACC_STATIC) cb.def.static_fields.push_back(std::move(df));
+        else cb.def.instance_fields.push_back(std::move(df));
+    }
+
+    for (const auto& m : pc.methods) {
+        DexMethodDef dm;
+        dm.access_flags = jvm_to_dex_method_flags(m.access_flags, m.name);
+        dm.name = m.name;
+        dm.return_desc = parse_method_return_desc(m.descriptor);
+        dm.param_descs = parse_method_param_descs(m.descriptor);
+        dm.has_code = m.has_code;
+        dm.annotations = m.annotations;
+        dm.param_annotations = m.param_annotations;
+
+        std::vector<DexIdPatch> patches;
+        if (m.has_code) {
+            MethodTranslator tr(pc, m, &indy_ctx);
+            if (!tr.translate(dm.code, patches, &result.err)) return;
+        }
+
+        bool is_direct = (m.access_flags & (ACC_STATIC | ACC_PRIVATE)) != 0 ||
+                         m.name == "<init>" || m.name == "<clinit>";
+        if (is_direct) {
+            cb.def.direct_methods.push_back(std::move(dm));
+            cb.direct_patches.push_back(std::move(patches));
+        } else {
+            cb.def.virtual_methods.push_back(std::move(dm));
+            cb.virtual_patches.push_back(std::move(patches));
+        }
+    }
+
+    // Apply any visibility widening for private static methods targeted by lambdas in this class.
+    if (!indy_ctx.widened_static_methods.empty()) {
+        bool is_iface = (pc.access_flags & ACC_INTERFACE) != 0;
+        for (auto& dm : cb.def.direct_methods) {
+            if ((dm.access_flags & ACC_STATIC) == 0 || (dm.access_flags & ACC_PRIVATE) == 0) continue;
+            std::string mdesc = "(";
+            for (const auto& p : dm.param_descs) mdesc += p;
+            mdesc += ")" + dm.return_desc;
+            if (indy_ctx.widened_static_methods.count(dm.name + '\0' + mdesc)) {
+                dm.access_flags &= ~uint32_t(ACC_PRIVATE);
+                if (is_iface) dm.access_flags |= uint32_t(ACC_PUBLIC);
+            }
+        }
+    }
+
+    // Append generated static accessor bridges.
+    for (size_t bi = 0; bi < indy_ctx.extra_direct_methods.size(); ++bi) {
+        cb.def.direct_methods.push_back(std::move(indy_ctx.extra_direct_methods[bi]));
+        cb.direct_patches.push_back(std::move(indy_ctx.extra_direct_patches[bi]));
+    }
+    if (indy_ctx.requires_v037) cb.def.requires_v037 = true;
+
+    result.primary = std::move(cb);
+    result.synthetics = std::move(indy_ctx.synthetic_classes);
+    result.ok = 1;
+}
+
+bool flatten(std::vector<PerClassOut>& results, std::vector<DexClassBuild>& all_classes,
+             std::string* err_out) {
+    // Deduplicate classes by descriptor (first wins) and flatten with synthetic lambdas adjacent.
+    all_classes.reserve(results.size() + 128);
+    std::unordered_set<std::string> seen_desc;
+    seen_desc.reserve(results.size() * 2);
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].ok) {
+            if (err_out) *err_out = results[i].err;
+            return false;
+        }
+        if (results[i].skipped) continue;
+        if (!seen_desc.insert(results[i].primary.def.class_desc).second) continue;
+        all_classes.push_back(std::move(results[i].primary));
+        for (auto& sc : results[i].synthetics) {
+            if (seen_desc.insert(sc.def.class_desc).second) {
+                all_classes.push_back(std::move(sc));
+            }
+        }
+    }
+    results.clear();
+    return true;
+}
+
+// Stable-layout edit: all class metadata, code headers, try ranges, symbolic
+// references and their patch positions must match byte-for-byte. Only Dalvik
+// instruction words can vary. Any other change requires a full ID re-sort.
+bool patch_layout(const dex_cache::Entry& entry, const PerClassOut& current,
+                  const std::vector<uint32_t>& offsets, std::vector<uint8_t>& dex) {
+    if (entry.replacement.empty() || entry.method_start > offsets.size()) return false;
+    PerClassOut old;
+    if (!decode_dex_record(entry.old, old.primary, old.synthetics) ||
+        old.synthetics.size() != current.synthetics.size()) return false;
+    auto copy_words = [](auto& before, const auto& after) {
+        if (before.size() != after.size()) return false;
+        for (size_t i = 0; i < before.size(); ++i) {
+            auto& insns = before[i].code.insns;
+            if (insns.size() != after[i].code.insns.size()) return false;
+            insns = after[i].code.insns;
+        }
+        return true;
+    };
+    auto normalize = [&](DexClassDef& before, const DexClassDef& after) {
+        return copy_words(before.direct_methods, after.direct_methods) &&
+               copy_words(before.virtual_methods, after.virtual_methods);
+    };
+    if (!normalize(old.primary.def, current.primary.def)) return false;
+    for (size_t i = 0; i < old.synthetics.size(); ++i)
+        if (!normalize(old.synthetics[i].def, current.synthetics[i].def)) return false;
+    if (encode_dex_record(old.primary, old.synthetics) != entry.replacement) return false;
+
+    size_t method = entry.method_start;
+    auto apply = [&](auto& methods, const auto& patches) {
+        for (size_t i = 0; i < methods.size(); ++i) {
+            if (method >= offsets.size()) return false;
+            size_t pos = offsets[method++];
+            if (!methods[i].has_code) {
+                if (pos) return false;
+                continue;
+            }
+            auto& code = methods[i].code.insns;
+            if (pos < 112 || pos + 16 > dex.size() || code.size() > (dex.size() - pos - 16) / 2)
+                return false;
+            uint32_t words;
+            std::memcpy(&words, dex.data() + pos + 12, 4);
+            if (words != code.size()) return false;
+            auto* dst = dex.data() + pos + 16;
+            // Restore the resolved IDs at the validated patch sites before
+            // replacing the instructions. The cache stores unpatched words.
+            for (const auto& p : patches[i])
+                std::memcpy(code.data() + p.insn_unit_index, dst + p.insn_unit_index * 2,
+                            p.is_u32 ? 4 : 2);
+            if (words) std::memcpy(dst, code.data(), words * 2);
+        }
+        return true;
+    };
+    auto patch = [&](DexClassBuild& c) {
+        return apply(c.def.direct_methods, c.direct_patches) &&
+               apply(c.def.virtual_methods, c.virtual_patches);
+    };
+    if (!patch(old.primary)) return false;
+    for (auto& c : old.synthetics) if (!patch(c)) return false;
+    return method - entry.method_start == entry.record.methods;
 }
 
 } // namespace
@@ -2596,117 +2776,12 @@ bool compile_classes_to_multi_dex(
         return true;
     }
 
-    struct PerClassOut {
-        DexClassBuild primary;
-        std::vector<DexClassBuild> synthetics;
-        std::string err;
-        uint8_t ok = 0;
-        uint8_t skipped = 0;
-    };
     std::vector<PerClassOut> results(class_buffers.size());
-
     parallel_for(class_buffers.size(), [&](size_t i) {
-        const auto& buf = class_buffers[i];
-        ParsedClass pc;
-        if (!parse_class_full(buf.data(), buf.size(), pc)) {
-            results[i].err = "failed to parse .class buffer #" + std::to_string(i);
-            return;
-        }
-        if ((pc.access_flags & ACC_MODULE) != 0 || pc.name == "module-info") {
-            results[i].skipped = 1;
-            results[i].ok = 1;
-            return;
-        }
-
-        ClassIndyContext indy_ctx(pc);
-        DexClassBuild cb;
-        cb.def.access_flags = jvm_to_dex_class_flags(pc.access_flags);
-        cb.def.class_desc = class_to_descriptor(pc.name);
-        cb.def.super_desc = pc.super_name.empty() ? "" : class_to_descriptor(pc.super_name);
-        cb.def.source_file = pc.source_file;
-        cb.def.annotations = pc.annotations;
-        for (const auto& inf : pc.interfaces) cb.def.interface_descs.push_back(class_to_descriptor(inf));
-
-        for (const auto& f : pc.fields) {
-            DexFieldDef df{f.access_flags, f.name, f.descriptor, f.const_value, f.annotations};
-            if (f.access_flags & ACC_STATIC) cb.def.static_fields.push_back(std::move(df));
-            else cb.def.instance_fields.push_back(std::move(df));
-        }
-
-        for (const auto& m : pc.methods) {
-            DexMethodDef dm;
-            dm.access_flags = jvm_to_dex_method_flags(m.access_flags, m.name);
-            dm.name = m.name;
-            dm.return_desc = parse_method_return_desc(m.descriptor);
-            dm.param_descs = parse_method_param_descs(m.descriptor);
-            dm.has_code = m.has_code;
-            dm.annotations = m.annotations;
-            dm.param_annotations = m.param_annotations;
-
-            std::vector<DexIdPatch> patches;
-            if (m.has_code) {
-                MethodTranslator tr(pc, m, &indy_ctx);
-                if (!tr.translate(dm.code, patches, &results[i].err)) return;
-            }
-
-            bool is_direct = (m.access_flags & (ACC_STATIC | ACC_PRIVATE)) != 0 ||
-                             m.name == "<init>" || m.name == "<clinit>";
-            if (is_direct) {
-                cb.def.direct_methods.push_back(std::move(dm));
-                cb.direct_patches.push_back(std::move(patches));
-            } else {
-                cb.def.virtual_methods.push_back(std::move(dm));
-                cb.virtual_patches.push_back(std::move(patches));
-            }
-        }
-
-        // Apply any visibility widening for private static methods targeted by lambdas in this class.
-        if (!indy_ctx.widened_static_methods.empty()) {
-            bool is_iface = (pc.access_flags & ACC_INTERFACE) != 0;
-            for (auto& dm : cb.def.direct_methods) {
-                if ((dm.access_flags & ACC_STATIC) == 0 || (dm.access_flags & ACC_PRIVATE) == 0) continue;
-                std::string mdesc = "(";
-                for (const auto& p : dm.param_descs) mdesc += p;
-                mdesc += ")" + dm.return_desc;
-                if (indy_ctx.widened_static_methods.count(dm.name + '\0' + mdesc)) {
-                    dm.access_flags &= ~uint32_t(ACC_PRIVATE);
-                    if (is_iface) dm.access_flags |= uint32_t(ACC_PUBLIC);
-                }
-            }
-        }
-
-        // Append generated static accessor bridges.
-        for (size_t bi = 0; bi < indy_ctx.extra_direct_methods.size(); ++bi) {
-            cb.def.direct_methods.push_back(std::move(indy_ctx.extra_direct_methods[bi]));
-            cb.direct_patches.push_back(std::move(indy_ctx.extra_direct_patches[bi]));
-        }
-        if (indy_ctx.requires_v037) cb.def.requires_v037 = true;
-
-        results[i].primary = std::move(cb);
-        results[i].synthetics = std::move(indy_ctx.synthetic_classes);
-        results[i].ok = 1;
+        translate_class(class_buffers[i], i, results[i]);
     });
-
-    // Deduplicate classes by descriptor (first wins) and flatten with synthetic lambdas adjacent.
     std::vector<DexClassBuild> all_classes;
-    all_classes.reserve(class_buffers.size() + 128);
-    std::unordered_set<std::string> seen_desc;
-    seen_desc.reserve(class_buffers.size() * 2);
-    for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].ok) {
-            if (err_out) *err_out = results[i].err;
-            return false;
-        }
-        if (results[i].skipped) continue;
-        if (!seen_desc.insert(results[i].primary.def.class_desc).second) continue;
-        all_classes.push_back(std::move(results[i].primary));
-        for (auto& sc : results[i].synthetics) {
-            if (seen_desc.insert(sc.def.class_desc).second) {
-                all_classes.push_back(std::move(sc));
-            }
-        }
-    }
-    results.clear();
+    if (!flatten(results, all_classes, err_out)) return false;
 
     if (all_classes.empty()) {
         DexBuilder b;
@@ -2794,6 +2869,97 @@ bool compile_classes_to_multi_dex(
         for (auto& dex : built_shards[si]) out_dex_shards.push_back(std::move(dex));
     }
     return !out_dex_shards.empty();
+}
+
+bool compile_class_files_to_dex_incremental(
+    const std::vector<DexClassFile>& files, const std::string& cache_dir,
+    std::vector<uint8_t>& out_dex, DexCacheStats* stats) {
+    std::vector<uint32_t> offsets;
+    dex_cache::Cache cache(cache_dir, out_dex, offsets);
+    std::vector<dex_cache::Entry> entries(files.size());
+    std::vector<PerClassOut> results(files.size());
+    auto translate = [&](size_t i, const auto& buf, uint64_t hash) {
+        auto& r = results[i];
+        translate_class(buf, i, r);
+        if (!r.ok || !cache.enabled()) return;
+        auto& e = entries[i];
+        auto count = [](const DexClassBuild& b) {
+            return b.def.direct_methods.size() + b.def.virtual_methods.size();
+        };
+        size_t methods = count(r.primary);
+        for (const auto& sc : r.synthetics) methods += count(sc);
+        e.replacement = encode_dex_record(r.primary, r.synthetics);
+        e.record = {hash, 0, uint32_t(buf.size()), uint32_t(e.replacement.size()),
+                    dex_cache::checksum(e.replacement), uint32_t(methods)};
+    };
+    // Read and hash each input only once. Delay decoding hits until we know
+    // whether the previous DEX layout can be patched directly.
+    parallel_for(files.size(), [&](size_t i) {
+        std::vector<uint8_t> buf;
+        if (!read_file_bytes(files[i].path, buf)) return;
+        uint64_t hash = fnv1a_64(buf.data(), buf.size());
+        auto& e = entries[i];
+        e = cache.lookup(files[i].relative_path);
+        if (!e.old.empty() && e.record.hash == hash && e.record.input_size == buf.size())
+            results[i].cached = true;
+        else
+            translate(i, buf, hash);
+    }, 16);
+
+    size_t hits = 0;
+    bool reuse = std::endian::native == std::endian::little &&
+                 !out_dex.empty() && files.size() == cache.count();
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& e = entries[i];
+        if (e.position != i) reuse = false;
+        if (results[i].cached) {
+            ++hits;
+        } else if (!results[i].ok) {
+            return false;
+        } else if (reuse && !patch_layout(e, results[i], offsets, out_dex)) {
+            reuse = false;
+        }
+    }
+    if (stats) *stats = {hits, reuse};
+    if (reuse) {
+        if (hits != files.size()) {
+            sha1_compute(out_dex.data() + 32, out_dex.size() - 32, out_dex.data() + 12);
+            uint32_t sum = adler32_compute(out_dex.data() + 12, out_dex.size() - 12);
+            for (int i = 0; i < 4; ++i) out_dex[8 + i] = uint8_t(sum >> (8 * i));
+            cache.publish(files, entries, out_dex, offsets);
+        }
+        return true;
+    }
+
+    if (hits) parallel_for(files.size(), [&](size_t i) {
+        auto& r = results[i];
+        if (r.ok) return;
+        if (decode_dex_record(entries[i].old, r.primary, r.synthetics)) {
+            r.skipped = r.primary.def.class_desc.empty(); // module-info
+            r.ok = 1;
+        } else {
+            std::vector<uint8_t> buf;
+            if (read_file_bytes(files[i].path, buf)) translate(i, buf, fnv1a_64(buf.data(), buf.size()));
+        }
+    }, 16);
+    std::vector<DexClassBuild> items;
+    if (!flatten(results, items, nullptr)) return false;
+    DexBuilder builder;
+    offsets.clear();
+    out_dex = builder.build_classes(items, 65535, &offsets);
+    if (out_dex.empty()) return false;
+    // Decoding and translating many classes allocates across multiple arenas.
+    // Avoid serially freeing hundreds of thousands of nested vectors/strings.
+    if (items.size() >= 512) parallel_for(items.size(), [&](size_t i) {
+        items[i] = {};
+    }, 12);
+    size_t methods = 0;
+    for (const auto& e : entries) methods += e.record.methods;
+    // Duplicate class descriptors can suppress methods during flattening.
+    // Their records are reusable, but not their input-to-code offset mapping.
+    if (methods == offsets.size()) cache.publish(files, entries, out_dex, offsets);
+    else cache.publish(files, entries, {}, {});
+    return true;
 }
 
 bool compile_classes_to_dex(

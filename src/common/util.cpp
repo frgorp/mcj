@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 namespace fs = std::filesystem;
 
@@ -116,20 +117,7 @@ std::string hex64(uint64_t v) {
 }
 
 uint32_t adler32_compute(const uint8_t* data, size_t len) {
-    const uint32_t MOD = 65521;
-    uint32_t a = 1, b = 0;
-    size_t i = 0;
-    while (i < len) {
-        size_t chunk = std::min<size_t>(len - i, 5552);
-        for (size_t j = 0; j < chunk; ++j) {
-            a += data[i + j];
-            b += a;
-        }
-        a %= MOD;
-        b %= MOD;
-        i += chunk;
-    }
-    return (b << 16) | a;
+    return static_cast<uint32_t>(::adler32_z(1, data, len));
 }
 
 std::vector<std::string> split_string(std::string_view sv, char delim) {

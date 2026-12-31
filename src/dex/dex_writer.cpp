@@ -16,6 +16,10 @@
 
 namespace mcj {
 
+void DexBuilder::add_class(DexClassBuild cls) {
+    classes_.push_back(std::move(cls));
+}
+
 namespace {
 
 constexpr uint32_t NO_INDEX = 0xFFFFFFFFU;
@@ -613,10 +617,6 @@ AnnotationItems encode_annotations(const std::vector<DexClassBuild>& classes,
 }
 
 } // namespace
-
-void DexBuilder::add_class(DexClassBuild cls) {
-    classes_.push_back(std::move(cls));
-}
 
 std::vector<uint8_t> DexBuilder::build(uint32_t max_refs) {
     return build_classes(classes_, max_refs);
