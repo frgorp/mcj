@@ -223,7 +223,7 @@ deep.mkdir()
 image = image.rename(deep / 'image')
 runtime = Path.cwd() / 'runtime'
 runtime.mkdir(mode=0o700)
-os.environ['XDG_RUNTIME_DIR'] = str(runtime)
+os.environ['XDG_RUNTIME_DIR'] = str(runtime) + '///'
 with detached():
     client('start', '--daemon').check_returncode()
     endpoint, = (runtime / 'mcj-nos').glob('*/control.sock')
@@ -253,24 +253,26 @@ def cold(i):
     return job(f'cold {i}', b'hold' + bytes([i]), options=options, run_from=base)
 
 
-with detached():
-    with ThreadPoolExecutor(16) as clients:
-        burst = [clients.submit(cold, i) for i in range(16)]
-        try:
-            pid = status(max_workers=3, active=3, queued=13, threads=4)['pid']
-            assert (fallback / 'control.sock').is_socket()
-            assert int((fallback / 'pid').read_text()) == pid
-            for directory in (fallback.parent, fallback):
-                assert directory.stat().st_uid == os.getuid()
-                assert directory.stat().st_mode & 0o777 == 0o700
-        finally:
-            (base / 'release').touch()
-        workers = {f.result() for f in burst}
-    assert len(workers) == 3 and workers == set(map(int, (base / 'workers').read_text().split()))
-    status(pid=pid, jobs=16, idle=3, threads=4)
-    wait_server(pid, workers)  # No explicit shutdown: exercise idle expiry.
-    assert not (fallback / 'control.sock').exists() and not (fallback / 'pid').exists()
-    client('--shutdown').check_returncode()
+try:
+    with detached():
+        with ThreadPoolExecutor(16) as clients:
+            burst = [clients.submit(cold, i) for i in range(16)]
+            try:
+                pid = status(max_workers=3, active=3, queued=13, threads=4)['pid']
+                assert (fallback / 'control.sock').is_socket()
+                assert int((fallback / 'pid').read_text()) == pid
+                for directory in (fallback.parent, fallback):
+                    assert directory.stat().st_uid == os.getuid()
+                    assert directory.stat().st_mode & 0o777 == 0o700
+            finally:
+                (base / 'release').touch()
+            workers = {f.result() for f in burst}
+        assert len(workers) == 3 and workers == set(map(int, (base / 'workers').read_text().split()))
+        status(pid=pid, jobs=16, idle=3, threads=4)
+        wait_server(pid, workers)  # No explicit shutdown: exercise idle expiry.
+        assert not (fallback / 'control.sock').exists() and not (fallback / 'pid').exists()
+        client('--shutdown').check_returncode()
+finally:
     if fallback.exists():
         fallback.rmdir()
 

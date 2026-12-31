@@ -104,7 +104,8 @@ demand, up to `-W` / `--workers` (default half the online CPUs, clamped to
 `pool start IMAGE --daemon` detaches with `setsid`, redirects stdio to
 `/dev/null`, and returns success only after the socket is listening. To launch
 lazily use `pool run IMAGE --autostart -W 8 -- ...`. Concurrent first clients
-serialize startup using a short-lived lock on the image metadata. Startup
+serialize startup using a short-lived lock on the image metadata. Locking and
+waiting for daemon readiness share a 15-second deadline. Startup
 options are used only by the first client; later ones reuse that pool. `run`
 without `--autostart` never starts a server. `--inherit-cwd` on `start` or
 `run --autostart` passes the supervisor's initial working directory to each

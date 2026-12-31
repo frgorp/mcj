@@ -193,6 +193,7 @@ def manifests():
     with zipfile.ZipFile(cwd / 'mr.jar', 'w') as z:
         z.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n')
         z.writestr('lib/Dep.class', dep)
+        z.writestr('META-INF/versions/09/lib/Dep.class', dep.replace(b'REV1', b'BAD9'))
         z.writestr('META-INF/versions/17/lib/Dep.class', dep.replace(b'REV1', b'MR17'))
     for out, release, expected in [('base', '11', b'REV1'), ('overlay', '17', b'MR17'), ('again', '11', b'REV1')]:
         compile(out, expected, '--release', release, '-cp', 'mr.jar')

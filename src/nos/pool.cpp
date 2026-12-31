@@ -9,6 +9,7 @@
 #include <climits>
 #include <deque>
 #include <list>
+#include <string_view>
 #include <poll.h>
 #include <sys/file.h>
 #include <sys/prctl.h>
@@ -151,9 +152,11 @@ string default_socket(const string& image, bool create) {
     string base = "/tmp/mcj-nos-" + to_string(getuid());
     if (const char* xdg = getenv("XDG_RUNTIME_DIR"); xdg && *xdg == '/') {
         struct stat st{};
-        string candidate = string(xdg) + "/mcj-nos";
+        string root(xdg);
+        while (root.size() > 1 && root.back() == '/') root.pop_back();
+        string candidate = root + "/mcj-nos";
         if (candidate.size() + suffix.size() < sizeof(sockaddr_un::sun_path) &&
-            !lstat(xdg, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
+            !lstat(root.c_str(), &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
             (st.st_mode & 0777) == 0700) base = candidate;
     }
     ensure_private(base, create);
@@ -509,9 +512,16 @@ public:
     }
 };
 
+// Share one monotonic deadline across startup lock contention and readiness.
+int startup_ms(Clock::time_point deadline) {
+    auto ms = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    require(ms > 0, "pool startup timed out");
+    return static_cast<int>(ms);
+}
+
 // A single fork is sufficient: setsid detaches the server, it never opens a
 // terminal, and the client waits for an explicit success byte or diagnostic.
-void daemonize(const Config& cfg) {
+void daemonize(const Config& cfg, Clock::time_point deadline) {
     int pipe[2];
     check(pipe2(pipe, O_CLOEXEC), "readiness pipe");
     Fd reader(pipe[0]), writer(pipe[1]);
@@ -543,12 +553,24 @@ void daemonize(const Config& cfg) {
     }
     writer.reset();
     char message[1026];
-    ssize_t n = blocking_io(reader.fd, POLLIN, "pool readiness", [&] {
-        return read(reader.fd, message, sizeof message);
-    });
-    if (n == 1 && message[0] == '1') return;
-    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
-    throw std::runtime_error(n > 1 ? string(message + 1, n - 1) : "pool exited during startup");
+    try {
+        pollfd ready{reader.fd, POLLIN, 0};
+        for (;;) {
+            int rc = poll(&ready, 1, startup_ms(deadline));
+            if (rc < 0 && errno == EINTR) continue;
+            require(check(rc, "poll pool readiness") != 0, "pool startup timed out");
+            ssize_t n = read(reader.fd, message, sizeof message);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            check(n, "read pool readiness");
+            if (n == 1 && message[0] == '1') return;
+            throw std::runtime_error(n > 1 ? string(message + 1, n - 1) : "pool exited during startup");
+        }
+    } catch (...) {
+        // Don't leave a stalled child or its inherited startup lock behind.
+        kill(pid, SIGKILL);
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        throw;
+    }
 }
 
 int submit(const Config& cfg, char op, const string& body) {
@@ -560,12 +582,22 @@ int submit(const Config& cfg, char op, const string& body) {
         // No lockfile races, and no serialization once the endpoint is live.
         Fd startup(check(open((cfg.image + "/meta.bin").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW),
                          "open pool metadata"));
-        int rc;
-        do { rc = flock(startup.fd, LOCK_EX); } while (rc < 0 && errno == EINTR);
-        check(rc, "lock pool startup");
+        const auto deadline = Clock::now() + 15s;
+        while (flock(startup.fd, LOCK_EX | LOCK_NB) < 0) {
+            if (errno != EINTR && errno != EWOULDBLOCK) check(-1, "lock pool startup");
+            int rc = poll(nullptr, 0, std::min(20, startup_ms(deadline)));
+            if (rc < 0 && errno != EINTR) check(-1, "wait for pool startup");
+        }
         if (!connect_pool(cfg, socket_fd)) {
-            daemonize(cfg);
-            require(connect_pool(cfg, socket_fd), "pool exited before accepting request");
+            try {
+                daemonize(cfg, deadline);
+            } catch (const std::runtime_error& e) {
+                // A manual foreground start can race the autostart lock.
+                if (!std::string_view(e.what()).starts_with("pool directory in use")) throw;
+                poll(nullptr, 0, std::min(20, startup_ms(deadline)));
+                if (!connect_pool(cfg, socket_fd)) throw;
+            }
+            require(socket_fd.fd >= 0 || connect_pool(cfg, socket_fd), "pool exited before accepting request");
         }
     }
     write_all(socket_fd.fd, &op, 1);
@@ -596,6 +628,7 @@ int pool_main(int argc, char** argv) {
     }
     require(getuid() == geteuid() && getgid() == getegid(), "no set-id execution");
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL); // own a daemon child through the readiness handshake
     Config cfg;
     cfg.image = fs::absolute(argv[3]).string();
     private_dir(cfg.image);
@@ -650,7 +683,7 @@ int pool_main(int argc, char** argv) {
     }
     if (!cfg.custom_socket) cfg.socket = default_socket(cfg.image, server || cfg.autostart);
     if (server) {
-        if (daemon) daemonize(cfg);
+        if (daemon) daemonize(cfg, Clock::now() + 15s);
         else Pool(cfg).serve();
         return 0;
     }

@@ -92,8 +92,11 @@ public final class McjNosToolWorker {
                     if (name.startsWith(prefix)) {
                         int slash = name.indexOf('/', prefix.length());
                         if (slash < 0) continue;
+                        String digits = name.substring(prefix.length(), slash);
+                        if (digits.isEmpty() || digits.charAt(0) == '0' ||
+                            !digits.chars().allMatch(c -> c >= '0' && c <= '9')) continue;
                         int version;
-                        try { version = Integer.parseInt(name.substring(prefix.length(), slash)); }
+                        try { version = Integer.parseInt(digits); }
                         catch (NumberFormatException ignored) { continue; }
                         String logical = name.substring(slash + 1);
                         if (version >= 9 && !logical.startsWith("META-INF/"))
@@ -201,7 +204,7 @@ public final class McjNosToolWorker {
             return file instanceof JarInput ? l == CLASS_PATH : super.contains(l, file);
         }
         @Override public boolean isSameFile(FileObject a, FileObject b) {
-            if (a instanceof JarInput x && b instanceof JarInput y) return x.entry == y.entry;
+            if (a instanceof JarInput x && b instanceof JarInput y) return x.toUri().equals(y.toUri());
             if (a instanceof JarInput || b instanceof JarInput) return false;
             return super.isSameFile(a, b);
         }
