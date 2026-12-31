@@ -74,23 +74,6 @@
 
 ---
 
-## FR-32 (P0): Implement Java 9 Range Overloads of `java.util.Arrays.equals` (and `compare` / `mismatch`) in `libmcj_rt.a`
-
-**Current status:**
-- `src/native/runtime/mcj_rt_builtins.def:1130-1138` only binds the 2-argument `Arrays.equals(a, b)` overloads and lacks all Java 9 6-argument slice overloads (`Arrays.equals(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)`). Similarly, `Arrays.mismatch` only binds range overloads for `B`/`I`/`J`/`Obj` (L2584-2587, missing `Z`/`C`/`S`/`F`/`D`) and `Arrays.compare` / `compareUnsigned` lack 6-argument range overloads.
-- **Real-world impact:** During a full clean 4,715-step Chromium `chrome_public_apk` build using AOT-compiled `CustomD8` (`custom_d8_upstream_stw`), `//third_party/kotlin_stdlib:kotlin_stdlib_java__dex` crashed with:
-  ```
-  java.lang.NoSuchMethodError: java/util/Arrays.equals([BII[BII)Z
-      at com.android.tools.r8.ir.desugar.LambdaDescriptor.delegatesToKotlinLambdaImplMethod(...)
-  ```
-  (triggered whenever D8 desugars Kotlin lambdas).
-
-**Acceptance criteria:**
-- Implement all Java 9 6-argument range overloads of `java.util.Arrays.equals` (`[Z`, `[B`, `[C`, `[S`, `[I`, `[J`, `[F`, `[D`, `[Ljava/lang/Object;`, plus `Comparator` overload) — and complete the matching range overloads for `Arrays.mismatch`, `Arrays.compare`, and `Arrays.compareUnsigned` — with exact JDK null / `IllegalArgumentException` (`from > to`) / `ArrayIndexOutOfBoundsException` checks.
-- Add a unit test covering all primitive + object range overloads and verify AOT `CustomD8` dexes `kotlin-stdlib` cleanly end-to-end with `dexdump -f` parity.
-
----
-
 ## FR-33 (P2): Optimize Large-APK (~300 MB) `apksigner` AOT Throughput (`MessageDigest` / Chunked I/O)
 
 **Current status:**
