@@ -91,3 +91,33 @@
 **Acceptance criteria:**
 - Identify why the `$r8$lambda$<hash>` suffix differs between JVM `D8` and AOT `D8` on `OopAndLambdaTest.java` (`--min-api 26 --lib <jdk-17>`).
 - Fix the underlying divergence so AOT `D8 --lib <JDK_HOME>` achieves **100% bit-exact SHA-256 `classes.dex` parity** with JVM `D8` on lambda-containing inputs (and add a regression check).
+
+---
+
+## FR-32 (P0): Implement Java 9 Range Overloads of `java.util.Arrays.equals` (and `compare` / `mismatch`) in `libmcj_rt.a`
+
+**Current status:**
+- `src/native/runtime/mcj_rt_builtins.def:1130-1138` only binds the 2-argument `Arrays.equals(a, b)` overloads and lacks all Java 9 6-argument slice overloads (`Arrays.equals(a, aFromIndex, aToIndex, b, bFromIndex, bToIndex)`). Similarly, `Arrays.mismatch` only binds range overloads for `B`/`I`/`J`/`Obj` (L2584-2587, missing `Z`/`C`/`S`/`F`/`D`) and `Arrays.compare` / `compareUnsigned` lack 6-argument range overloads.
+- **Real-world impact:** During a full clean 4,715-step Chromium `chrome_public_apk` build using AOT-compiled `CustomD8` (`custom_d8_upstream_stw`), `//third_party/kotlin_stdlib:kotlin_stdlib_java__dex` crashed with:
+  ```
+  java.lang.NoSuchMethodError: java/util/Arrays.equals([BII[BII)Z
+      at com.android.tools.r8.ir.desugar.LambdaDescriptor.delegatesToKotlinLambdaImplMethod(...)
+  ```
+  (triggered whenever D8 desugars Kotlin lambdas).
+
+**Acceptance criteria:**
+- Implement all Java 9 6-argument range overloads of `java.util.Arrays.equals` (`[Z`, `[B`, `[C`, `[S`, `[I`, `[J`, `[F`, `[D`, `[Ljava/lang/Object;`, plus `Comparator` overload) — and complete the matching range overloads for `Arrays.mismatch`, `Arrays.compare`, and `Arrays.compareUnsigned` — with exact JDK null / `IllegalArgumentException` (`from > to`) / `ArrayIndexOutOfBoundsException` checks.
+- Add a unit test covering all primitive + object range overloads and verify AOT `CustomD8` dexes `kotlin-stdlib` cleanly end-to-end with `dexdump -f` parity.
+
+---
+
+## FR-33 (P2): Optimize Large-APK (~300 MB) `apksigner` AOT Throughput (`MessageDigest` / Chunked I/O)
+
+**Current status:**
+- On small and medium APKs, AOT-compiled `apksigner.jar` (`--gc=none`) crushes JDK 23: **21.3 ms** vs `473.1 ms` (**22.2× faster**) on a 50 KB APK and **82.9 ms** vs `688.6 ms` (**8.3× faster**) on a 20 MB APK, with bit-for-bit identical v2+v4 output.
+- However, on a full standalone ~300 MB Chromium `ChromePublic.apk` (`incremental_install=false`, v2 + v4 `.idsig` signing), `apksigner[aot]` took **2.00 s** (making `apkbuilder+apksigner` **5.46 s** vs **4.53 s** on stock JDK 23 — ~0.93 s slower than HotSpot).
+- `src/native/runtime/mcj_rt_security.cpp:900-950` already delegates `MessageDigest.update` to OpenSSL `EVP_DigestUpdate`, so the ~300 MB throughput gap likely stems from large-file I/O / `FileChannel` / `ByteBuffer` / `RandomAccessFile` copying in `mcj_rt_io.cpp`, `apksig` v2/v4 1 MiB chunk-hashing worker/dispatch overhead, or OpenSSL SHA-256 vs. HotSpot SHA-NI intrinsic efficiency on large buffers.
+
+**Acceptance criteria:**
+- Profile AOT `apksigner sign` (v2 + v4) on a 300 MB APK against OpenJDK 23 to pinpoint whether time goes to `MessageDigest` hashing, `FileChannel`/`ByteBuffer` I/O copies, or AOT dispatch/allocation in `apksig` loops.
+- Close the throughput gap so AOT `apksigner` matches or beats JDK 23 on ~300 MB APKs (while preserving bit-for-bit identical APK and `.idsig` output).
