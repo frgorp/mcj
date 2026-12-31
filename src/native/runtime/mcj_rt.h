@@ -2466,9 +2466,21 @@ struct McjListVec {
             head_ = 0u;
             return;
         }
-        if (h + n <= c && h >= n) {
-            std::memcpy(buf_, buf_ + h, static_cast<size_t>(n) * sizeof(McjObj*));
-            std::memset(buf_ + h, 0, static_cast<size_t>(n) * sizeof(McjObj*));
+        if (h + n <= c) {
+            std::memmove(buf_, buf_ + h, static_cast<size_t>(n) * sizeof(McjObj*));
+            uint32_t z = (h > n) ? h : n;
+            std::memset(buf_ + z, 0, static_cast<size_t>(h + n - z) * sizeof(McjObj*));
+            head_ = 0u;
+            return;
+        }
+        // Wrapped (h + n > c). When n <= c / 2, first = c - h < n <= h, so [0, n) is
+        // disjoint from [h, c) and we can compact in O(n) without touching unused slots.
+        uint32_t first = c - h;
+        uint32_t second = n - first;
+        if (n <= h) {
+            std::memmove(buf_ + first, buf_, static_cast<size_t>(second) * sizeof(McjObj*));
+            std::memcpy(buf_, buf_ + h, static_cast<size_t>(first) * sizeof(McjObj*));
+            std::memset(buf_ + h, 0, static_cast<size_t>(first) * sizeof(McjObj*));
             head_ = 0u;
             return;
         }
@@ -2636,8 +2648,7 @@ struct McjListVec {
         if (len_ == 0u) head_ = 0u;
     }
 
-    void insert(McjObj** pos, McjObj* e) {
-        size_t idx = static_cast<size_t>(pos - raw_data());
+    void insert_at(size_t idx, McjObj* e) {
         if (idx == len_) { push_back(e); return; }
         if (idx == 0u) { push_front(e); return; }
         if (len_ + 1u > capacity()) grow_to(static_cast<size_t>(len_) + 1u);
@@ -2647,6 +2658,10 @@ struct McjListVec {
         std::memmove(d + idx + 1u, d + idx, (len_ - idx) * sizeof(McjObj*));
         d[idx] = e;
         ++len_;
+    }
+
+    void insert(McjObj** pos, McjObj* e) {
+        insert_at(static_cast<size_t>(pos - raw_data()), e);
     }
 
     template <typename InIt>
@@ -2665,8 +2680,7 @@ struct McjListVec {
         len_ += static_cast<uint32_t>(count);
     }
 
-    void erase(McjObj** pos) noexcept {
-        size_t idx = static_cast<size_t>(pos - raw_data());
+    void erase_at(size_t idx) noexcept {
         if (idx == 0u) { pop_front(); return; }
         if (idx + 1u == len_) { pop_back(); return; }
         linearize();
@@ -2674,6 +2688,10 @@ struct McjListVec {
         McjObj** d = raw_data();
         std::memmove(d + idx, d + idx + 1u, (len_ - idx - 1u) * sizeof(McjObj*));
         d[--len_] = nullptr;
+    }
+
+    void erase(McjObj** pos) noexcept {
+        erase_at(static_cast<size_t>(pos - raw_data()));
     }
 
     void erase(McjObj** first, McjObj** last) noexcept {

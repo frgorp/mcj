@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2231,6 +2232,58 @@ void test_phase_b5() {
         const McjClassInfo* a1 = mcj_array_class(&MCJ_CLS_java_lang_String);
         const McjClassInfo* a2 = mcj_array_class(&MCJ_CLS_java_lang_String);
         CHECK(a1 == a2 && a1 != nullptr && a1->array_dims == 1);
+    }
+    // ConcurrentLinkedQueue O(N) offer/poll FIFO & McjListVec::linearize_slow wrap-around
+    {
+        auto* clq = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_concurrent_ConcurrentLinkedQueue);
+        clq->synchronized_ops = true;
+        constexpr int kPrime = 10000;
+        constexpr int kChurn = 100000;
+        auto* nums_arr = mcj_new_obj_array(&MCJ_CLS_java_lang_Integer, 1024);
+        McjGcKeep _kn(nums_arr), _kc(clq);
+        for (int i = 0; i < 1024; ++i) nums_arr->elems[static_cast<size_t>(i)] = rt_Integer_valueOf_I(i);
+        McjObj* const* nums = nums_arr->elems.data();
+        for (int i = 0; i < kPrime; ++i) {
+            rt_Deque_offer(clq, nums[static_cast<size_t>(i & 1023)]);
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        bool fifo_ok = true;
+        for (int i = 0; i < kChurn; ++i) {
+            McjObj* v = rt_Deque_pollFirst(clq);
+            if (v != nums[static_cast<size_t>(i & 1023)]) { fifo_ok = false; break; }
+            rt_Deque_offer(clq, nums[static_cast<size_t>((kPrime + i) & 1023)]);
+        }
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(fifo_ok);
+        CHECK(rt_Collection_size(clq) == kPrime);
+        // Must stay O(N), not O(N^2) (100k * 10k = 1e9 swaps would take seconds).
+        CHECK(elapsed_ms < 5000);
+        // Drain to 50 elements with wrapped head_ and verify linearize_slow() preserves order.
+        for (int i = 0; i < kPrime - 50; ++i) {
+            McjObj* v = rt_Deque_pollFirst(clq);
+            if (v != nums[static_cast<size_t>((kChurn + i) & 1023)]) { fifo_ok = false; break; }
+        }
+        CHECK(fifo_ok);
+        McjObj** raw = clq->items.data();
+        for (int i = 0; i < 50; ++i) {
+            if (raw[i] != nums[static_cast<size_t>((kChurn + kPrime - 50 + i) & 1023)]) { fifo_ok = false; break; }
+        }
+        CHECK(fifo_ok);
+        // Also test overlapping non-wrapped (h < n, h + n <= c) and wrapped n <= h & n > h linearize.
+        for (uint32_t h : {1u, 3u, 5u, 7u}) {
+            for (uint32_t n : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u}) {
+                auto* vl = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+                McjListVec& v = vl->items;
+                v.reserve(8u);
+                v.head_ = h;
+                for (uint32_t i = 0; i < n; ++i) v.push_back(nums[i]);
+                McjObj** p = v.data();
+                bool ok = (v.head_ == 0u && v.size() == n);
+                for (uint32_t i = 0; i < n && ok; ++i) ok = (p[i] == nums[i]);
+                CHECK(ok);
+            }
+        }
     }
 }
 

@@ -1861,7 +1861,7 @@ void rt_Iterator_remove(McjObj* self) {
             McjListBase* r = list_root(l);
             if (r->mod_count != fi->expected_mod) mcj_throw_cme();
             int32_t off = list_off(l);
-            { McjGcDeferGuard _gd; r->items.erase(r->items.begin() + off + fi->last_ret); }
+            { McjGcDeferGuard _gd; r->items.erase_at(static_cast<size_t>(off + fi->last_ret)); }
             list_bump_mod(l, -1);
             fi->expected_mod = r->mod_count;
             fi->cursor = static_cast<uint32_t>(fi->last_ret);
@@ -1900,7 +1900,7 @@ void rt_Iterator_remove(McjObj* self) {
         McjListBase* r = list_root(it->live_list);
         if (r->mod_count != it->expected_mod) mcj_throw_cme();
         int32_t off = list_off(it->live_list);
-        { McjGcDeferGuard _gd; r->items.erase(r->items.begin() + off + it->last_ret); }
+        { McjGcDeferGuard _gd; r->items.erase_at(static_cast<size_t>(off + it->last_ret)); }
         list_bump_mod(it->live_list, -1);
         it->expected_mod = r->mod_count;
         it->cursor = static_cast<size_t>(it->last_ret);
@@ -2082,7 +2082,7 @@ void rt_ListIterator_add(McjObj* self, McjObj* e) {
             }
         }
         McjListBase* r = list_root(l);
-        { McjGcDeferGuard _gd; r->items.insert(r->items.begin() + static_cast<ptrdiff_t>(list_off(l)) + static_cast<ptrdiff_t>(fi->cursor), e); }
+        { McjGcDeferGuard _gd; r->items.insert_at(static_cast<size_t>(list_off(l)) + fi->cursor, e); }
         ++fi->cursor;
         list_bump_mod(l, 1);
         fi->expected_mod = r->mod_count;
@@ -2132,7 +2132,7 @@ void rt_ListIterator_add(McjObj* self, McjObj* e) {
         }
     }
     McjListBase* r = list_root(l);
-    { McjGcDeferGuard _gd; r->items.insert(r->items.begin() + static_cast<ptrdiff_t>(list_off(l)) + static_cast<ptrdiff_t>(it->cursor), e); }
+    { McjGcDeferGuard _gd; r->items.insert_at(static_cast<size_t>(list_off(l)) + it->cursor, e); }
     ++it->cursor;
     list_bump_mod(l, 1);
     it->expected_mod = r->mod_count;
@@ -2391,10 +2391,15 @@ int32_t rt_Collection_add(McjObj* self, McjObj* e) {
     if (l->unmodifiable) mcj_throw_uoe();
     if (l->klass->cls_id == MCJ_CID_ARRAYDEQUE && !e) mcj_throw_npe();
     ListLockGuard lg(l);
+    if (!l->sub_root) [[likely]] {
+        { McjGcDeferGuard _gd; l->items.push_back(e); }
+        ++l->mod_count;
+        return 1;
+    }
     int32_t n = list_len(l);
     McjListBase* r = list_root(l);
     int32_t off = list_off(l);
-    { McjGcDeferGuard _gd; r->items.insert(r->items.begin() + off + n, e); }
+    { McjGcDeferGuard _gd; r->items.insert_at(static_cast<size_t>(off + n), e); }
     list_bump_mod(l, 1);
     return 1;
 }
@@ -2550,7 +2555,7 @@ int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
     ListLockGuard lg(l);
     for (size_t i = 0; i < l->items.size(); ++i) {
         if (java_eq(l->items[i], o)) {
-            { McjGcDeferGuard _gd; l->items.erase(l->items.begin() + static_cast<ptrdiff_t>(i)); }
+            { McjGcDeferGuard _gd; l->items.erase_at(i); }
             ++l->mod_count;
             return 1;
         }
@@ -2798,7 +2803,7 @@ void rt_List_add_I(McjObj* self, int32_t idx, McjObj* e) {
     int32_t n = list_len(l);
     if (idx < 0 || idx > n) mcj_throw_ioobe("Index out of bounds");
     McjListBase* r = list_root(l);
-    { McjGcDeferGuard _gd; r->items.insert(r->items.begin() + list_off(l) + idx, e); }
+    { McjGcDeferGuard _gd; r->items.insert_at(static_cast<size_t>(list_off(l) + idx), e); }
     list_bump_mod(l, 1);
 }
 int32_t rt_List_addAll_I(McjObj* self, int32_t idx, McjObj* col) {
@@ -2874,7 +2879,7 @@ McjObj* rt_List_remove_I(McjObj* self, int32_t idx) {
     McjListBase* r = list_root(l);
     int32_t pos = list_off(l) + idx;
     McjObj* old = r->items[static_cast<size_t>(pos)];
-    { McjGcDeferGuard _gd; r->items.erase(r->items.begin() + pos); }
+    { McjGcDeferGuard _gd; r->items.erase_at(static_cast<size_t>(pos)); }
     list_bump_mod(l, -1);
     return old;
 }
