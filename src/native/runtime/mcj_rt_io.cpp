@@ -2739,9 +2739,16 @@ struct McjSharedFd {
 
 struct McjFileChannelObj : McjObj {
     std::shared_ptr<McjSharedFd> sfd;
+    std::vector<uint8_t> mem_data;
+    size_t mem_pos = 0;
+    bool is_mem = false;
+    bool mem_closed = false;
     explicit McjFileChannelObj(std::shared_ptr<McjSharedFd> f)
         : McjObj(&MCJ_CLS_java_nio_channels_FileChannel), sfd(std::move(f)) {}
+    explicit McjFileChannelObj(std::vector<uint8_t> data)
+        : McjObj(&MCJ_CLS_java_nio_channels_FileChannel), mem_data(std::move(data)), is_mem(true) {}
     void j_close() override {
+        if (is_mem) { mem_closed = true; mem_data.clear(); return; }
         if (!sfd) return;
         std::lock_guard<std::mutex> lk(sfd->mu);
         if (sfd->fd >= 0) { ::close(sfd->fd); sfd->fd = -1; }
@@ -2946,6 +2953,10 @@ void rt_RAF_close(McjObj* self) { mcj_check_null(self)->j_close(); }
 
 int64_t rt_FileChannel_size(McjObj* self) {
     auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    if (fc->is_mem) {
+        if (fc->mem_closed) mcj_throw_ioe("Channel closed");
+        return static_cast<int64_t>(fc->mem_data.size());
+    }
     if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
     struct stat st{};
     if (::fstat(fc->sfd->fd, &st) != 0) mcj_throw_ioe(std::strerror(errno));
@@ -2953,6 +2964,10 @@ int64_t rt_FileChannel_size(McjObj* self) {
 }
 int64_t rt_FileChannel_position(McjObj* self) {
     auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    if (fc->is_mem) {
+        if (fc->mem_closed) mcj_throw_ioe("Channel closed");
+        return static_cast<int64_t>(fc->mem_pos);
+    }
     if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
     off_t p = ::lseek(fc->sfd->fd, 0, SEEK_CUR);
     if (p < 0) mcj_throw_ioe(std::strerror(errno));
@@ -2961,6 +2976,11 @@ int64_t rt_FileChannel_position(McjObj* self) {
 McjObj* rt_FileChannel_position_J(McjObj* self, int64_t pos) {
     if (pos < 0) mcj_throw_iae("Negative position");
     auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    if (fc->is_mem) {
+        if (fc->mem_closed) mcj_throw_ioe("Channel closed");
+        fc->mem_pos = static_cast<size_t>(pos);
+        return fc;
+    }
     if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
     if (::lseek(fc->sfd->fd, static_cast<off_t>(pos), SEEK_SET) < 0) mcj_throw_ioe(std::strerror(errno));
     return fc;
@@ -2969,6 +2989,17 @@ int32_t rt_FileChannel_read_BB(McjObj* self, McjObj* bb_obj) {
     auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
     auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
     if (bb->read_only) mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_nio_ReadOnlyBufferException));
+    if (fc->is_mem) {
+        if (fc->mem_closed) mcj_throw_ioe("Channel closed");
+        int32_t rem = bb->lim - bb->pos;
+        if (rem <= 0) return 0;
+        if (fc->mem_pos >= fc->mem_data.size()) return -1;
+        size_t take = std::min(static_cast<size_t>(rem), fc->mem_data.size() - fc->mem_pos);
+        std::memcpy(bb->data() + bb->pos, fc->mem_data.data() + fc->mem_pos, take);
+        fc->mem_pos += take;
+        bb->pos += static_cast<int32_t>(take);
+        return static_cast<int32_t>(take);
+    }
     if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
     int32_t rem = bb->lim - bb->pos;
     if (rem <= 0) return 0;
@@ -2996,6 +3027,7 @@ int32_t rt_FileChannel_read_BBJ(McjObj* self, McjObj* bb_obj, int64_t pos) {
 int32_t rt_FileChannel_write_BB(McjObj* self, McjObj* bb_obj) {
     auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
     auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
+    if (fc->is_mem) mcj_throw_ioe("Channel not writable");
     if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
     int32_t rem = bb->lim - bb->pos;
     if (rem <= 0) return 0;
@@ -3005,9 +3037,26 @@ int32_t rt_FileChannel_write_BB(McjObj* self, McjObj* bb_obj) {
     bb->pos += static_cast<int32_t>(w);
     return static_cast<int32_t>(w);
 }
+McjObj* rt_FileChannel_truncate(McjObj* self, int64_t size) {
+    if (size < 0) mcj_throw_iae("Negative size");
+    auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    if (fc->is_mem) mcj_throw_ioe("Channel not writable");
+    if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    if (!fc->sfd->writable) mcj_throw_ioe("Channel not writable");
+    std::lock_guard<std::mutex> lk(fc->sfd->mu);
+    struct stat st{};
+    if (::fstat(fc->sfd->fd, &st) != 0) mcj_throw_ioe(std::strerror(errno));
+    if (size < static_cast<int64_t>(st.st_size)) {
+        if (::ftruncate(fc->sfd->fd, static_cast<off_t>(size)) != 0) mcj_throw_ioe(std::strerror(errno));
+    }
+    off_t cur = ::lseek(fc->sfd->fd, 0, SEEK_CUR);
+    if (cur > static_cast<off_t>(size)) ::lseek(fc->sfd->fd, static_cast<off_t>(size), SEEK_SET);
+    return fc;
+}
 void rt_FileChannel_close(McjObj* self) { mcj_check_null(self)->j_close(); }
 int32_t rt_FileChannel_isOpen(McjObj* self) {
     auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    if (fc->is_mem) return fc->mem_closed ? 0 : 1;
     return (fc->sfd && fc->sfd->fd >= 0) ? 1 : 0;
 }
 
@@ -4499,6 +4548,13 @@ McjObj* rt_FileChannel_open(McjObj* path_obj, McjObj* opts_obj) {
     auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
     bool r = false, w = false, ap = false, tr = false, cr = false, cn = false;
     parse_open_options(opts_obj, r, w, ap, tr, cr, cn);
+    if (path_is_jrt(p)) {
+        if (w || ap || tr || cr || cn) mcj_throw_ioe("Read-only file system");
+        auto* arr = static_cast<McjByteArray*>(jrt_read_all_bytes(p->fs_obj, p->path));
+        std::vector<uint8_t> data(reinterpret_cast<const uint8_t*>(arr->elems.data()),
+                                  reinterpret_cast<const uint8_t*>(arr->elems.data() + arr->length));
+        return mcj_alloc<McjFileChannelObj>(std::move(data));
+    }
     if (!r && !w) r = true;
     int flags = (r && w) ? O_RDWR : (w ? O_WRONLY : O_RDONLY);
     if (ap) flags |= O_APPEND;
@@ -4537,6 +4593,93 @@ McjObj* rt_FileChannel_map(McjObj* self, McjObj* mode, int64_t pos, int64_t size
     bb->klass = &MCJ_CLS_java_nio_MappedByteBuffer;
     if (mode == mcj_map_mode(0)) bb->read_only = true;
     return bb;
+}
+
+McjObj* rt_Files_newByteChannel_Arr(McjObj* path_obj, McjObj* opts_obj) {
+    return rt_FileChannel_open(path_obj, opts_obj);
+}
+McjObj* rt_Files_newByteChannel_Set(McjObj* path_obj, McjObj* opts_set, McjObj* /*attrs*/) {
+    mcj_check_null(path_obj);
+    mcj_check_null(opts_set);
+    McjGcKeep _kp(path_obj);
+    McjGcKeep _ks(opts_set);
+    int32_t n = rt_Collection_size(opts_set);
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_nio_file_OpenOption, n);
+    McjGcKeep _ka(arr);
+    McjObj* it = opts_set->j_iterator();
+    McjGcKeep _ki(it);
+    int32_t i = 0;
+    while (it->j_hasNext() && i < n) mcj_aastore(arr, i++, it->j_next());
+    return rt_FileChannel_open(path_obj, arr);
+}
+
+namespace {
+struct McjChannelInputStreamObj : McjInputStream {
+    McjFileChannelObj* ch = nullptr;
+    explicit McjChannelInputStreamObj(McjFileChannelObj* c)
+        : McjInputStream(&MCJ_CLS_java_io_InputStream), ch(c) {}
+    int32_t is_read() override {
+        auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, 1));
+        McjGcKeep _ka(arr);
+        int32_t n = is_read_buf(arr, 0, 1);
+        return n <= 0 ? -1 : static_cast<int32_t>(static_cast<uint8_t>(arr->elems[0]));
+    }
+    int32_t is_read_buf(McjByteArray* b, int32_t off, int32_t len) override {
+        mcj_check_null(b);
+        if (off < 0 || len < 0 || static_cast<int64_t>(off) + len > b->length) mcj_throw_ioobe();
+        if (len == 0) return 0;
+        McjGcKeep _kb(b);
+        auto* bb = mcj_alloc<McjByteBufferObj>(b, off, len, false);
+        return rt_FileChannel_read_BB(ch, bb);
+    }
+    int32_t is_available() override {
+        if (!ch || !rt_FileChannel_isOpen(ch)) return 0;
+        int64_t rem = rt_FileChannel_size(ch) - rt_FileChannel_position(ch);
+        if (rem <= 0) return 0;
+        return rem > INT32_MAX ? INT32_MAX : static_cast<int32_t>(rem);
+    }
+    void is_close() override {
+        if (ch) ch->j_close();
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(ch); }
+};
+
+struct McjChannelOutputStreamObj : McjOutputStream {
+    McjFileChannelObj* ch = nullptr;
+    explicit McjChannelOutputStreamObj(McjFileChannelObj* c)
+        : McjOutputStream(&MCJ_CLS_java_io_OutputStream), ch(c) {}
+    void os_write(int32_t b) override {
+        auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, 1));
+        arr->elems[0] = static_cast<int8_t>(b & 0xFF);
+        os_write_buf(arr, 0, 1);
+    }
+    void os_write_buf(McjByteArray* b, int32_t off, int32_t len) override {
+        mcj_check_null(b);
+        if (off < 0 || len < 0 || static_cast<int64_t>(off) + len > b->length) mcj_throw_ioobe();
+        if (len == 0) return;
+        McjGcKeep _kb(b);
+        auto* bb = mcj_alloc<McjByteBufferObj>(b, off, len, false);
+        while (bb->pos < bb->lim) {
+            int32_t w = rt_FileChannel_write_BB(ch, bb);
+            if (w <= 0) mcj_throw_ioe("Channel write returned 0");
+        }
+    }
+    void os_close() override {
+        if (ch) ch->j_close();
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(ch); }
+};
+} // namespace
+
+McjObj* rt_Channels_newInputStream(McjObj* ch_obj) {
+    auto* fc = dynamic_cast<McjFileChannelObj*>(mcj_check_null(ch_obj));
+    if (!fc) mcj_throw_uoe("Channels.newInputStream: unsupported channel type");
+    return mcj_alloc<McjChannelInputStreamObj>(fc);
+}
+McjObj* rt_Channels_newOutputStream(McjObj* ch_obj) {
+    auto* fc = dynamic_cast<McjFileChannelObj*>(mcj_check_null(ch_obj));
+    if (!fc) mcj_throw_uoe("Channels.newOutputStream: unsupported channel type");
+    return mcj_alloc<McjChannelOutputStreamObj>(fc);
 }
 
 McjObj* rt_Files_newInputStream(McjObj* path_obj, McjObj* /*opts*/) {

@@ -1444,6 +1444,37 @@ McjObj* rt_SB_append_CS(McjObj* self, McjObj* cs) {
     sync_sb_dtor(sb);
     return sb;
 }
+McjObj* rt_SB_repeat_CS_I(McjObj* self, McjObj* cs, int32_t count) {
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    if (count < 0) mcj_throw_iae("count is negative");
+    if (count == 0) return sb;
+    std::u16string u = cs ? obj_to_u16(cs) : std::u16string(u"null");
+    if (u.empty()) return sb;
+    if (static_cast<uint64_t>(u.size()) * static_cast<uint64_t>(count) > static_cast<uint64_t>(INT32_MAX - sb->buf.size())) {
+        mcj_throw_oom("Required length exceeds implementation limit");
+    }
+    sb->buf.reserve(sb->buf.size() + u.size() * static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) sb->buf += u;
+    sync_sb_dtor(sb);
+    return sb;
+}
+McjObj* rt_SB_repeat_II(McjObj* self, int32_t cp, int32_t count) {
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    if (count < 0) mcj_throw_iae("count is negative");
+    if (cp < 0 || cp > 0x10FFFF) mcj_throw_iae("Not a valid Unicode code point");
+    if (count == 0) return sb;
+    if (cp < 0x10000) {
+        sb->buf.append(static_cast<size_t>(count), static_cast<char16_t>(cp));
+    } else {
+        uint32_t u = static_cast<uint32_t>(cp - 0x10000);
+        char16_t hi = static_cast<char16_t>(0xD800u + (u >> 10));
+        char16_t lo = static_cast<char16_t>(0xDC00u + (u & 0x3FFu));
+        sb->buf.reserve(sb->buf.size() + static_cast<size_t>(count) * 2);
+        for (int32_t i = 0; i < count; ++i) { sb->buf.push_back(hi); sb->buf.push_back(lo); }
+    }
+    sync_sb_dtor(sb);
+    return sb;
+}
 McjObj* rt_SB_append_CS_II(McjObj* self, McjObj* cs, int32_t start, int32_t end) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     std::u16string u = obj_to_u16(cs);

@@ -3282,8 +3282,9 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_math_BigInteger, MCJ_CID_BIG_INTEGER, "java/m
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_math_BigDecimal, MCJ_CID_BIG_DECIMAL, "java/math/BigDecimal", "java.math.BigDecimal", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Number, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjNumber), nullptr, mcj_new_BigDecimal);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_math_RoundingMode, MCJ_CID_ROUNDING_MODE, "java/math/RoundingMode", "java.math.RoundingMode", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM, &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_math_MathContext, MCJ_CID_MATH_CONTEXT, "java/math/MathContext", "java.math.MathContext", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_MathContext);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_CRC32, MCJ_CID_CRC32, "java/util/zip/CRC32", "java.util.zip.CRC32", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_CRC32);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_Adler32, MCJ_CID_ADLER32, "java/util/zip/Adler32", "java.util.zip.Adler32", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Adler32);
+static const McjClassInfo* const kIfChecksum[] = { &MCJ_CLS_java_util_zip_Checksum };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_CRC32, MCJ_CID_CRC32, "java/util/zip/CRC32", "java.util.zip.CRC32", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfChecksum, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_CRC32);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_Adler32, MCJ_CID_ADLER32, "java/util/zip/Adler32", "java.util.zip.Adler32", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfChecksum, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Adler32);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_Deflater, MCJ_CID_DEFLATER, "java/util/zip/Deflater", "java.util.zip.Deflater", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Deflater);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_Inflater, MCJ_CID_INFLATER, "java/util/zip/Inflater", "java.util.zip.Inflater", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Inflater);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_GZIPOutputStream, MCJ_CID_GZIP_OUTPUTSTREAM, "java/util/zip/GZIPOutputStream", "java.util.zip.GZIPOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterOutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterOutputStream), nullptr, mcj_new_GZIPOutputStream);
@@ -3382,7 +3383,10 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_CharArrayWriter, MCJ_CID_CHAR_ARRAY_WRITER
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_RandomAccessFile, MCJ_CID_RANDOM_ACCESS_FILE, "java/io/RandomAccessFile", "java.io.RandomAccessFile", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfCloseablePA, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_RandomAccessFile);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_SecurityManager, MCJ_CID_SECURITY_MANAGER, "java/lang/SecurityManager", "java.lang.SecurityManager", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_net_URL, MCJ_CID_URL, "java/net/URL", "java.net.URL", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_FileChannel, MCJ_CID_FILE_CHANNEL, "java/nio/channels/FileChannel", "java.nio.channels.FileChannel", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCloseablePA, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+static const McjClassInfo* const kIfFileChannel[] = {
+    &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_lang_AutoCloseable, &MCJ_CLS_java_nio_channels_SeekableByteChannel
+};
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_FileChannel, MCJ_CID_FILE_CHANNEL, "java/nio/channels/FileChannel", "java.nio.channels.FileChannel", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfFileChannel, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_CopyOption, MCJ_CID_COPY_OPTION, "java/nio/file/CopyOption", "java.nio.file.CopyOption", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_StandardCopyOption, MCJ_CID_STANDARD_COPY_OPTION, "java/nio/file/StandardCopyOption", "java.nio.file.StandardCopyOption", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM, &MCJ_CLS_java_lang_Enum, kIfCopyOpt, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_LinkOption, MCJ_CID_LINK_OPTION, "java/nio/file/LinkOption", "java.nio.file.LinkOption", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM, &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
@@ -3518,6 +3522,27 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet, 580, "ja
 static const McjClassInfo* const kIfRWSubLock[] = { &MCJ_CLS_java_util_concurrent_locks_Lock, &MCJ_CLS_java_io_Serializable };
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_ReadLock, 581, "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock", "java.util.concurrent.locks.ReentrantReadWriteLock$ReadLock", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, kIfRWSubLock, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_WriteLock, 582, "java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock", "java.util.concurrent.locks.ReentrantReadWriteLock$WriteLock", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, kIfRWSubLock, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEF_EX(MCJ_CLS_java_time_DateTimeException, 585, "java/time/DateTimeException", "java.time.DateTimeException", MCJ_CLS_java_lang_RuntimeException, mcj_new_DateTimeException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_time_LocalDateTime, 586, "java/time/LocalDateTime", "java.time.LocalDateTime", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_time_Duration, 587, "java/time/Duration", "java.time.Duration", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_jar_JarEntry, 588, "java/util/jar/JarEntry", "java.util.jar.JarEntry", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_util_zip_ZipEntry, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_JarEntry);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_jar_JarOutputStream, 589, "java/util/jar/JarOutputStream", "java.util.jar.JarOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_util_zip_ZipOutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterOutputStream), nullptr, mcj_new_JarOutputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_Checksum, 590, "java/util/zip/Checksum", "java.util.zip.Checksum", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_zip_InflaterInputStream, 591, "java/util/zip/InflaterInputStream", "java.util.zip.InflaterInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterInputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream), nullptr, mcj_new_InflaterInputStream);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_SequencedCollection, 592, "java/util/SequencedCollection", "java.util.SequencedCollection", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCollection, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfSequencedSet[] = { &MCJ_CLS_java_util_SequencedCollection, &MCJ_CLS_java_util_Set };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_SequencedSet, 593, "java/util/SequencedSet", "java.util.SequencedSet", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfSequencedSet, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfChannel[] = { &MCJ_CLS_java_nio_channels_Channel };
+static const McjClassInfo* const kIfSeekable[] = { &MCJ_CLS_java_nio_channels_ReadableByteChannel, &MCJ_CLS_java_nio_channels_WritableByteChannel };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_SeekableByteChannel, 594, "java/nio/channels/SeekableByteChannel", "java.nio.channels.SeekableByteChannel", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfSeekable, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_text_BreakIterator, 595, "java/text/BreakIterator", "java.text.BreakIterator", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEF_EX(MCJ_CLS_java_io_IOError, 596, "java/io/IOError", "java.io.IOError", MCJ_CLS_java_lang_Error, mcj_new_IOError);
+MCJ_DEF_EX(MCJ_CLS_java_lang_MatchException, 597, "java/lang/MatchException", "java.lang.MatchException", MCJ_CLS_java_lang_RuntimeException, mcj_new_MatchException);
+MCJ_DEF_EX(MCJ_CLS_java_nio_file_DirectoryIteratorException, 598, "java/nio/file/DirectoryIteratorException", "java.nio.file.DirectoryIteratorException", MCJ_CLS_java_util_ConcurrentModificationException, mcj_new_DirectoryIteratorException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_Channels, 599, "java/nio/channels/Channels", "java.nio.channels.Channels", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_ReadableByteChannel, 600, "java/nio/channels/ReadableByteChannel", "java.nio.channels.ReadableByteChannel", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfChannel, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_WritableByteChannel, 601, "java/nio/channels/WritableByteChannel", "java.nio.channels.WritableByteChannel", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfChannel, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_Channel, 602, "java/nio/channels/Channel", "java.nio.channels.Channel", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCloseablePA, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 #undef MCJ_DEF_EX
 
 #undef MCJ_DEFINE_CLASS_INFO
@@ -3761,6 +3786,24 @@ struct ClassRegistry {
             &MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet,
             &MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_ReadLock,
             &MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_WriteLock,
+            &MCJ_CLS_java_time_DateTimeException,
+            &MCJ_CLS_java_time_LocalDateTime,
+            &MCJ_CLS_java_time_Duration,
+            &MCJ_CLS_java_util_jar_JarEntry,
+            &MCJ_CLS_java_util_jar_JarOutputStream,
+            &MCJ_CLS_java_util_zip_Checksum,
+            &MCJ_CLS_java_util_zip_InflaterInputStream,
+            &MCJ_CLS_java_util_SequencedCollection,
+            &MCJ_CLS_java_util_SequencedSet,
+            &MCJ_CLS_java_nio_channels_SeekableByteChannel,
+            &MCJ_CLS_java_text_BreakIterator,
+            &MCJ_CLS_java_io_IOError,
+            &MCJ_CLS_java_lang_MatchException,
+            &MCJ_CLS_java_nio_file_DirectoryIteratorException,
+            &MCJ_CLS_java_nio_channels_Channels,
+            &MCJ_CLS_java_nio_channels_ReadableByteChannel,
+            &MCJ_CLS_java_nio_channels_WritableByteChannel,
+            &MCJ_CLS_java_nio_channels_Channel,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }
@@ -4638,6 +4681,10 @@ MCJ_EX_FACTORY(InvocationTargetException, MCJ_CLS_java_lang_reflect_InvocationTa
 MCJ_EX_FACTORY(ExecutionException, MCJ_CLS_java_util_concurrent_ExecutionException)
 MCJ_EX_FACTORY(TimeoutException, MCJ_CLS_java_util_concurrent_TimeoutException)
 MCJ_EX_FACTORY(NoSuchFileException, MCJ_CLS_java_nio_file_NoSuchFileException)
+MCJ_EX_FACTORY(DateTimeException, MCJ_CLS_java_time_DateTimeException)
+MCJ_EX_FACTORY(IOError, MCJ_CLS_java_io_IOError)
+MCJ_EX_FACTORY(MatchException, MCJ_CLS_java_lang_MatchException)
+MCJ_EX_FACTORY(DirectoryIteratorException, MCJ_CLS_java_nio_file_DirectoryIteratorException)
 #undef MCJ_EX_FACTORY
 
 // ===========================================================================
@@ -4997,6 +5044,7 @@ static void init_default_sys_props_locked() {
     else props["user.home"] = "/tmp";
     if (const char* u = std::getenv("USER")) props["user.name"] = u;
     else props["user.name"] = "user";
+    if (const char* jh = std::getenv("JAVA_HOME"); jh && *jh) props["java.home"] = jh;
 #if defined(__linux__)
     char cwd[4096];
     if (getcwd(cwd, sizeof(cwd))) props["user.dir"] = cwd;

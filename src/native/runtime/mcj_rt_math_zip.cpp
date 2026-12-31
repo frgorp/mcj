@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <limits>
 #include <mutex>
@@ -1899,25 +1900,100 @@ void rt_GZIPIS_init_I(McjObj* self, McjObj* in_obj, int32_t sz) {
 }
 void rt_GZIPIS_init(McjObj* self, McjObj* in_obj) { rt_GZIPIS_init_I(self, in_obj, 512); }
 
-// ZipEntry, ZipOutputStream, ZipInputStream
+// ZipEntry, ZipOutputStream, JarEntry, JarOutputStream, ZipInputStream
+static void encode_dos_datetime(int32_t y, int32_t mo, int32_t d, int32_t h, int32_t mi, int32_t s,
+                                uint16_t& dos_time, uint16_t& dos_date) {
+    if (y < 1980 || y > 2107) {
+        dos_date = static_cast<uint16_t>((1u << 5) | 1u); // 1980-01-01
+        dos_time = 0;
+        return;
+    }
+    dos_date = static_cast<uint16_t>(((y - 1980) << 9) | (mo << 5) | d);
+    dos_time = static_cast<uint16_t>((h << 11) | (mi << 5) | (s >> 1));
+}
+
+static bool has_jar_magic(const std::vector<uint8_t>& extra) {
+    size_t i = 0;
+    while (i + 4 <= extra.size()) {
+        uint16_t tag = static_cast<uint16_t>(extra[i] | (extra[i + 1] << 8));
+        uint16_t sz = static_cast<uint16_t>(extra[i + 2] | (extra[i + 3] << 8));
+        if (tag == 0xCAFEu) return true;
+        i += 4 + sz;
+    }
+    return false;
+}
+
 struct McjZipEntryObj : McjObj {
     McjString* name = nullptr;
+    McjByteArray* extra = nullptr;
     int64_t size = -1;
     int64_t csize = -1;
     int64_t crc = -1;
     int64_t time_ms = -1;
+    uint16_t dos_time = 0;
+    uint16_t dos_date = 0;
+    bool has_dos_time = false;
     int32_t method = 8; // DEFLATED
-    McjZipEntryObj() : McjObj(&MCJ_CLS_java_util_zip_ZipEntry) {}
+    explicit McjZipEntryObj(const McjClassInfo* k = &MCJ_CLS_java_util_zip_ZipEntry) : McjObj(k) {}
     McjString* j_toString() override { return name ? name : mcj_str_from_utf8(""); }
-    void mcj_trace(McjGcVisitor& v) override { v.visit(name); }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(name); v.visit(extra); }
 };
 
 McjObj* mcj_new_ZipEntry() { return mcj_alloc<McjZipEntryObj>(); }
+McjObj* mcj_new_JarEntry() { return mcj_alloc<McjZipEntryObj>(&MCJ_CLS_java_util_jar_JarEntry); }
 void rt_ZipEntry_init_S(McjObj* self, McjObj* name) {
     auto* e = static_cast<McjZipEntryObj*>(mcj_check_null(self));
     mcj_check_null(name);
     e->name = static_cast<McjString*>(name);
 }
+void rt_ZipEntry_init_ZE(McjObj* self, McjObj* other_obj) {
+    auto* e = static_cast<McjZipEntryObj*>(mcj_check_null(self));
+    auto* o = static_cast<McjZipEntryObj*>(mcj_check_null(other_obj));
+    e->name = o->name;
+    e->extra = o->extra;
+    e->size = o->size;
+    e->csize = o->csize;
+    e->crc = o->crc;
+    e->time_ms = o->time_ms;
+    e->dos_time = o->dos_time;
+    e->dos_date = o->dos_date;
+    e->has_dos_time = o->has_dos_time;
+    e->method = o->method;
+}
+void rt_ZipEntry_setTimeLocal(McjObj* self, McjObj* ldt) {
+    auto* e = static_cast<McjZipEntryObj*>(mcj_check_null(self));
+    if (!ldt) {
+        e->has_dos_time = false;
+        e->dos_time = 0;
+        e->dos_date = 0;
+        return;
+    }
+    encode_dos_datetime(rt_LocalDateTime_getYear(ldt), rt_LocalDateTime_getMonthValue(ldt),
+                        rt_LocalDateTime_getDayOfMonth(ldt), rt_LocalDateTime_getHour(ldt),
+                        rt_LocalDateTime_getMinute(ldt), rt_LocalDateTime_getSecond(ldt),
+                        e->dos_time, e->dos_date);
+    e->has_dos_time = true;
+}
+McjObj* rt_ZipEntry_getTimeLocal(McjObj* self) {
+    auto* e = static_cast<McjZipEntryObj*>(mcj_check_null(self));
+    if (!e->has_dos_time) return nullptr;
+    int32_t y = ((e->dos_date >> 9) & 0x7F) + 1980;
+    int32_t mo = (e->dos_date >> 5) & 0x0F;
+    int32_t d = e->dos_date & 0x1F;
+    int32_t h = (e->dos_time >> 11) & 0x1F;
+    int32_t mi = (e->dos_time >> 5) & 0x3F;
+    int32_t s = (e->dos_time & 0x1F) * 2;
+    return rt_LocalDateTime_of_6(y, mo, d, h, mi, s);
+}
+void rt_ZipEntry_setExtra(McjObj* self, McjObj* extra_obj) {
+    auto* e = static_cast<McjZipEntryObj*>(mcj_check_null(self));
+    if (!extra_obj) { e->extra = nullptr; return; }
+    auto* arr = static_cast<McjByteArray*>(extra_obj);
+    if (arr->length > 0xFFFF) mcj_throw_iae("invalid extra field length");
+    e->extra = arr;
+}
+McjObj* rt_ZipEntry_getExtra(McjObj* self) { return static_cast<McjZipEntryObj*>(mcj_check_null(self))->extra; }
+McjObj* rt_JarEntry_getAttributes(McjObj* self) { mcj_check_null(self); return nullptr; }
 McjObj* rt_ZipEntry_getName(McjObj* self) { return static_cast<McjZipEntryObj*>(mcj_check_null(self))->name; }
 int64_t rt_ZipEntry_getSize(McjObj* self) { return static_cast<McjZipEntryObj*>(mcj_check_null(self))->size; }
 void rt_ZipEntry_setSize(McjObj* self, int64_t sz) {
@@ -1939,22 +2015,30 @@ int32_t rt_ZipEntry_getMethod(McjObj* self) { return static_cast<McjZipEntryObj*
 
 struct ZipCentralRec {
     std::string name;
+    uint16_t version;
     uint16_t method;
+    uint16_t dos_time;
+    uint16_t dos_date;
     uint32_t crc;
     uint32_t csize;
     uint32_t usize;
     uint32_t offset;
+    std::vector<uint8_t> extra;
 };
 
 struct McjZipOutObj : McjFilterOutputStream {
     McjZipEntryObj* current = nullptr;
     std::vector<uint8_t> cur_data;
+    std::vector<uint8_t> cur_extra;
     std::vector<ZipCentralRec> records;
     uint32_t bytes_written = 0;
     bool finished = false;
     bool closed = false;
+    bool is_jar = false;
+    bool first_entry = true;
 
-    McjZipOutObj() : McjFilterOutputStream(&MCJ_CLS_java_util_zip_ZipOutputStream, nullptr) {}
+    explicit McjZipOutObj(const McjClassInfo* k = &MCJ_CLS_java_util_zip_ZipOutputStream, bool jar = false)
+        : McjFilterOutputStream(k, nullptr), is_jar(jar) {}
 
     void write_bytes(const uint8_t* p, size_t n) {
         os_write_raw(out, p, n);
@@ -1967,6 +2051,9 @@ struct McjZipOutObj : McjFilterOutputStream {
         uint32_t c = static_cast<uint32_t>(crc32(0L, cur_data.empty() ? Z_NULL : cur_data.data(),
                                                  static_cast<uInt>(cur_data.size())));
         uint16_t method = static_cast<uint16_t>(current->method);
+        uint16_t ver = (method == 0) ? 10 : 20;
+        uint16_t dt = current->has_dos_time ? current->dos_time : 0;
+        uint16_t dd = current->has_dos_time ? current->dos_date : 0;
         std::vector<uint8_t> payload;
         if (method == 0) {
             payload = cur_data;
@@ -1990,27 +2077,30 @@ struct McjZipOutObj : McjFilterOutputStream {
         uint32_t local_off = bytes_written;
         std::vector<uint8_t> hdr;
         write_u32_le(hdr, 0x04034b50u); // local file header sig
-        write_u16_le(hdr, 20);          // version needed
+        write_u16_le(hdr, ver);         // version needed (10=STORED, 20=DEFLATED)
         write_u16_le(hdr, 0x0800);      // UTF-8 flag
         write_u16_le(hdr, method);
-        write_u16_le(hdr, 0);           // mod time
-        write_u16_le(hdr, 0);           // mod date
+        write_u16_le(hdr, dt);
+        write_u16_le(hdr, dd);
         write_u32_le(hdr, c);
         write_u32_le(hdr, static_cast<uint32_t>(payload.size()));
         write_u32_le(hdr, static_cast<uint32_t>(cur_data.size()));
         write_u16_le(hdr, static_cast<uint16_t>(nm.size()));
-        write_u16_le(hdr, 0);           // extra len
+        write_u16_le(hdr, static_cast<uint16_t>(cur_extra.size()));
         hdr.insert(hdr.end(), nm.begin(), nm.end());
+        hdr.insert(hdr.end(), cur_extra.begin(), cur_extra.end());
         write_bytes(hdr.data(), hdr.size());
         if (!payload.empty()) write_bytes(payload.data(), payload.size());
 
         current->crc = c;
         current->csize = static_cast<int64_t>(payload.size());
         current->size = static_cast<int64_t>(cur_data.size());
-        records.push_back(ZipCentralRec{std::move(nm), method, c,
+        records.push_back(ZipCentralRec{std::move(nm), ver, method, dt, dd, c,
                                         static_cast<uint32_t>(payload.size()),
-                                        static_cast<uint32_t>(cur_data.size()), local_off});
+                                        static_cast<uint32_t>(cur_data.size()), local_off,
+                                        std::move(cur_extra)});
         cur_data.clear();
+        cur_extra.clear();
         current = nullptr;
     }
 
@@ -2022,23 +2112,24 @@ struct McjZipOutObj : McjFilterOutputStream {
         std::vector<uint8_t> cd;
         for (const auto& r : records) {
             write_u32_le(cd, 0x02014b50u); // central dir sig
-            write_u16_le(cd, 20);          // version made by
-            write_u16_le(cd, 20);          // version needed
+            write_u16_le(cd, r.version);   // version made by
+            write_u16_le(cd, r.version);   // version needed
             write_u16_le(cd, 0x0800);      // UTF-8 flag
             write_u16_le(cd, r.method);
-            write_u16_le(cd, 0);
-            write_u16_le(cd, 0);
+            write_u16_le(cd, r.dos_time);
+            write_u16_le(cd, r.dos_date);
             write_u32_le(cd, r.crc);
             write_u32_le(cd, r.csize);
             write_u32_le(cd, r.usize);
             write_u16_le(cd, static_cast<uint16_t>(r.name.size()));
-            write_u16_le(cd, 0); // extra
+            write_u16_le(cd, static_cast<uint16_t>(r.extra.size()));
             write_u16_le(cd, 0); // comment
             write_u16_le(cd, 0); // disk
             write_u16_le(cd, 0); // internal attrs
             write_u32_le(cd, 0); // external attrs
             write_u32_le(cd, r.offset);
             cd.insert(cd.end(), r.name.begin(), r.name.end());
+            cd.insert(cd.end(), r.extra.begin(), r.extra.end());
         }
         uint32_t cd_size = static_cast<uint32_t>(cd.size());
         write_bytes(cd.data(), cd.size());
@@ -2084,6 +2175,7 @@ struct McjZipOutObj : McjFilterOutputStream {
 };
 
 McjObj* mcj_new_ZipOutputStream() { return mcj_alloc<McjZipOutObj>(); }
+McjObj* mcj_new_JarOutputStream() { return mcj_alloc<McjZipOutObj>(&MCJ_CLS_java_util_jar_JarOutputStream, true); }
 void rt_ZipOS_init(McjObj* self, McjObj* out_obj) {
     auto* z = static_cast<McjZipOutObj*>(mcj_check_null(self));
     if (!out_obj) mcj_throw_npe();
@@ -2094,8 +2186,37 @@ void rt_ZipOS_putNextEntry(McjObj* self, McjObj* entry) {
     if (!entry) mcj_throw_npe();
     if (z->closed) mcj_throw_ioe("Stream closed");
     if (z->current) z->close_current_entry();
-    z->current = static_cast<McjZipEntryObj*>(entry);
+    auto* ze = static_cast<McjZipEntryObj*>(entry);
+    z->current = ze;
     z->cur_data.clear();
+    z->cur_extra.clear();
+    if (ze->extra && ze->extra->length > 0) {
+        z->cur_extra.assign(reinterpret_cast<const uint8_t*>(ze->extra->elems.data()),
+                            reinterpret_cast<const uint8_t*>(ze->extra->elems.data() + ze->extra->length));
+    }
+    if (z->is_jar && z->first_entry) {
+        if (!has_jar_magic(z->cur_extra)) {
+            static constexpr uint8_t kJarMagic[4] = {0xFE, 0xCA, 0x00, 0x00};
+            z->cur_extra.insert(z->cur_extra.begin(), kJarMagic, kJarMagic + 4);
+        }
+        z->first_entry = false;
+    }
+}
+void rt_JarOS_init(McjObj* self, McjObj* out_obj) {
+    rt_ZipOS_init(self, out_obj);
+    static_cast<McjZipOutObj*>(self)->is_jar = true;
+}
+void rt_JarOS_init_M(McjObj* self, McjObj* out_obj, McjObj* man) {
+    McjGcKeep _ks(self);
+    McjGcKeep _km(man);
+    rt_JarOS_init(self, out_obj);
+    if (!man) mcj_throw_npe("man");
+    McjObj* e = mcj_new_ZipEntry();
+    McjGcKeep _ke(e);
+    rt_ZipEntry_init_S(e, mcj_str_literal("META-INF/MANIFEST.MF", 20));
+    rt_ZipOS_putNextEntry(self, e);
+    rt_JarManifest_write(man, self);
+    rt_ZipOS_closeEntry(self);
 }
 void rt_ZipOS_closeEntry(McjObj* self) { static_cast<McjZipOutObj*>(mcj_check_null(self))->close_current_entry(); }
 void rt_ZipOS_finish(McjObj* self) { static_cast<McjZipOutObj*>(mcj_check_null(self))->do_finish(); }
@@ -2303,7 +2424,15 @@ void rt_ZipEntry_setCrc(McjObj* self, int64_t crc) {
     static_cast<McjZipEntryObj*>(mcj_check_null(self))->crc = crc;
 }
 void rt_ZipEntry_setTime(McjObj* self, int64_t t) {
-    static_cast<McjZipEntryObj*>(mcj_check_null(self))->time_ms = t;
+    auto* e = static_cast<McjZipEntryObj*>(mcj_check_null(self));
+    e->time_ms = t;
+    std::time_t tt = static_cast<std::time_t>(t / 1000LL);
+    struct tm lt{};
+    localtime_r(&tt, &lt);
+    encode_dos_datetime(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                        lt.tm_hour, lt.tm_min, lt.tm_sec > 59 ? 59 : lt.tm_sec,
+                        e->dos_time, e->dos_date);
+    e->has_dos_time = true;
 }
 int64_t rt_ZipEntry_getTime(McjObj* self) {
     return static_cast<McjZipEntryObj*>(mcj_check_null(self))->time_ms;
@@ -2512,3 +2641,148 @@ McjObj* rt_ZipFile_getName(McjObj* self) {
     return mcj_str_from_utf8(static_cast<McjZipFileObj*>(mcj_check_null(self))->path);
 }
 void rt_ZipFile_close(McjObj* self) { mcj_check_null(self)->j_close(); }
+
+// java.util.zip.InflaterInputStream
+struct McjInflaterInObj : McjFilterInputStream {
+    McjInflaterObj* inf = nullptr;
+    McjByteArray* buf_arr = nullptr;
+    bool uses_default_inflater = false;
+    bool reach_eof = false;
+    bool closed = false;
+    McjInflaterInObj() : McjFilterInputStream(&MCJ_CLS_java_util_zip_InflaterInputStream, nullptr) {}
+    void fill() {
+        if (closed) mcj_throw_ioe("Stream closed");
+        int32_t n = in->is_read_buf(buf_arr, 0, buf_arr->length);
+        if (n <= 0) mcj_throw_eofe("Unexpected end of ZLIB input stream");
+        rt_Inflater_setInput_BII(inf, buf_arr, 0, n);
+    }
+    int32_t is_read() override {
+        uint8_t b = 0;
+        auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, 1));
+        McjGcKeep _ka(arr);
+        int32_t n = is_read_buf(arr, 0, 1);
+        if (n <= 0) return -1;
+        b = static_cast<uint8_t>(arr->elems[0]);
+        return static_cast<int32_t>(b);
+    }
+    int32_t is_read_buf(McjByteArray* b, int32_t off, int32_t len) override {
+        if (closed) mcj_throw_ioe("Stream closed");
+        mcj_check_null(b);
+        check_byte_range(b, off, len);
+        if (len == 0) return 0;
+        if (reach_eof || !inf) return -1;
+        McjGcKeep _ks(this);
+        McjGcKeep _kb(b);
+        while (true) {
+            if (inf->finished_flag) {
+                reach_eof = true;
+                return -1;
+            }
+            if (inf->in_pos >= inf->in_buf.size()) {
+                fill();
+            }
+            try {
+                int32_t n = rt_Inflater_inflate_BII(inf, b, off, len);
+                if (n > 0) return n;
+                if (inf->finished_flag) {
+                    reach_eof = true;
+                    return -1;
+                }
+            } catch (McjObj* ex) {
+                if (ex && mcj_instanceof(ex, &MCJ_CLS_java_util_zip_DataFormatException)) {
+                    McjObj* msg = rt_Throwable_getMessage(ex);
+                    std::string s = msg ? static_cast<McjString*>(msg)->to_utf8() : "Invalid ZLIB data format";
+                    mcj_throw_zip(s.c_str());
+                }
+                throw;
+            }
+        }
+    }
+    int32_t is_available() override {
+        if (closed) mcj_throw_ioe("Stream closed");
+        return reach_eof ? 0 : 1;
+    }
+    void is_close() override {
+        if (!closed) {
+            closed = true;
+            if (uses_default_inflater && inf) rt_Inflater_end(inf);
+            if (in) in->is_close();
+        }
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        McjFilterInputStream::mcj_trace(v);
+        v.visit(inf);
+        v.visit(buf_arr);
+    }
+};
+McjObj* mcj_new_InflaterInputStream() { return mcj_alloc<McjInflaterInObj>(); }
+void rt_InflaterIS_init_3(McjObj* self, McjObj* in_obj, McjObj* inf_obj, int32_t size) {
+    auto* s = static_cast<McjInflaterInObj*>(mcj_check_null(self));
+    if (!in_obj || !inf_obj) mcj_throw_npe();
+    if (size <= 0) mcj_throw_iae("buffer size <= 0");
+    McjGcKeep _ks(s);
+    s->in = static_cast<McjInputStream*>(in_obj);
+    s->inf = static_cast<McjInflaterObj*>(inf_obj);
+    s->buf_arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, size));
+    s->uses_default_inflater = false;
+}
+void rt_InflaterIS_init_2(McjObj* self, McjObj* in_obj, McjObj* inf_obj) {
+    rt_InflaterIS_init_3(self, in_obj, inf_obj, 512);
+}
+void rt_InflaterIS_init_1(McjObj* self, McjObj* in_obj) {
+    McjGcKeep _ks(self);
+    McjGcKeep _ki(in_obj);
+    McjObj* inf = mcj_new_Inflater();
+    McjGcKeep _kf(inf);
+    rt_Inflater_init(inf);
+    rt_InflaterIS_init_3(self, in_obj, inf, 512);
+    static_cast<McjInflaterInObj*>(self)->uses_default_inflater = true;
+}
+
+// java.util.zip.Checksum interface dispatch
+static McjTrampolineFn find_checksum_method(const McjClassInfo* ci, const char* name, const char* desc) {
+    for (const McjClassInfo* c = ci; c; c = c->super_class) {
+        for (uint32_t i = 0; i < c->method_count; ++i) {
+            const auto& m = c->methods[i];
+            if (m.invoke && !(m.flags & (MCJ_ACC_STATIC | MCJ_ACC_PRIVATE)) &&
+                std::strcmp(m.name, name) == 0 && std::strcmp(m.desc, desc) == 0) {
+                return m.invoke;
+            }
+        }
+    }
+    return nullptr;
+}
+void rt_Checksum_update_I(McjObj* self, int32_t b) {
+    mcj_check_null(self);
+    if (self->klass == &MCJ_CLS_java_util_zip_CRC32) { rt_CRC32_update_I(self, b); return; }
+    if (self->klass == &MCJ_CLS_java_util_zip_Adler32) { rt_Adler32_update_I(self, b); return; }
+    if (auto fn = find_checksum_method(self->klass, "update", "(I)V")) { McjSlot a[1]; a[0].i = b; fn(self, a, 1); return; }
+    mcj_throw_abstract_method("java/util/zip/Checksum.update(I)V");
+}
+void rt_Checksum_update_B(McjObj* self, McjObj* b) {
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
+    rt_Checksum_update_BII(self, b, 0, arr->length);
+}
+void rt_Checksum_update_BII(McjObj* self, McjObj* b, int32_t off, int32_t len) {
+    mcj_check_null(self);
+    if (self->klass == &MCJ_CLS_java_util_zip_CRC32) { rt_CRC32_update_BII(self, b, off, len); return; }
+    if (self->klass == &MCJ_CLS_java_util_zip_Adler32) { rt_Adler32_update_BII(self, b, off, len); return; }
+    if (auto fn = find_checksum_method(self->klass, "update", "([BII)V")) {
+        McjSlot a[3]; a[0].r = b; a[1].i = off; a[2].i = len; fn(self, a, 3); return;
+    }
+    mcj_throw_abstract_method("java/util/zip/Checksum.update([BII)V");
+}
+int64_t rt_Checksum_getValue(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass == &MCJ_CLS_java_util_zip_CRC32) return rt_CRC32_getValue(self);
+    if (self->klass == &MCJ_CLS_java_util_zip_Adler32) return rt_Adler32_getValue(self);
+    if (auto fn = find_checksum_method(self->klass, "getValue", "()J")) return fn(self, nullptr, 0).j;
+    mcj_throw_abstract_method("java/util/zip/Checksum.getValue()J");
+}
+void rt_Checksum_reset(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass == &MCJ_CLS_java_util_zip_CRC32) { rt_CRC32_reset(self); return; }
+    if (self->klass == &MCJ_CLS_java_util_zip_Adler32) { rt_Adler32_reset(self); return; }
+    if (auto fn = find_checksum_method(self->klass, "reset", "()V")) { fn(self, nullptr, 0); return; }
+    mcj_throw_abstract_method("java/util/zip/Checksum.reset()V");
+}

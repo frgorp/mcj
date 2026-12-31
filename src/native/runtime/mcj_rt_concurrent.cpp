@@ -1020,6 +1020,11 @@ McjObj* mcj_time_unit(int32_t ordinal) {
     if (ordinal < 0 || ordinal >= 7) return units[2];
     return units[ordinal];
 }
+McjObj* rt_TimeUnit_values() {
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_util_concurrent_TimeUnit, 7);
+    for (int32_t i = 0; i < 7; ++i) arr->elems[static_cast<size_t>(i)] = mcj_time_unit(i);
+    return arr;
+}
 
 int64_t rt_TimeUnit_toNanos(McjObj* self, int64_t d) {
     return timeunit_to_nanos_raw(mcj_check_null(self), d);

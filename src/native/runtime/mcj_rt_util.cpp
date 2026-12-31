@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <list>
@@ -218,7 +220,7 @@ static inline bool is_set_like(McjObj* o) {
     const McjClassInfo* k = o->klass;
     int32_t id = k->cls_id;
     if (is_builtin_set_cid(id)) return true;
-    if (id == MCJ_CID_SET) return dynamic_cast<McjSetBase*>(o) != nullptr;
+    if (id == MCJ_CID_SET || id == MCJ_CLS_java_util_SequencedSet.cls_id) return dynamic_cast<McjSetBase*>(o) != nullptr;
     if (id < MCJ_CID_USER_BASE) return false;
     if (k->hooks) return k->hooks->base_kind == MCJ_BASE_SET;
     return dynamic_cast<McjSetBase*>(o) != nullptr;
@@ -1703,13 +1705,15 @@ bool McjVecIterator::j_hasNext() { return McjVecIterator_hasNext_impl(this); }
 McjObj* McjVecIterator::j_next() { return McjVecIterator_next_impl(this); }
 
 struct McjMapKeySetObj : McjSetBase {
-    explicit McjMapKeySetObj(McjMapBase* m, const McjClassInfo* k = &MCJ_CLS_java_util_Set) : McjSetBase(k, m) {}
+    bool reversed_view = false;
+    explicit McjMapKeySetObj(McjMapBase* m, const McjClassInfo* k = &MCJ_CLS_java_util_Set, bool rev = false)
+        : McjSetBase(k, m), reversed_view(rev) {}
     McjObj* j_iterator() override {
         if (backing == mcj_collections_empty_map() ||
             (backing->klass->cls_id == MCJ_CID_HASHTABLE && backing->impl->empty())) {
             return make_empty_iterator();
         }
-        if (!synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
+        if (!reversed_view && !synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
             if (backing->impl->is_flat()) {
                 auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_KEYS, backing->impl->mod_count);
                 it->cursor = backing->impl->flat_next_full(0u);
@@ -1740,6 +1744,7 @@ struct McjMapKeySetObj : McjSetBase {
             { McjGcDeferGuard _gd; it->snapshot.reserve(backing->impl->size()); }
             sync_vec_iter_dtor(it);
             backing->impl->for_each_kv_snapshot([&](McjObj* k, McjObj*) { it->snapshot.push_back(k); });
+            if (reversed_view) std::reverse(it->snapshot.begin(), it->snapshot.end());
             sync_vec_iter_dtor(it);
             mod = backing->impl->mod_count;
         }
@@ -1913,7 +1918,7 @@ static inline McjMapValuesObj* as_map_values(McjObj* o) {
 }
 static inline McjMapKeySetObj* as_map_key_set(McjObj* o) {
     int32_t id = o->klass->cls_id;
-    return (id == MCJ_CID_SET || id == MCJ_CID_TREESET) ? dynamic_cast<McjMapKeySetObj*>(o) : nullptr;
+    return (id == MCJ_CID_SET || id == MCJ_CID_TREESET || id == MCJ_CLS_java_util_SequencedSet.cls_id) ? dynamic_cast<McjMapKeySetObj*>(o) : nullptr;
 }
 static inline McjMapEntrySetObj* as_map_entry_set(McjObj* o) {
     return (o->klass->cls_id == MCJ_CID_SET) ? dynamic_cast<McjMapEntrySetObj*>(o) : nullptr;
@@ -8594,5 +8599,532 @@ int32_t rt_AbstractCollection_remove(McjObj* self, McjObj* o) {
             return 1;
         }
     }
+    return 0;
+}
+
+// ===========================================================================
+// FR-28: LocalDateTime, Duration, LinkedHashMap.sequencedKeySet, SequencedSet,
+//        Spliterators.emptySpliterator, BreakIterator
+// ===========================================================================
+namespace {
+
+[[noreturn]] void throw_date_time_ex(const std::string& msg) {
+    McjObj* ex = mcj_new_DateTimeException();
+    McjGcKeep _ke(ex);
+    rt_Throwable_init_S(ex, mcj_str_from_utf8(msg));
+    mcj_throw(ex);
+}
+
+bool is_leap_year_iso(int32_t y) {
+    return (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0));
+}
+
+int32_t days_in_month_iso(int32_t y, int32_t m) {
+    static constexpr int32_t kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12) return 0;
+    return (m == 2 && is_leap_year_iso(y)) ? 29 : kDays[m - 1];
+}
+
+struct McjLocalDateTimeObj : McjObj {
+    int32_t year = 0;
+    int32_t month = 1;
+    int32_t day = 1;
+    int32_t hour = 0;
+    int32_t minute = 0;
+    int32_t second = 0;
+    int32_t nano = 0;
+    McjLocalDateTimeObj(int32_t y, int32_t mo, int32_t d, int32_t h, int32_t mi, int32_t s, int32_t n)
+        : McjObj(&MCJ_CLS_java_time_LocalDateTime),
+          year(y), month(mo), day(d), hour(h), minute(mi), second(s), nano(n) {}
+    int32_t cmp_raw(const McjLocalDateTimeObj* o) const {
+        if (year != o->year) return year < o->year ? -1 : 1;
+        if (month != o->month) return month < o->month ? -1 : 1;
+        if (day != o->day) return day < o->day ? -1 : 1;
+        if (hour != o->hour) return hour < o->hour ? -1 : 1;
+        if (minute != o->minute) return minute < o->minute ? -1 : 1;
+        if (second != o->second) return second < o->second ? -1 : 1;
+        if (nano != o->nano) return nano < o->nano ? -1 : 1;
+        return 0;
+    }
+    int32_t j_compareTo(McjObj* o) override {
+        mcj_check_null(o);
+        auto* other = dynamic_cast<McjLocalDateTimeObj*>(o);
+        if (!other) mcj_throw_class_cast(o->klass, &MCJ_CLS_java_time_LocalDateTime);
+        return cmp_raw(other);
+    }
+    bool j_equals(McjObj* o) override {
+        auto* other = dynamic_cast<McjLocalDateTimeObj*>(o);
+        return other && cmp_raw(other) == 0;
+    }
+    int32_t j_hashCode() override {
+        int32_t dh = (year & ~0x7FF) ^ ((year << 11) + (month << 6) + day);
+        int64_t nod = (static_cast<int64_t>(hour) * 3600LL + static_cast<int64_t>(minute) * 60LL + second) * 1000000000LL + nano;
+        int32_t th = static_cast<int32_t>(static_cast<uint64_t>(nod) ^ (static_cast<uint64_t>(nod) >> 32));
+        return dh ^ th;
+    }
+    McjString* j_toString() override {
+        char buf[64];
+        int n = 0;
+        if (year >= 0 && year <= 9999) {
+            n = std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d", year, month, day, hour, minute);
+        } else if (year > 9999) {
+            n = std::snprintf(buf, sizeof(buf), "+%d-%02d-%02dT%02d:%02d", year, month, day, hour, minute);
+        } else if (year >= -9999) {
+            n = std::snprintf(buf, sizeof(buf), "-%04d-%02d-%02dT%02d:%02d", -year, month, day, hour, minute);
+        } else {
+            n = std::snprintf(buf, sizeof(buf), "%d-%02d-%02dT%02d:%02d", year, month, day, hour, minute);
+        }
+        std::string out(buf, static_cast<size_t>(n));
+        if (second != 0 || nano != 0) {
+            std::snprintf(buf, sizeof(buf), ":%02d", second);
+            out += buf;
+            if (nano != 0) {
+                std::snprintf(buf, sizeof(buf), ".%09d", nano);
+                size_t len = 10;
+                if (nano % 1000000 == 0) len = 4;
+                else if (nano % 1000 == 0) len = 7;
+                out.append(buf, len);
+            }
+        }
+        return mcj_str_from_utf8(out);
+    }
+};
+
+struct McjDurationObj : McjObj {
+    int64_t seconds = 0;
+    int32_t nanos = 0; // invariant: 0 <= nanos < 1_000_000_000
+    McjDurationObj(int64_t s, int32_t n) : McjObj(&MCJ_CLS_java_time_Duration), seconds(s), nanos(n) {}
+    int32_t j_compareTo(McjObj* o) override {
+        mcj_check_null(o);
+        auto* other = dynamic_cast<McjDurationObj*>(o);
+        if (!other) mcj_throw_class_cast(o->klass, &MCJ_CLS_java_time_Duration);
+        if (seconds != other->seconds) return seconds < other->seconds ? -1 : 1;
+        return nanos < other->nanos ? -1 : (nanos > other->nanos ? 1 : 0);
+    }
+    bool j_equals(McjObj* o) override {
+        auto* other = dynamic_cast<McjDurationObj*>(o);
+        return other && seconds == other->seconds && nanos == other->nanos;
+    }
+    int32_t j_hashCode() override {
+        return static_cast<int32_t>(static_cast<uint64_t>(seconds) ^ (static_cast<uint64_t>(seconds) >> 32)) + 51 * nanos;
+    }
+    McjString* j_toString() override {
+        if (seconds == 0 && nanos == 0) return mcj_str_literal("PT0S", 4);
+        bool neg = seconds < 0;
+        __int128 total_sec = static_cast<__int128>(seconds);
+        int32_t rem_nano = nanos;
+        if (neg && rem_nano > 0) {
+            total_sec += 1;
+            rem_nano = 1000000000 - rem_nano;
+        }
+        __int128 abs_sec = total_sec < 0 ? -total_sec : total_sec;
+        int64_t hours = static_cast<int64_t>(abs_sec / 3600);
+        int32_t mins = static_cast<int32_t>((abs_sec % 3600) / 60);
+        int32_t secs = static_cast<int32_t>(abs_sec % 60);
+        std::string out = "PT";
+        if (hours != 0) {
+            if (neg) out.push_back('-');
+            out += std::to_string(hours);
+            out.push_back('H');
+        }
+        if (mins != 0) {
+            if (neg) out.push_back('-');
+            out += std::to_string(mins);
+            out.push_back('M');
+        }
+        if (secs != 0 || rem_nano != 0 || (hours == 0 && mins == 0)) {
+            if (neg) out.push_back('-');
+            out += std::to_string(secs);
+            if (rem_nano > 0) {
+                char buf[16];
+                std::snprintf(buf, sizeof(buf), ".%09d", rem_nano);
+                std::string frac(buf);
+                while (!frac.empty() && frac.back() == '0') frac.pop_back();
+                out += frac;
+            }
+            out.push_back('S');
+        }
+        return mcj_str_from_utf8(out);
+    }
+};
+
+struct McjBreakIteratorObj : McjObj {
+    enum class Kind { LINE, WORD, CHAR, SENTENCE };
+    Kind kind = Kind::LINE;
+    std::u16string text;
+    std::vector<int32_t> breaks{0};
+    size_t idx = 0;
+    explicit McjBreakIteratorObj(Kind k) : McjObj(&MCJ_CLS_java_text_BreakIterator), kind(k) {}
+    static bool is_ws(char16_t c) {
+        return c == u' ' || c == u'\t' || c == u'\n' || c == u'\r' || c == u'\f' || c == u'\v' || c == 0x3000;
+    }
+    static bool is_word_ch(char16_t c) {
+        return (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || (c >= u'0' && c <= u'9') || c == u'_' || c >= 0x80;
+    }
+    void recompute() {
+        breaks.clear();
+        breaks.push_back(0);
+        size_t n = text.size();
+        if (n == 0) { idx = 0; return; }
+        if (kind == Kind::CHAR) {
+            size_t i = 0;
+            while (i < n) {
+                if (text[i] >= 0xD800 && text[i] <= 0xDBFF && i + 1 < n && text[i + 1] >= 0xDC00 && text[i + 1] <= 0xDFFF) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                breaks.push_back(static_cast<int32_t>(i));
+            }
+        } else if (kind == Kind::LINE) {
+            size_t i = 0;
+            while (i < n) {
+                char16_t c = text[i];
+                if (c == u'\r') {
+                    i += (i + 1 < n && text[i + 1] == u'\n') ? 2 : 1;
+                    if (i < n) breaks.push_back(static_cast<int32_t>(i));
+                } else if (c == u'\n' || c == u'\f' || c == u'\v' || c == 0x0085 || c == 0x2028 || c == 0x2029) {
+                    ++i;
+                    if (i < n) breaks.push_back(static_cast<int32_t>(i));
+                } else if (is_ws(c)) {
+                    while (i < n && is_ws(text[i]) && text[i] != u'\r' && text[i] != u'\n') ++i;
+                    if (i < n && text[i] != u'\r' && text[i] != u'\n') breaks.push_back(static_cast<int32_t>(i));
+                } else if (c == u'-' && i + 1 < n && !is_ws(text[i + 1]) && text[i + 1] != u'-') {
+                    ++i;
+                    breaks.push_back(static_cast<int32_t>(i));
+                } else {
+                    ++i;
+                }
+            }
+            if (breaks.back() != static_cast<int32_t>(n)) breaks.push_back(static_cast<int32_t>(n));
+        } else if (kind == Kind::WORD) {
+            size_t i = 0;
+            while (i < n) {
+                if (is_word_ch(text[i])) {
+                    while (i < n && is_word_ch(text[i])) ++i;
+                } else if (is_ws(text[i])) {
+                    while (i < n && is_ws(text[i])) ++i;
+                } else {
+                    ++i;
+                }
+                breaks.push_back(static_cast<int32_t>(i));
+            }
+        } else { // SENTENCE
+            size_t i = 0;
+            while (i < n) {
+                char16_t c = text[i++];
+                if (c == u'.' || c == u'!' || c == u'?') {
+                    while (i < n && is_ws(text[i])) ++i;
+                    breaks.push_back(static_cast<int32_t>(i));
+                }
+            }
+            if (breaks.back() != static_cast<int32_t>(n)) breaks.push_back(static_cast<int32_t>(n));
+        }
+        idx = 0;
+    }
+    McjObj* j_clone() override {
+        auto* cp = mcj_alloc<McjBreakIteratorObj>(kind);
+        cp->text = text;
+        cp->breaks = breaks;
+        cp->idx = idx;
+        return cp;
+    }
+};
+
+} // namespace
+
+McjObj* rt_LocalDateTime_of_7(int32_t y, int32_t mo, int32_t d, int32_t h, int32_t mi, int32_t s, int32_t n) {
+    if (y < -999999999 || y > 999999999) throw_date_time_ex("Invalid value for Year: " + std::to_string(y));
+    if (mo < 1 || mo > 12) throw_date_time_ex("Invalid value for MonthOfYear: " + std::to_string(mo));
+    int32_t max_d = days_in_month_iso(y, mo);
+    if (d < 1 || d > max_d) throw_date_time_ex("Invalid date " + std::to_string(mo) + "/" + std::to_string(d));
+    if (h < 0 || h > 23) throw_date_time_ex("Invalid value for HourOfDay: " + std::to_string(h));
+    if (mi < 0 || mi > 59) throw_date_time_ex("Invalid value for MinuteOfHour: " + std::to_string(mi));
+    if (s < 0 || s > 59) throw_date_time_ex("Invalid value for SecondOfMinute: " + std::to_string(s));
+    if (n < 0 || n > 999999999) throw_date_time_ex("Invalid value for NanoOfSecond: " + std::to_string(n));
+    return mcj_alloc<McjLocalDateTimeObj>(y, mo, d, h, mi, s, n);
+}
+McjObj* rt_LocalDateTime_of_6(int32_t y, int32_t mo, int32_t d, int32_t h, int32_t mi, int32_t s) {
+    return rt_LocalDateTime_of_7(y, mo, d, h, mi, s, 0);
+}
+McjObj* rt_LocalDateTime_of_5(int32_t y, int32_t mo, int32_t d, int32_t h, int32_t mi) {
+    return rt_LocalDateTime_of_7(y, mo, d, h, mi, 0, 0);
+}
+McjObj* rt_LocalDateTime_now() {
+    auto tp = std::chrono::system_clock::now();
+    auto secs = std::chrono::duration_cast<std::chrono::seconds>(tp.time_since_epoch());
+    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch() - secs).count();
+    if (ns < 0) { ns += 1000000000LL; secs -= std::chrono::seconds(1); }
+    std::time_t tt = static_cast<std::time_t>(secs.count());
+    struct tm lt{};
+    localtime_r(&tt, &lt);
+    int32_t sec = lt.tm_sec > 59 ? 59 : lt.tm_sec;
+    return mcj_alloc<McjLocalDateTimeObj>(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                                          lt.tm_hour, lt.tm_min, sec, static_cast<int32_t>(ns));
+}
+int32_t rt_LocalDateTime_getYear(McjObj* self) { return static_cast<McjLocalDateTimeObj*>(mcj_check_null(self))->year; }
+int32_t rt_LocalDateTime_getMonthValue(McjObj* self) { return static_cast<McjLocalDateTimeObj*>(mcj_check_null(self))->month; }
+int32_t rt_LocalDateTime_getDayOfMonth(McjObj* self) { return static_cast<McjLocalDateTimeObj*>(mcj_check_null(self))->day; }
+int32_t rt_LocalDateTime_getHour(McjObj* self) { return static_cast<McjLocalDateTimeObj*>(mcj_check_null(self))->hour; }
+int32_t rt_LocalDateTime_getMinute(McjObj* self) { return static_cast<McjLocalDateTimeObj*>(mcj_check_null(self))->minute; }
+int32_t rt_LocalDateTime_getSecond(McjObj* self) { return static_cast<McjLocalDateTimeObj*>(mcj_check_null(self))->second; }
+int32_t rt_LocalDateTime_getNano(McjObj* self) { return static_cast<McjLocalDateTimeObj*>(mcj_check_null(self))->nano; }
+
+McjObj* mcj_duration_zero() {
+    static std::once_flag once;
+    static McjDurationObj* z = nullptr;
+    std::call_once(once, []() { z = new McjDurationObj(0, 0); });
+    return z;
+}
+static McjObj* make_duration_checked(__int128 sec, int32_t nano) {
+    if (sec < INT64_MIN || sec > INT64_MAX) mcj_throw_arith("long overflow");
+    if (sec == 0 && nano == 0) return mcj_duration_zero();
+    return mcj_alloc<McjDurationObj>(static_cast<int64_t>(sec), nano);
+}
+McjObj* rt_Duration_ofNanos(int64_t nanos) {
+    int64_t secs = nanos / 1000000000LL;
+    int64_t nos = nanos % 1000000000LL;
+    if (nos < 0) { nos += 1000000000LL; --secs; }
+    if (secs == 0 && nos == 0) return mcj_duration_zero();
+    return mcj_alloc<McjDurationObj>(secs, static_cast<int32_t>(nos));
+}
+McjObj* rt_Duration_ofMillis(int64_t millis) {
+    int64_t secs = millis / 1000LL;
+    int64_t mos = millis % 1000LL;
+    if (mos < 0) { mos += 1000LL; --secs; }
+    if (secs == 0 && mos == 0) return mcj_duration_zero();
+    return mcj_alloc<McjDurationObj>(secs, static_cast<int32_t>(mos * 1000000LL));
+}
+McjObj* rt_Duration_ofSeconds(int64_t secs) {
+    return secs == 0 ? mcj_duration_zero() : mcj_alloc<McjDurationObj>(secs, 0);
+}
+McjObj* rt_Duration_ofSeconds_JJ(int64_t secs, int64_t nano_adj) {
+    int64_t q = nano_adj / 1000000000LL;
+    int64_t r = nano_adj % 1000000000LL;
+    if (r < 0) { r += 1000000000LL; --q; }
+    return make_duration_checked(static_cast<__int128>(secs) + static_cast<__int128>(q), static_cast<int32_t>(r));
+}
+int64_t rt_Duration_getSeconds(McjObj* self) { return static_cast<McjDurationObj*>(mcj_check_null(self))->seconds; }
+int32_t rt_Duration_getNano(McjObj* self) { return static_cast<McjDurationObj*>(mcj_check_null(self))->nanos; }
+int64_t rt_Duration_toNanos(McjObj* self) {
+    auto* d = static_cast<McjDurationObj*>(mcj_check_null(self));
+    __int128 v = static_cast<__int128>(d->seconds) * 1000000000 + d->nanos;
+    if (v < INT64_MIN || v > INT64_MAX) mcj_throw_arith("long overflow");
+    return static_cast<int64_t>(v);
+}
+int64_t rt_Duration_toMillis(McjObj* self) {
+    auto* d = static_cast<McjDurationObj*>(mcj_check_null(self));
+    __int128 v = static_cast<__int128>(d->seconds) * 1000 + (d->nanos / 1000000);
+    if (v < INT64_MIN || v > INT64_MAX) mcj_throw_arith("long overflow");
+    return static_cast<int64_t>(v);
+}
+int32_t rt_Duration_isZero(McjObj* self) {
+    auto* d = static_cast<McjDurationObj*>(mcj_check_null(self));
+    return (d->seconds == 0 && d->nanos == 0) ? 1 : 0;
+}
+int32_t rt_Duration_isNegative(McjObj* self) {
+    return static_cast<McjDurationObj*>(mcj_check_null(self))->seconds < 0 ? 1 : 0;
+}
+int32_t rt_Duration_isPositive(McjObj* self) {
+    auto* d = static_cast<McjDurationObj*>(mcj_check_null(self));
+    return (d->seconds > 0 || (d->seconds == 0 && d->nanos > 0)) ? 1 : 0;
+}
+
+McjObj* rt_LinkedHashMap_sequencedKeySet(McjObj* self) {
+    mcj_check_null(self);
+    auto* m = as_map_base(self);
+    if (!m) return dyn_map_call0(self, "sequencedKeySet", "()Ljava/util/SequencedSet;").r;
+    return mcj_alloc<McjMapKeySetObj>(m, &MCJ_CLS_java_util_SequencedSet, false);
+}
+McjObj* rt_SequencedCollection_getFirst(McjObj* self) {
+    McjGcKeep _ks(self);
+    mcj_check_null(self);
+    if (auto* ks = as_map_key_set(self)) {
+        return ks->reversed_view ? rt_Map_lastKey(ks->backing) : rt_Map_firstKey(ks->backing);
+    }
+    if (auto* l = as_concrete_list(self)) {
+        if (rt_Collection_size(l) == 0) mcj_throw_nsee();
+        return rt_List_get(l, 0);
+    }
+    if (is_set_like(self)) return rt_SortedSet_first(self);
+    McjObj* it = self->j_iterator();
+    McjGcKeep _ki(it);
+    if (!it->j_hasNext()) mcj_throw_nsee();
+    return it->j_next();
+}
+McjObj* rt_SequencedCollection_getLast(McjObj* self) {
+    McjGcKeep _ks(self);
+    mcj_check_null(self);
+    if (auto* ks = as_map_key_set(self)) {
+        return ks->reversed_view ? rt_Map_firstKey(ks->backing) : rt_Map_lastKey(ks->backing);
+    }
+    if (auto* l = as_concrete_list(self)) {
+        int32_t n = rt_Collection_size(l);
+        if (n == 0) mcj_throw_nsee();
+        return rt_List_get(l, n - 1);
+    }
+    if (is_set_like(self)) return rt_SortedSet_last(self);
+    McjObj* it = self->j_iterator();
+    McjGcKeep _ki(it);
+    if (!it->j_hasNext()) mcj_throw_nsee();
+    McjObj* last = nullptr;
+    while (it->j_hasNext()) last = it->j_next();
+    return last;
+}
+McjObj* rt_SequencedCollection_removeFirst(McjObj* self) {
+    McjGcKeep _ks(self);
+    mcj_check_null(self);
+    if (auto* ks = as_map_key_set(self)) {
+        McjObj* e = ks->reversed_view ? rt_Map_pollLastEntry(ks->backing) : rt_Map_pollFirstEntry(ks->backing);
+        if (!e) mcj_throw_nsee();
+        return rt_MapEntry_getKey(e);
+    }
+    if (auto* l = as_concrete_list(self)) {
+        if (rt_Collection_size(l) == 0) mcj_throw_nsee();
+        return rt_List_remove_I(l, 0);
+    }
+    McjObj* it = self->j_iterator();
+    McjGcKeep _ki(it);
+    if (!it->j_hasNext()) mcj_throw_nsee();
+    McjObj* first = it->j_next();
+    McjGcKeep _kf(first);
+    rt_Iterator_remove(it);
+    return first;
+}
+McjObj* rt_SequencedCollection_removeLast(McjObj* self) {
+    McjGcKeep _ks(self);
+    mcj_check_null(self);
+    if (auto* ks = as_map_key_set(self)) {
+        McjObj* e = ks->reversed_view ? rt_Map_pollFirstEntry(ks->backing) : rt_Map_pollLastEntry(ks->backing);
+        if (!e) mcj_throw_nsee();
+        return rt_MapEntry_getKey(e);
+    }
+    if (auto* l = as_concrete_list(self)) {
+        int32_t n = rt_Collection_size(l);
+        if (n == 0) mcj_throw_nsee();
+        return rt_List_remove_I(l, n - 1);
+    }
+    mcj_throw_uoe("SequencedCollection.removeLast");
+}
+void rt_SequencedCollection_addFirst(McjObj* self, McjObj* e) {
+    mcj_check_null(self);
+    if (as_map_key_set(self)) mcj_throw_uoe();
+    if (auto* l = as_concrete_list(self)) { rt_List_add_I(l, 0, e); return; }
+    mcj_throw_uoe("SequencedCollection.addFirst");
+}
+void rt_SequencedCollection_addLast(McjObj* self, McjObj* e) {
+    mcj_check_null(self);
+    if (as_map_key_set(self)) mcj_throw_uoe();
+    if (auto* l = as_concrete_list(self)) { rt_Collection_add(l, e); return; }
+    mcj_throw_uoe("SequencedCollection.addLast");
+}
+McjObj* rt_SequencedCollection_reversed(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* ks = as_map_key_set(self)) {
+        return mcj_alloc<McjMapKeySetObj>(ks->backing, &MCJ_CLS_java_util_SequencedSet, !ks->reversed_view);
+    }
+    if (auto* s = dynamic_cast<McjSetBase*>(self)) {
+        return mcj_alloc<McjMapKeySetObj>(s->backing, &MCJ_CLS_java_util_SequencedSet, true);
+    }
+    mcj_throw_uoe("SequencedCollection.reversed");
+}
+
+McjObj* rt_Spliterators_emptySpliterator() {
+    auto* spl = mcj_alloc<McjSpliteratorObj>(&MCJ_CLS_java_util_Spliterator);
+    spl->est_size = 0;
+    spl->chars = 0x00000040 | 0x00004000; // SIZED | SUBSIZED
+    return spl;
+}
+
+McjObj* rt_BreakIterator_getLineInstance() { return mcj_alloc<McjBreakIteratorObj>(McjBreakIteratorObj::Kind::LINE); }
+McjObj* rt_BreakIterator_getLineInstance_L(McjObj* /*loc*/) { return rt_BreakIterator_getLineInstance(); }
+McjObj* rt_BreakIterator_getWordInstance() { return mcj_alloc<McjBreakIteratorObj>(McjBreakIteratorObj::Kind::WORD); }
+McjObj* rt_BreakIterator_getWordInstance_L(McjObj* /*loc*/) { return rt_BreakIterator_getWordInstance(); }
+McjObj* rt_BreakIterator_getCharacterInstance() { return mcj_alloc<McjBreakIteratorObj>(McjBreakIteratorObj::Kind::CHAR); }
+McjObj* rt_BreakIterator_getCharacterInstance_L(McjObj* /*loc*/) { return rt_BreakIterator_getCharacterInstance(); }
+McjObj* rt_BreakIterator_getSentenceInstance() { return mcj_alloc<McjBreakIteratorObj>(McjBreakIteratorObj::Kind::SENTENCE); }
+McjObj* rt_BreakIterator_getSentenceInstance_L(McjObj* /*loc*/) { return rt_BreakIterator_getSentenceInstance(); }
+void rt_BreakIterator_setText_S(McjObj* self, McjObj* s) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    auto* str = static_cast<McjString*>(mcj_check_null(s));
+    bi->text = str->data;
+    bi->recompute();
+}
+int32_t rt_BreakIterator_first(McjObj* self) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    bi->idx = 0;
+    return bi->breaks[0];
+}
+int32_t rt_BreakIterator_last(McjObj* self) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    bi->idx = bi->breaks.size() - 1;
+    return bi->breaks[bi->idx];
+}
+int32_t rt_BreakIterator_current(McjObj* self) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    return bi->breaks[bi->idx];
+}
+int32_t rt_BreakIterator_next(McjObj* self) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    if (bi->idx + 1 >= bi->breaks.size()) return -1;
+    return bi->breaks[++bi->idx];
+}
+int32_t rt_BreakIterator_next_I(McjObj* self, int32_t n) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    if (n == 0) return bi->breaks[bi->idx];
+    if (n > 0) {
+        size_t un = static_cast<size_t>(n);
+        if (un >= bi->breaks.size() - bi->idx) {
+            bi->idx = bi->breaks.size() - 1;
+            return -1;
+        }
+        bi->idx += un;
+        return bi->breaks[bi->idx];
+    }
+    size_t un = static_cast<size_t>(-static_cast<int64_t>(n));
+    if (un > bi->idx) {
+        bi->idx = 0;
+        return -1;
+    }
+    bi->idx -= un;
+    return bi->breaks[bi->idx];
+}
+int32_t rt_BreakIterator_previous(McjObj* self) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    if (bi->idx == 0) return -1;
+    return bi->breaks[--bi->idx];
+}
+int32_t rt_BreakIterator_following(McjObj* self, int32_t offset) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    if (offset < 0 || offset > bi->breaks.back()) mcj_throw_iae("offset out of bounds");
+    auto it = std::upper_bound(bi->breaks.begin(), bi->breaks.end(), offset);
+    if (it == bi->breaks.end()) {
+        bi->idx = bi->breaks.size() - 1;
+        return -1;
+    }
+    bi->idx = static_cast<size_t>(it - bi->breaks.begin());
+    return *it;
+}
+int32_t rt_BreakIterator_preceding(McjObj* self, int32_t offset) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    if (offset < 0 || offset > bi->breaks.back()) mcj_throw_iae("offset out of bounds");
+    auto it = std::lower_bound(bi->breaks.begin(), bi->breaks.end(), offset);
+    if (it == bi->breaks.begin()) {
+        bi->idx = 0;
+        return -1;
+    }
+    --it;
+    bi->idx = static_cast<size_t>(it - bi->breaks.begin());
+    return *it;
+}
+int32_t rt_BreakIterator_isBoundary(McjObj* self, int32_t offset) {
+    auto* bi = static_cast<McjBreakIteratorObj*>(mcj_check_null(self));
+    if (offset < 0 || offset > bi->breaks.back()) mcj_throw_iae("offset out of bounds");
+    auto it = std::lower_bound(bi->breaks.begin(), bi->breaks.end(), offset);
+    if (it != bi->breaks.end() && *it == offset) {
+        bi->idx = static_cast<size_t>(it - bi->breaks.begin());
+        return 1;
+    }
+    bi->idx = (it == bi->breaks.end()) ? (bi->breaks.size() - 1) : static_cast<size_t>(it - bi->breaks.begin());
     return 0;
 }
