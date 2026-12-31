@@ -1395,6 +1395,16 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string ci_p = llvm_emit_ci_ptr(em, ctx, bm->owner, "");
                 em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr");
                 std::string inst = llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr %self, ptr " + ci_p, "");
+                if (ctx.open_world && bm->owner == "java/util/Enumeration") {
+                    // The runtime represents ZipFile.entries(), Hashtable.keys(),
+                    // etc. with an Iterator, and the Enumeration adapters consume
+                    // precisely that representation. It lacks an Enumeration CI.
+                    auto it = llvm_emit_ci_ptr(em, ctx, "java/util/Iterator", "");
+                    auto match = llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr %self, ptr " + it, "");
+                    auto either = em.next_reg();
+                    em.body() << "  " << either << " = or i32 " << inst << ", " << match << "\n";
+                    inst = either;
+                }
                 std::string ok = em.next_reg();
                 std::string id = std::to_string(em.next_tu_id());
                 std::string bb_hit = "bm_h_" + id, bb_nxt = "bm_n_" + id;
