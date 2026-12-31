@@ -157,7 +157,7 @@ std::string aot_lambda_sam_fn_name(int32_t id, size_t bridge_idx_or_max) {
 // AotContext Implementation
 // ============================================================================
 
-AotContext::AotContext(const AotProgram& program) : program_(program) {
+AotContext::AotContext(const AotProgram& program, AotOptFlags flags) : opts(flags), program_(program) {
     for (const auto& c : program_.classes) {
         cls_map_[c.name] = &c;
     }
@@ -185,7 +185,10 @@ AotContext::AotContext(const AotProgram& program) : program_(program) {
             for (auto* sub : ch->second) number(sub);
         range.count = next_cid_ - range.first;
     };
-    for (const auto* c : topo_order_) number(c);
+    for (const auto* c : topo_order_) {
+        if (opts.devirt) number(c);
+        else class_ranges_[c->name] = {next_cid_++, 0};
+    }
 
     init_builtins();
 }
@@ -1270,7 +1273,7 @@ void AotContext::build_dispatch_tables() {
                         // Analyze once per declared receiver, not once per use in every TU.
                         // A shared dispatcher is still generated if *any* unresolved site,
                         // lambda body or annotation needs it.
-                        if (find_class(o)) {
+                        if (opts.devirt && find_class(o)) {
                             auto [it, fresh] = call_targets_.try_emplace(ScopedVdispKey{o, n, dc});
                             if (fresh) it->second = analyze_virtual_targets(o, n, dc, pp_owner);
                             if (it->second.primary) {
@@ -1330,6 +1333,105 @@ void AotContext::build_dispatch_tables() {
         }
     }
     vdisp_list_.assign(vdisp_keys_.begin(), vdisp_keys_.end());
+    if (opts.subtype_bitmap) build_subtype_bitmap();
+    if (opts.nothrow_frame) analyze_nothrow();
+}
+
+// Rows and columns cover retained user classes only. Additional runtime IDs
+// (including lambda/annotation implementations) must use the runtime check.
+void AotContext::build_subtype_bitmap() {
+    const size_t count = topo_order_.size();
+    if (!count || count > 65536) return;
+    const size_t stride = subtype_stride();
+    subtype_bits_.assign(count * stride, 0);
+    for (const auto* cls : topo_order_) {
+        auto* row = subtype_bits_.data() + (user_cid(cls->name) - first_user_cid) * stride;
+        if (int32_t parent = user_cid(cls->super_name)) {
+            // Topological order guarantees the superclass row is complete.
+            const auto* inherited = subtype_bits_.data() + (parent - first_user_cid) * stride;
+            if (row != inherited) std::memcpy(row, inherited, stride);
+        }
+        auto set = [&](const std::string& name) {
+            if (int32_t cid = user_cid(name)) {
+                size_t col = cid - first_user_cid;
+                row[col / 8] |= uint8_t(1u << (col % 8));
+            }
+        };
+        set(cls->name);
+        for (const auto& iface : all_superifaces_.at(cls->name)) set(iface);
+    }
+}
+
+// A deliberately small proof language: straight-line numeric operations,
+// resolved `this` fields, and zero-argument calls on the same `this` to
+// previously proven methods. Reject even potentially throwing paths, all
+// class initialization, native calls, monitors, handler edges and recursion.
+// McjStackFrame is a diagnostic chain; STW scans native stacks separately.
+void AotContext::analyze_nothrow() {
+    struct Candidate { const ParsedMethod* method; std::vector<const ParsedMethod*> dependencies; };
+    std::vector<Candidate> pending;
+    for (const auto* cls : topo_order_) for (const auto& m : cls->methods) {
+        if (!m.has_code || m.code.bytecode.empty() || !m.code.exceptions.empty() ||
+            (m.access_flags & (ACC_SYNCHRONIZED | ACC_NATIVE)) || m.name == "<clinit>" ||
+            !is_method_compiled(*cls, m)) continue;
+        const auto& bc = m.code.bytecode;
+        Candidate candidate{&m, {}};
+        bool safe = true;
+        uint8_t prev = 0;
+        for (size_t pc = 0; safe && pc < bc.size();) {
+            size_t len = aot_jvm_insn_len(bc, pc);
+            if (!len || pc + len > bc.size()) { safe = false; break; }
+            uint8_t op = bc[pc];
+            bool on_this = !(m.access_flags & ACC_STATIC) && prev == 0x2a;
+            // No stores (including overwriting local 0), no branch targets.
+            if (op <= 0x11 || (op >= 0x15 && op <= 0x2d) ||
+                (op >= 0x57 && op <= 0x83 && op != 0x6c && op != 0x6d && op != 0x70 && op != 0x71) ||
+                (op >= 0x85 && op <= 0x98) || (op >= 0xac && op <= 0xb1)) {
+                // Pure loads, constants, stack operations, arithmetic and returns.
+            } else if (op >= 0x12 && op <= 0x14) {
+                size_t idx = op == 0x12 ? bc[pc + 1] : (bc[pc + 1] << 8) | bc[pc + 2];
+                safe = idx < cls->cp.size() && cls->cp[idx].tag >= CP_INTEGER && cls->cp[idx].tag <= CP_DOUBLE;
+            } else if (on_this && (op == 0xb4 || op == 0xb6 || op == 0xb7 || op == 0xb9)) {
+                auto ref = cls->cp_member_ref((bc[pc+1] << 8) | bc[pc+2]);
+                if (op == 0xb4) {
+                    std::string resolved;
+                    safe = resolve_field(ref.owner, ref.name, ref.desc, false, resolved);
+                } else {
+                    if (!ref.desc.starts_with("()")) { safe = false; break; }
+                    const ParsedClass* target = op == 0xb7
+                        ? resolve_special_impl(*cls, ref.owner, ref.name, ref.desc)
+                        : find_private_method_owner(ref.owner, ref.name, ref.desc);
+                    if (!target && op != 0xb7) {
+                        auto targets = virtual_targets(ref.owner, ref.name, ref.desc);
+                        if (!targets.secondary) target = targets.primary;
+                    }
+                    safe = false;
+                    if (target) for (const auto& called : target->methods) {
+                        if (called.name == ref.name && called.descriptor == ref.desc) {
+                            candidate.dependencies.push_back(&called);
+                            safe = true;
+                            break;
+                        }
+                    }
+                }
+            } else safe = false;
+            prev = op;
+            pc += len;
+        }
+        if (!safe) continue;
+        if (candidate.dependencies.empty()) nothrow_.insert(&m);
+        else pending.push_back(std::move(candidate));
+    }
+    // Least fixed point: cycles never become trusted by assuming themselves.
+    size_t previous;
+    do {
+        previous = nothrow_.size();
+        for (const auto& method : pending) {
+            if (std::all_of(method.dependencies.begin(), method.dependencies.end(),
+                            [&](auto* fn) { return nothrow_.contains(fn); }))
+                nothrow_.insert(method.method);
+        }
+    } while (previous != nothrow_.size());
 }
 
 bool AotContext::class_has_superiface(const std::string& cls_name, const std::string& target_iface) const {

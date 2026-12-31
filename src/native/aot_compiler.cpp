@@ -413,6 +413,43 @@ HostClangToolchain detect_host_clang() {
     return cached;
 }
 
+// Keep the bitcode writer, archive indexer and linker in the same toolchain.
+// In particular, don't borrow an older NDK's lld to read newer host bitcode.
+bool configure_thinlto(const AotOptions& opts, const std::string& clangxx,
+                       std::string& ar_tool, std::string& ld_name,
+                       std::string& ld_extra, std::string& err_out) {
+    std::error_code ec;
+    fs::path bin = fs::weakly_canonical(clangxx, ec).parent_path();
+    if (is_exec_file(bin / "llvm-ar")) ar_tool = (bin / "llvm-ar").string();
+    if (ar_tool == "ar" || !is_exec_file(ar_tool)) {
+        err_out = "ThinLTO requires llvm-ar matching " + clangxx + " (or disable with --aot-opt=-thinlto)";
+        return false;
+    }
+
+    ld_extra += " -O" + std::to_string(opts.opt_level) + " -flto=thin";
+    if (is_exec_file(bin / "ld.lld") || !find_in_path("ld.lld").empty()) {
+        ld_name = "lld";
+        ld_extra += " -fuse-ld=lld";
+        if (opts.opt_flags.aggressive_inline) ld_extra += " -Wl,-mllvm,-inline-threshold=500";
+    } else {
+        // On Linux the Clang package may ship LLVMgold.so but not lld.
+        // Clang supplies the plugin to GNU gold/bfd when passed -flto=thin.
+        std::string plugin;
+        if (opts.target != "host" ||
+            !run_shell_cmd("\"" + clangxx + "\" -print-file-name=LLVMgold.so", plugin) ||
+            !fs::is_regular_file(trim(plugin), ec)) {
+            err_out = "ThinLTO requires ld.lld or a host linker with LLVMgold.so matching " + clangxx +
+                      " (or disable with --aot-opt=-thinlto)";
+            return false;
+        }
+        ld_name = !find_in_path("ld.gold").empty() ? "gold" : "bfd";
+        ld_extra += " -fuse-ld=" + ld_name;
+        if (opts.opt_flags.aggressive_inline) ld_extra += " -Wl,-plugin-opt=-inline-threshold=500";
+    }
+    if (opts.jobs > 0) ld_extra += " -Wl,-plugin-opt=jobs=" + std::to_string(opts.jobs);
+    return true;
+}
+
 std::string locate_runtime_dir() {
     if (const char* env = std::getenv("MCJ_RUNTIME_DIR"); env && *env) {
         std::error_code ec;
@@ -467,6 +504,7 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
                                const std::string& gcc_dir_flag,
                                const std::string& ar_tool,
                                const std::string& rt_def_flags,
+                               const std::string& backend_key,
                                uint64_t rt_hdr_hash,
                                const AotOptions& opts,
                                std::string& lib_path_out,
@@ -482,7 +520,7 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
     }
     std::sort(rt_cpps.begin(), rt_cpps.end());
 
-    uint64_t h = fnv1a_64("llvm-rt|" + opts.target + "|" + clangxx + "|" + gcc_dir_flag +
+    uint64_t h = fnv1a_64("llvm-rt|" + backend_key + "|" + opts.target + "|" + clangxx + "|" + gcc_dir_flag +
                           "|O" + std::to_string(opts.opt_level) + "|gc=" + opts.gc_mode + "|" + rt_def_flags +
                           (opts.shared_lib ? "|pic|" : "|nopic|") + hex64(rt_hdr_hash));
     for (const auto& f : rt_cpps) {
@@ -494,7 +532,8 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
 
     fs::path cache_dir = fs::path(get_cache_dir()) / "aot-rt";
     fs::create_directories(cache_dir, ec);
-    fs::path lib_p = cache_dir / ("libmcj_rt_llvm_" + opts.target + "_O" + std::to_string(opts.opt_level) +
+    std::string lib_prefix = opts.opt_flags.thinlto ? "libmcj_rt_lto_" : "libmcj_rt_llvm_";
+    fs::path lib_p = cache_dir / (lib_prefix + opts.target + "_O" + std::to_string(opts.opt_level) +
                                   "_gc" + opts.gc_mode + "_" + hex64(h) + ".a");
     if (fs::is_regular_file(lib_p, ec) && fs::file_size(lib_p, ec) > 0) {
         lib_path_out = lib_p.string();
@@ -503,10 +542,6 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
 
     fs::path obj_dir = cache_dir / ("obj_llvm_" + hex64(h) + "_" + std::to_string(::getpid()));
     fs::create_directories(obj_dir, ec);
-
-    std::string extra_c = (opts.target == "android-arm64")
-        ? (opts.shared_lib ? " -fPIC" : " -fPIE")
-        : (opts.shared_lib ? " -fPIC" : " -march=native");
 
     // Largest-first LPT scheduling
     std::vector<size_t> order(rt_cpps.size());
@@ -527,7 +562,7 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
         std::string obj = (obj_dir / (rt_cpps[i].stem().string() + ".o")).string();
         objs[i] = obj;
         std::string cmd = "\"" + clangxx + "\"" + gcc_dir_flag + " -std=c++20 -O" + std::to_string(opts.opt_level) +
-                          rt_def_flags + extra_c + " -I\"" + rt_dir + "\" -c \"" + rt_cpps[i].string() +
+                          rt_def_flags + " -I\"" + rt_dir + "\" -c \"" + rt_cpps[i].string() +
                           "\" -o \"" + obj + "\"";
         std::string log;
         if (!run_shell_cmd(cmd, log)) {
@@ -632,6 +667,11 @@ bool compile_program_to_native(
         return false;
     }
 
+    if (opts.opt_flags.native_cpu && opts.target != "host") {
+        err_out = "--aot-opt=+native-cpu is only supported for --target host";
+        return false;
+    }
+
     int gc_mode_val = 1;
     if (opts.gc_mode.empty() || opts.gc_mode == "stw") {
         gc_mode_val = 1;
@@ -657,7 +697,23 @@ bool compile_program_to_native(
     double ms_verify = t_verify.elapsed_ms();
 
     // Pass 1 (early, fail-fast): Context, Indy discovery, closed-world forbidden API refusal & dep detection
-    AotContext ctx(program);
+    AotContext ctx(program, opts.opt_flags);
+    auto report_passes = [&] {
+        if (!opts.stats) return;
+        const auto& st = ctx.stats;
+        std::cerr << "[mcj aot] aot_opts=" << format_aot_opt_flags(ctx.opts)
+                  << " mask=" << ctx.opts.mask() << "\n"
+                  << "[mcj aot] devirt: direct=" << st.direct << " bimorphic=" << st.bimorphic
+                  << " getters=" << st.getters << " intervals=" << st.intervals
+                  << " builtin_caches=" << st.cached_dispatchers
+                  << "; ir-meta: nonnull_this=" << st.nonnull_this << " fresh_decls=" << st.alloc_returns
+                  << " cold_edges=" << st.cold_edges
+                  << "; nothrow-frame: elided=" << st.frames_elided
+                  << "; subtype-bitmap: sites=" << st.bitmap_sites << " bytes=" << ctx.subtype_bits().size()
+                  << "; flat-vtable: tables=" << st.flat_tables << " bytes=" << st.flat_bytes
+                  << "; thinlto=" << ctx.opts.thinlto << " aggressive-inline=" << ctx.opts.aggressive_inline
+                  << " native-cpu=" << ctx.opts.native_cpu << "\n";
+    };
     aot_discover_indy_sites(ctx);
     if (!ctx.check_forbidden_apis(err_out)) {
         return false;
@@ -710,9 +766,11 @@ bool compile_program_to_native(
         ar_tool = tc.ar;
         gcc_dir_flag = tc.gcc_dir_flag;
         target_triple = tc.triple;
-        cc_extra = opts.shared_lib ? " -fPIC" : " -march=native";
+        cc_extra = opts.shared_lib ? " -fPIC" : "";
         ld_name = tc.ld_name;
-        ld_extra = (opts.shared_lib ? " -shared -fPIC" : " -march=native") + tc.ld_flag + " -pthread -lz";
+        ld_extra = opts.shared_lib ? " -shared -fPIC" : "";
+        if (!opts.opt_flags.thinlto) ld_extra += tc.ld_flag;
+        ld_extra += " -pthread -lz";
 
         std::error_code ossl_ec;
         bool sys_openssl = fs::is_regular_file("/usr/include/openssl/evp.h", ossl_ec);
@@ -732,8 +790,33 @@ bool compile_program_to_native(
             ld_extra += " \"" + ossl_lib + "\"";
         }
     }
+
+    // Runtime C++ and generated IR use identical backend options. Include even
+    // IR-only passes in both cache keys for unambiguous per-pass comparisons.
+    std::string backend_key = "opts=" + std::to_string(opts.opt_flags.mask());
+    if (!opts.emit_llvm_only) {
+        if (opts.opt_flags.native_cpu) {
+            cc_extra += " -march=native";
+            ld_extra += " -march=native";
+            // A shared cache may be used from different CPUs. Hash Clang's
+            // resolved target CPU/features, not just the literal 'native'.
+            std::string native;
+            if (!run_shell_cmd("\"" + clang_bin + "\" -march=native -### -S -emit-llvm -x c /dev/null -o -", native)) {
+                err_out = "Failed to resolve -march=native:\n" + native;
+                return false;
+            }
+            backend_key += "|cpu=" + hex64(fnv1a_64(native));
+        }
+        if (opts.opt_flags.aggressive_inline) {
+            cc_extra += " -mllvm -inline-threshold=500 -mllvm -inlinehint-threshold=1000";
+        }
+        if (opts.opt_flags.thinlto) {
+            cc_extra += " -flto=thin";
+            if (!configure_thinlto(opts, clangxx_bin, ar_tool, ld_name, ld_extra, err_out)) return false;
+        }
+    }
     std::string layout_def_flags = gc_flag + (has_openssl ? " -DMCJ_HAS_OPENSSL=1" : " -DMCJ_HAS_OPENSSL=0");
-    std::string rt_def_flags = layout_def_flags + ossl_inc_flag;
+    std::string rt_def_flags = layout_def_flags + ossl_inc_flag + cc_extra;
     uint64_t rt_hdr_hash = hash_runtime_headers(rt_dir);
 
     // Run TargetLayout probe + libmcj_rt.a check/build in parallel (skip libmcj_rt.a for --emit-llvm)
@@ -752,7 +835,7 @@ bool compile_program_to_native(
                                              opts, target_layout, layout_err);
         });
         rt_ok = ensure_runtime_static_lib(rt_dir, clangxx_bin, gcc_dir_flag, ar_tool, rt_def_flags,
-                                          rt_hdr_hash, opts, rt_lib_path, rt_err);
+                                          backend_key, rt_hdr_hash, opts, rt_lib_path, rt_err);
         lay_thr.join();
     }
     double ms_rt = t_rt.elapsed_ms();
@@ -767,7 +850,7 @@ bool compile_program_to_native(
 
     // Single-file --emit-llvm / --emit-ir mode
     if (opts.emit_llvm_only) {
-        LlvmTuEmitter em(target_triple);
+        LlvmTuEmitter em(target_triple, ctx);
         llvm_emit_dispatch_preamble(em, ctx, layout_table);
         llvm_emit_vdisp_range(em, ctx, layout_table, 0, ctx.vdisp_count());
         for (const auto* c : ctx.topo_order()) {
@@ -777,6 +860,7 @@ bool compile_program_to_native(
         }
         llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib, opts.embed_resources, true);
         std::string ll_src = em.finish();
+        report_passes();
         if (!write_file_bytes(opts.output_path, reinterpret_cast<const uint8_t*>(ll_src.data()), ll_src.size())) {
             err_out = "failed to write LLVM IR output: " + opts.output_path;
             return false;
@@ -819,7 +903,7 @@ bool compile_program_to_native(
 
     std::vector<GeneratedTu> tus;
     if (!multi_tu) {
-        LlvmTuEmitter em(target_triple);
+        LlvmTuEmitter em(target_triple, ctx);
         llvm_emit_dispatch_preamble(em, ctx, layout_table);
         llvm_emit_vdisp_range(em, ctx, layout_table, 0, ctx.vdisp_count());
         for (const auto* c : ctx.topo_order()) {
@@ -934,7 +1018,7 @@ bool compile_program_to_native(
         tus.resize(1 + n_disp + n_units);
 
         parallel_for(tus.size(), [&](size_t idx) {
-            LlvmTuEmitter em(target_triple);
+            LlvmTuEmitter em(target_triple, ctx);
             if (idx == 0) {
                 tus[idx].name = "aot_meta.ll";
                 llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib, opts.embed_resources, false);
@@ -967,12 +1051,13 @@ bool compile_program_to_native(
         }, eff_jobs);
     }
     double ms_gen = t_gen2.elapsed_ms();
+    report_passes();
 
     // Per-TU 128-bit FNV-1a .o disk cache (ZERO shared header invalidation!)
     std::error_code ec;
     fs::path obj_cache_root = fs::path(get_cache_dir()) / "aot-obj-llvm" /
         (opts.target + "_O" + std::to_string(opts.opt_level) + "_gc" + opts.gc_mode);
-    std::string key_prefix = "llvm|" + clang_bin + "|" + opts.target + "|O" + std::to_string(opts.opt_level) +
+    std::string key_prefix = "llvm|" + backend_key + "|" + clang_bin + "|" + opts.target + "|O" + std::to_string(opts.opt_level) +
                              "|gc=" + opts.gc_mode + (opts.shared_lib ? "|pic|" : "|nopic|") + cc_extra + "|";
 
     std::vector<size_t> misses;
@@ -1124,7 +1209,10 @@ bool compile_program_to_native(
     }
     if (created_work_dir && !keep_ir) fs::remove_all(work_dir, ec);
     if (!ok) {
-        err_out = "Native backend linking failed:\n" + ld_out;
+        err_out = opts.opt_flags.thinlto
+            ? "ThinLTO linking failed with " + ld_name + "; install ld.lld matching " + clangxx_bin +
+              " or disable with --aot-opt=-thinlto:\n" + ld_out
+            : "Native backend linking failed:\n" + ld_out;
         return false;
     }
 

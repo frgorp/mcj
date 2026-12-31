@@ -99,7 +99,13 @@ private:
 // Self-contained per-TU opaque-pointer LLVM IR emitter (thread-safe: one instance per worker TU).
 class LlvmTuEmitter {
 public:
-    explicit LlvmTuEmitter(std::string target_triple);
+    LlvmTuEmitter(std::string target_triple, const AotContext& ctx);
+    const char* cold_edge(bool true_is_cold) const {
+        if (!ctx_.opts.ir_meta) return "";
+        ctx_.stats.cold_edges.fetch_add(1, std::memory_order_relaxed);
+        return true_is_cold ? ", !prof !0" : ", !prof !1";
+    }
+    const char* immutable_load() const { return ctx_.opts.ir_meta ? ", !invariant.load !2" : ""; }
 
     std::ostringstream& body() { return body_; }
 
@@ -141,6 +147,7 @@ public:
     std::string finish() const;
 
 private:
+    const AotContext& ctx_;
     std::string triple_;
     uint32_t reg_counter_ = 0;
     uint32_t tu_counter_ = 0;

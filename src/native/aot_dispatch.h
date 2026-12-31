@@ -3,6 +3,7 @@
 #include "classpath/class_reader.h"
 #include "native/aot_types.h"
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <ostream>
@@ -154,10 +155,23 @@ std::string aot_lambda_ci_name(int32_t id);
 std::string aot_lambda_factory_name(int32_t id);
 std::string aot_lambda_sam_fn_name(int32_t id, size_t bridge_idx_or_max);
 
+// Only the counters are mutable during parallel IR emission.
+struct AotPassStats {
+    std::atomic<size_t> direct{0}, bimorphic{0}, getters{0}, intervals{0}, cached_dispatchers{0};
+    std::atomic<size_t> nonnull_this{0}, alloc_returns{0}, cold_edges{0};
+    std::atomic<size_t> frames_elided{0}, bitmap_sites{0}, flat_tables{0}, flat_bytes{0};
+};
+
 // Whole-program AOT analysis & dispatch context shared across aot_compiler, aot_dispatch, aot_indy, aot_llvm*.
 class AotContext {
 public:
-    explicit AotContext(const AotProgram& program);
+    explicit AotContext(const AotProgram& program, AotOptFlags flags = {});
+    const AotOptFlags opts;
+    mutable AotPassStats stats;
+    static constexpr int32_t first_user_cid = 1000;
+    size_t subtype_stride() const { return (topo_order_.size() + 7) / 8; }
+    const std::vector<uint8_t>& subtype_bits() const { return subtype_bits_; }
+    bool nothrow_method(const ParsedMethod& method) const { return nothrow_.contains(&method); }
 
     const AotProgram& program() const { return program_; }
     const std::vector<const ParsedClass*>& topo_order() const { return topo_order_; }
@@ -295,7 +309,11 @@ private:
     std::unordered_map<std::string, const ParsedClass*> cls_map_;
     std::vector<const ParsedClass*> topo_order_;
     std::unordered_map<std::string, ClassRange> class_ranges_;
-    int32_t next_cid_ = 1000;
+    int32_t next_cid_ = first_user_cid;
+    std::vector<uint8_t> subtype_bits_;
+    std::unordered_set<const ParsedMethod*> nothrow_;
+    void build_subtype_bitmap();
+    void analyze_nothrow();
 
     std::unordered_map<std::string, BuiltinClassSpec> builtin_classes_;
     std::vector<BuiltinMethodSpec> builtin_methods_;

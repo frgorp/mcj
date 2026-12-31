@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <sstream>
@@ -381,7 +382,7 @@ void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const Ll
     em.body() << "define void @" << clinit_sym << "() uwtable {\nentry:\n"
               << "  %st = load atomic i32, ptr @" << st_sym << " acquire, align 4\n"
               << "  %done = icmp eq i32 %st, 2\n"
-              << "  br i1 %done, label %r, label %slow\n"
+              << "  br i1 %done, label %r, label %slow" << em.cold_edge(false) << "\n"
               << "r:\n"
               << "  ret void\n"
               << "slow:\n"
@@ -885,7 +886,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             em.body() << "  " << gp << " = getelementptr inbounds ptr, ptr @" << ifaces_sym << ", i64 " << idx << "\n"
                       << "  " << cur << " = load ptr, ptr " << gp << ", align 8\n"
                       << "  " << is_n << " = icmp eq ptr " << cur << ", null\n"
-                      << "  br i1 " << is_n << ", label %li_i_" << id << ", label %li_d_" << id << "\n"
+                      << "  br i1 " << is_n << ", label %li_i_" << id << ", label %li_d_" << id << em.cold_edge(true) << "\n"
                       << "li_i_" << id << ":\n";
             std::string ip = llvm_emit_ci_ptr(em, ctx, inf_name, "");
             em.body() << "  store ptr " << ip << ", ptr " << gp << ", align 8\n"
@@ -898,7 +899,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             std::string v0 = em.next_reg(), ok = em.next_reg();
             em.body() << "  " << v0 << " = load atomic ptr, ptr " << sg << " acquire, align 8\n"
                       << "  " << ok << " = icmp ne ptr " << v0 << ", null\n"
-                      << "  br i1 " << ok << ", label %done, label %init\n"
+                      << "  br i1 " << ok << ", label %done, label %init" << em.cold_edge(false) << "\n"
                       << "init:\n";
             // Register static root BEFORE allocating/publishing so STW GC can never observe
             // an unregistered singleton in @.lam_sing.* (closes the post-cmpxchg GC race).
@@ -961,7 +962,7 @@ void llvm_emit_anno_preamble(LlvmTuEmitter& em, const AotContext& ctx, const Llv
                   << "  br i1 %same, label %ret1, label %chk_nn\n"
                   << "chk_nn:\n"
                   << "  %nn = icmp ne ptr %other, null\n"
-                  << "  br i1 %nn, label %chk_k, label %ret0\n"
+                  << "  br i1 %nn, label %chk_k, label %ret0" << em.cold_edge(false) << "\n"
                   << "chk_k:\n"
                   << "  %kp1 = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
                   << "  %k1 = load ptr, ptr %kp1, align 8\n"
@@ -1032,6 +1033,78 @@ void llvm_emit_dispatch_preamble(LlvmTuEmitter& em, const AotContext& ctx, const
 // Sharded Virtual Dispatchers (vdisp_*)
 // ============================================================================
 
+namespace {
+
+struct VdispCase {
+    int32_t cid;
+    std::string label;
+    std::string target_fn; // non-empty for normal call
+    int kind = 0;          // 0=normal fn call, 1=anno annotationType(), 2=anno attr getter
+    int32_t anno_id = 0;
+    uint32_t attr_off = 0;
+    bool attr_is_array = false;
+    std::string anno_internal;
+};
+
+void emit_dispatch_tail(LlvmTuEmitter& em, const std::string& rty, const std::string& callee,
+                        const std::string& args) {
+    if (rty == "void") {
+        em.body() << "  tail call void " << callee << "(" << args << ")\n  ret void\n";
+    } else {
+        std::string rv = em.next_reg();
+        em.body() << "  " << rv << " = tail call " << rty << " " << callee << "(" << args << ")\n"
+                  << "  ret " << rty << " " << rv << "\n";
+    }
+}
+
+// Only ordinary calls have a uniform ABI. Leave annotation proxy actions in
+// the switch, reached on either an out-of-range ID or a hole in the table.
+bool try_emit_flat_vtable(LlvmTuEmitter& em, const AotContext& ctx, size_t vi,
+                          const std::vector<VdispCase>& cases, const std::string& rty, const std::string& args) {
+    constexpr size_t kMinTargets = 4;
+    if (!ctx.opts.flat_vtable || cases.size() < kMinTargets) return false;
+    // Inherited implementations may cover many classes with one target.
+    std::unordered_set<std::string_view> targets;
+    int32_t lo = cases.front().cid, hi = lo;
+    for (const auto& ci : cases) {
+        if (targets.size() < kMinTargets) targets.insert(ci.target_fn);
+        lo = std::min(lo, ci.cid);
+        hi = std::max(hi, ci.cid);
+    }
+    if (targets.size() < kMinTargets) return false;
+
+    std::vector<std::string_view> slots(hi - lo + 1);
+    for (const auto& ci : cases) slots[ci.cid - lo] = ci.target_fn;
+    std::string table = "@.vtable." + std::to_string(vi);
+    std::ostringstream def;
+    def << table << " = private unnamed_addr constant [" << slots.size() << " x ptr] [";
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (i) def << ", ";
+        if (slots[i].empty()) def << "ptr null";
+        else def << "ptr @" << slots[i];
+    }
+    def << "], align 8";
+    em.add_module_global(def.str());
+    ctx.stats.flat_tables.fetch_add(1, std::memory_order_relaxed);
+    ctx.stats.flat_bytes.fetch_add(slots.size() * 8, std::memory_order_relaxed);
+
+    // Wrapping subtraction and an unsigned compare reject both ends before GEP.
+    em.body() << "  %slot = sub i32 %cid, " << lo << "\n"
+              << "  %in_range = icmp ult i32 %slot, " << slots.size() << "\n"
+              << "  br i1 %in_range, label %flat_load, label %fallback\n"
+              << "flat_load:\n"
+              << "  %slot_ptr = getelementptr inbounds ptr, ptr " << table << ", i32 %slot\n"
+              << "  %target = load ptr, ptr %slot_ptr, align 8\n"
+              << "  %found = icmp ne ptr %target, null\n"
+              << "  br i1 %found, label %flat_call, label %fallback" << em.cold_edge(false) << "\n"
+              << "flat_call:\n";
+    emit_dispatch_tail(em, rty, "%target", args);
+    em.body() << "fallback:\n";
+    return true;
+}
+
+} // namespace
+
 void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
                            size_t begin, size_t end) {
     const auto& vlist = ctx.vdisp_list();
@@ -1055,7 +1128,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         std::string npe_s = em.intern_cstr("Null receiver in virtual call " + vk.name);
         em.decl_fn("mcjc_throw_npe", "void", "ptr", false, true, false);
         em.body() << "  %isnull = icmp eq ptr %self, null\n"
-                  << "  br i1 %isnull, label %npe, label %disp\n"
+                  << "  br i1 %isnull, label %npe, label %disp" << em.cold_edge(true) << "\n"
                   << "npe:\n"
                   << "  call void @mcjc_throw_npe(ptr " << npe_s << ")\n"
                   << "  unreachable\n"
@@ -1063,7 +1136,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                   << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
                   << "  %klass = load ptr, ptr %kp, align 8\n"
                   << "  %cidp = getelementptr inbounds i8, ptr %klass, i64 " << lay.target().off_ci_cls_id << "\n"
-                  << "  %cid = load i32, ptr %cidp, align 4\n";
+                  << "  %cid = load i32, ptr %cidp, align 4" << em.immutable_load() << "\n";
 
         std::string call_args = "ptr %self";
         for (size_t i = 0; i < params.size(); ++i) {
@@ -1076,18 +1149,8 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             decl_owner = dit->second;
         }
 
-        // Collect all switch cases (cid -> action)
-        struct CaseItem {
-            int32_t cid;
-            std::string label;
-            std::string target_fn; // non-empty for normal call
-            int kind = 0;          // 0=normal fn call, 1=anno annotationType(), 2=anno attr getter
-            int32_t anno_id = 0;
-            uint32_t attr_off = 0;
-            bool attr_is_array = false;
-            std::string anno_internal;
-        };
-        std::vector<CaseItem> cases;
+        // Collect all dispatch cases (cid -> action).
+        std::vector<VdispCase> cases;
         std::unordered_set<int32_t> seen_cids;
 
         MethodSigKey sig_key{vk.name, vk.desc};
@@ -1140,6 +1203,11 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     cases.push_back({lam.cls_id, "c_" + std::to_string(lam.cls_id), fn, 0, 0, 0, false, ""});
                 }
             }
+        }
+
+        if (try_emit_flat_vtable(em, ctx, vi, cases, rty, call_args)) cases.clear();
+
+        if (vk.scope_pkg.empty()) {
             if (!ctx.anno_types().empty()) {
                 if (vk.name == "annotationType" && vk.desc == "()Ljava/lang/Class;") {
                     for (const auto& at : ctx.anno_types()) {
@@ -1159,23 +1227,18 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
         }
 
-        em.body() << "  switch i32 %cid, label %def [\n";
-        for (const auto& ci : cases) {
-            em.body() << "    i32 " << ci.cid << ", label %" << ci.label << "\n";
+        if (!cases.empty()) {
+            em.body() << "  switch i32 %cid, label %def [\n";
+            for (const auto& ci : cases) {
+                em.body() << "    i32 " << ci.cid << ", label %" << ci.label << "\n";
+            }
+            em.body() << "  ]\n";
         }
-        em.body() << "  ]\n";
 
         for (const auto& ci : cases) {
             em.body() << ci.label << ":\n";
             if (ci.kind == 0) {
-                if (rty == "void") {
-                    em.body() << "  tail call void @" << ci.target_fn << "(" << call_args << ")\n"
-                              << "  ret void\n";
-                } else {
-                    std::string rv = em.next_reg();
-                    em.body() << "  " << rv << " = tail call " << rty << " @" << ci.target_fn << "(" << call_args << ")\n"
-                              << "  ret " << rty << " " << rv << "\n";
-                }
+                emit_dispatch_tail(em, rty, "@" + ci.target_fn, call_args);
             } else if (ci.kind == 1) {
                 std::string tg = "g_anno_target_ci_" + std::to_string(ci.anno_id);
                 em.decl_global(tg, "ptr", false);
@@ -1184,7 +1247,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string fb = ci.label + "_fb", go = ci.label + "_go";
                 em.body() << "  " << t0 << " = load ptr, ptr @" << tg << ", align 8\n"
                           << "  " << is_n << " = icmp eq ptr " << t0 << ", null\n"
-                          << "  br i1 " << is_n << ", label %" << fb << ", label %" << go << "\n"
+                          << "  br i1 " << is_n << ", label %" << fb << ", label %" << go << em.cold_edge(true) << "\n"
                           << fb << ":\n";
                 std::string t1 = llvm_emit_ci_ptr(em, ctx, ci.anno_internal, "");
                 std::string co1 = em.next_reg();
@@ -1204,7 +1267,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     std::string nn = em.next_reg();
                     std::string bb_cl = ci.label + "_cl", bb_nu = ci.label + "_nu";
                     em.body() << "  " << nn << " = icmp ne ptr " << fv << ", null\n"
-                              << "  br i1 " << nn << ", label %" << bb_cl << ", label %" << bb_nu << "\n"
+                              << "  br i1 " << nn << ", label %" << bb_cl << ", label %" << bb_nu << em.cold_edge(false) << "\n"
                               << bb_cl << ":\n";
                     std::string clv = em.next_reg();
                     em.body() << "  " << clv << " = call ptr @mcjc_obj_virt_clone(ptr " << fv << ")\n"
@@ -1218,14 +1281,15 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         }
 
         // Default: builtin polymorphic fallbacks
-        em.body() << "def:\n";
+        if (!cases.empty()) em.body() << "def:\n";
         auto bms = ctx.find_all_builtin_virtuals(vk.name, vk.desc);
         // Overloaded collection signatures (e.g. size, isEmpty) can require
         // dozens of instanceof probes. Cache only successful builtin fallback
         // selections. The key is the immutable class, never a Java object.
-        // Keep the fast user-class switch above independent of this cache.
-        const bool cache_builtin = bms.size() >= 4;
+        // Keep user-class dispatch independent of this cache.
+        const bool cache_builtin = ctx.opts.devirt && bms.size() >= 4;
         if (cache_builtin) {
+            ctx.stats.cached_dispatchers.fetch_add(1, std::memory_order_relaxed);
             std::string cache = "@.dispatch_cache." + std::to_string(vi);
             em.add_module_global(cache + " = internal thread_local global [8 x {ptr, ptr}] zeroinitializer, align 8");
             em.body() << "  %index = and i32 %cid, 7\n"
@@ -1236,12 +1300,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                       << "  br i1 %hit, label %cached, label %lookup\n"
                       << "cached:\n"
                       << "  %fn = load ptr, ptr %fn_ptr, align 8\n";
-            if (rty == "void") {
-                em.body() << "  tail call void %fn(" << call_args << ")\n  ret void\n";
-            } else {
-                em.body() << "  %rv = tail call " << rty << " %fn(" << call_args << ")\n"
-                          << "  ret " << rty << " %rv\n";
-            }
+            emit_dispatch_tail(em, rty, "%fn", call_args);
             em.body() << "lookup:\n";
         }
         bool emitted_uncond = false;
@@ -1250,13 +1309,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             if (!emitted_owners.insert(bm->owner).second) continue;
             em.decl_fn(bm->cpp_fn, rty, param_sig);
             if (bm->owner == "java/lang/Object") {
-                if (rty == "void") {
-                    em.body() << "  tail call void @" << bm->cpp_fn << "(" << call_args << ")\n  ret void\n";
-                } else {
-                    std::string rv = em.next_reg();
-                    em.body() << "  " << rv << " = tail call " << rty << " @" << bm->cpp_fn << "(" << call_args << ")\n"
-                              << "  ret " << rty << " " << rv << "\n";
-                }
+                emit_dispatch_tail(em, rty, "@" + bm->cpp_fn, call_args);
                 emitted_uncond = true;
                 break;
             } else {
@@ -1273,13 +1326,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     em.body() << "  store ptr @" << bm->cpp_fn << ", ptr %fn_ptr, align 8\n"
                               << "  store ptr %klass, ptr %entry_ptr, align 8\n";
                 }
-                if (rty == "void") {
-                    em.body() << "  tail call void @" << bm->cpp_fn << "(" << call_args << ")\n  ret void\n";
-                } else {
-                    std::string rv = em.next_reg();
-                    em.body() << "  " << rv << " = tail call " << rty << " @" << bm->cpp_fn << "(" << call_args << ")\n"
-                              << "  ret " << rty << " " << rv << "\n";
-                }
+                emit_dispatch_tail(em, rty, "@" + bm->cpp_fn, call_args);
                 em.body() << bb_nxt << ":\n";
             }
         }
@@ -1322,6 +1369,12 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
 void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
                          const std::string& main_cls, bool emit_exe_main,
                          bool embed_resources, bool emit_per_class_meta) {
+    const auto& bits = ctx.subtype_bits();
+    if (!bits.empty()) {
+        em.mark_defined_global("mcj_subtypes");
+        em.body() << "@mcj_subtypes = hidden constant [" << bits.size() << " x i8] "
+                  << llvm_escape_bytes(bits.data(), bits.size()) << ", align 64\n";
+    }
     if (emit_per_class_meta) {
         for (const auto* c : ctx.topo_order()) {
             llvm_emit_class_metadata(em, ctx, lay, *c);
@@ -1467,7 +1520,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
                             em.mark_defined_fn(efn);
                             em.body() << "define internal ptr @" << efn << "(ptr %c) uwtable {\nentry:\n"
                                       << "  %nn = icmp ne ptr %c, null\n"
-                                      << "  br i1 %nn, label %rd, label %nu\n"
+                                      << "  br i1 %nn, label %rd, label %nu" << em.cold_edge(false) << "\n"
                                       << "rd:\n"
                                       << "  %fp = getelementptr inbounds i8, ptr %c, i64 " << cal.attr_offsets[ai] << "\n"
                                       << "  %v = load ptr, ptr %fp, align 8\n"
@@ -1600,7 +1653,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
                       << "  %sel = extractvalue { ptr, i32 } %lp, 1\n"
                       << "  %tid = call i32 @llvm.eh.typeid.for(ptr @_ZTIP6McjObj)\n"
                       << "  %is_mcj = icmp eq i32 %sel, %tid\n"
-                      << "  br i1 %is_mcj, label %caught, label %rethrow\n"
+                      << "  br i1 %is_mcj, label %caught, label %rethrow" << em.cold_edge(false) << "\n"
                       << "caught:\n"
                       << "  %ex = call ptr @__cxa_begin_catch(ptr %exn)\n"
                       << "  call void @__cxa_end_catch()\n"
@@ -1635,7 +1688,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
                       << "  %sel = extractvalue { ptr, i32 } %lp, 1\n"
                       << "  %tid = call i32 @llvm.eh.typeid.for(ptr @_ZTIP6McjObj)\n"
                       << "  %is_mcj = icmp eq i32 %sel, %tid\n"
-                      << "  br i1 %is_mcj, label %caught, label %rethrow\n"
+                      << "  br i1 %is_mcj, label %caught, label %rethrow" << em.cold_edge(false) << "\n"
                       << "caught:\n"
                       << "  %ex = call ptr @__cxa_begin_catch(ptr %exn)\n"
                       << "  call void @__cxa_end_catch()\n"
