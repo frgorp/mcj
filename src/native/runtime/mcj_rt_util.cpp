@@ -2201,6 +2201,18 @@ void rt_Collection_clear(McjObj* self) {
     }
     if (l->unmodifiable) mcj_throw_uoe();
     ListLockGuard lg(l);
+    if (l->sub_root && l->sub_size >= 0) {
+        int32_t n = list_len(l); // validates ConcurrentModificationException even when empty
+        McjListBase* r = list_root(l);
+        if (n > 0) {
+            int32_t off = list_off(l);
+            { McjGcDeferGuard _gd; r->items.erase(r->items.begin() + off, r->items.begin() + off + n); }
+        }
+        if (n > 0 || (r->klass && r->klass->cls_id == MCJ_CID_ARRAYLIST)) {
+            list_bump_mod(l, -n);
+        }
+        return;
+    }
     { McjGcDeferGuard _gd; l->items.clear(); }
     ++l->mod_count;
 }
