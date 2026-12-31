@@ -991,19 +991,17 @@ struct MarkVisitor : McjGcVisitor {
     inline void visit_conservative(uintptr_t w) {
         // Interior-pointer-safe (like Boehm GC_all_interior_pointers): Clang -O3 routinely
         // keeps &obj->field (e.g. `add $0x20, %rax; jmp mcj_alloc`) and drops `obj`.
-        if (w >= heap_lo && w < heap_hi) {
-            if (g.radix.test_stw(w)) {
-                auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
-                if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
-                    uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
-                    if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
-                        uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
-                        uint32_t idx = mcj_gc_div_class(rel, s->size_class);
-                        if (idx < s->capacity) {
-                            uintptr_t obj_addr = reinterpret_cast<uintptr_t>(s) + kMcjGcSlabDataOff +
-                                                 static_cast<size_t>(idx) * s->slot_size;
-                            mark_slab_obj(s, reinterpret_cast<McjObj*>(obj_addr), idx);
-                        }
+        if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
+            auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+            if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+                uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
+                if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
+                    uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
+                    uint32_t idx = mcj_gc_div_class(rel, s->size_class);
+                    if (idx < s->capacity) {
+                        uintptr_t obj_addr = reinterpret_cast<uintptr_t>(s) + kMcjGcSlabDataOff +
+                                             static_cast<size_t>(idx) * s->slot_size;
+                        mark_slab_obj(s, reinterpret_cast<McjObj*>(obj_addr), idx);
                     }
                 }
             }
@@ -1117,19 +1115,17 @@ struct ParMarkVisitor : McjGcVisitor {
     }
 
     inline void visit_conservative(uintptr_t w) {
-        if (w >= heap_lo && w < heap_hi) {
-            if (g.radix.test_stw(w)) {
-                auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
-                if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
-                    uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
-                    if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
-                        uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
-                        uint32_t idx = mcj_gc_div_class(rel, s->size_class);
-                        if (idx < s->capacity) {
-                            uintptr_t obj_addr = reinterpret_cast<uintptr_t>(s) + kMcjGcSlabDataOff +
-                                                 static_cast<size_t>(idx) * s->slot_size;
-                            mark_slab_obj(s, reinterpret_cast<McjObj*>(obj_addr), idx);
-                        }
+        if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
+            auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+            if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+                uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
+                if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
+                    uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
+                    uint32_t idx = mcj_gc_div_class(rel, s->size_class);
+                    if (idx < s->capacity) {
+                        uintptr_t obj_addr = reinterpret_cast<uintptr_t>(s) + kMcjGcSlabDataOff +
+                                             static_cast<size_t>(idx) * s->slot_size;
+                        mark_slab_obj(s, reinterpret_cast<McjObj*>(obj_addr), idx);
                     }
                 }
             }
