@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -2363,6 +2364,95 @@ void test_phase_b5() {
                 CHECK(ok);
             }
         }
+    }
+
+    // b6b-3: lazy OrderedData, StringBuilder/StringBuffer dynamic dtor, BitSet SBO
+    {
+        // Empty LinkedHashMap / TreeMap start with gc_needs_dtor() == false and spill on first put.
+        auto* tm = static_cast<McjMapBase*>(mcj_new_TreeMap());
+        auto* lhm = static_cast<McjMapBase*>(mcj_new_LinkedHashMap());
+        McjGcKeep _ktm(tm), _klhm(lhm);
+        if constexpr (std::is_trivially_destructible_v<std::recursive_mutex>) {
+            CHECK(!tm->gc_needs_dtor());
+            CHECK(!lhm->gc_needs_dtor());
+        }
+        CHECK(rt_Map_get(tm, S("k")) == nullptr);
+        CHECK(rt_Map_containsKey(tm, S("k")) == 0);
+        CHECK(rt_Map_remove(tm, S("k")) == nullptr);
+        CHECK(rt_Map_ceilingKey(tm, S("k")) == nullptr);
+        CHECK(rt_Map_floorKey(tm, S("k")) == nullptr);
+        CHECK(rt_Map_higherKey(tm, S("k")) == nullptr);
+        CHECK(rt_Map_lowerKey(tm, S("k")) == nullptr);
+        CHECK(rt_Map_floorEntry(tm, S("k")) == nullptr);
+        CHECK(rt_Map_firstEntry(tm) == nullptr);
+        CHECK(rt_Map_lastEntry(tm) == nullptr);
+        CHECK(rt_Map_pollFirstEntry(tm) == nullptr);
+        CHECK(rt_Map_pollLastEntry(tm) == nullptr);
+        CHECK_THROWS(MCJ_CID_NULL_POINTER_EXCEPTION, rt_Map_get(tm, nullptr));
+        CHECK_THROWS(MCJ_CID_NO_SUCH_ELEMENT_EXCEPTION, rt_Map_firstKey(tm));
+        // Empty-map iterator still reports fail-fast CME after subsequent put.
+        McjObj* it_empty = rt_Map_keySet(tm)->j_iterator();
+        McjGcKeep _kie(it_empty);
+        CHECK(!it_empty->j_hasNext());
+        CHECK_THROWS(MCJ_CID_NO_SUCH_ELEMENT_EXCEPTION, it_empty->j_next());
+        rt_Map_put(tm, S("a"), S("1"));
+        CHECK(tm->gc_needs_dtor());
+        CHECK(!it_empty->j_hasNext());
+        CHECK_THROWS(MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, it_empty->j_next());
+        rt_Map_put(lhm, S("x"), S("9"));
+        CHECK(lhm->gc_needs_dtor());
+        CHECK_EQ_STR(rt_Map_get(lhm, S("x")), "9");
+
+        // StringBuilder / StringBuffer SSO vs heap spill
+        auto* sb = static_cast<McjStringBuilder*>(mcj_new_StringBuilder());
+        auto* sbuf = static_cast<McjStringBuffer*>(mcj_new_StringBuffer());
+        McjGcKeep _ksb(sb), _ksbuf(sbuf);
+        rt_SB_init(sb);
+        rt_SB_append_S(sb, S("hi"));
+        CHECK(!sb->gc_needs_dtor());
+        rt_SB_append_S(sb, S("0123456789012345678901234567890123456789"));
+        CHECK(sb->gc_needs_dtor());
+        rt_SB_init(sbuf);
+        CHECK(!sbuf->gc_needs_dtor());
+        rt_SB_init_I(sbuf, 64);
+        CHECK(sbuf->gc_needs_dtor());
+
+        // BitSet inline (<= 256 bits) -> heap (> 256 bits)
+        McjObj* bs1 = mcj_new_BitSet();
+        McjObj* bs2 = mcj_new_BitSet();
+        McjGcKeep _kbs1(bs1), _kbs2(bs2);
+        rt_BitSet_init_I(bs1, 128);
+        rt_BitSet_set_I(bs1, 0);
+        rt_BitSet_set_I(bs1, 63);
+        rt_BitSet_set_I(bs1, 255);
+        CHECK(rt_BitSet_cardinality(bs1) == 3);
+        CHECK(rt_BitSet_length(bs1) == 256);
+        CHECK(rt_BitSet_nextSetBit(bs1, 1) == 63);
+        CHECK(rt_BitSet_previousSetBit(bs1, 254) == 63);
+        CHECK(rt_BitSet_nextClearBit(bs1, 0) == 1);
+        rt_BitSet_set_I(bs2, 63);
+        rt_BitSet_set_I(bs2, 513);
+        CHECK(rt_BitSet_intersects(bs1, bs2) == 1);
+        McjObj* bs_clone = bs1->j_clone();
+        CHECK(bs_clone->j_equals(bs1));
+        rt_BitSet_or(bs1, bs2);
+        CHECK(rt_BitSet_cardinality(bs1) == 4);
+        CHECK(rt_BitSet_length(bs1) == 514);
+        CHECK(rt_BitSet_previousSetBit(bs1, 1000) == 513);
+        McjObj* la = rt_BitSet_toLongArray(bs1);
+        McjObj* bs3 = rt_BitSet_valueOf_J(la);
+        CHECK(bs3->j_equals(bs1));
+        rt_BitSet_andNot(bs1, bs2);
+        CHECK(rt_BitSet_cardinality(bs1) == 2);
+        CHECK(rt_BitSet_get_I(bs1, 513) == 0);
+        CHECK(rt_BitSet_get_I(bs1, 255) == 1);
+        // Exercise parallel Step 11 GC dtor path with >512 dead heap-backed StringBuilders.
+        for (int i = 0; i < 2000; ++i) {
+            McjObj* tmp = mcj_new_StringBuilder();
+            rt_SB_init_I(tmp, 128);
+            rt_SB_append_I(tmp, i);
+        }
+        rt_System_gc();
     }
 }
 

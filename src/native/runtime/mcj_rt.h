@@ -1769,6 +1769,11 @@ struct McjStringBuilder : McjObj {
     std::u16string buf;
     explicit McjStringBuilder(const McjClassInfo* k = &MCJ_CLS_java_lang_StringBuilder)
         : McjObj(k) {}
+    bool gc_needs_dtor() const noexcept {
+        const auto* p = reinterpret_cast<const unsigned char*>(buf.data());
+        const auto* lo = reinterpret_cast<const unsigned char*>(this);
+        return p < lo || p >= lo + sizeof(McjStringBuilder);
+    }
     McjString* j_toString() override;
     int32_t j_charSequenceLength() override { return static_cast<int32_t>(buf.size()); }
     uint16_t j_charSequenceCharAt(int32_t idx) override;
@@ -2791,6 +2796,8 @@ struct McjMapBase : McjObj {
 
 #if MCJ_GC_MODE != 0
 template <> struct McjGcDynamicDtor<McjString> : std::true_type {};
+template <> struct McjGcDynamicDtor<McjStringBuilder> : std::true_type {};
+template <> struct McjGcDynamicDtor<McjStringBuffer> : std::true_type {};
 template <> struct McjGcDynamicDtor<McjListBase> : std::true_type {};
 template <> struct McjGcDynamicDtor<McjMapBase> : std::true_type {};
 #pragma GCC diagnostic push

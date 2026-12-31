@@ -1364,30 +1364,52 @@ uint16_t McjStringBuilder::j_charSequenceCharAt(int32_t idx) {
     return static_cast<uint16_t>(buf[static_cast<size_t>(idx)]);
 }
 
-void rt_SB_init(McjObj* self) { static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.clear(); }
+static inline void sync_sb_dtor(McjStringBuilder* sb) noexcept {
+#if MCJ_GC_MODE != 0
+    if (sb->gc_needs_dtor()) [[unlikely]] mcj_gc_mark_needs_dtor(sb);
+#else
+    (void)sb;
+#endif
+}
+
+void rt_SB_init(McjObj* self) {
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    sb->buf.clear();
+    sync_sb_dtor(sb);
+}
 void rt_SB_init_I(McjObj* self, int32_t cap) {
     if (cap < 0) mcj_throw_neg_array_size(cap);
-    static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.reserve(static_cast<size_t>(cap));
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    sb->buf.reserve(static_cast<size_t>(cap));
+    sync_sb_dtor(sb);
 }
 void rt_SB_init_S(McjObj* self, McjObj* str) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     auto* s = static_cast<McjString*>(mcj_check_null(str));
     sb->buf = s->data;
+    sync_sb_dtor(sb);
 }
 void rt_SB_init_CS(McjObj* self, McjObj* cs) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     mcj_check_null(cs);
     sb->buf = obj_to_u16(cs);
+    sync_sb_dtor(sb);
 }
 int32_t rt_SB_length(McjObj* self) { return static_cast<int32_t>(static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.size()); }
 int32_t rt_SB_isEmpty(McjObj* self) { return static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.empty() ? 1 : 0; }
 int32_t rt_SB_capacity(McjObj* self) { return static_cast<int32_t>(static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.capacity()); }
 void rt_SB_ensureCapacity(McjObj* self, int32_t min_cap) {
-    if (min_cap > 0) static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.reserve(static_cast<size_t>(min_cap));
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    if (min_cap > 0) {
+        sb->buf.reserve(static_cast<size_t>(min_cap));
+        sync_sb_dtor(sb);
+    }
 }
 void rt_SB_setLength(McjObj* self, int32_t new_len) {
     if (new_len < 0) mcj_throw_sioobe(new_len, rt_SB_length(self));
-    static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.resize(static_cast<size_t>(new_len), u'\0');
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    sb->buf.resize(static_cast<size_t>(new_len), u'\0');
+    sync_sb_dtor(sb);
 }
 int32_t rt_SB_charAt(McjObj* self, int32_t idx) { return static_cast<McjStringBuilder*>(mcj_check_null(self))->j_charSequenceCharAt(idx); }
 void rt_SB_setCharAt(McjObj* self, int32_t idx, int32_t ch) {
@@ -1407,16 +1429,19 @@ void rt_SB_getChars(McjObj* self, int32_t sb_begin, int32_t sb_end, McjObj* dst,
 McjObj* rt_SB_append_Obj(McjObj* self, McjObj* o) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     sb->buf += mcj_val_str_r(o)->data;
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_S(McjObj* self, McjObj* s) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     sb->buf += s ? static_cast<McjString*>(s)->data : u"null";
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_CS(McjObj* self, McjObj* cs) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     sb->buf += obj_to_u16(cs);
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_CS_II(McjObj* self, McjObj* cs, int32_t start, int32_t end) {
@@ -1425,6 +1450,7 @@ McjObj* rt_SB_append_CS_II(McjObj* self, McjObj* cs, int32_t start, int32_t end)
     int32_t n = static_cast<int32_t>(u.size());
     if (start < 0 || end > n || start > end) mcj_throw_ioobe();
     sb->buf.append(u, static_cast<size_t>(start), static_cast<size_t>(end - start));
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_C_arr(McjObj* self, McjObj* arr) {
@@ -1436,36 +1462,43 @@ McjObj* rt_SB_append_C_arr_II(McjObj* self, McjObj* arr, int32_t off, int32_t le
     auto* a = static_cast<McjCharArray*>(mcj_check_null(arr));
     if (off < 0 || len < 0 || static_cast<int64_t>(off) + len > a->length) mcj_throw_ioobe();
     for (int32_t i = 0; i < len; ++i) sb->buf.push_back(static_cast<char16_t>(a->elems[static_cast<size_t>(off + i)]));
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_Z(McjObj* self, int32_t v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     sb->buf += v ? u"true" : u"false";
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_C(McjObj* self, int32_t v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     sb->buf.push_back(static_cast<char16_t>(v & 0xFFFF));
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_I(McjObj* self, int32_t v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     sb->buf += mcj_val_str_i(v)->data;
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_J(McjObj* self, int64_t v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     sb->buf += mcj_val_str_j(v)->data;
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_F(McjObj* self, float v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     sb->buf += mcj_val_str_f(v)->data;
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_append_D(McjObj* self, double v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     sb->buf += mcj_val_str_d(v)->data;
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_appendCodePoint(McjObj* self, int32_t cp) {
@@ -1478,6 +1511,7 @@ McjObj* rt_SB_appendCodePoint(McjObj* self, int32_t cp) {
         sb->buf.push_back(static_cast<char16_t>(0xD800 + (u >> 10)));
         sb->buf.push_back(static_cast<char16_t>(0xDC00 + (u & 0x3FF)));
     }
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_delete(McjObj* self, int32_t start, int32_t end) {
@@ -1501,12 +1535,14 @@ McjObj* rt_SB_replace(McjObj* self, int32_t start, int32_t end, McjObj* s) {
     if (end > n) end = n;
     if (start < 0 || start > end) mcj_throw_sioobe_range(start, end, n);
     sb->buf.replace(static_cast<size_t>(start), static_cast<size_t>(end - start), str->data);
+    sync_sb_dtor(sb);
     return sb;
 }
 static McjObj* sb_insert_u16(McjObj* self, int32_t off, const std::u16string& u) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     if (off < 0 || static_cast<size_t>(off) > sb->buf.size()) mcj_throw_sioobe(off, static_cast<int32_t>(sb->buf.size()));
     sb->buf.insert(static_cast<size_t>(off), u);
+    sync_sb_dtor(sb);
     return sb;
 }
 McjObj* rt_SB_insert_I_Obj(McjObj* self, int32_t off, McjObj* o) { return sb_insert_u16(self, off, mcj_val_str_r(o)->data); }
@@ -2630,7 +2666,11 @@ int32_t rt_SB_codePointCount(McjObj* self, int32_t begin, int32_t end) {
 int32_t rt_SB_offsetByCodePoints(McjObj* self, int32_t idx, int32_t offset) {
     return rt_String_offsetByCodePoints(rt_SB_toString(self), idx, offset);
 }
-void rt_SB_trimToSize(McjObj* self) { static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.shrink_to_fit(); }
+void rt_SB_trimToSize(McjObj* self) {
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    sb->buf.shrink_to_fit();
+    sync_sb_dtor(sb);
+}
 
 int32_t rt_Boolean_getBoolean(McjObj* name) {
     if (!name) return 0;

@@ -143,6 +143,10 @@ struct McjVecIterator : McjObj {
     McjVecIterator(std::vector<McjObj*> items = {}, size_t start = 0)
         : McjObj(&MCJ_CLS_java_util_ListIterator), snapshot(std::move(items)), cursor(start) {}
 
+    bool gc_needs_dtor() const noexcept {
+        return snapshot.capacity() > 0 || value_keys.capacity() > 0;
+    }
+
     bool j_hasNext() override;
     McjObj* j_next() override;
     void mcj_trace(McjGcVisitor& v) override {
@@ -155,6 +159,16 @@ struct McjVecIterator : McjObj {
         for (McjObj* e : value_keys) v.visit(e);
     }
 };
+static_assert(std::is_trivially_destructible_v<std::list<std::pair<McjObj*, McjObj*>>::iterator>,
+              "list iterator must be trivially destructible for McjVecIterator McjGcDynamicDtor");
+
+static inline void sync_vec_iter_dtor(McjVecIterator* it) noexcept {
+#if MCJ_GC_MODE != 0
+    if (it->gc_needs_dtor()) mcj_gc_mark_needs_dtor(it);
+#else
+    (void)it;
+#endif
+}
 
 static McjObj* make_empty_iterator() {
     static McjVecIterator* inst = nullptr;
@@ -422,12 +436,22 @@ struct McjMapImpl {
     };
     std::unique_ptr<OrderedData> ord;
 
-    explicit McjMapImpl(MapMode m) : mode(m) {
-        if (m == MapMode::LINKED || m == MapMode::TREE) {
-            ord = std::make_unique<OrderedData>(&comparator);
-        }
-    }
+    explicit McjMapImpl(MapMode m) : mode(m) {}
     ~McjMapImpl() = default;
+
+    OrderedData* ensure_ord() {
+        if (!ord) [[unlikely]] {
+            auto fresh = std::make_unique<OrderedData>(&comparator);
+            {
+                McjGcDeferGuard _gd;
+                ord = std::move(fresh);
+            }
+#if MCJ_GC_MODE != 0
+            mcj_gc_mark_needs_dtor(const_cast<McjObj*>(owner_obj()));
+#endif
+        }
+        return ord.get();
+    }
 
     inline const McjObj* owner_obj() const noexcept {
 #pragma GCC diagnostic push
@@ -539,12 +563,6 @@ struct McjMapImpl {
         return true;
     }
 
-    Iter find_tree_lower(McjObj* k) {
-        if (!comparator && !k) mcj_throw_npe();
-        auto tit = ord->tree_index.lower_bound(k);
-        return tit == ord->tree_index.end() ? ord->entries.end() : tit->second;
-    }
-
     Iter find_key_ordered(McjObj* k) {
         if (!allow_null_key && !k) mcj_throw_npe();
         if (mode == MapMode::TREE) {
@@ -562,6 +580,8 @@ struct McjMapImpl {
             uint32_t h = compute_flat_hash(k);
             return flat_find_idx_with_hash(k, h) < flat_cap;
         }
+        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
+        if (!ord) return false;
         return find_key_ordered(k) != ord->entries.end();
     }
 
@@ -581,6 +601,11 @@ struct McjMapImpl {
             if (found) *found = false;
             return nullptr;
         }
+        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
+        if (!ord) {
+            if (found) *found = false;
+            return nullptr;
+        }
         auto it = find_key_ordered(k);
         if (it == ord->entries.end()) {
             if (found) *found = false;
@@ -593,6 +618,8 @@ struct McjMapImpl {
     McjObj* get_val_access(McjObj* k) {
         if (!allow_null_key && !k) mcj_throw_npe();
         if (is_flat()) return get_val(k);
+        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
+        if (!ord) return nullptr;
         auto it = find_key_ordered(k);
         if (it == ord->entries.end()) return nullptr;
         if (mode == MapMode::LINKED && access_order) {
@@ -613,6 +640,8 @@ struct McjMapImpl {
             flat_slots[idx].val = new_val;
             return true;
         }
+        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
+        if (!ord) return false;
         auto it = find_key_ordered(k);
         if (it == ord->entries.end()) return false;
         if (check_null_val && !allow_null_val && !new_val) mcj_throw_npe();
@@ -633,6 +662,8 @@ struct McjMapImpl {
             flat_slots[idx].val = new_v;
             return true;
         }
+        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
+        if (!ord) return false;
         auto it = find_key_ordered(k);
         if (it == ord->entries.end() || !java_eq(it->second, old_v)) return false;
         if (!allow_null_val && !new_v) mcj_throw_npe();
@@ -727,10 +758,11 @@ struct McjMapImpl {
         }
         if (mode == MapMode::TREE) {
             if (!comparator && !k) mcj_throw_npe();
-            if (ord->entries.empty()) {
+            if (!ord || ord->entries.empty()) {
                 // Validate key comparability/nullability against itself (JDK-5045147)
                 (void)cmp_objs(k, k, comparator);
             }
+            ensure_ord();
             // Pass a prvalue value_type&& so overload resolution selects std::map::insert(value_type&&)
             // -> _M_insert_unique, NOT emplace_hint()/emplace()/insert(_Pair&&). In libstdc++ 15
             // (C++17+), the hint-based paths check key_comp(p, k) and then _M_insert_ re-checks
@@ -753,6 +785,7 @@ struct McjMapImpl {
             if (existed) *existed = false;
             return nullptr;
         }
+        ensure_ord();
         auto it = ord->index.find(k);
         if (it != ord->index.end()) {
             McjObj* old = it->second->second;
@@ -837,6 +870,11 @@ struct McjMapImpl {
             if (existed) *existed = true;
             return old;
         }
+        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
+        if (!ord) {
+            if (existed) *existed = false;
+            return nullptr;
+        }
         auto eit = find_key_ordered(k);
         if (eit == ord->entries.end()) {
             if (existed) *existed = false;
@@ -858,6 +896,8 @@ struct McjMapImpl {
             if (idx >= flat_cap) return false;
             return flat_remove_slot(idx);
         }
+        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
+        if (!ord) return false;
         auto eit = find_key_ordered(k);
         if (eit == ord->entries.end() || !java_eq(eit->second, v)) return false;
         remove_ordered_iter(eit);
@@ -965,6 +1005,7 @@ struct McjMapImpl {
 #if MCJ_GC_MODE != 0
 template <> struct McjGcTrivialPayload<McjMapEntryObj> : std::true_type {};
 template <> struct McjGcTrivialPayload<McjFastIter> : std::true_type {};
+template <> struct McjGcDynamicDtor<McjVecIterator> : std::true_type {};
 #endif
 
 namespace {
@@ -1079,8 +1120,10 @@ struct McjMapKeySetObj : McjSetBase {
             }
             auto* it = mcj_alloc<McjVecIterator>();
             it->live_map = backing;
-            it->map_it = backing->impl->ord->entries.begin();
-            it->use_map_it = true;
+            if (backing->impl->ord) {
+                it->map_it = backing->impl->ord->entries.begin();
+                it->use_map_it = true;
+            }
             it->is_map_keys = true;
             it->check_map_mod = true;
             it->expected_mod = backing->impl->mod_count;
@@ -1098,6 +1141,7 @@ struct McjMapKeySetObj : McjSetBase {
             McjGcDeferGuard _gd;
             it->snapshot.reserve(backing->impl->size());
             backing->impl->for_each_kv([&](McjObj* k, McjObj*) { it->snapshot.push_back(k); });
+            sync_vec_iter_dtor(it);
             mod = backing->impl->mod_count;
         }
         it->live_map = backing;
@@ -1136,8 +1180,10 @@ struct McjMapEntrySetObj : McjSetBase {
             }
             auto* it = mcj_alloc<McjVecIterator>();
             it->live_map = backing;
-            it->map_it = backing->impl->ord->entries.begin();
-            it->use_map_it = true;
+            if (backing->impl->ord) {
+                it->map_it = backing->impl->ord->entries.begin();
+                it->use_map_it = true;
+            }
             it->is_map_entries = true;
             it->check_map_mod = true;
             it->expected_mod = backing->impl->mod_count;
@@ -1157,11 +1203,13 @@ struct McjMapEntrySetObj : McjSetBase {
         }
         auto* it = mcj_alloc<McjVecIterator>();
         { McjGcDeferGuard _gd; it->snapshot.reserve(kvs->items.size() / 2u); }
+        sync_vec_iter_dtor(it);
         for (size_t i = 0; i + 1 < kvs->items.size(); i += 2) {
             McjObj* e = mcj_alloc<McjMapEntryObj>(kvs->items[i], kvs->items[i + 1], backing);
             McjGcDeferGuard _gd;
             it->snapshot.push_back(e);
         }
+        sync_vec_iter_dtor(it);
         it->live_map = backing;
         it->is_map_entries = true;
         it->check_map_mod = false;
@@ -1200,8 +1248,10 @@ struct McjMapValuesObj : McjObj {
             }
             auto* it = mcj_alloc<McjVecIterator>();
             it->live_map = backing;
-            it->map_it = backing->impl->ord->entries.begin();
-            it->use_map_it = true;
+            if (backing->impl->ord) {
+                it->map_it = backing->impl->ord->entries.begin();
+                it->use_map_it = true;
+            }
             it->is_map_values = true;
             it->check_map_mod = true;
             it->expected_mod = backing->impl->mod_count;
@@ -1219,6 +1269,7 @@ struct McjMapValuesObj : McjObj {
                 it->snapshot.push_back(v);
                 it->value_keys.push_back(k);
             });
+            sync_vec_iter_dtor(it);
             mod = backing->impl->mod_count;
         }
         it->live_map = backing;
@@ -1409,6 +1460,7 @@ McjObj* McjListBase::j_iterator() {
         McjListBase* r = list_root(this);
         int32_t off = list_off(this);
         { McjGcDeferGuard _gd; it->snapshot.assign(r->items.begin() + off, r->items.begin() + off + n); }
+        sync_vec_iter_dtor(it);
         return it;
     }
     McjListBase* r = list_root(this);
@@ -1699,8 +1751,10 @@ McjObj* McjSetBase::j_iterator() {
         }
         auto* it = mcj_alloc<McjVecIterator>();
         it->live_map = backing;
-        it->map_it = backing->impl->ord->entries.begin();
-        it->use_map_it = true;
+        if (backing->impl->ord) {
+            it->map_it = backing->impl->ord->entries.begin();
+            it->use_map_it = true;
+        }
         it->is_map_keys = true;
         it->map_unmod = unmodifiable;
         it->check_map_mod = true;
@@ -1719,6 +1773,7 @@ McjObj* McjSetBase::j_iterator() {
         McjGcDeferGuard _gd;
         it->snapshot.reserve(backing->impl->size());
         backing->impl->for_each_kv([&](McjObj* k, McjObj*) { it->snapshot.push_back(k); });
+        sync_vec_iter_dtor(it);
         mod = backing->impl->mod_count;
     }
     if (is_cow_set(klass)) {
@@ -1946,7 +2001,7 @@ void rt_Iterator_remove(McjObj* self) {
             }
             bool existed = false;
             impl->remove_key(k, &existed);
-            if (!existed && !impl->is_flat() && impl->mode == MapMode::TREE) {
+            if (!existed && !impl->is_flat() && impl->mode == MapMode::TREE && impl->ord) {
                 for (auto eit = impl->ord->entries.begin(); eit != impl->ord->entries.end(); ++eit) {
                     if (eit->first == k) {
                         impl->remove_ordered_iter(eit);
@@ -2973,7 +3028,7 @@ McjObj* rt_List_listIterator_I(McjObj* self, int32_t idx) {
         }
         auto* it = mcj_alloc<McjVecIterator>();
         McjObj* it0 = self->j_iterator();
-        while (it0->j_hasNext()) { McjObj* e = it0->j_next(); McjGcDeferGuard _gd; it->snapshot.push_back(e); }
+        while (it0->j_hasNext()) { McjObj* e = it0->j_next(); { McjGcDeferGuard _gd; it->snapshot.push_back(e); } sync_vec_iter_dtor(it); }
         if (idx < 0 || idx > static_cast<int32_t>(it->snapshot.size())) mcj_throw_ioobe("Index out of bounds");
         it->cursor = static_cast<size_t>(idx);
         return it;
@@ -2988,6 +3043,7 @@ McjObj* rt_List_listIterator_I(McjObj* self, int32_t idx) {
     }
     auto* it = mcj_alloc<McjVecIterator>();
     { McjGcDeferGuard _gd; it->snapshot.assign(l->items.begin(), l->items.end()); }
+    sync_vec_iter_dtor(it);
     it->cursor = static_cast<size_t>(idx);
     return it;
 }
@@ -3476,7 +3532,7 @@ McjObj* rt_Map_put(McjObj* self, McjObj* k, McjObj* v) {
     if (m->impl->mode != MapMode::LINKED) {
         return m->impl->put(k, v);
     }
-    size_t before = m->impl->ord->entries.size();
+    size_t before = m->impl->ord ? m->impl->ord->entries.size() : 0u;
     McjObj* old = m->impl->put(k, v);
     if (m->impl->ord->entries.size() > before && !m->impl->ord->entries.empty()) {
         auto front_it = m->impl->ord->entries.begin();
@@ -3773,6 +3829,7 @@ McjObj* rt_Map_ceilingKey(McjObj* self, McjObj* k) {
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
         if (!m->impl->comparator && !k) mcj_throw_npe();
+        if (!m->impl->ord) return nullptr;
         auto tit = m->impl->ord->tree_index.lower_bound(k);
         return tit == m->impl->ord->tree_index.end() ? nullptr : tit->first;
     }
@@ -3788,6 +3845,7 @@ McjObj* rt_Map_higherKey(McjObj* self, McjObj* k) {
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
         if (!m->impl->comparator && !k) mcj_throw_npe();
+        if (!m->impl->ord) return nullptr;
         auto tit = m->impl->ord->tree_index.upper_bound(k);
         return tit == m->impl->ord->tree_index.end() ? nullptr : tit->first;
     }
@@ -3803,6 +3861,7 @@ McjObj* rt_Map_floorKey(McjObj* self, McjObj* k) {
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
         if (!m->impl->comparator && !k) mcj_throw_npe();
+        if (!m->impl->ord) return nullptr;
         auto tit = m->impl->ord->tree_index.upper_bound(k);
         if (tit == m->impl->ord->tree_index.begin()) return nullptr;
         --tit;
@@ -3820,6 +3879,7 @@ McjObj* rt_Map_lowerKey(McjObj* self, McjObj* k) {
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
         if (!m->impl->comparator && !k) mcj_throw_npe();
+        if (!m->impl->ord) return nullptr;
         auto tit = m->impl->ord->tree_index.lower_bound(k);
         if (tit == m->impl->ord->tree_index.begin()) return nullptr;
         --tit;
@@ -3901,6 +3961,7 @@ McjObj* rt_Map_floorEntry(McjObj* self, McjObj* k) {
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
         if (!m->impl->comparator && !k) mcj_throw_npe();
+        if (!m->impl->ord) return nullptr;
         auto tit = m->impl->ord->tree_index.upper_bound(k);
         if (tit == m->impl->ord->tree_index.begin()) return nullptr;
         --tit;
@@ -4112,11 +4173,12 @@ McjObj* rt_Collection_descendingIterator(McjObj* self) {
                         vit->snapshot.push_back(s->backing->impl->flat_slots[i - 1u].key);
                     }
                 }
-            } else {
+            } else if (s->backing->impl->ord) {
                 for (auto it = s->backing->impl->ord->entries.rbegin(); it != s->backing->impl->ord->entries.rend(); ++it) {
                     vit->snapshot.push_back(it->first);
                 }
             }
+            sync_vec_iter_dtor(vit);
             mod = s->backing->impl->mod_count;
         }
         if (!s->unmodifiable) {
@@ -4129,7 +4191,7 @@ McjObj* rt_Collection_descendingIterator(McjObj* self) {
     }
     auto* vit = mcj_alloc<McjVecIterator>();
     McjObj* it = self->j_iterator();
-    while (it->j_hasNext()) { McjObj* e = it->j_next(); McjGcDeferGuard _gd; vit->snapshot.push_back(e); }
+    while (it->j_hasNext()) { McjObj* e = it->j_next(); { McjGcDeferGuard _gd; vit->snapshot.push_back(e); } sync_vec_iter_dtor(vit); }
     { McjGcDeferGuard _gd; std::reverse(vit->snapshot.begin(), vit->snapshot.end()); }
     return vit;
 }
@@ -4168,6 +4230,11 @@ struct McjFnComparator : McjObj {
     }
     void mcj_trace(McjGcVisitor& v) override { v.visit(a); v.visit(b); }
 };
+#if MCJ_GC_MODE != 0
+static_assert(std::is_trivially_destructible_v<McjFnComparator::Kind>,
+              "McjFnComparator payload must be trivially destructible");
+template <> struct McjGcTrivialPayload<McjFnComparator> : std::true_type {};
+#endif
 
 int32_t rt_Comparator_compare(McjObj* self, McjObj* a, McjObj* b) { return mcj_check_null(self)->j_compare(a, b); }
 McjObj* rt_Comparator_reversed(McjObj* self) { return mcj_alloc<McjFnComparator>(McjFnComparator::Kind::REVERSED, mcj_check_null(self)); }
@@ -4586,28 +4653,78 @@ void rt_Random_nextBytes(McjObj* self, McjObj* bytes_obj) {
     }
 }
 
-// BitSet
+// BitSet (256-bit inline SBO; avoids heap alloc and GC dtor for common small sets)
 struct McjBitSetObj : McjObj {
-    std::vector<uint64_t> words;
-    McjBitSetObj() : McjObj(&MCJ_CLS_java_util_BitSet) {}
-    void ensure_word(size_t w) { if (w >= words.size()) words.resize(w + 1, 0); }
-    void trim() { while (!words.empty() && words.back() == 0) words.pop_back(); }
+    static constexpr size_t kInlineWords = 4;
+    uint64_t inline_words[kInlineWords]{};
+    uint64_t* heap_words = nullptr;
+    uint32_t len = 0;
+    uint32_t cap = kInlineWords;
+
+    McjBitSetObj() noexcept : McjObj(&MCJ_CLS_java_util_BitSet) {}
+    ~McjBitSetObj() override {
+        if (heap_words) {
+            std::free(heap_words);
+            heap_words = nullptr;
+        }
+    }
+    bool gc_needs_dtor() const noexcept { return heap_words != nullptr; }
+    uint64_t* data() noexcept { return heap_words ? heap_words : inline_words; }
+    const uint64_t* data() const noexcept { return heap_words ? heap_words : inline_words; }
+    size_t word_count() const noexcept { return len; }
+    bool empty() const noexcept { return len == 0; }
+    uint64_t& operator[](size_t i) noexcept { return data()[i]; }
+    uint64_t operator[](size_t i) const noexcept { return data()[i]; }
+
+    void grow_to(size_t need_cap) {
+        if (need_cap <= cap) return;
+        if (need_cap > (size_t(1) << 29)) mcj_throw_oom();
+        size_t nc = std::max<size_t>(static_cast<size_t>(cap) * 2u, need_cap);
+        auto* nb = static_cast<uint64_t*>(std::calloc(nc, sizeof(uint64_t)));
+        if (!nb) mcj_throw_oom();
+        if (len > 0) std::memcpy(nb, data(), static_cast<size_t>(len) * sizeof(uint64_t));
+        uint64_t* old = heap_words;
+        heap_words = nb;
+        cap = static_cast<uint32_t>(nc);
+        if (old) {
+            std::free(old);
+        } else {
+#if MCJ_GC_MODE != 0
+            mcj_gc_mark_needs_dtor(this);
+#endif
+        }
+    }
+    void resize_words(size_t n) {
+        if (n > len) {
+            grow_to(n);
+            std::memset(data() + len, 0, (n - len) * sizeof(uint64_t));
+        }
+        len = static_cast<uint32_t>(n);
+    }
+    void ensure_word(size_t w) { if (w >= len) resize_words(w + 1); }
+    void clear_words() noexcept { len = 0; }
+    void trim() noexcept {
+        uint64_t* d = data();
+        while (len > 0 && d[len - 1] == 0) --len;
+    }
     bool j_equals(McjObj* o) override {
         if (!o || o->klass->cls_id != MCJ_CID_BITSET) return false;
         auto* b = static_cast<McjBitSetObj*>(o);
         trim(); b->trim();
-        return words == b->words;
+        return len == b->len && (len == 0 || std::memcmp(data(), b->data(), static_cast<size_t>(len) * sizeof(uint64_t)) == 0);
     }
     int32_t j_hashCode() override {
         uint64_t h = 1234;
-        for (size_t i = words.size(); i-- > 0; ) h ^= words[i] * (i + 1);
+        const uint64_t* d = data();
+        for (size_t i = len; i-- > 0; ) h ^= d[i] * (i + 1);
         return static_cast<int32_t>((h >> 32) ^ h);
     }
     McjString* j_toString() override {
         std::string out = "{";
         bool first = true;
-        for (size_t w = 0; w < words.size(); ++w) {
-            uint64_t x = words[w];
+        const uint64_t* d = data();
+        for (size_t w = 0; w < len; ++w) {
+            uint64_t x = d[w];
             while (x) {
                 int b = __builtin_ctzll(x);
                 if (!first) out += ", ";
@@ -4620,37 +4737,44 @@ struct McjBitSetObj : McjObj {
         return mcj_str_from_utf8(out);
     }
     McjObj* j_clone() override {
+        McjGcKeep _kthis(this);
         auto* c = mcj_alloc<McjBitSetObj>();
-        c->words = words;
+        if (len > 0) {
+            c->resize_words(len);
+            std::memcpy(c->data(), data(), static_cast<size_t>(len) * sizeof(uint64_t));
+        }
         return c;
     }
 };
+#if MCJ_GC_MODE != 0
+template <> struct McjGcDynamicDtor<McjBitSetObj> : std::true_type {};
+#endif
 McjObj* mcj_new_BitSet() { return mcj_alloc<McjBitSetObj>(); }
 void rt_BitSet_init(McjObj* self) { mcj_check_null(self); }
 void rt_BitSet_init_I(McjObj* self, int32_t nbits) {
     mcj_check_null(self);
     if (nbits < 0) mcj_throw_neg_array_size(nbits);
-    static_cast<McjBitSetObj*>(self)->words.reserve((static_cast<size_t>(nbits) + 63) / 64);
+    static_cast<McjBitSetObj*>(self)->grow_to((static_cast<size_t>(nbits) + 63) / 64);
 }
 void rt_BitSet_set_I(McjObj* self, int32_t idx) {
     if (idx < 0) mcj_throw_ioobe("bitIndex < 0");
     auto* bs = static_cast<McjBitSetObj*>(mcj_check_null(self));
     size_t w = static_cast<size_t>(idx) >> 6;
     bs->ensure_word(w);
-    bs->words[w] |= (1ULL << (idx & 63));
+    (*bs)[w] |= (1ULL << (idx & 63));
 }
 void rt_BitSet_clear_I(McjObj* self, int32_t idx) {
     if (idx < 0) mcj_throw_ioobe("bitIndex < 0");
     auto* bs = static_cast<McjBitSetObj*>(mcj_check_null(self));
     size_t w = static_cast<size_t>(idx) >> 6;
-    if (w < bs->words.size()) { bs->words[w] &= ~(1ULL << (idx & 63)); bs->trim(); }
+    if (w < bs->word_count()) { (*bs)[w] &= ~(1ULL << (idx & 63)); bs->trim(); }
 }
 void rt_BitSet_set_IZ(McjObj* self, int32_t idx, int32_t val) { if (val) rt_BitSet_set_I(self, idx); else rt_BitSet_clear_I(self, idx); }
 void rt_BitSet_set_II(McjObj* self, int32_t from, int32_t to) {
     if (from < 0 || to < 0 || from > to) mcj_throw_ioobe();
     for (int32_t i = from; i < to; ++i) rt_BitSet_set_I(self, i);
 }
-void rt_BitSet_clear(McjObj* self) { static_cast<McjBitSetObj*>(mcj_check_null(self))->words.clear(); }
+void rt_BitSet_clear(McjObj* self) { static_cast<McjBitSetObj*>(mcj_check_null(self))->clear_words(); }
 void rt_BitSet_clear_II(McjObj* self, int32_t from, int32_t to) {
     if (from < 0 || to < 0 || from > to) mcj_throw_ioobe();
     for (int32_t i = from; i < to; ++i) rt_BitSet_clear_I(self, i);
@@ -4660,7 +4784,7 @@ void rt_BitSet_flip_I(McjObj* self, int32_t idx) {
     auto* bs = static_cast<McjBitSetObj*>(mcj_check_null(self));
     size_t w = static_cast<size_t>(idx) >> 6;
     bs->ensure_word(w);
-    bs->words[w] ^= (1ULL << (idx & 63));
+    (*bs)[w] ^= (1ULL << (idx & 63));
     bs->trim();
 }
 void rt_BitSet_flip_II(McjObj* self, int32_t from, int32_t to) {
@@ -4671,102 +4795,119 @@ int32_t rt_BitSet_get_I(McjObj* self, int32_t idx) {
     if (idx < 0) mcj_throw_ioobe("bitIndex < 0");
     auto* bs = static_cast<McjBitSetObj*>(mcj_check_null(self));
     size_t w = static_cast<size_t>(idx) >> 6;
-    return (w < bs->words.size() && (bs->words[w] & (1ULL << (idx & 63)))) ? 1 : 0;
+    return (w < bs->word_count() && ((*bs)[w] & (1ULL << (idx & 63)))) ? 1 : 0;
 }
 int32_t rt_BitSet_length(McjObj* self) {
     auto* bs = static_cast<McjBitSetObj*>(mcj_check_null(self));
     bs->trim();
-    if (bs->words.empty()) return 0;
-    return static_cast<int32_t>((bs->words.size() - 1) * 64 + (64 - static_cast<size_t>(__builtin_clzll(bs->words.back()))));
+    if (bs->empty()) return 0;
+    return static_cast<int32_t>((bs->word_count() - 1) * 64 + (64 - static_cast<size_t>(__builtin_clzll((*bs)[bs->word_count() - 1]))));
 }
 int32_t rt_BitSet_cardinality(McjObj* self) {
     auto* bs = static_cast<McjBitSetObj*>(mcj_check_null(self));
     int32_t c = 0;
-    for (uint64_t w : bs->words) c += __builtin_popcountll(w);
+    const uint64_t* d = bs->data();
+    for (size_t i = 0; i < bs->word_count(); ++i) c += __builtin_popcountll(d[i]);
     return c;
 }
 int32_t rt_BitSet_isEmpty(McjObj* self) { return rt_BitSet_length(self) == 0 ? 1 : 0; }
-int32_t rt_BitSet_size(McjObj* self) { return static_cast<int32_t>(std::max<size_t>(1, static_cast<McjBitSetObj*>(mcj_check_null(self))->words.size()) * 64); }
+int32_t rt_BitSet_size(McjObj* self) { return static_cast<int32_t>(std::max<size_t>(1, static_cast<McjBitSetObj*>(mcj_check_null(self))->word_count()) * 64); }
 int32_t rt_BitSet_nextSetBit(McjObj* self, int32_t from) {
     if (from < 0) mcj_throw_ioobe();
     auto* bs = static_cast<McjBitSetObj*>(mcj_check_null(self));
     size_t w = static_cast<size_t>(from) >> 6;
-    if (w >= bs->words.size()) return -1;
-    uint64_t x = bs->words[w] & (~0ULL << (from & 63));
+    const size_t n = bs->word_count();
+    if (w >= n) return -1;
+    const uint64_t* d = bs->data();
+    uint64_t x = d[w] & (~0ULL << (from & 63));
     while (true) {
         if (x != 0) return static_cast<int32_t>(w * 64 + static_cast<size_t>(__builtin_ctzll(x)));
-        if (++w >= bs->words.size()) return -1;
-        x = bs->words[w];
+        if (++w >= n) return -1;
+        x = d[w];
     }
 }
 int32_t rt_BitSet_nextClearBit(McjObj* self, int32_t from) {
     if (from < 0) mcj_throw_ioobe();
     auto* bs = static_cast<McjBitSetObj*>(mcj_check_null(self));
     size_t w = static_cast<size_t>(from) >> 6;
-    if (w >= bs->words.size()) return from;
-    uint64_t x = ~bs->words[w] & (~0ULL << (from & 63));
+    const size_t n = bs->word_count();
+    if (w >= n) return from;
+    const uint64_t* d = bs->data();
+    uint64_t x = ~d[w] & (~0ULL << (from & 63));
     while (true) {
         if (x != 0) return static_cast<int32_t>(w * 64 + static_cast<size_t>(__builtin_ctzll(x)));
-        if (++w >= bs->words.size()) return static_cast<int32_t>(bs->words.size() * 64);
-        x = ~bs->words[w];
+        if (++w >= n) return static_cast<int32_t>(n * 64);
+        x = ~d[w];
     }
 }
 void rt_BitSet_and(McjObj* self, McjObj* other) {
     if (self == other) return;
     auto* a = static_cast<McjBitSetObj*>(mcj_check_null(self));
     auto* b = static_cast<McjBitSetObj*>(mcj_check_null(other));
-    if (a->words.size() > b->words.size()) a->words.resize(b->words.size());
-    for (size_t i = 0; i < a->words.size(); ++i) a->words[i] &= b->words[i];
+    if (a->word_count() > b->word_count()) a->resize_words(b->word_count());
+    uint64_t* ad = a->data();
+    const uint64_t* bd = b->data();
+    for (size_t i = 0; i < a->word_count(); ++i) ad[i] &= bd[i];
     a->trim();
 }
 void rt_BitSet_or(McjObj* self, McjObj* other) {
     if (self == other) return;
     auto* a = static_cast<McjBitSetObj*>(mcj_check_null(self));
     auto* b = static_cast<McjBitSetObj*>(mcj_check_null(other));
-    if (b->words.size() > a->words.size()) a->words.resize(b->words.size(), 0);
-    for (size_t i = 0; i < b->words.size(); ++i) a->words[i] |= b->words[i];
+    if (b->word_count() > a->word_count()) a->resize_words(b->word_count());
+    uint64_t* ad = a->data();
+    const uint64_t* bd = b->data();
+    for (size_t i = 0; i < b->word_count(); ++i) ad[i] |= bd[i];
     a->trim();
 }
 void rt_BitSet_xor(McjObj* self, McjObj* other) {
     auto* a = static_cast<McjBitSetObj*>(mcj_check_null(self));
-    if (self == other) { a->words.clear(); return; }
+    if (self == other) { a->clear_words(); return; }
     auto* b = static_cast<McjBitSetObj*>(mcj_check_null(other));
-    if (b->words.size() > a->words.size()) a->words.resize(b->words.size(), 0);
-    for (size_t i = 0; i < b->words.size(); ++i) a->words[i] ^= b->words[i];
+    if (b->word_count() > a->word_count()) a->resize_words(b->word_count());
+    uint64_t* ad = a->data();
+    const uint64_t* bd = b->data();
+    for (size_t i = 0; i < b->word_count(); ++i) ad[i] ^= bd[i];
     a->trim();
 }
 void rt_BitSet_andNot(McjObj* self, McjObj* other) {
     auto* a = static_cast<McjBitSetObj*>(mcj_check_null(self));
     auto* b = static_cast<McjBitSetObj*>(mcj_check_null(other));
-    size_t n = std::min(a->words.size(), b->words.size());
-    for (size_t i = 0; i < n; ++i) a->words[i] &= ~b->words[i];
+    size_t n = std::min(a->word_count(), b->word_count());
+    uint64_t* ad = a->data();
+    const uint64_t* bd = b->data();
+    for (size_t i = 0; i < n; ++i) ad[i] &= ~bd[i];
     a->trim();
 }
 int32_t rt_BitSet_intersects(McjObj* self, McjObj* other) {
     auto* a = static_cast<McjBitSetObj*>(mcj_check_null(self));
     auto* b = static_cast<McjBitSetObj*>(mcj_check_null(other));
-    size_t n = std::min(a->words.size(), b->words.size());
-    for (size_t i = 0; i < n; ++i) if (a->words[i] & b->words[i]) return 1;
+    size_t n = std::min(a->word_count(), b->word_count());
+    const uint64_t* ad = a->data();
+    const uint64_t* bd = b->data();
+    for (size_t i = 0; i < n; ++i) if (ad[i] & bd[i]) return 1;
     return 0;
 }
 McjObj* rt_BitSet_valueOf_B(McjObj* bytes_obj) {
     auto* arr = static_cast<McjByteArray*>(mcj_check_null(bytes_obj));
+    McjGcKeep _ka(arr);
     auto* bs = mcj_alloc<McjBitSetObj>();
     for (int32_t i = 0; i < arr->length; ++i) {
         size_t w = static_cast<size_t>(i) >> 3;
         bs->ensure_word(w);
-        bs->words[w] |= (static_cast<uint64_t>(static_cast<uint8_t>(arr->elems[static_cast<size_t>(i)])) << ((i & 7) * 8));
+        (*bs)[w] |= (static_cast<uint64_t>(static_cast<uint8_t>(arr->elems[static_cast<size_t>(i)])) << ((i & 7) * 8));
     }
     bs->trim();
     return bs;
 }
 McjObj* rt_BitSet_toByteArray(McjObj* self) {
+    McjGcKeep _ks(self);
     int32_t nbits = rt_BitSet_length(self);
     int32_t nbytes = (nbits + 7) / 8;
     auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, nbytes);
-    auto* bs = static_cast<McjBitSetObj*>(self);
+    const uint64_t* d = static_cast<McjBitSetObj*>(self)->data();
     for (int32_t i = 0; i < nbytes; ++i) {
-        arr->elems[static_cast<size_t>(i)] = static_cast<int8_t>((bs->words[static_cast<size_t>(i) >> 3] >> ((i & 7) * 8)) & 0xFF);
+        arr->elems[static_cast<size_t>(i)] = static_cast<int8_t>((d[static_cast<size_t>(i) >> 3] >> ((i & 7) * 8)) & 0xFF);
     }
     return arr;
 }
@@ -5823,6 +5964,7 @@ McjObj* rt_Map_subMap(McjObj* self, McjObj* from, McjObj* to) {
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
     out->impl->comparator = m->impl->comparator;
     if (m->impl->mode == MapMode::TREE) {
+        if (!m->impl->ord) return out;
         auto end = m->impl->ord->tree_index.lower_bound(to);
         for (auto it = m->impl->ord->tree_index.lower_bound(from); it != end; ++it) {
             out->impl->put(it->second->first, it->second->second);
@@ -5844,6 +5986,7 @@ McjObj* rt_Map_headMap(McjObj* self, McjObj* to) {
     out->impl->comparator = m->impl->comparator;
     if (m->impl->mode == MapMode::TREE) {
         if (!m->impl->comparator && !to) mcj_throw_npe();
+        if (!m->impl->ord) return out;
         auto end = m->impl->ord->tree_index.lower_bound(to);
         for (auto it = m->impl->ord->tree_index.begin(); it != end; ++it) {
             out->impl->put(it->second->first, it->second->second);
@@ -5862,6 +6005,7 @@ McjObj* rt_Map_tailMap(McjObj* self, McjObj* from) {
     out->impl->comparator = m->impl->comparator;
     if (m->impl->mode == MapMode::TREE) {
         if (!m->impl->comparator && !from) mcj_throw_npe();
+        if (!m->impl->ord) return out;
         for (auto it = m->impl->ord->tree_index.lower_bound(from); it != m->impl->ord->tree_index.end(); ++it) {
             out->impl->put(it->second->first, it->second->second);
         }
@@ -5896,17 +6040,18 @@ int32_t rt_BitSet_previousSetBit(McjObj* self, int32_t from) {
         mcj_throw_ioobe("fromIndex < -1");
     }
     bs->trim();
-    if (bs->words.empty()) return -1;
+    if (bs->empty()) return -1;
     int32_t u = static_cast<int32_t>(from >> 6);
-    if (u >= static_cast<int32_t>(bs->words.size())) {
+    if (u >= static_cast<int32_t>(bs->word_count())) {
         return rt_BitSet_length(self) - 1;
     }
+    const uint64_t* d = bs->data();
     uint64_t mask = (from & 63) == 63 ? ~0ULL : ((1ULL << ((from & 63) + 1)) - 1ULL);
-    uint64_t word = bs->words[static_cast<size_t>(u)] & mask;
+    uint64_t word = d[static_cast<size_t>(u)] & mask;
     while (true) {
         if (word != 0) return u * 64 + 63 - __builtin_clzll(word);
         if (u-- == 0) return -1;
-        word = bs->words[static_cast<size_t>(u)];
+        word = d[static_cast<size_t>(u)];
     }
 }
 int32_t rt_BitSet_previousClearBit(McjObj* self, int32_t from) {
@@ -5917,28 +6062,33 @@ int32_t rt_BitSet_previousClearBit(McjObj* self, int32_t from) {
     }
     bs->trim();
     int32_t u = static_cast<int32_t>(from >> 6);
-    if (u >= static_cast<int32_t>(bs->words.size())) return from;
+    if (u >= static_cast<int32_t>(bs->word_count())) return from;
+    const uint64_t* d = bs->data();
     uint64_t mask = (from & 63) == 63 ? ~0ULL : ((1ULL << ((from & 63) + 1)) - 1ULL);
-    uint64_t word = (~bs->words[static_cast<size_t>(u)]) & mask;
+    uint64_t word = (~d[static_cast<size_t>(u)]) & mask;
     while (true) {
         if (word != 0) return u * 64 + 63 - __builtin_clzll(word);
         if (u-- == 0) return -1;
-        word = ~bs->words[static_cast<size_t>(u)];
+        word = ~d[static_cast<size_t>(u)];
     }
 }
 McjObj* rt_BitSet_valueOf_J(McjObj* longs) {
     auto* arr = static_cast<McjLongArray*>(mcj_check_null(longs));
+    McjGcKeep _ka(arr);
     auto* bs = mcj_alloc<McjBitSetObj>();
-    bs->words.resize(arr->elems.size());
-    for (size_t i = 0; i < arr->elems.size(); ++i) bs->words[i] = static_cast<uint64_t>(arr->elems[i]);
+    bs->resize_words(arr->elems.size());
+    uint64_t* d = bs->data();
+    for (size_t i = 0; i < arr->elems.size(); ++i) d[i] = static_cast<uint64_t>(arr->elems[i]);
     bs->trim();
     return bs;
 }
 McjObj* rt_BitSet_toLongArray(McjObj* self) {
+    McjGcKeep _ks(self);
     auto* bs = static_cast<McjBitSetObj*>(mcj_check_null(self));
     bs->trim();
-    auto* arr = static_cast<McjLongArray*>(mcj_new_prim_array(11, static_cast<int32_t>(bs->words.size())));
-    for (size_t i = 0; i < bs->words.size(); ++i) arr->elems[i] = static_cast<int64_t>(bs->words[i]);
+    auto* arr = static_cast<McjLongArray*>(mcj_new_prim_array(11, static_cast<int32_t>(bs->word_count())));
+    const uint64_t* d = bs->data();
+    for (size_t i = 0; i < bs->word_count(); ++i) arr->elems[i] = static_cast<int64_t>(d[i]);
     return arr;
 }
 
@@ -7193,6 +7343,13 @@ struct McjComposedFnObj : McjObj {
     }
     void mcj_trace(McjGcVisitor& v) override { v.visit(a); v.visit(b); }
 };
+} // namespace
+#if MCJ_GC_MODE != 0
+static_assert(std::is_trivially_destructible_v<McjComposedFnObj::Kind>,
+              "McjComposedFnObj payload must be trivially destructible");
+template <> struct McjGcTrivialPayload<McjComposedFnObj> : std::true_type {};
+#endif
+namespace {
 
 struct McjSpliteratorObj : McjObj {
     std::vector<McjObj*> items;
