@@ -867,9 +867,9 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             methods = "@g_methods_lam_" + std::to_string(lam.id);
             std::ostringstream entries;
             for (size_t mi = 0; mi < method_count; ++mi) {
-                const auto& name = mi ? lam.bridges[mi-1].name : lam.sam_name;
-                const auto& desc = mi ? lam.bridges[mi-1].desc : lam.sam_desc;
-                const auto fn = aot_lambda_sam_fn_name(lam.id, mi-1);
+                const auto& name = mi ? lam.bridges[mi - 1].name : lam.sam_name;
+                const auto& desc = mi ? lam.bridges[mi - 1].desc : lam.sam_desc;
+                const auto fn = aot_lambda_sam_fn_name(lam.id, mi ? mi - 1 : SIZE_MAX);
                 const auto tr = "tr_lam_" + std::to_string(lam.id) + "_" + std::to_string(mi);
                 em.reset_regs();
                 em.body() << "define internal i64 @" << tr << "(ptr %self, ptr %args, i32 %argc) uwtable {\nentry:\n";

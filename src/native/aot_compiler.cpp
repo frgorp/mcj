@@ -835,11 +835,6 @@ bool compile_program_to_native(
     if (opts.allow_plugins) {
         rt_def_flags += " -DMCJ_PLUGIN_HOST=1";
         ld_extra += " -rdynamic -ldl";
-    } else if (plugin) {
-        // Bind generated helpers (including lambda factories, clinit, vdisp and
-        // class globals) to this DSO, never to a same-named host definition.
-        // Undefined references still resolve to host API/runtime exports.
-        ld_extra += " -Wl,-Bsymbolic";
     }
 
     // Run TargetLayout probe + libmcj_rt.a check/build in parallel (skip libmcj_rt.a for --emit-llvm)
@@ -1229,12 +1224,23 @@ bool compile_program_to_native(
 
     Timer t_link;
     std::ostringstream ld_cmd;
-    ld_cmd << "\"" << clangxx_bin << "\"" << gcc_dir_flag;
+    if (plugin) {
+        // Pure IR DSOs have no CRT entry point, C++ constructors or libraries
+        // of their own. Avoid starting another Clang driver; resolve imports
+        // against the host, but bind same-name definitions within each DSO.
+        ld_name = "ld";
+        ld_cmd << "ld -shared -Bsymbolic --eh-frame-hdr -z relro -z now -z noexecstack";
+    } else {
+        ld_cmd << "\"" << clangxx_bin << "\"" << gcc_dir_flag;
+    }
     for (const auto& tu : tus) ld_cmd << " \"" << tu.obj_path << "\"";
-    if (opts.allow_plugins) ld_cmd << " -Wl,--whole-archive";
-    if (!plugin) ld_cmd << " \"" << rt_lib_path << "\"";
-    if (opts.allow_plugins) ld_cmd << " -Wl,--no-whole-archive";
-    ld_cmd << ld_extra << " -o \"" << opts.output_path << "\"";
+    if (!plugin) {
+        if (opts.allow_plugins) ld_cmd << " -Wl,--whole-archive";
+        ld_cmd << " \"" << rt_lib_path << "\"";
+        if (opts.allow_plugins) ld_cmd << " -Wl,--no-whole-archive";
+        ld_cmd << ld_extra;
+    }
+    ld_cmd << " -o \"" << opts.output_path << "\"";
     std::string ld_out;
     bool ok = run_shell_cmd(ld_cmd.str(), ld_out);
     double ms_link = t_link.elapsed_ms();
