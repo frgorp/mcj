@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <unordered_set>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -20,6 +21,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#if defined(__linux__) && defined(__x86_64__)
+#include "nos/image.h"
+#endif
 
 namespace fs = std::filesystem;
 
@@ -361,6 +366,282 @@ bool use_project_zygote(const std::string& project_id) {
         if (sv == "1") return true;
     }
     return !project_id.empty() && !starts_with(project_id, "cli:");
+}
+
+// Default LRU cap per zygote directory (nos/ and nos-proj/ independently).
+// MCJ_NOS_MAX_IMAGES=0 disables LRU eviction while still pruning stale/corrupt images.
+constexpr size_t kDefaultNosMaxImages = 4;
+
+size_t resolve_nos_max_images() {
+    const char* env = std::getenv("MCJ_NOS_MAX_IMAGES");
+    if (!env || !*env) return kDefaultNosMaxImages;
+    std::string_view sv(env);
+    bool valid = !sv.empty() && sv.size() <= 9;
+    for (char c : sv) {
+        if (c < '0' || c > '9') { valid = false; break; }
+    }
+    if (!valid) {
+        std::cerr << "[mcj-nos] ignoring invalid MCJ_NOS_MAX_IMAGES='" << sv
+                  << "' (expected non-negative integer), using " << kDefaultNosMaxImages << "\n";
+        return kDefaultNosMaxImages;
+    }
+    return static_cast<size_t>(std::strtoull(std::string(sv).c_str(), nullptr, 10));
+}
+
+struct FlockGuard {
+    int fd = -1;
+    FlockGuard() = default;
+    explicit FlockGuard(int f) : fd(f) {}
+    FlockGuard(const FlockGuard&) = delete;
+    FlockGuard& operator=(const FlockGuard&) = delete;
+    FlockGuard(FlockGuard&& o) noexcept : fd(o.fd) { o.fd = -1; }
+    FlockGuard& operator=(FlockGuard&& o) noexcept {
+        if (this != &o) { reset(); fd = o.fd; o.fd = -1; }
+        return *this;
+    }
+    void reset() {
+        if (fd >= 0) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    bool valid() const { return fd >= 0; }
+    ~FlockGuard() { reset(); }
+};
+
+// Acquire an advisory flock (with O_CLOEXEC so checkpointed/restored children never inherit it),
+// verifying the locked inode still matches the directory entry in case a pruner unlinked it.
+FlockGuard acquire_nos_lock(const std::string& lock_file, bool shared, bool nonblocking) {
+    int op = (shared ? LOCK_SH : LOCK_EX) | (nonblocking ? LOCK_NB : 0);
+    for (int tries = 0; tries < 8; ++tries) {
+        int fd = ::open(lock_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) return {};
+        int r;
+        do {
+            r = ::flock(fd, op);
+        } while (r != 0 && errno == EINTR);
+        if (r != 0) {
+            ::close(fd);
+            return {};
+        }
+        struct stat fst{}, pst{};
+        if (::fstat(fd, &fst) == 0 && ::lstat(lock_file.c_str(), &pst) == 0 &&
+            fst.st_ino == pst.st_ino && fst.st_dev == pst.st_dev) {
+            return FlockGuard(fd);
+        }
+        ::flock(fd, LOCK_UN);
+        ::close(fd);
+    }
+    return {};
+}
+
+void touch_nos_used(const std::string& image_dir) {
+    (void)::utimensat(AT_FDCWD, image_dir.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
+}
+
+using LruStamp = std::pair<int64_t, int64_t>; // {tv_sec, tv_nsec}
+
+bool stat_mtime(const std::string& path, LruStamp& out) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) return false;
+    out = {static_cast<int64_t>(st.st_mtim.tv_sec), static_cast<int64_t>(st.st_mtim.tv_nsec)};
+    return true;
+}
+
+LruStamp get_nos_lru_stamp(const std::string& image_dir, const std::string& used_file) {
+    LruStamp best{0, 0};
+    LruStamp ds{};
+    if (stat_mtime(image_dir, ds)) best = ds;
+    LruStamp us{};
+    if (stat_mtime(used_file, us) && us > best) best = us;
+    return best;
+}
+
+std::string read_current_boot_id() {
+    std::ifstream in("/proc/sys/kernel/random/boot_id");
+    std::string s;
+    if (!std::getline(in, s)) return "";
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) s.pop_back();
+    return s;
+}
+
+bool key_matches_nos_sig(const std::string& key_path, const std::string& current_nos_sig) {
+    std::ifstream in(key_path);
+    if (!in) return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (starts_with(line, "nos=")) {
+            return line.substr(4) == current_nos_sig;
+        }
+    }
+    return false;
+}
+
+// Must match `Magic` in src/nos/main.cpp (v3 binary metadata header).
+bool meta_header_valid(const std::string& meta_path, const std::string& current_boot_id) {
+    int fd = ::open(meta_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return false;
+    }
+    nos::Header h{};
+    size_t got = 0;
+    auto* dst = reinterpret_cast<uint8_t*>(&h);
+    while (got < sizeof(h)) {
+        ssize_t r = ::read(fd, dst + got, sizeof(h) - got);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            ::close(fd);
+            return false;
+        }
+    }
+    ::close(fd);
+
+    static constexpr char kNosMagic[8] = {'M', 'C', 'J', 'N', 'O', 'S', '\0', '\3'};
+    if (std::memcmp(h.magic, kNosMagic, sizeof(h.magic)) != 0) return false;
+    if (h.threads <= 0 || h.threads > nos::MaxThreads ||
+        h.files < 0 || h.files > nos::MaxFiles ||
+        h.maps <= 0 || h.maps > nos::MaxMaps ||
+        h.runs <= 0 || h.runs > nos::MaxRuns) {
+        return false;
+    }
+    if (!current_boot_id.empty()) {
+        if (current_boot_id.size() >= sizeof(h.host.boot_id)) return false;
+        char want[sizeof(h.host.boot_id)]{};
+        std::memcpy(want, current_boot_id.data(), current_boot_id.size());
+        if (std::memcmp(h.host.boot_id, want, sizeof(want)) != 0) return false;
+    }
+    return true;
+}
+
+bool is_prunable_nos_stem(const std::string& stem) {
+    if (stem.empty() || stem == "home" || stem == "tmp") return false;
+    if (starts_with(stem, "ready-") || starts_with(stem, "warm-req-")) return false;
+    if (stem.find('.') != std::string::npos) return false;
+    return true;
+}
+
+void remove_nos_entry_locked(const std::string& nos_dir, const std::string& stem, FlockGuard& lock) {
+    std::error_code ec;
+    std::string base = nos_dir + "/" + stem;
+    fs::remove(base + ".key", ec);
+    fs::remove(base + ".fail", ec);
+    fs::remove(base + ".used", ec);
+    fs::remove_all(base, ec);
+    ::unlink((base + ".lock").c_str());
+    lock.reset();
+}
+
+// FR-23: Prune stale zygote images (superseded nos_sig, invalid/missing meta.bin, mismatched
+// boot_id, or orphaned .key/.fail/.used sidecars) and enforce per-directory LRU cap.
+// Always skips home/, tmp/, active_hash, and any image whose .lock cannot be acquired via
+// LOCK_EX | LOCK_NB (e.g. concurrent restores holding LOCK_SH or warmups holding LOCK_EX).
+void prune_nos_images(const std::string& nos_dir,
+                      const std::string& active_hash,
+                      const std::string& current_nos_sig,
+                      size_t max_images) {
+    std::error_code ec;
+    if (!fs::is_directory(nos_dir, ec)) return;
+
+    std::string boot_id = read_current_boot_id();
+    std::unordered_set<std::string> stems;
+    for (const auto& entry : fs::directory_iterator(nos_dir, ec)) {
+        std::string name = entry.path().filename().string();
+        if (name.empty() || name[0] == '.') continue;
+        fs::file_status st = entry.symlink_status(ec);
+        if (ec || fs::is_symlink(st)) continue;
+        if (fs::is_directory(st)) {
+            if (is_prunable_nos_stem(name)) stems.insert(name);
+        } else if (fs::is_regular_file(st)) {
+            std::string stem;
+            if (ends_with(name, ".key")) stem = name.substr(0, name.size() - 4);
+            else if (ends_with(name, ".fail")) stem = name.substr(0, name.size() - 5);
+            else if (ends_with(name, ".used")) stem = name.substr(0, name.size() - 5);
+            if (!stem.empty() && is_prunable_nos_stem(stem)) stems.insert(stem);
+        }
+    }
+
+    auto is_orphan_or_stale = [&](const std::string& stem) -> bool {
+        std::error_code iec;
+        std::string img = nos_dir + "/" + stem;
+        if (!fs::is_directory(img, iec)) return true;
+        if (!key_matches_nos_sig(img + ".key", current_nos_sig)) return true;
+        if (!meta_header_valid(img + "/meta.bin", boot_id)) return true;
+        return false;
+    };
+
+    struct ValidCandidate {
+        std::string stem;
+        LruStamp lru;
+    };
+    std::vector<ValidCandidate> valid_others;
+    size_t pruned_count = 0;
+
+    // Pass 1: evict stale images and orphaned sidecars.
+    for (const auto& stem : stems) {
+        if (stem == active_hash) continue;
+        std::string img = nos_dir + "/" + stem;
+        if (is_orphan_or_stale(stem)) {
+            FlockGuard lk = acquire_nos_lock(img + ".lock", /*shared=*/false, /*nonblocking=*/true);
+            if (!lk.valid()) continue;
+            // Re-check after acquiring lock in case a concurrent warmup just replaced it.
+            bool has_any = fs::exists(img, ec) || fs::exists(img + ".key", ec) ||
+                           fs::exists(img + ".fail", ec) || fs::exists(img + ".used", ec);
+            if (!has_any) {
+                ::unlink((img + ".lock").c_str());
+                continue;
+            }
+            if (!is_orphan_or_stale(stem)) {
+                valid_others.push_back({stem, get_nos_lru_stamp(img, img + ".used")});
+                continue;
+            }
+            remove_nos_entry_locked(nos_dir, stem, lk);
+            ++pruned_count;
+        } else {
+            valid_others.push_back({stem, get_nos_lru_stamp(img, img + ".used")});
+        }
+    }
+
+    // Pass 2: enforce per-directory LRU cap (max_images == 0 disables LRU eviction).
+    if (max_images > 0) {
+        bool has_active = !active_hash.empty() && fs::is_directory(nos_dir + "/" + active_hash, ec);
+        size_t total_valid = valid_others.size() + (has_active ? 1 : 0);
+        if (total_valid > max_images) {
+            std::sort(valid_others.begin(), valid_others.end(),
+                      [](const ValidCandidate& a, const ValidCandidate& b) {
+                          if (a.lru != b.lru) return a.lru < b.lru;
+                          return a.stem < b.stem;
+                      });
+            for (const auto& cand : valid_others) {
+                if (total_valid <= max_images) break;
+                std::string img = nos_dir + "/" + cand.stem;
+                FlockGuard lk = acquire_nos_lock(img + ".lock", /*shared=*/false, /*nonblocking=*/true);
+                if (!lk.valid()) continue;
+                if (!fs::is_directory(img, ec)) {
+                    --total_valid;
+                    continue;
+                }
+                // Skip if a concurrent restore/warmup refreshed its LRU timestamp while unlocked.
+                if (get_nos_lru_stamp(img, img + ".used") > cand.lru) continue;
+                remove_nos_entry_locked(nos_dir, cand.stem, lk);
+                --total_valid;
+                ++pruned_count;
+            }
+        }
+    }
+
+    if (pruned_count > 0) {
+        std::string label = fs::path(nos_dir).filename().string();
+        std::cerr << "[mcj-nos] pruned " << pruned_count
+                  << " stale/old zygote image(s) from " << label << "\n";
+    }
 }
 
 std::string file_stat_sig(const std::string& path, bool canonicalize = false) {
@@ -843,17 +1124,11 @@ bool try_compile_via_nos(const std::string& nos_bin,
 
     auto ensure_image_locked = [&](bool force_rewarm, std::string& err_reason, bool& is_src_err) -> bool {
         is_src_err = false;
-        int lfd = ::open(lock_file.c_str(), O_CREAT | O_RDWR, 0600);
-        if (lfd < 0) {
+        FlockGuard guard = acquire_nos_lock(lock_file, /*shared=*/false, /*nonblocking=*/false);
+        if (!guard.valid()) {
             err_reason = "failed to open lock file";
             return false;
         }
-        while (::flock(lfd, LOCK_EX) != 0 && errno == EINTR) {}
-
-        struct FlockGuard {
-            int fd;
-            ~FlockGuard() { if (fd >= 0) { ::flock(fd, LOCK_UN); ::close(fd); } }
-        } guard{lfd};
 
         if (!force_rewarm) {
             if (fail_sidecar_active()) {
@@ -871,9 +1146,19 @@ bool try_compile_via_nos(const std::string& nos_bin,
             err_reason = "failed to write key file";
             return false;
         }
-        return run_nos_checkpoint(nos_bin, java_bin, rcp, tc.version, nos_dir,
-                                  image_dir, key_file, hash, global_snap_dir, backend_threads,
-                                  mutable_roots, cache_root, project_mode, req, err_reason, is_src_err);
+        bool ok = run_nos_checkpoint(nos_bin, java_bin, rcp, tc.version, nos_dir,
+                                     image_dir, key_file, hash, global_snap_dir, backend_threads,
+                                     mutable_roots, cache_root, project_mode, req, err_reason, is_src_err);
+        if (ok) {
+            touch_nos_used(image_dir);
+            size_t max_images = resolve_nos_max_images();
+            prune_nos_images(nos_dir, hash, nos_sig, max_images);
+            std::string other_dir = cache_dir + (project_mode ? "/nos" : "/nos-proj");
+            if (fs::is_directory(other_dir, ec)) {
+                prune_nos_images(other_dir, "", nos_sig, max_images);
+            }
+        }
+        return ok;
     };
 
     if (fail_sidecar_active()) return false;
@@ -895,16 +1180,42 @@ bool try_compile_via_nos(const std::string& nos_bin,
                                                         mutable_roots, /*absolutize_paths=*/true);
 
     for (int attempt = 0; attempt < 2; ++attempt) {
+        // Hold a shared lock across restore so concurrent restores stay parallel while
+        // preventing any pruner (LOCK_EX | LOCK_NB) from removing this image mid-restore.
+        FlockGuard restore_lock = acquire_nos_lock(lock_file, /*shared=*/true, /*nonblocking=*/false);
+        if (!restore_lock.valid() ||
+            !fs::is_directory(image_dir, ec) || !fs::is_regular_file(key_file, ec)) {
+            restore_lock.reset();
+            if (attempt == 0) {
+                std::string warm_err;
+                bool is_src_err = false;
+                if (!ensure_image_locked(/*force_rewarm=*/false, warm_err, is_src_err)) {
+                    if (warm_err != "cached .fail sidecar") {
+                        if (!is_src_err) write_fail_sidecar(warm_err);
+                        std::cerr << "[mcj-nos] warm-up failed (" << warm_err
+                                  << "), falling back to one-shot java\n";
+                    }
+                    return false;
+                }
+                continue;
+            }
+            std::cerr << "[mcj-nos] image missing before restore, falling back to one-shot java\n";
+            return false;
+        }
         bool saw_exit = false;
         int raw_rc = 1;
         if (!run_nos_restore(nos_bin, image_dir, key_file, payload, resp, saw_exit, raw_rc)) {
+            restore_lock.reset();
             std::cerr << "[mcj-nos] restore spawn failed, falling back to one-shot java\n";
             return false;
         }
         if (saw_exit) {
+            touch_nos_used(image_dir);
             // Genuine Kotlin runner result (including exit 1 for compile errors): do NOT fall back.
             return true;
         }
+        // Release LOCK_SH before acquiring LOCK_EX inside ensure_image_locked.
+        restore_lock.reset();
         if (raw_rc == 42 && attempt == 0) {
             std::string warm_err;
             bool is_src_err = false;
