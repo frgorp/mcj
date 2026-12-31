@@ -1,3 +1,4 @@
+#include "android/android_packager.h"
 #include "android/lint_runner.h"
 #include "android/project_builder.h"
 #include "android/test_runner.h"
@@ -34,6 +35,7 @@ void print_usage() {
         "  mcj test <project-dir> [--filter <pattern>] [--compile-only] [--clean] [-Dkey=value ...]\n"
         "  mcj lint <project-dir> [--strict] [--sdk-lint]\n"
         "  mcj dex <input.class|dir|jar ...> -o <classes.dex|out_dir>\n"
+        "  mcj repack <base.apk> -o <out.apk> [--replace <apk>=<file>[:stored|:deflated]] [--replace-dir <pfx>=<dir>] [--version-code <N>] [--version-name <S>] [--abi <abis>]\n"
         "  mcj aot <input.java|.kt|.class|.jar|dir ...> -o <out_bin> [aot options]\n"
         "\n"
         "Options:\n"
@@ -819,6 +821,92 @@ int run_lint_subcommand(int argc, char** argv) {
     return mcj::run_android_lint(opts);
 }
 
+int run_repack_subcommand(int argc, char** argv) {
+    mcj::ApkRepackOptions opts;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "-o" || a == "--out") && i + 1 < argc) opts.out_apk = argv[++i];
+        else if (a == "--base" && i + 1 < argc) opts.base_apk = argv[++i];
+        else if (a == "--replace" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            size_t eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                std::cerr << "mcj repack: invalid --replace spec (expected apk_path=disk_path[:stored|:deflated]): " << spec << "\n";
+                return 2;
+            }
+            mcj::ApkRepackReplace r;
+            r.apk_path = spec.substr(0, eq);
+            std::string rhs = spec.substr(eq + 1);
+            if (mcj::ends_with(rhs, ":stored")) {
+                r.disk_path = rhs.substr(0, rhs.size() - 7);
+                r.compress_mode = 0;
+            } else if (mcj::ends_with(rhs, ":deflated")) {
+                r.disk_path = rhs.substr(0, rhs.size() - 9);
+                r.compress_mode = 8;
+            } else {
+                r.disk_path = rhs;
+            }
+            opts.replace_files.push_back(std::move(r));
+        } else if (a == "--replace-dir" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            size_t eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                std::cerr << "mcj repack: invalid --replace-dir spec (expected apk_prefix=disk_dir): " << spec << "\n";
+                return 2;
+            }
+            opts.replace_dirs.emplace_back(spec.substr(0, eq), spec.substr(eq + 1));
+        } else if (a == "--version-code" && i + 1 < argc) {
+            opts.version_code = std::atoi(argv[++i]);
+        } else if (a == "--version-name" && i + 1 < argc) {
+            opts.version_name = argv[++i];
+        } else if (a == "--abi" && i + 1 < argc) {
+            std::string s = argv[++i];
+            size_t start = 0;
+            while (start <= s.size()) {
+                size_t comma = s.find(',', start);
+                std::string tok = (comma == std::string::npos) ? s.substr(start) : s.substr(start, comma - start);
+                if (!tok.empty()) opts.abi_filters.push_back(tok);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        } else if (a == "--min-sdk" && i + 1 < argc) {
+            opts.min_sdk = std::atoi(argv[++i]);
+        } else if (a == "--android-sdk" && i + 1 < argc) {
+            opts.sdk_dir = argv[++i];
+        } else if (a == "--keystore" && i + 1 < argc) {
+            opts.keystore_path = argv[++i];
+        } else if (a == "--ks-pass" && i + 1 < argc) {
+            opts.keystore_pass = argv[++i];
+        } else if (a == "--key-alias" && i + 1 < argc) {
+            opts.key_alias = argv[++i];
+        } else if (a == "--key-pass" && i + 1 < argc) {
+            opts.key_pass = argv[++i];
+        } else if (a == "--no-java-fallback") {
+            opts.no_java_fallback = true;
+        } else if (a == "-q" || a == "--quiet") {
+            opts.quiet = true;
+        } else if (a == "-h" || a == "--help") {
+            print_usage();
+            return 0;
+        } else if (a[0] != '-' && opts.base_apk.empty()) {
+            opts.base_apk = a;
+        } else {
+            std::cerr << "mcj repack: unknown option: " << a << "\n";
+            return 2;
+        }
+    }
+    if (opts.base_apk.empty() || opts.out_apk.empty()) {
+        std::cerr << "Usage: mcj repack <base.apk> -o <out.apk> [options]\n";
+        return 2;
+    }
+    std::string err;
+    if (!mcj::repack_apk(opts, err)) {
+        std::cerr << "mcj repack: " << err << "\n";
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -833,6 +921,7 @@ int main(int argc, char** argv) {
     if (sub == "build") return run_build_subcommand(argc, argv);
     if (sub == "test") return run_test_subcommand(argc, argv);
     if (sub == "lint") return run_lint_subcommand(argc, argv);
+    if (sub == "repack") return run_repack_subcommand(argc, argv);
     if (sub == "aot") return run_aot_subcommand(argc, argv);
 
     // Expand @argfiles

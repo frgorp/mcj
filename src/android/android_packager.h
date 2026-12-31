@@ -94,4 +94,34 @@ bool package_standalone_apk(
     std::string& err_out,
     bool quiet = false);
 
+struct ApkRepackReplace {
+    std::string apk_path;
+    std::string disk_path;
+    int compress_mode = -1; // -1 = auto (preserve base or by ext), 0 = stored, 8 = deflated
+};
+
+struct ApkRepackOptions {
+    std::string base_apk;
+    std::string out_apk;
+    std::vector<ApkRepackReplace> replace_files;
+    std::vector<std::pair<std::string, std::string>> replace_dirs; // apk_prefix -> disk_dir
+    std::vector<std::string> abi_filters;
+    int version_code = 0;       // >0 to patch android:versionCode in AndroidManifest.xml
+    std::string version_name;   // non-empty to patch android:versionName in AndroidManifest.xml
+    int min_sdk = 24;           // >=24 disables redundant v1 JAR signing
+    std::string sdk_dir;        // optional Android SDK override
+    std::string keystore_path;  // optional keystore override
+    std::string keystore_pass;
+    std::string key_alias;
+    std::string key_pass;
+    bool no_java_fallback = false;
+    bool quiet = false;
+};
+
+// Fast native APK repacker: copies untouched ZIP entries raw (zero re-compression),
+// replaces/injects specified files/directories, optionally filters ABIs and patches
+// AndroidManifest.xml binary AXML versionCode/versionName, aligns to 16 KiB pages
+// (zipalign -P 16 4), and signs via mcj's auto-AOT native apksigner (v2+v3).
+bool repack_apk(const ApkRepackOptions& opts, std::string& err_out);
+
 } // namespace mcj

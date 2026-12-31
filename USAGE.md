@@ -21,6 +21,7 @@ For migrating an existing Gradle Android project to `mcj.toml`, see [`MIGRATE_FR
 | **Run static Android lint checks** | `mcj lint <dir> [--strict] [--sdk-lint]` | ~50 ms native manifest/res/BuildConfig/security checks |
 | **Verify `mcj.toml`, Maven deps, resources & `BuildConfig` only** | `mcj build <dir> --check` | Stops before compiling Kotlin/Java |
 | **Convert `.class` / `.jar` / dirs to Android `.dex` (multi-DEX)** | `mcj dex <inputs...> -o <out.dex\|out_dir>` | Native C++ multi-DEX v035/v037 + `invokedynamic` desugaring; auto-splits at 65,000 refs |
+| **Repack, version-stamp, 16 KB align & sign an existing APK** | `mcj repack <base.apk> -o <out.apk> [flags]` | Zero-recompression ZIP passthrough, binary AXML `versionCode`/`versionName` patching, `--replace`/`--replace-dir`, `--abi`, `zipalign -P 16 4`, native AOT `apksigner` (ideal for Flutter/RN/Expo APK packaging) |
 | **Compile `.java` (native C++) or `.kt` (Kotlin K2) to `.class` (+ `.dex`)** | `mcj [-d out] [--dex out/classes.dex] <files...>` | ~20–45 ms zero-JVM native C++20 compiler for `.java`; routes `.kt` directly through Kotlin K2 |
 | **AOT-compile Java / Kotlin / `.class` / `.jar` to native ELF / `.so`** | `mcj aot <inputs...> -o <bin> [aot flags]` | Pure Clang/LLVM IR (`.ll`) + `libmcj_rt.a`; Linux `x86_64` & Android `arm64` |
 | **Drop-in `javac` replacement for existing scripts / Gradle** | `make jdk && source dist/mcj-jdk/env.sh` | Wraps installed JDK, routes `javac` to native `mcj` with safe fallback to `javac.real` |
@@ -88,6 +89,20 @@ mcj dex classes_dir/ lib.jar -o out/classes.dex --stats
 
 # Explicit directory output (emits classes.dex, classes2.dex, ...)
 mcj dex dep1.jar dep2.jar -o out_dex_dir/ --stats
+```
+
+### Standalone Fast APK Repacker (`mcj repack`)
+```bash
+# Replace Hermes bundle (React Native/Expo) or Flutter AOT libapp.so + flutter_assets,
+# stamp AndroidManifest.xml versionCode/versionName, 16 KiB zipalign, and sign natively:
+mcj repack base.apk -o out.apk \
+  --replace assets/index.android.bundle=index.android.bundle:stored \
+  --version-code 54 --version-name 1.0.54 --no-java-fallback
+
+mcj repack base.apk -o out.apk \
+  --replace lib/arm64-v8a/libapp.so=arm64-v8a/app.so:stored \
+  --replace-dir assets/flutter_assets=flutter_assets \
+  --abi arm64-v8a --version-code 42 --version-name 2.0.42 --no-java-fallback
 ```
 
 ---

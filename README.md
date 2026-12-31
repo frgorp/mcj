@@ -72,6 +72,9 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 # Standalone native multi-threaded .class/.jar -> .dex (fast d8 replacement)
 ./build/mcj dex out/ -o classes.dex
 
+# Fast zero-Gradle APK repacker (for Flutter / React Native / hybrid apps: raw ZIP passthrough, AXML version stamp, 16KB zipalign, native AOT apksigner)
+./build/mcj repack base.apk -o app.apk --replace assets/index.android.bundle=bundle.hbc:stored --version-code 54 --version-name 1.0.54 --no-java-fallback
+
 # Ahead-of-time (AOT) compile Java, Kotlin, .class, or .jar -> native machine code via pure Clang/LLVM IR
 ./build/mcj aot MyApp.java -o ./myapp                                          # standalone Linux x86_64 ELF (default -O3, --gc=stw)
 ./build/mcj aot app.jar -j --gc=none -o ./myapp                                # max-speed parallel build + lock-free TLAB block allocator

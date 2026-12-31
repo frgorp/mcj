@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,6 +20,7 @@
 #include <sstream>
 #include <unordered_set>
 #include <unistd.h>
+#include <zlib.h>
 
 namespace fs = std::filesystem;
 
@@ -2279,6 +2281,832 @@ bool package_standalone_apk(
                                  sign_args, sign_cmd, 60, /*auto_compile=*/true, quiet, slog, serr)) {
         err_out = "apksigner failed:\n" + serr;
         return false;
+    }
+    return true;
+}
+
+namespace {
+
+inline uint16_t rd_u16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t rd_u32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline void wr_u16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+}
+
+inline void wr_u32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+
+inline void push_u16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+}
+
+inline void push_u32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+}
+
+bool deflate_raw(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
+    z_stream zs{};
+    if (deflateInit2(&zs, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
+    uLong bound = deflateBound(&zs, static_cast<uLong>(len));
+    out.resize(bound);
+    zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(src));
+    zs.avail_in = static_cast<uInt>(len);
+    zs.next_out = reinterpret_cast<Bytef*>(out.data());
+    zs.avail_out = static_cast<uInt>(out.size());
+    int rc = deflate(&zs, Z_FINISH);
+    size_t produced = zs.total_out;
+    deflateEnd(&zs);
+    if (rc != Z_STREAM_END) return false;
+    out.resize(produced);
+    return true;
+}
+
+bool inflate_raw(const uint8_t* src, size_t src_len, size_t expected_len, std::vector<uint8_t>& out) {
+    z_stream zs{};
+    if (inflateInit2(&zs, -15) != Z_OK) return false;
+    out.resize(expected_len);
+    zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(src));
+    zs.avail_in = static_cast<uInt>(src_len);
+    zs.next_out = reinterpret_cast<Bytef*>(out.data());
+    zs.avail_out = static_cast<uInt>(out.size());
+    int rc = inflate(&zs, Z_FINISH);
+    size_t produced = zs.total_out;
+    inflateEnd(&zs);
+    if (rc != Z_STREAM_END) return false;
+    out.resize(produced);
+    return true;
+}
+
+std::string decode_axml_pool_string(const uint8_t* blob, size_t blob_len, size_t off, bool is_utf8) {
+    if (off >= blob_len) return "";
+    if (is_utf8) {
+        uint8_t b0 = blob[off];
+        off += (b0 & 0x80) ? 2 : 1;
+        if (off >= blob_len) return "";
+        size_t blen = 0;
+        uint8_t b1 = blob[off];
+        if (b1 & 0x80) {
+            if (off + 1 >= blob_len) return "";
+            blen = ((static_cast<size_t>(b1 & 0x7F) << 8) | blob[off + 1]);
+            off += 2;
+        } else {
+            blen = b1;
+            off += 1;
+        }
+        if (off + blen > blob_len) return "";
+        return std::string(reinterpret_cast<const char*>(blob + off), blen);
+    }
+    if (off + 2 > blob_len) return "";
+    uint16_t c0 = rd_u16(blob + off);
+    size_t clen = 0;
+    if (c0 & 0x8000) {
+        if (off + 4 > blob_len) return "";
+        uint16_t c1 = rd_u16(blob + off + 2);
+        clen = (static_cast<size_t>(c0 & 0x7FFF) << 16) | c1;
+        off += 4;
+    } else {
+        clen = c0;
+        off += 2;
+    }
+    if (off + clen * 2 > blob_len) return "";
+    std::string s;
+    s.reserve(clen);
+    for (size_t i = 0; i < clen; ++i) {
+        uint16_t ch = rd_u16(blob + off + i * 2);
+        if (ch < 0x80) {
+            s.push_back(static_cast<char>(ch));
+        } else if (ch < 0x800) {
+            s.push_back(static_cast<char>(0xC0 | (ch >> 6)));
+            s.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        } else {
+            s.push_back(static_cast<char>(0xE0 | (ch >> 12)));
+            s.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
+            s.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        }
+    }
+    return s;
+}
+
+std::vector<uint8_t> encode_axml_pool_string(const std::string& s, bool is_utf8) {
+    std::vector<uint8_t> out;
+    if (is_utf8) {
+        auto push_len = [&](size_t n) {
+            if (n < 0x80) {
+                out.push_back(static_cast<uint8_t>(n));
+            } else {
+                out.push_back(static_cast<uint8_t>(((n >> 8) & 0x7F) | 0x80));
+                out.push_back(static_cast<uint8_t>(n & 0xFF));
+            }
+        };
+        // ASCII / UTF-8 character count (version names are ASCII, count code points properly anyway)
+        size_t chars = 0;
+        for (unsigned char c : s) {
+            if ((c & 0xC0) != 0x80) ++chars;
+        }
+        push_len(chars);
+        push_len(s.size());
+        out.insert(out.end(), s.begin(), s.end());
+        out.push_back(0);
+        return out;
+    }
+    // UTF-16LE (version names are BMP ASCII/UTF-8)
+    std::vector<uint16_t> u16;
+    u16.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = c;
+        if (c < 0x80) { i += 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0F) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+            i += 3;
+        } else {
+            i += 1;
+        }
+        u16.push_back(static_cast<uint16_t>(cp));
+    }
+    if (u16.size() < 0x8000) {
+        push_u16(out, static_cast<uint16_t>(u16.size()));
+    } else {
+        push_u16(out, static_cast<uint16_t>(((u16.size() >> 16) & 0x7FFF) | 0x8000));
+        push_u16(out, static_cast<uint16_t>(u16.size() & 0xFFFF));
+    }
+    for (uint16_t ch : u16) push_u16(out, ch);
+    push_u16(out, 0);
+    return out;
+}
+
+bool patch_axml_version(const std::vector<uint8_t>& axml,
+                        int version_code,
+                        const std::string& version_name,
+                        std::vector<uint8_t>& out,
+                        std::string& err_out) {
+    if (version_code <= 0 && version_name.empty()) {
+        out = axml;
+        return true;
+    }
+    if (axml.size() < 36) {
+        err_out = "AndroidManifest.xml is too small to be valid AXML";
+        return false;
+    }
+    uint16_t root_type = rd_u16(axml.data());
+    uint16_t root_hdr = rd_u16(axml.data() + 2);
+    if (root_type != 0x0003 || root_hdr != 8) {
+        err_out = "AndroidManifest.xml is not valid Android binary XML (AXML)";
+        return false;
+    }
+    size_t sp_off = root_hdr;
+    uint16_t sp_type = rd_u16(axml.data() + sp_off);
+    uint16_t sp_hdr = rd_u16(axml.data() + sp_off + 2);
+    uint32_t sp_size = rd_u32(axml.data() + sp_off + 4);
+    if (sp_type != 0x0001 || sp_off + sp_size > axml.size() || sp_hdr < 28) {
+        err_out = "AndroidManifest.xml missing valid ResStringPool";
+        return false;
+    }
+    uint32_t string_count = rd_u32(axml.data() + sp_off + 8);
+    uint32_t style_count = rd_u32(axml.data() + sp_off + 12);
+    uint32_t flags = rd_u32(axml.data() + sp_off + 16);
+    uint32_t strings_start = rd_u32(axml.data() + sp_off + 20);
+    uint32_t styles_start = rd_u32(axml.data() + sp_off + 24);
+    bool is_utf8 = (flags & (1u << 8)) != 0;
+
+    size_t offsets_pos = sp_off + sp_hdr;
+    if (offsets_pos + static_cast<size_t>(string_count + style_count) * 4 > sp_off + sp_size) {
+        err_out = "Corrupt AXML string pool offsets";
+        return false;
+    }
+    std::vector<uint32_t> str_offsets(string_count);
+    for (uint32_t i = 0; i < string_count; ++i) {
+        str_offsets[i] = rd_u32(axml.data() + offsets_pos + i * 4);
+    }
+    size_t style_offsets_pos = offsets_pos + static_cast<size_t>(string_count) * 4;
+    size_t style_offsets_len = static_cast<size_t>(style_count) * 4;
+
+    size_t strings_abs = sp_off + strings_start;
+    size_t strings_end = (style_count > 0 && styles_start > 0) ? (sp_off + styles_start) : (sp_off + sp_size);
+    if (strings_abs > strings_end || strings_end > sp_off + sp_size) {
+        err_out = "Corrupt AXML string pool data bounds";
+        return false;
+    }
+    const uint8_t* strings_blob = axml.data() + strings_abs;
+    size_t strings_blob_len = strings_end - strings_abs;
+    const uint8_t* styles_blob = axml.data() + strings_end;
+    size_t styles_blob_len = (sp_off + sp_size) - strings_end;
+
+    std::vector<uint8_t> sp_chunk;
+    int64_t new_vname_idx = -1;
+    if (!version_name.empty()) {
+        for (uint32_t i = 0; i < string_count; ++i) {
+            if (decode_axml_pool_string(strings_blob, strings_blob_len, str_offsets[i], is_utf8) == version_name) {
+                new_vname_idx = static_cast<int64_t>(i);
+                break;
+            }
+        }
+        if (new_vname_idx < 0) {
+            new_vname_idx = static_cast<int64_t>(string_count);
+            std::vector<uint8_t> enc = encode_axml_pool_string(version_name, is_utf8);
+            uint32_t new_str_off = static_cast<uint32_t>(strings_blob_len);
+            std::vector<uint8_t> new_strings_blob(strings_blob, strings_blob + strings_blob_len);
+            new_strings_blob.insert(new_strings_blob.end(), enc.begin(), enc.end());
+            while (new_strings_blob.size() % 4 != 0) new_strings_blob.push_back(0);
+
+            uint32_t new_string_count = string_count + 1;
+            uint32_t new_strings_start = static_cast<uint32_t>(sp_hdr + (new_string_count + style_count) * 4);
+            uint32_t new_styles_start = (style_count > 0 && styles_start > 0)
+                ? static_cast<uint32_t>(new_strings_start + new_strings_blob.size()) : 0;
+            uint32_t new_sp_size = static_cast<uint32_t>(
+                new_strings_start + new_strings_blob.size() + styles_blob_len);
+
+            sp_chunk.reserve(new_sp_size);
+            push_u16(sp_chunk, 0x0001);
+            push_u16(sp_chunk, sp_hdr);
+            push_u32(sp_chunk, new_sp_size);
+            push_u32(sp_chunk, new_string_count);
+            push_u32(sp_chunk, style_count);
+            push_u32(sp_chunk, flags);
+            push_u32(sp_chunk, new_strings_start);
+            push_u32(sp_chunk, new_styles_start);
+            for (size_t z = 28; z < sp_hdr; ++z) sp_chunk.push_back(axml[sp_off + z]);
+            for (uint32_t off : str_offsets) push_u32(sp_chunk, off);
+            push_u32(sp_chunk, new_str_off);
+            if (style_offsets_len > 0) {
+                sp_chunk.insert(sp_chunk.end(),
+                                axml.begin() + static_cast<ptrdiff_t>(style_offsets_pos),
+                                axml.begin() + static_cast<ptrdiff_t>(style_offsets_pos + style_offsets_len));
+            }
+            sp_chunk.insert(sp_chunk.end(), new_strings_blob.begin(), new_strings_blob.end());
+            if (styles_blob_len > 0) {
+                sp_chunk.insert(sp_chunk.end(), styles_blob, styles_blob + styles_blob_len);
+            }
+        } else {
+            sp_chunk.assign(axml.begin() + static_cast<ptrdiff_t>(sp_off),
+                            axml.begin() + static_cast<ptrdiff_t>(sp_off + sp_size));
+        }
+    } else {
+        sp_chunk.assign(axml.begin() + static_cast<ptrdiff_t>(sp_off),
+                        axml.begin() + static_cast<ptrdiff_t>(sp_off + sp_size));
+    }
+
+    std::vector<uint8_t> tail(axml.begin() + static_cast<ptrdiff_t>(sp_off + sp_size), axml.end());
+    std::vector<uint32_t> res_map;
+    bool patched_vc = false;
+    bool patched_vn = false;
+
+    for (size_t pos = 0; pos + 8 <= tail.size();) {
+        uint16_t ctype = rd_u16(tail.data() + pos);
+        uint16_t chdr = rd_u16(tail.data() + pos + 2);
+        uint32_t csize = rd_u32(tail.data() + pos + 4);
+        if (csize < 8 || pos + csize > tail.size()) break;
+        if (ctype == 0x0180) {
+            size_t cnt = (csize - chdr) / 4;
+            res_map.resize(cnt);
+            for (size_t i = 0; i < cnt; ++i) res_map[i] = rd_u32(tail.data() + pos + chdr + i * 4);
+        } else if (ctype == 0x0102 && pos + chdr + 14 <= tail.size()) {
+            size_t ext = pos + chdr;
+            uint32_t name_idx = rd_u32(tail.data() + ext + 4);
+            uint16_t attr_start = rd_u16(tail.data() + ext + 8);
+            uint16_t attr_size = rd_u16(tail.data() + ext + 10);
+            uint16_t attr_count = rd_u16(tail.data() + ext + 12);
+            std::string elem_name = (name_idx < string_count)
+                ? decode_axml_pool_string(strings_blob, strings_blob_len, str_offsets[name_idx], is_utf8)
+                : "";
+            if (elem_name == "manifest") {
+                size_t attr_base = ext + attr_start;
+                for (uint16_t i = 0; i < attr_count; ++i) {
+                    size_t aoff = attr_base + static_cast<size_t>(i) * attr_size;
+                    if (aoff + 20 > tail.size()) break;
+                    uint32_t aname_idx = rd_u32(tail.data() + aoff + 4);
+                    uint32_t res_id = (aname_idx < res_map.size()) ? res_map[aname_idx] : 0;
+                    std::string aname = (aname_idx < string_count)
+                        ? decode_axml_pool_string(strings_blob, strings_blob_len, str_offsets[aname_idx], is_utf8)
+                        : "";
+                    if (version_code > 0 && (res_id == 0x0101021Bu || aname == "versionCode")) {
+                        wr_u32(tail.data() + aoff + 8, 0xFFFFFFFFu);
+                        wr_u16(tail.data() + aoff + 12, 8);
+                        tail[aoff + 14] = 0;
+                        tail[aoff + 15] = 0x10; // TYPE_INT_DEC
+                        wr_u32(tail.data() + aoff + 16, static_cast<uint32_t>(version_code));
+                        patched_vc = true;
+                    } else if (new_vname_idx >= 0 && (res_id == 0x0101021Cu || aname == "versionName")) {
+                        uint32_t idx32 = static_cast<uint32_t>(new_vname_idx);
+                        wr_u32(tail.data() + aoff + 8, idx32);
+                        wr_u16(tail.data() + aoff + 12, 8);
+                        tail[aoff + 14] = 0;
+                        tail[aoff + 15] = 0x03; // TYPE_STRING
+                        wr_u32(tail.data() + aoff + 16, idx32);
+                        patched_vn = true;
+                    }
+                }
+                break;
+            }
+        }
+        pos += csize;
+    }
+
+    if (version_code > 0 && !patched_vc) {
+        err_out = "Could not find android:versionCode in AndroidManifest.xml";
+        return false;
+    }
+    if (!version_name.empty() && !patched_vn) {
+        err_out = "Could not find android:versionName in AndroidManifest.xml";
+        return false;
+    }
+
+    uint32_t total_size = static_cast<uint32_t>(8 + sp_chunk.size() + tail.size());
+    out.clear();
+    out.reserve(total_size);
+    push_u16(out, 0x0003);
+    push_u16(out, 8);
+    push_u32(out, total_size);
+    out.insert(out.end(), sp_chunk.begin(), sp_chunk.end());
+    out.insert(out.end(), tail.begin(), tail.end());
+    return true;
+}
+
+bool is_v1_sig_entry(const std::string& name) {
+    if (!starts_with(name, "META-INF/")) return false;
+    std::string base = name.substr(9);
+    if (base.find('/') != std::string::npos) return false;
+    std::string up = base;
+    for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return up == "MANIFEST.MF" || ends_with(up, ".SF") || ends_with(up, ".RSA") ||
+           ends_with(up, ".DSA") || ends_with(up, ".EC");
+}
+
+uint16_t default_repack_compress_method(const std::string& apk_path) {
+    if (apk_path == "assets/index.android.bundle" || apk_path == "resources.arsc") return 0;
+    std::string ext = fs::path(apk_path).extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    static const std::unordered_set<std::string> kStoredExts = {
+        ".so", ".arsc", ".tflite", ".lite", ".task", ".model", ".pb", ".onnx",
+        ".ogg", ".mp3", ".wav", ".flac", ".aac", ".m4a", ".mp4", ".webm",
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".prof", ".profm"
+    };
+    return kStoredExts.count(ext) ? 0 : 8;
+}
+
+struct ZipOutRecord {
+    std::string name;
+    uint16_t method = 0;
+    uint32_t crc = 0;
+    uint32_t comp_size = 0;
+    uint32_t uncomp_size = 0;
+    uint32_t lfh_offset = 0;
+};
+
+bool write_zip_entry(FILE* fp,
+                     uint64_t& cursor,
+                     std::vector<ZipOutRecord>& cd,
+                     const std::string& name,
+                     uint16_t method,
+                     uint32_t crc,
+                     uint32_t uncomp_size,
+                     const uint8_t* payload,
+                     size_t payload_size) {
+    if (cursor > 0xFFFFFFFFull || payload_size > 0xFFFFFFFFull) return false;
+    uint8_t lfh[30];
+    std::memset(lfh, 0, sizeof(lfh));
+    wr_u32(lfh + 0, 0x04034b50u);
+    wr_u16(lfh + 4, 20);
+    wr_u16(lfh + 6, 0x0800); // UTF-8 filename flag
+    wr_u16(lfh + 8, method);
+    wr_u32(lfh + 14, crc);
+    wr_u32(lfh + 18, static_cast<uint32_t>(payload_size));
+    wr_u32(lfh + 22, uncomp_size);
+    wr_u16(lfh + 26, static_cast<uint16_t>(name.size()));
+    wr_u16(lfh + 28, 0);
+
+    ZipOutRecord rec;
+    rec.name = name;
+    rec.method = method;
+    rec.crc = crc;
+    rec.comp_size = static_cast<uint32_t>(payload_size);
+    rec.uncomp_size = uncomp_size;
+    rec.lfh_offset = static_cast<uint32_t>(cursor);
+
+    if (std::fwrite(lfh, 1, sizeof(lfh), fp) != sizeof(lfh)) return false;
+    if (!name.empty() && std::fwrite(name.data(), 1, name.size(), fp) != name.size()) return false;
+    if (payload_size > 0 && std::fwrite(payload, 1, payload_size, fp) != payload_size) return false;
+    cursor += sizeof(lfh) + name.size() + payload_size;
+    cd.push_back(std::move(rec));
+    return true;
+}
+
+bool write_zip_entry_uncompressed(FILE* fp,
+                                  uint64_t& cursor,
+                                  std::vector<ZipOutRecord>& cd,
+                                  const std::string& name,
+                                  uint16_t method,
+                                  const uint8_t* raw,
+                                  size_t raw_size) {
+    uint32_t crc = static_cast<uint32_t>(::crc32(0u, reinterpret_cast<const Bytef*>(raw), static_cast<uInt>(raw_size)));
+    if (method == 8) {
+        std::vector<uint8_t> comp;
+        if (!deflate_raw(raw, raw_size, comp)) return false;
+        return write_zip_entry(fp, cursor, cd, name, 8, crc, static_cast<uint32_t>(raw_size),
+                               comp.data(), comp.size());
+    }
+    return write_zip_entry(fp, cursor, cd, name, 0, crc, static_cast<uint32_t>(raw_size),
+                           raw, raw_size);
+}
+
+bool finish_zip(FILE* fp, uint64_t cursor, const std::vector<ZipOutRecord>& cd) {
+    if (cursor > 0xFFFFFFFFull || cd.size() > 0xFFFFu) return false;
+    uint64_t cd_start = cursor;
+    for (const auto& r : cd) {
+        uint8_t hdr[46];
+        std::memset(hdr, 0, sizeof(hdr));
+        wr_u32(hdr + 0, 0x02014b50u);
+        wr_u16(hdr + 4, 20);
+        wr_u16(hdr + 6, 20);
+        wr_u16(hdr + 8, 0x0800);
+        wr_u16(hdr + 10, r.method);
+        wr_u32(hdr + 16, r.crc);
+        wr_u32(hdr + 20, r.comp_size);
+        wr_u32(hdr + 24, r.uncomp_size);
+        wr_u16(hdr + 28, static_cast<uint16_t>(r.name.size()));
+        wr_u32(hdr + 42, r.lfh_offset);
+        if (std::fwrite(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) return false;
+        if (!r.name.empty() && std::fwrite(r.name.data(), 1, r.name.size(), fp) != r.name.size()) return false;
+        cursor += sizeof(hdr) + r.name.size();
+    }
+    uint64_t cd_size = cursor - cd_start;
+    if (cd_size > 0xFFFFFFFFull) return false;
+    uint8_t eocd[22];
+    std::memset(eocd, 0, sizeof(eocd));
+    wr_u32(eocd + 0, 0x06054b50u);
+    wr_u16(eocd + 8, static_cast<uint16_t>(cd.size()));
+    wr_u16(eocd + 10, static_cast<uint16_t>(cd.size()));
+    wr_u32(eocd + 12, static_cast<uint32_t>(cd_size));
+    wr_u32(eocd + 16, static_cast<uint32_t>(cd_start));
+    return std::fwrite(eocd, 1, sizeof(eocd), fp) == sizeof(eocd);
+}
+
+} // namespace
+
+bool repack_apk(const ApkRepackOptions& opts, std::string& err_out) {
+    Timer t_total;
+    std::error_code ec;
+    if (opts.base_apk.empty() || !fs::is_regular_file(opts.base_apk, ec)) {
+        err_out = "Base APK not found: " + opts.base_apk;
+        return false;
+    }
+    if (opts.out_apk.empty()) {
+        err_out = "Missing output APK path (-o <out.apk>)";
+        return false;
+    }
+
+    std::string sdk_dir = opts.sdk_dir.empty() ? detect_android_sdk() : opts.sdk_dir;
+    std::string bt_dir = find_build_tools_dir(sdk_dir);
+    if (bt_dir.empty()) {
+        err_out = "Android SDK build-tools not found (set ANDROID_HOME)";
+        return false;
+    }
+    std::string zipalign = bt_dir + "/zipalign";
+    std::string apksigner = bt_dir + "/apksigner";
+    std::string apksigner_jar = bt_dir + "/lib/apksigner.jar";
+
+    // Read base APK bytes
+    std::vector<uint8_t> base_buf;
+    if (!read_file_bytes(opts.base_apk, base_buf) || base_buf.size() < 22) {
+        err_out = "Failed to read base APK: " + opts.base_apk;
+        return false;
+    }
+
+    // Locate EOCD
+    size_t min_eocd = (base_buf.size() > 65557) ? (base_buf.size() - 65557) : 0;
+    size_t eocd_pos = std::string::npos;
+    for (size_t p = base_buf.size() - 22;; --p) {
+        if (rd_u32(base_buf.data() + p) == 0x06054b50u) {
+            eocd_pos = p;
+            break;
+        }
+        if (p == min_eocd) break;
+    }
+    if (eocd_pos == std::string::npos) {
+        err_out = "Base APK is not a valid ZIP archive: " + opts.base_apk;
+        return false;
+    }
+    uint16_t cd_count = rd_u16(base_buf.data() + eocd_pos + 10);
+    uint32_t cd_size = rd_u32(base_buf.data() + eocd_pos + 12);
+    uint32_t cd_offset = rd_u32(base_buf.data() + eocd_pos + 16);
+    if (static_cast<uint64_t>(cd_offset) + cd_size > base_buf.size()) {
+        err_out = "Corrupt ZIP central directory in base APK";
+        return false;
+    }
+
+    std::unordered_set<std::string> abi_allow(opts.abi_filters.begin(), opts.abi_filters.end());
+    std::unordered_map<std::string, ApkRepackReplace> replace_map;
+    for (const auto& r : opts.replace_files) replace_map[r.apk_path] = r;
+
+    std::vector<std::pair<std::string, std::string>> dir_repls;
+    for (const auto& dr : opts.replace_dirs) {
+        std::string pfx = dr.first;
+        while (!pfx.empty() && pfx.front() == '/') pfx.erase(pfx.begin());
+        while (!pfx.empty() && pfx.back() == '/') pfx.pop_back();
+        if (!pfx.empty()) pfx.push_back('/');
+        dir_repls.emplace_back(std::move(pfx), dr.second);
+    }
+
+    fs::path tmp_dir = fs::temp_directory_path(ec) / ("mcj-repack-" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    struct TmpGuard {
+        fs::path p;
+        ~TmpGuard() { std::error_code e; fs::remove_all(p, e); }
+    } tmp_guard{tmp_dir};
+
+    fs::path unsigned_apk = tmp_dir / "unsigned.apk";
+    fs::path aligned_apk = tmp_dir / "aligned.apk";
+
+    FILE* fp = std::fopen(unsigned_apk.c_str(), "wb");
+    if (!fp) {
+        err_out = "Failed to open temporary APK for writing: " + unsigned_apk.string();
+        return false;
+    }
+    static thread_local std::vector<char> io_buf(1 << 20);
+    std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
+
+    uint64_t cursor = 0;
+    std::vector<ZipOutRecord> out_cd;
+    std::unordered_set<std::string> written;
+    std::unordered_map<std::string, uint16_t> orig_methods;
+    bool zip_ok = true;
+
+    size_t pos = cd_offset;
+    for (uint16_t i = 0; i < cd_count && pos + 46 <= cd_offset + cd_size; ++i) {
+        if (rd_u32(base_buf.data() + pos) != 0x02014b50u) {
+            err_out = "Corrupt ZIP central directory entry";
+            zip_ok = false;
+            break;
+        }
+        uint16_t method = rd_u16(base_buf.data() + pos + 10);
+        uint32_t crc = rd_u32(base_buf.data() + pos + 16);
+        uint32_t comp_sz = rd_u32(base_buf.data() + pos + 20);
+        uint32_t uncomp_sz = rd_u32(base_buf.data() + pos + 24);
+        uint16_t name_len = rd_u16(base_buf.data() + pos + 28);
+        uint16_t extra_len = rd_u16(base_buf.data() + pos + 30);
+        uint16_t comment_len = rd_u16(base_buf.data() + pos + 32);
+        uint32_t lfh_off = rd_u32(base_buf.data() + pos + 42);
+        if (pos + 46 + name_len + extra_len + comment_len > base_buf.size()) {
+            err_out = "Truncated ZIP central directory entry";
+            zip_ok = false;
+            break;
+        }
+        std::string name(reinterpret_cast<const char*>(base_buf.data() + pos + 46), name_len);
+        pos += 46 + name_len + extra_len + comment_len;
+
+        if (name.empty() || name.back() == '/' || is_v1_sig_entry(name)) continue;
+        orig_methods[name] = method;
+
+        if (!abi_allow.empty() && starts_with(name, "lib/")) {
+            size_t s1 = name.find('/', 4);
+            if (s1 != std::string::npos) {
+                std::string abi = name.substr(4, s1 - 4);
+                if (!abi_allow.count(abi)) continue;
+            }
+        }
+
+        bool in_dir_repl = false;
+        for (const auto& dr : dir_repls) {
+            if (starts_with(name, dr.first)) { in_dir_repl = true; break; }
+        }
+        if (in_dir_repl) continue;
+
+        auto rit = replace_map.find(name);
+        if (rit != replace_map.end()) {
+            std::vector<uint8_t> data;
+            if (!read_file_bytes(rit->second.disk_path, data)) {
+                err_out = "Failed to read replacement file: " + rit->second.disk_path;
+                zip_ok = false;
+                break;
+            }
+            uint16_t use_method = (rit->second.compress_mode >= 0)
+                ? static_cast<uint16_t>(rit->second.compress_mode) : method;
+            if (!write_zip_entry_uncompressed(fp, cursor, out_cd, name, use_method, data.data(), data.size())) {
+                err_out = "Failed to write replaced APK entry: " + name;
+                zip_ok = false;
+                break;
+            }
+            written.insert(name);
+            continue;
+        }
+
+        if (lfh_off + 30 > base_buf.size() || rd_u32(base_buf.data() + lfh_off) != 0x04034b50u) {
+            err_out = "Corrupt ZIP local header for: " + name;
+            zip_ok = false;
+            break;
+        }
+        uint16_t lfh_nlen = rd_u16(base_buf.data() + lfh_off + 26);
+        uint16_t lfh_elen = rd_u16(base_buf.data() + lfh_off + 28);
+        size_t data_off = static_cast<size_t>(lfh_off) + 30 + lfh_nlen + lfh_elen;
+        if (data_off + comp_sz > base_buf.size()) {
+            err_out = "Truncated ZIP payload for: " + name;
+            zip_ok = false;
+            break;
+        }
+
+        if (name == "AndroidManifest.xml" && (opts.version_code > 0 || !opts.version_name.empty())) {
+            std::vector<uint8_t> raw_manifest;
+            if (method == 0) {
+                raw_manifest.assign(base_buf.data() + data_off, base_buf.data() + data_off + comp_sz);
+            } else if (method == 8) {
+                if (!inflate_raw(base_buf.data() + data_off, comp_sz, uncomp_sz, raw_manifest)) {
+                    err_out = "Failed to decompress AndroidManifest.xml";
+                    zip_ok = false;
+                    break;
+                }
+            } else {
+                err_out = "Unsupported compression method on AndroidManifest.xml";
+                zip_ok = false;
+                break;
+            }
+            std::vector<uint8_t> patched;
+            if (!patch_axml_version(raw_manifest, opts.version_code, opts.version_name, patched, err_out)) {
+                zip_ok = false;
+                break;
+            }
+            if (!write_zip_entry_uncompressed(fp, cursor, out_cd, name, method, patched.data(), patched.size())) {
+                err_out = "Failed to write patched AndroidManifest.xml";
+                zip_ok = false;
+                break;
+            }
+            written.insert(name);
+            continue;
+        }
+
+        // Fast zero-recompression raw passthrough!
+        if (!write_zip_entry(fp, cursor, out_cd, name, method, crc, uncomp_sz,
+                             base_buf.data() + data_off, comp_sz)) {
+            err_out = "Failed to copy APK entry: " + name;
+            zip_ok = false;
+            break;
+        }
+        written.insert(name);
+    }
+
+    // Add any new replacement files not already present in base APK
+    if (zip_ok) {
+        for (const auto& r : opts.replace_files) {
+            if (written.count(r.apk_path)) continue;
+            if (!abi_allow.empty() && starts_with(r.apk_path, "lib/")) {
+                size_t s1 = r.apk_path.find('/', 4);
+                if (s1 != std::string::npos && !abi_allow.count(r.apk_path.substr(4, s1 - 4))) continue;
+            }
+            std::vector<uint8_t> data;
+            if (!read_file_bytes(r.disk_path, data)) {
+                err_out = "Failed to read replacement file: " + r.disk_path;
+                zip_ok = false;
+                break;
+            }
+            uint16_t use_method = (r.compress_mode >= 0)
+                ? static_cast<uint16_t>(r.compress_mode)
+                : default_repack_compress_method(r.apk_path);
+            if (!write_zip_entry_uncompressed(fp, cursor, out_cd, r.apk_path, use_method, data.data(), data.size())) {
+                err_out = "Failed to write injected APK entry: " + r.apk_path;
+                zip_ok = false;
+                break;
+            }
+            written.insert(r.apk_path);
+        }
+    }
+
+    // Inject directory replacements
+    if (zip_ok) {
+        for (const auto& dr : dir_repls) {
+            if (!fs::is_directory(dr.second, ec)) {
+                err_out = "Replacement directory not found: " + dr.second;
+                zip_ok = false;
+                break;
+            }
+            std::vector<fs::path> files;
+            for (const auto& entry : fs::recursive_directory_iterator(dr.second, ec)) {
+                if (entry.is_regular_file(ec)) files.push_back(entry.path());
+            }
+            std::sort(files.begin(), files.end());
+            for (const auto& f : files) {
+                std::string rel = fs::relative(f, dr.second, ec).generic_string();
+                std::string apk_p = dr.first + rel;
+                std::vector<uint8_t> data;
+                if (!read_file_bytes(f.string(), data)) {
+                    err_out = "Failed to read asset file: " + f.string();
+                    zip_ok = false;
+                    break;
+                }
+                auto omit = orig_methods.find(apk_p);
+                uint16_t use_method = (omit != orig_methods.end())
+                    ? omit->second : default_repack_compress_method(apk_p);
+                if (!write_zip_entry_uncompressed(fp, cursor, out_cd, apk_p, use_method, data.data(), data.size())) {
+                    err_out = "Failed to write directory entry: " + apk_p;
+                    zip_ok = false;
+                    break;
+                }
+                written.insert(apk_p);
+            }
+            if (!zip_ok) break;
+        }
+    }
+
+    if (zip_ok && !finish_zip(fp, cursor, out_cd)) {
+        err_out = "Failed to finalize temporary unsigned APK";
+        zip_ok = false;
+    }
+    std::fclose(fp);
+    if (!zip_ok) return false;
+
+    // 16 KiB page alignment
+    std::string alog;
+    if (!run_zipalign_16k(zipalign, unsigned_apk.string(), aligned_apk.string(), alog)) {
+        err_out = "zipalign failed:\n" + alog;
+        return false;
+    }
+
+    // Resolve signing keystore
+    std::string jh = detect_java_home();
+    std::string java_env_prefix = jh.empty() ? ""
+        : ("JAVA_HOME=\"" + jh + "\" PATH=\"" + jh + "/bin:$PATH\" ");
+
+    std::string ks_path = opts.keystore_path;
+    std::string ks_pass = opts.keystore_pass;
+    std::string key_alias = opts.key_alias;
+    std::string key_pass = opts.key_pass;
+    if (ks_path.empty()) {
+        ks_path = find_debug_keystore_path();
+        ks_pass = "android";
+        key_alias = "androiddebugkey";
+        key_pass = "android";
+    } else {
+        if (ks_pass.empty()) ks_pass = "android";
+        if (key_alias.empty()) key_alias = "androiddebugkey";
+        if (key_pass.empty()) key_pass = ks_pass;
+    }
+    if (ks_path.empty()) {
+        fs::path gen_ks = fs::path(get_cache_dir()) / "debug.keystore";
+        if (!fs::is_regular_file(gen_ks, ec)) {
+            std::string klog;
+            std::string keytool_bin = (fs::path(jh) / "bin/keytool").string();
+            if (!fs::is_regular_file(keytool_bin, ec)) keytool_bin = "keytool";
+            run_cmd_capture(java_env_prefix + "\"" + keytool_bin + "\" -genkeypair -v -keystore \"" + gen_ks.string() +
+                            "\" -storepass android -alias androiddebugkey -keypass android "
+                            "-keyalg RSA -keysize 2048 -validity 10000 -dname \"CN=Android Debug,O=Android,C=US\"", klog);
+        }
+        if (fs::is_regular_file(gen_ks, ec)) ks_path = gen_ks.string();
+    }
+    if (ks_path.empty()) {
+        err_out = "No signing keystore available";
+        return false;
+    }
+
+    fs::path final_apk = fs::absolute(opts.out_apk);
+    if (final_apk.has_parent_path()) fs::create_directories(final_apk.parent_path(), ec);
+
+    const char* prev_njf = std::getenv("MCJ_NO_JAVA_FALLBACK");
+    std::string saved_njf = prev_njf ? prev_njf : "";
+    bool had_njf = (prev_njf != nullptr);
+    if (opts.no_java_fallback) ::setenv("MCJ_NO_JAVA_FALLBACK", "1", 1);
+
+    std::string slog, serr;
+    std::string v1_flag = (opts.min_sdk >= 24) ? " --v1-signing-enabled false" : "";
+    std::string sign_args = "sign" + v1_flag + " --v4-signing-enabled false --ks \"" + ks_path +
+                            "\" --ks-pass \"pass:" + ks_pass + "\" --key-pass \"pass:" + key_pass +
+                            "\" --ks-key-alias \"" + key_alias + "\" --out \"" + final_apk.string() +
+                            "\" \"" + aligned_apk.string() + "\"";
+    std::string sign_cmd = java_env_prefix + "\"" + apksigner + "\" " + sign_args;
+    bool sign_ok = run_sdk_tool_aot_or_jvm("apksigner", apksigner_jar, "com.android.apksigner.ApkSignerTool", "none",
+                                           sign_args, sign_cmd, 60, /*auto_compile=*/true, opts.quiet, slog, serr);
+    if (opts.no_java_fallback) {
+        if (had_njf) ::setenv("MCJ_NO_JAVA_FALLBACK", saved_njf.c_str(), 1);
+        else ::unsetenv("MCJ_NO_JAVA_FALLBACK");
+    }
+    if (!sign_ok) {
+        err_out = "apksigner failed:\n" + serr;
+        return false;
+    }
+
+    if (!opts.quiet) {
+        uint64_t out_sz = fs::file_size(final_apk, ec);
+        std::cout << "[mcj repack] " << out_cd.size() << " entries -> " << final_apk.string()
+                  << " (" << (out_sz / (1024.0 * 1024.0)) << " MiB) in "
+                  << t_total.elapsed_ms() << " ms" << std::endl;
     }
     return true;
 }
