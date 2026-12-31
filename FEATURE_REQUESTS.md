@@ -14,18 +14,6 @@
 
 ---
 
-## FR-24 (P0): Fix `rt_Collection_clear()` on `List.subList` Views (`mcj_rt_util.cpp:2204`)
-
-**Current status:**
-- `rt_List_subList()` (`src/native/runtime/mcj_rt_util.cpp:2379`) creates a live view (`sub->sub_root = list_root(l)`, `sub->sub_offset`, `sub->sub_size`) with an empty local `sub->items`.
-- However, `rt_Collection_clear()` (`src/native/runtime/mcj_rt_util.cpp:2175-2206`, also called by `rt_AbstractList_clear()`) skips checking `l->sub_root && l->sub_size >= 0` and unconditionally executes `l->items.clear()` (L2204), making `list.subList(from, to).clear()` a silent no-op.
-- **Real-world impact:** Breaks Chromium's `org.chromium.build.CustomD8` (`third_party/r8/java/src/org/chromium/build/CustomD8.java:49`: `args.subList(idx, idx + 2).clear()`), leaving `--desugar-dependencies` and `--file-tmp-prefix` in `argList` so `D8Command.parse()` rejects them with `Unknown option: --desugar-dependencies`. Replacing that single line with two `args.remove(idx)` calls makes AOT `CustomD8` pass with bit-for-bit identical `.dex` and `.desugardeps` output (~114 ms vs ~1.4 s JVM = **10–11.5× faster**).
-
-**Acceptance criteria:**
-- `rt_Collection_clear()` erases `[sub_offset, sub_offset + sub_size)` from `list_root(l)->items`, updates `sub_size = 0` and ancestor subList sizes / `mod_count` (preserving `ConcurrentModificationException` and unmodifiable-view checks), and passes a unit test covering nested `subList().clear()` + unmodified Chromium `CustomD8` with `--desugar-dependencies`.
-
----
-
 ## FR-25 (P0): Support `--lib <JAVA_HOME>` (`JdkClassFileProvider` / `jrt:/` or `jmods/*.jmod`) in `mcj aot` Runtime
 
 **Current status:**
