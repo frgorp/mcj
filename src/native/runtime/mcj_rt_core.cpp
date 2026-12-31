@@ -836,15 +836,22 @@ GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
     }
     if (idx == kMaxArenas) gc_throw_oom();
     size_t sz = g.arena_size;
-    size_t req = sz + kMcjGcSlabSize;
+    constexpr size_t kHugePageSize = 2ULL * 1024ULL * 1024ULL;
+    const size_t align = (sz >= kHugePageSize) ? kHugePageSize : kMcjGcSlabSize;
+    size_t req = sz + align;
     void* raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (raw == MAP_FAILED) gc_throw_oom();
     uintptr_t r = reinterpret_cast<uintptr_t>(raw);
-    uintptr_t aligned = (r + kMcjGcSlabSize - 1u) & ~uintptr_t(kMcjGcSlabSize - 1u);
+    uintptr_t aligned = (r + align - 1u) & ~uintptr_t(align - 1u);
     size_t head_trim = static_cast<size_t>(aligned - r);
-    size_t tail_trim = kMcjGcSlabSize - head_trim;
+    size_t tail_trim = align - head_trim;
     if (head_trim > 0) ::munmap(raw, head_trim);
     if (tail_trim > 0) ::munmap(reinterpret_cast<void*>(aligned + sz), tail_trim);
+#if defined(MADV_HUGEPAGE)
+    if (sz >= kHugePageSize) {
+        (void)::madvise(reinterpret_cast<void*>(aligned), sz, MADV_HUGEPAGE);
+    }
+#endif
 
     GcArena& a = g.arenas[idx];
     a.base = reinterpret_cast<uint8_t*>(aligned);
