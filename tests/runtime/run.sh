@@ -41,6 +41,7 @@ run_case CollectionSuperclassTest COLLECTION_SUPERCLASS_OK
 run_case ArraysRangeTest ARRAYS_RANGE_OK
 run_case CopyOnWriteArraySetTest COW_SET_OK
 run_case ReadWriteLockTest RWLOCK_OK
+run_case ListDispatchTest LIST_DISPATCH_OK
 
 # Compile FunctionalHooksTest with javac so real invokedynamic LambdaMetafactory
 # IndyLambda classes (and inherited default-method hooks like Guava Predicate) are exercised.

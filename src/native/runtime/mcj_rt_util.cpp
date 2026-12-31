@@ -191,7 +191,8 @@ static McjTrampolineFn find_user_method_rec(const McjClassInfo* ci, const char* 
     for (const McjClassInfo* c = ci; c; c = c->super_class) {
         for (uint32_t i = 0; i < c->method_count; ++i) {
             const auto& m = c->methods[i];
-            if (m.invoke && std::strcmp(m.name, name) == 0 && std::strcmp(m.desc, desc) == 0) return m.invoke;
+            if (m.invoke && !(m.flags & (MCJ_ACC_STATIC | MCJ_ACC_PRIVATE)) &&
+                std::strcmp(m.name, name) == 0 && std::strcmp(m.desc, desc) == 0) return m.invoke;
         }
     }
     for (const McjClassInfo* c = ci; c; c = c->super_class) {
@@ -200,6 +201,35 @@ static McjTrampolineFn find_user_method_rec(const McjClassInfo* ci, const char* 
         }
     }
     return nullptr;
+}
+
+static bool is_abstract_sequential_list_user(McjObj* o) {
+    if (!o || !o->klass || o->klass->cls_id < MCJ_CID_USER_BASE) return false;
+    for (const McjClassInfo* p = o->klass->super_class; p; p = p->super_class) {
+        if (p->cls_id == MCJ_CID_LINKEDLIST) return false;
+        if (p->cls_id == MCJ_CID_ABSTRACT_SEQUENTIAL_LIST) return true;
+    }
+    return false;
+}
+
+static McjTrampolineFn find_seq_list_iter(McjObj* o) {
+    if (!is_abstract_sequential_list_user(o)) return nullptr;
+    return find_user_method_rec(o->klass, "listIterator", "(I)Ljava/util/ListIterator;");
+}
+
+[[noreturn]] static void throw_list_uoe(const char* op, McjObj* self) {
+    std::string msg(op);
+    if (self && self->klass && self->klass->dot_name && self->klass->dot_name[0]) {
+        msg += ": ";
+        msg += self->klass->dot_name;
+    }
+    mcj_throw_uoe(msg.c_str());
+}
+
+[[noreturn]] static void throw_ioobe_index(int32_t idx) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "Index: %d", idx);
+    mcj_throw_ioobe(buf);
 }
 
 static bool is_abstract_list_user(McjObj* o) {
@@ -1193,6 +1223,21 @@ inline bool find_abstract_list_ops(McjObj* o, McjTrampolineFn& sz_fn, McjTrampol
 McjString* McjListBase::j_toString() {
     McjGcKeep _mcj_kthis(this);
     if (klass && klass->hooks && klass->hooks->j_toString) return static_cast<McjString*>(klass->hooks->j_toString(this));
+    if (is_abstract_list_user(this)) {
+        ColDepthGuard dg;
+        std::string out = "[";
+        McjObj* it = j_iterator();
+        McjGcKeep _kit(it);
+        bool first = true;
+        while (it->j_hasNext()) {
+            if (!first) out += ", ";
+            first = false;
+            McjObj* e = it->j_next();
+            out += (e == this) ? "(this Collection)" : mcj_obj_to_utf8(e);
+        }
+        out += "]";
+        return mcj_str_from_utf8(out);
+    }
     ListLockGuard lg(this);
     std::string out = "[";
     int32_t n = list_len(this);
@@ -1237,6 +1282,16 @@ int32_t McjListBase::j_hashCode() {
         }
         return static_cast<int32_t>(h);
     }
+    if (is_abstract_list_user(this)) {
+        uint32_t h = 1;
+        McjObj* it = j_iterator();
+        McjGcKeep _kit(it);
+        while (it->j_hasNext()) {
+            McjObj* e = it->j_next();
+            h = 31u * h + (e ? static_cast<uint32_t>(e->j_hashCode()) : 0u);
+        }
+        return static_cast<int32_t>(h);
+    }
     int32_t n = list_len(this);
     McjListBase* r = list_root(this);
     int32_t off = list_off(this);
@@ -1251,6 +1306,10 @@ McjObj* McjListBase::j_iterator() {
     McjGcKeep _mcj_kthis(this);
     if (klass && klass->hooks && klass->hooks->j_iterator) return klass->hooks->j_iterator(this);
     if (this == mcj_collections_empty_list()) return make_empty_iterator();
+    if (auto li_fn = find_seq_list_iter(this)) {
+        McjSlot a{}; a.i = 0;
+        return li_fn(this, &a, 1).r;
+    }
     McjTrampolineFn sz_fn = nullptr, get_fn = nullptr;
     if (find_abstract_list_ops(this, sz_fn, get_fn)) {
         auto* it = mcj_alloc<McjVecIterator>();
@@ -2127,7 +2186,12 @@ int32_t rt_Collection_add(McjObj* self, McjObj* e) {
         if (auto fn = find_user_method_rec(self->klass, "add", "(Ljava/lang/Object;)Z")) {
             McjSlot a[1]; a[0].r = e; return fn(self, a, 1).i != 0 ? 1 : 0;
         }
-        mcj_throw_uoe("Collection.add not implemented");
+        if (is_abstract_list_user(self)) {
+            int32_t sz = rt_Collection_size(self);
+            rt_List_add_I(self, sz, e);
+            return 1;
+        }
+        throw_list_uoe("Collection.add not implemented", self);
     }
     if (l->unmodifiable) mcj_throw_uoe();
     if (l->klass->cls_id == MCJ_CID_ARRAYDEQUE && !e) mcj_throw_npe();
@@ -2372,7 +2436,18 @@ McjObj* rt_List_get(McjObj* self, int32_t idx) {
         if (auto fn = find_user_method_rec(self->klass, "get", "(I)Ljava/lang/Object;")) {
             McjSlot a[1]; a[0].i = idx; return fn(self, a, 1).r;
         }
-        mcj_throw_uoe("List.get");
+        if (auto li_fn = find_seq_list_iter(self)) {
+            try {
+                McjSlot a[1]; a[0].i = idx;
+                McjObj* it = mcj_check_null(li_fn(self, a, 1).r);
+                McjGcKeep _kit(it);
+                return it->j_next();
+            } catch (McjObj* ex) {
+                if (mcj_instanceof(ex, &MCJ_CLS_java_util_NoSuchElementException)) throw_ioobe_index(idx);
+                throw;
+            }
+        }
+        throw_list_uoe("List.get", self);
     }
     ListLockGuard lg(l);
     int32_t n = list_len(l);
@@ -2386,7 +2461,22 @@ McjObj* rt_List_set(McjObj* self, int32_t idx, McjObj* e) {
         if (auto fn = find_user_method_rec(self->klass, "set", "(ILjava/lang/Object;)Ljava/lang/Object;")) {
             McjSlot a[2]; a[0].i = idx; a[1].r = e; return fn(self, a, 2).r;
         }
-        mcj_throw_uoe("List.set");
+        if (auto li_fn = find_seq_list_iter(self)) {
+            try {
+                McjGcKeep _ke(e);
+                McjSlot a[1]; a[0].i = idx;
+                McjObj* it = mcj_check_null(li_fn(self, a, 1).r);
+                McjGcKeep _kit(it);
+                McjObj* old = it->j_next();
+                McjGcKeep _kold(old);
+                rt_ListIterator_set(it, e);
+                return old;
+            } catch (McjObj* ex) {
+                if (mcj_instanceof(ex, &MCJ_CLS_java_util_NoSuchElementException)) throw_ioobe_index(idx);
+                throw;
+            }
+        }
+        throw_list_uoe("List.set", self);
     }
     if (l->unmodifiable) mcj_throw_uoe();
     ListLockGuard lg(l);
@@ -2405,7 +2495,20 @@ void rt_List_add_I(McjObj* self, int32_t idx, McjObj* e) {
         if (auto fn = find_user_method_rec(self->klass, "add", "(ILjava/lang/Object;)V")) {
             McjSlot a[2]; a[0].i = idx; a[1].r = e; fn(self, a, 2); return;
         }
-        mcj_throw_uoe("List.add(int, Object)");
+        if (auto li_fn = find_seq_list_iter(self)) {
+            try {
+                McjGcKeep _ke(e);
+                McjSlot a[1]; a[0].i = idx;
+                McjObj* it = mcj_check_null(li_fn(self, a, 1).r);
+                McjGcKeep _kit(it);
+                rt_ListIterator_add(it, e);
+                return;
+            } catch (McjObj* ex) {
+                if (mcj_instanceof(ex, &MCJ_CLS_java_util_NoSuchElementException)) throw_ioobe_index(idx);
+                throw;
+            }
+        }
+        throw_list_uoe("List.add(int, Object)", self);
     }
     if (l->unmodifiable) mcj_throw_uoe();
     ListLockGuard lg(l);
@@ -2425,6 +2528,23 @@ int32_t rt_List_addAll_I(McjObj* self, int32_t idx, McjObj* col) {
     if (!l) {
         if (auto fn = find_user_method_rec(self->klass, "addAll", "(ILjava/util/Collection;)Z")) {
             McjSlot a[2]; a[0].i = idx; a[1].r = col; return fn(self, a, 2).i != 0 ? 1 : 0;
+        }
+        if (auto li_fn = find_seq_list_iter(self)) {
+            try {
+                McjGcKeep _ksnap(snap);
+                McjSlot a[1]; a[0].i = idx;
+                McjObj* lit = mcj_check_null(li_fn(self, a, 1).r);
+                McjGcKeep _klit(lit);
+                bool modified = false;
+                for (McjObj* e : snap->items) {
+                    rt_ListIterator_add(lit, e);
+                    modified = true;
+                }
+                return modified ? 1 : 0;
+            } catch (McjObj* ex) {
+                if (mcj_instanceof(ex, &MCJ_CLS_java_util_NoSuchElementException)) throw_ioobe_index(idx);
+                throw;
+            }
         }
         if (snap->items.empty()) return 0;
         int32_t pos = idx;
@@ -2448,7 +2568,21 @@ McjObj* rt_List_remove_I(McjObj* self, int32_t idx) {
         if (auto fn = find_user_method_rec(self->klass, "remove", "(I)Ljava/lang/Object;")) {
             McjSlot a[1]; a[0].i = idx; return fn(self, a, 1).r;
         }
-        mcj_throw_uoe("List.remove(int)");
+        if (auto li_fn = find_seq_list_iter(self)) {
+            try {
+                McjSlot a[1]; a[0].i = idx;
+                McjObj* it = mcj_check_null(li_fn(self, a, 1).r);
+                McjGcKeep _kit(it);
+                McjObj* old = it->j_next();
+                McjGcKeep _kold(old);
+                rt_Iterator_remove(it);
+                return old;
+            } catch (McjObj* ex) {
+                if (mcj_instanceof(ex, &MCJ_CLS_java_util_NoSuchElementException)) throw_ioobe_index(idx);
+                throw;
+            }
+        }
+        throw_list_uoe("List.remove(int)", self);
     }
     if (l->unmodifiable) mcj_throw_uoe();
     ListLockGuard lg(l);
@@ -2510,7 +2644,7 @@ McjObj* rt_List_subList(McjObj* self, int32_t from, int32_t to) {
         if (auto fn = find_user_method_rec(self->klass, "subList", "(II)Ljava/util/List;")) {
             McjSlot a[2]; a[0].i = from; a[1].i = to; return fn(self, a, 2).r;
         }
-        mcj_throw_uoe("List.subList");
+        throw_list_uoe("List.subList", self);
     }
     ListLockGuard lg(l);
     int32_t n = list_len_raw(l);
@@ -2531,6 +2665,11 @@ McjObj* rt_List_listIterator_I(McjObj* self, int32_t idx) {
     if (!l) {
         if (auto fn = find_user_method_rec(self->klass, "listIterator", "(I)Ljava/util/ListIterator;")) {
             McjSlot a[1]; a[0].i = idx; return fn(self, a, 1).r;
+        }
+        if (idx == 0) {
+            if (auto fn = find_user_method_rec(self->klass, "listIterator", "()Ljava/util/ListIterator;")) {
+                return fn(self, nullptr, 0).r;
+            }
         }
         McjTrampolineFn sz_fn = find_user_method_rec(self->klass, "size", "()I");
         McjTrampolineFn get_fn = find_user_method_rec(self->klass, "get", "(I)Ljava/lang/Object;");
@@ -7184,15 +7323,11 @@ void rt_List_replaceAll(McjObj* self, McjObj* op) {
     if (auto fn = find_user_method_rec(self->klass, "replaceAll", "(Ljava/util/function/UnaryOperator;)V")) {
         McjSlot a[1]; a[0].r = op; fn(self, a, 1); return;
     }
-    int32_t n = dyn_map_call0(self, "size", "()I").i;
-    auto gfn = find_user_method_rec(self->klass, "get", "(I)Ljava/lang/Object;");
-    auto sfn = find_user_method_rec(self->klass, "set", "(ILjava/lang/Object;)Ljava/lang/Object;");
-    if (!gfn || !sfn) mcj_throw_uoe("List.replaceAll");
-    for (int32_t i = 0; i < n; ++i) {
-        McjSlot ga[1]; ga[0].i = i;
-        McjObj* nv = op->j_apply(gfn(self, ga, 1).r);
-        McjSlot sa[2]; sa[0].i = i; sa[1].r = nv;
-        sfn(self, sa, 2);
+    McjObj* it = rt_List_listIterator_I(self, 0);
+    McjGcKeep _kit(it);
+    McjGcKeep _kop(op);
+    while (it->j_hasNext()) {
+        rt_ListIterator_set(it, op->j_apply(it->j_next()));
     }
 }
 int32_t rt_AbstractList_add(McjObj* self, McjObj* e) {
@@ -7209,6 +7344,12 @@ void rt_AbstractList_clear(McjObj* self) {
     if (auto fn = find_user_method_rec(self->klass, "removeRange", "(II)V")) {
         McjSlot a[2]{}; a[0].i = 0; a[1].i = sz;
         fn(self, a, 2);
+        return;
+    }
+    if (is_abstract_sequential_list_user(self)) {
+        McjObj* it = self->j_iterator();
+        McjGcKeep _kit(it);
+        while (it->j_hasNext()) { (void)it->j_next(); rt_Iterator_remove(it); }
         return;
     }
     for (int32_t i = sz - 1; i >= 0; --i) (void)rt_List_remove_I(self, i);
