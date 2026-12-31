@@ -517,6 +517,20 @@ void rt_Arrays_fill_Obj_range(McjObj* a, int32_t from, int32_t to, McjObj* val) 
     std::fill(arr->elems.begin() + from, arr->elems.begin() + to, val);
 }
 
+template <typename ArrT>
+static int32_t prim_equals_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    auto* aa = static_cast<ArrT*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
+    auto* bb = static_cast<ArrT*>(mcj_check_null(b));
+    check_range(bb->length, bf, bt);
+    int32_t al = at - af;
+    if (al != bt - bf) return 0;
+    if (al == 0 || (aa == bb && af == bf)) return 1;
+    const auto* pa = aa->elems.data() + af;
+    const auto* pb = bb->elems.data() + bf;
+    return std::memcmp(pa, pb, static_cast<size_t>(al) * sizeof(*pa)) == 0 ? 1 : 0;
+}
+
 #define MCJ_ARRAYS_EQ(suf, ArrT) \
     int32_t rt_Arrays_equals_##suf(McjObj* a, McjObj* b) { \
         if (a == b) return 1; \
@@ -524,6 +538,9 @@ void rt_Arrays_fill_Obj_range(McjObj* a, int32_t from, int32_t to, McjObj* val) 
         auto* aa = static_cast<ArrT*>(a); \
         auto* bb = static_cast<ArrT*>(b); \
         return aa->elems == bb->elems ? 1 : 0; \
+    } \
+    int32_t rt_Arrays_equals_##suf##_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) { \
+        return prim_equals_range<ArrT>(a, af, at, b, bf, bt); \
     }
 
 MCJ_ARRAYS_EQ(Z, McjBoolArray)
@@ -540,8 +557,25 @@ int32_t rt_Arrays_equals_F(McjObj* a, McjObj* b) {
     auto* aa = static_cast<McjFloatArray*>(a);
     auto* bb = static_cast<McjFloatArray*>(b);
     if (aa->length != bb->length) return 0;
+    const float* pa = aa->elems.data();
+    const float* pb = bb->elems.data();
     for (int32_t i = 0; i < aa->length; ++i) {
-        if (!java_float_eq(aa->elems[static_cast<size_t>(i)], bb->elems[static_cast<size_t>(i)])) return 0;
+        if (!java_float_eq(pa[i], pb[i])) return 0;
+    }
+    return 1;
+}
+int32_t rt_Arrays_equals_F_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    auto* aa = static_cast<McjFloatArray*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
+    auto* bb = static_cast<McjFloatArray*>(mcj_check_null(b));
+    check_range(bb->length, bf, bt);
+    int32_t al = at - af;
+    if (al != bt - bf) return 0;
+    if (al == 0 || (aa == bb && af == bf)) return 1;
+    const float* pa = aa->elems.data() + af;
+    const float* pb = bb->elems.data() + bf;
+    for (int32_t i = 0; i < al; ++i) {
+        if (!java_float_eq(pa[i], pb[i])) return 0;
     }
     return 1;
 }
@@ -551,14 +585,33 @@ int32_t rt_Arrays_equals_D(McjObj* a, McjObj* b) {
     auto* aa = static_cast<McjDoubleArray*>(a);
     auto* bb = static_cast<McjDoubleArray*>(b);
     if (aa->length != bb->length) return 0;
+    const double* pa = aa->elems.data();
+    const double* pb = bb->elems.data();
     for (int32_t i = 0; i < aa->length; ++i) {
-        if (!java_double_eq(aa->elems[static_cast<size_t>(i)], bb->elems[static_cast<size_t>(i)])) return 0;
+        if (!java_double_eq(pa[i], pb[i])) return 0;
+    }
+    return 1;
+}
+int32_t rt_Arrays_equals_D_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    auto* aa = static_cast<McjDoubleArray*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
+    auto* bb = static_cast<McjDoubleArray*>(mcj_check_null(b));
+    check_range(bb->length, bf, bt);
+    int32_t al = at - af;
+    if (al != bt - bf) return 0;
+    if (al == 0 || (aa == bb && af == bf)) return 1;
+    const double* pa = aa->elems.data() + af;
+    const double* pb = bb->elems.data() + bf;
+    for (int32_t i = 0; i < al; ++i) {
+        if (!java_double_eq(pa[i], pb[i])) return 0;
     }
     return 1;
 }
 int32_t rt_Arrays_equals_Obj(McjObj* a, McjObj* b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
     auto* aa = static_cast<McjObjArray*>(a);
     auto* bb = static_cast<McjObjArray*>(b);
     if (aa->length != bb->length) return 0;
@@ -567,6 +620,57 @@ int32_t rt_Arrays_equals_Obj(McjObj* a, McjObj* b) {
         McjObj* e2 = bb->elems[static_cast<size_t>(i)];
         if (e1 == e2) continue;
         if (!e1 || !e2 || !e1->j_equals(e2)) return 0;
+    }
+    return 1;
+}
+int32_t rt_Arrays_equals_Obj_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
+    auto* bb = static_cast<McjObjArray*>(mcj_check_null(b));
+    check_range(bb->length, bf, bt);
+    int32_t al = at - af;
+    if (al != bt - bf) return 0;
+    if (al == 0 || (aa == bb && af == bf)) return 1;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    for (int32_t i = 0; i < al; ++i) {
+        McjObj* e1 = aa->elems[static_cast<size_t>(af + i)];
+        McjObj* e2 = bb->elems[static_cast<size_t>(bf + i)];
+        if (e1 == e2) continue;
+        if (!e1 || !e2 || !e1->j_equals(e2)) return 0;
+    }
+    return 1;
+}
+int32_t rt_Arrays_equals_Obj_Cmp(McjObj* a, McjObj* b, McjObj* cmp) {
+    mcj_check_null(cmp);
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    auto* aa = static_cast<McjObjArray*>(a);
+    auto* bb = static_cast<McjObjArray*>(b);
+    if (aa->length != bb->length) return 0;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    McjGcKeep _kc(cmp);
+    // OpenJDK 17 does NOT skip cmp.compare when a[i] == b[i] (including null == null).
+    for (int32_t i = 0; i < aa->length; ++i) {
+        if (cmp->j_compare(aa->elems[static_cast<size_t>(i)], bb->elems[static_cast<size_t>(i)]) != 0) return 0;
+    }
+    return 1;
+}
+int32_t rt_Arrays_equals_Obj_range_Cmp(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt, McjObj* cmp) {
+    mcj_check_null(cmp);
+    auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
+    auto* bb = static_cast<McjObjArray*>(mcj_check_null(b));
+    check_range(bb->length, bf, bt);
+    int32_t al = at - af;
+    if (al != bt - bf) return 0;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    McjGcKeep _kc(cmp);
+    // OpenJDK 17 does NOT short-circuit a == b && af == bf or e1 == e2 here.
+    for (int32_t i = 0; i < al; ++i) {
+        if (cmp->j_compare(aa->elems[static_cast<size_t>(af + i)], bb->elems[static_cast<size_t>(bf + i)]) != 0) return 0;
     }
     return 1;
 }
@@ -935,85 +1039,276 @@ McjObj* rt_Arrays_asList(McjObj* a) {
     return list;
 }
 
-template <typename ArrT>
-static int32_t prim_mismatch(McjObj* a, McjObj* b) {
+template <typename ArrT, typename EqFn>
+static int32_t prim_mismatch_impl(McjObj* a, McjObj* b, EqFn eq) {
     auto* aa = static_cast<ArrT*>(mcj_check_null(a));
     auto* bb = static_cast<ArrT*>(mcj_check_null(b));
+    if (aa == bb) return -1;
     int32_t n = std::min(aa->length, bb->length);
+    const auto* pa = aa->elems.data();
+    const auto* pb = bb->elems.data();
     for (int32_t i = 0; i < n; ++i) {
-        if (aa->elems[static_cast<size_t>(i)] != bb->elems[static_cast<size_t>(i)]) return i;
+        if (!eq(pa[i], pb[i])) return i;
     }
     return (aa->length != bb->length) ? n : -1;
 }
 
-int32_t rt_Arrays_mismatch_B(McjObj* a, McjObj* b) { return prim_mismatch<McjByteArray>(a, b); }
-int32_t rt_Arrays_mismatch_C(McjObj* a, McjObj* b) { return prim_mismatch<McjCharArray>(a, b); }
-int32_t rt_Arrays_mismatch_I(McjObj* a, McjObj* b) { return prim_mismatch<McjIntArray>(a, b); }
-int32_t rt_Arrays_mismatch_J(McjObj* a, McjObj* b) { return prim_mismatch<McjLongArray>(a, b); }
+template <typename ArrT, typename EqFn>
+static int32_t prim_mismatch_range_impl(McjObj* a, int32_t af, int32_t at,
+                                        McjObj* b, int32_t bf, int32_t bt, EqFn eq) {
+    auto* aa = static_cast<ArrT*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
+    auto* bb = static_cast<ArrT*>(mcj_check_null(b));
+    check_range(bb->length, bf, bt);
+    int32_t al = at - af, bl = bt - bf, n = std::min(al, bl);
+    if (aa == bb && af == bf) return (al != bl) ? n : -1;
+    const auto* pa = aa->elems.data() + af;
+    const auto* pb = bb->elems.data() + bf;
+    for (int32_t i = 0; i < n; ++i) {
+        if (!eq(pa[i], pb[i])) return i;
+    }
+    return (al != bl) ? n : -1;
+}
+
+template <typename ArrT>
+static int32_t prim_mismatch(McjObj* a, McjObj* b) {
+    return prim_mismatch_impl<ArrT>(a, b, [](auto x, auto y) { return x == y; });
+}
+
+template <typename ArrT>
+static int32_t prim_mismatch_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    return prim_mismatch_range_impl<ArrT>(a, af, at, b, bf, bt, [](auto x, auto y) { return x == y; });
+}
+
+#define MCJ_ARRAYS_MISMATCH(suf, ArrT) \
+    int32_t rt_Arrays_mismatch_##suf(McjObj* a, McjObj* b) { return prim_mismatch<ArrT>(a, b); } \
+    int32_t rt_Arrays_mismatch_##suf##_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) { \
+        return prim_mismatch_range<ArrT>(a, af, at, b, bf, bt); \
+    }
+
+MCJ_ARRAYS_MISMATCH(Z, McjBoolArray)
+MCJ_ARRAYS_MISMATCH(B, McjByteArray)
+MCJ_ARRAYS_MISMATCH(C, McjCharArray)
+MCJ_ARRAYS_MISMATCH(S, McjShortArray)
+MCJ_ARRAYS_MISMATCH(I, McjIntArray)
+MCJ_ARRAYS_MISMATCH(J, McjLongArray)
+#undef MCJ_ARRAYS_MISMATCH
+
+int32_t rt_Arrays_mismatch_F(McjObj* a, McjObj* b) {
+    return prim_mismatch_impl<McjFloatArray>(a, b, java_float_eq);
+}
+int32_t rt_Arrays_mismatch_F_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    return prim_mismatch_range_impl<McjFloatArray>(a, af, at, b, bf, bt, java_float_eq);
+}
+int32_t rt_Arrays_mismatch_D(McjObj* a, McjObj* b) {
+    return prim_mismatch_impl<McjDoubleArray>(a, b, java_double_eq);
+}
+int32_t rt_Arrays_mismatch_D_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    return prim_mismatch_range_impl<McjDoubleArray>(a, af, at, b, bf, bt, java_double_eq);
+}
 int32_t rt_Arrays_mismatch_Obj(McjObj* a, McjObj* b) {
     auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
     auto* bb = static_cast<McjObjArray*>(mcj_check_null(b));
+    if (aa == bb) return -1;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
     int32_t n = std::min(aa->length, bb->length);
     for (int32_t i = 0; i < n; ++i) {
-        if (!rt_Objects_equals(aa->elems[static_cast<size_t>(i)], bb->elems[static_cast<size_t>(i)])) return i;
+        McjObj* e1 = aa->elems[static_cast<size_t>(i)];
+        McjObj* e2 = bb->elems[static_cast<size_t>(i)];
+        if (e1 == e2) continue;
+        if (!e1 || !e2 || !e1->j_equals(e2)) return i;
     }
     return (aa->length != bb->length) ? n : -1;
 }
+int32_t rt_Arrays_mismatch_Obj_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+    auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
+    auto* bb = static_cast<McjObjArray*>(mcj_check_null(b));
+    check_range(bb->length, bf, bt);
+    int32_t al = at - af, bl = bt - bf, n = std::min(al, bl);
+    if (aa == bb && af == bf) return (al != bl) ? n : -1;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    for (int32_t i = 0; i < n; ++i) {
+        McjObj* e1 = aa->elems[static_cast<size_t>(af + i)];
+        McjObj* e2 = bb->elems[static_cast<size_t>(bf + i)];
+        if (e1 == e2) continue;
+        if (!e1 || !e2 || !e1->j_equals(e2)) return i;
+    }
+    return (al != bl) ? n : -1;
+}
+int32_t rt_Arrays_mismatch_Obj_Cmp(McjObj* a, McjObj* b, McjObj* cmp) {
+    mcj_check_null(cmp);
+    auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
+    auto* bb = static_cast<McjObjArray*>(mcj_check_null(b));
+    if (aa == bb) return -1;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    McjGcKeep _kc(cmp);
+    int32_t n = std::min(aa->length, bb->length);
+    for (int32_t i = 0; i < n; ++i) {
+        McjObj* e1 = aa->elems[static_cast<size_t>(i)];
+        McjObj* e2 = bb->elems[static_cast<size_t>(i)];
+        if (e1 != e2 && cmp->j_compare(e1, e2) != 0) return i;
+    }
+    return (aa->length != bb->length) ? n : -1;
+}
+int32_t rt_Arrays_mismatch_Obj_range_Cmp(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt, McjObj* cmp) {
+    mcj_check_null(cmp);
+    auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
+    auto* bb = static_cast<McjObjArray*>(mcj_check_null(b));
+    check_range(bb->length, bf, bt);
+    int32_t al = at - af, bl = bt - bf, n = std::min(al, bl);
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    McjGcKeep _kc(cmp);
+    for (int32_t i = 0; i < n; ++i) {
+        McjObj* e1 = aa->elems[static_cast<size_t>(af + i)];
+        McjObj* e2 = bb->elems[static_cast<size_t>(bf + i)];
+        if (e1 != e2 && cmp->j_compare(e1, e2) != 0) return i;
+    }
+    return (al != bl) ? n : -1;
+}
 
-template <typename ArrT>
-static int32_t prim_compare(McjObj* a, McjObj* b) {
+template <typename ArrT, typename CmpFn>
+static int32_t prim_compare_impl(McjObj* a, McjObj* b, CmpFn cmp) {
     if (a == b) return 0;
     if (!a) return -1;
     if (!b) return 1;
     auto* aa = static_cast<ArrT*>(a);
     auto* bb = static_cast<ArrT*>(b);
     int32_t n = std::min(aa->length, bb->length);
+    const auto* pa = aa->elems.data();
+    const auto* pb = bb->elems.data();
     for (int32_t i = 0; i < n; ++i) {
-        if (aa->elems[static_cast<size_t>(i)] < bb->elems[static_cast<size_t>(i)]) return -1;
-        if (aa->elems[static_cast<size_t>(i)] > bb->elems[static_cast<size_t>(i)]) return 1;
+        int32_t c = cmp(pa[i], pb[i]);
+        if (c != 0) return c;
     }
-    return (aa->length < bb->length) ? -1 : ((aa->length > bb->length) ? 1 : 0);
+    return aa->length - bb->length;
 }
 
-int32_t rt_Arrays_compare_B(McjObj* a, McjObj* b) { return prim_compare<McjByteArray>(a, b); }
-int32_t rt_Arrays_compare_I(McjObj* a, McjObj* b) { return prim_compare<McjIntArray>(a, b); }
-int32_t rt_Arrays_compare_J(McjObj* a, McjObj* b) { return prim_compare<McjLongArray>(a, b); }
-
-template <typename ArrT>
-static int32_t prim_mismatch_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+template <typename ArrT, typename CmpFn>
+static int32_t prim_compare_range_impl(McjObj* a, int32_t af, int32_t at,
+                                       McjObj* b, int32_t bf, int32_t bt, CmpFn cmp) {
     auto* aa = static_cast<ArrT*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
     auto* bb = static_cast<ArrT*>(mcj_check_null(b));
-    if (af > at) mcj_throw_iae();
-    if (af < 0 || at > aa->length) mcj_throw_aioobe(af < 0 ? af : at, aa->length);
-    if (bf > bt) mcj_throw_iae();
-    if (bf < 0 || bt > bb->length) mcj_throw_aioobe(bf < 0 ? bf : bt, bb->length);
+    check_range(bb->length, bf, bt);
     int32_t al = at - af, bl = bt - bf, n = std::min(al, bl);
+    if (aa == bb && af == bf) return al - bl;
+    const auto* pa = aa->elems.data() + af;
+    const auto* pb = bb->elems.data() + bf;
     for (int32_t i = 0; i < n; ++i) {
-        if (aa->elems[static_cast<size_t>(af + i)] != bb->elems[static_cast<size_t>(bf + i)]) return i;
+        int32_t c = cmp(pa[i], pb[i]);
+        if (c != 0) return c;
     }
-    return (al != bl) ? n : -1;
+    return al - bl;
 }
-int32_t rt_Arrays_mismatch_B_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
-    return prim_mismatch_range<McjByteArray>(a, af, at, b, bf, bt);
+
+#define MCJ_ARRAYS_CMP(name, ArrT, expr) \
+    int32_t rt_Arrays_##name(McjObj* a, McjObj* b) { \
+        return prim_compare_impl<ArrT>(a, b, [](auto x, auto y) -> int32_t { return (expr); }); \
+    } \
+    int32_t rt_Arrays_##name##_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) { \
+        return prim_compare_range_impl<ArrT>(a, af, at, b, bf, bt, [](auto x, auto y) -> int32_t { return (expr); }); \
+    }
+
+MCJ_ARRAYS_CMP(compare_Z, McjBoolArray, static_cast<int32_t>(x != 0) - static_cast<int32_t>(y != 0))
+MCJ_ARRAYS_CMP(compare_B, McjByteArray, static_cast<int32_t>(x) - static_cast<int32_t>(y))
+MCJ_ARRAYS_CMP(compare_C, McjCharArray, static_cast<int32_t>(x) - static_cast<int32_t>(y))
+MCJ_ARRAYS_CMP(compare_S, McjShortArray, static_cast<int32_t>(x) - static_cast<int32_t>(y))
+MCJ_ARRAYS_CMP(compare_I, McjIntArray, (x < y) ? -1 : ((x == y) ? 0 : 1))
+MCJ_ARRAYS_CMP(compare_J, McjLongArray, (x < y) ? -1 : ((x == y) ? 0 : 1))
+MCJ_ARRAYS_CMP(compare_F, McjFloatArray, rt_Float_compare(x, y))
+MCJ_ARRAYS_CMP(compare_D, McjDoubleArray, rt_Double_compare(x, y))
+MCJ_ARRAYS_CMP(compareUnsigned_B, McjByteArray, static_cast<int32_t>(static_cast<uint8_t>(x)) - static_cast<int32_t>(static_cast<uint8_t>(y)))
+MCJ_ARRAYS_CMP(compareUnsigned_S, McjShortArray, static_cast<int32_t>(static_cast<uint16_t>(x)) - static_cast<int32_t>(static_cast<uint16_t>(y)))
+MCJ_ARRAYS_CMP(compareUnsigned_I, McjIntArray, (static_cast<uint32_t>(x) < static_cast<uint32_t>(y)) ? -1 : ((x == y) ? 0 : 1))
+MCJ_ARRAYS_CMP(compareUnsigned_J, McjLongArray, (static_cast<uint64_t>(x) < static_cast<uint64_t>(y)) ? -1 : ((x == y) ? 0 : 1))
+#undef MCJ_ARRAYS_CMP
+
+int32_t rt_Arrays_compare_Obj(McjObj* a, McjObj* b) {
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    auto* aa = static_cast<McjObjArray*>(a);
+    auto* bb = static_cast<McjObjArray*>(b);
+    int32_t n = std::min(aa->length, bb->length);
+    for (int32_t i = 0; i < n; ++i) {
+        McjObj* e1 = aa->elems[static_cast<size_t>(i)];
+        McjObj* e2 = bb->elems[static_cast<size_t>(i)];
+        if (e1 == e2) continue;
+        if (!e1) return -1;
+        if (!e2) return 1;
+        int32_t c = e1->j_compareTo(e2);
+        if (c != 0) return c;
+    }
+    return aa->length - bb->length;
 }
-int32_t rt_Arrays_mismatch_I_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
-    return prim_mismatch_range<McjIntArray>(a, af, at, b, bf, bt);
-}
-int32_t rt_Arrays_mismatch_J_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
-    return prim_mismatch_range<McjLongArray>(a, af, at, b, bf, bt);
-}
-int32_t rt_Arrays_mismatch_Obj_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
+int32_t rt_Arrays_compare_Obj_range(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt) {
     auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
     auto* bb = static_cast<McjObjArray*>(mcj_check_null(b));
-    if (af > at) mcj_throw_iae();
-    if (af < 0 || at > aa->length) mcj_throw_aioobe(af < 0 ? af : at, aa->length);
-    if (bf > bt) mcj_throw_iae();
-    if (bf < 0 || bt > bb->length) mcj_throw_aioobe(bf < 0 ? bf : bt, bb->length);
+    check_range(bb->length, bf, bt);
     int32_t al = at - af, bl = bt - bf, n = std::min(al, bl);
+    if (aa == bb && af == bf) return al - bl;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
     for (int32_t i = 0; i < n; ++i) {
-        if (!rt_Objects_equals(aa->elems[static_cast<size_t>(af + i)], bb->elems[static_cast<size_t>(bf + i)])) return i;
+        McjObj* e1 = aa->elems[static_cast<size_t>(af + i)];
+        McjObj* e2 = bb->elems[static_cast<size_t>(bf + i)];
+        if (e1 == e2) continue;
+        if (!e1) return -1;
+        if (!e2) return 1;
+        int32_t c = e1->j_compareTo(e2);
+        if (c != 0) return c;
     }
-    return (al != bl) ? n : -1;
+    return al - bl;
+}
+int32_t rt_Arrays_compare_Obj_Cmp(McjObj* a, McjObj* b, McjObj* cmp) {
+    mcj_check_null(cmp);
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    McjGcKeep _kc(cmp);
+    auto* aa = static_cast<McjObjArray*>(a);
+    auto* bb = static_cast<McjObjArray*>(b);
+    int32_t n = std::min(aa->length, bb->length);
+    for (int32_t i = 0; i < n; ++i) {
+        McjObj* e1 = aa->elems[static_cast<size_t>(i)];
+        McjObj* e2 = bb->elems[static_cast<size_t>(i)];
+        if (e1 != e2) {
+            int32_t c = cmp->j_compare(e1, e2);
+            if (c != 0) return c;
+        }
+    }
+    return aa->length - bb->length;
+}
+int32_t rt_Arrays_compare_Obj_range_Cmp(McjObj* a, int32_t af, int32_t at, McjObj* b, int32_t bf, int32_t bt, McjObj* cmp) {
+    mcj_check_null(cmp);
+    auto* aa = static_cast<McjObjArray*>(mcj_check_null(a));
+    check_range(aa->length, af, at);
+    auto* bb = static_cast<McjObjArray*>(mcj_check_null(b));
+    check_range(bb->length, bf, bt);
+    int32_t al = at - af, bl = bt - bf, n = std::min(al, bl);
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    McjGcKeep _kc(cmp);
+    for (int32_t i = 0; i < n; ++i) {
+        McjObj* e1 = aa->elems[static_cast<size_t>(af + i)];
+        McjObj* e2 = bb->elems[static_cast<size_t>(bf + i)];
+        if (e1 != e2) {
+            int32_t c = cmp->j_compare(e1, e2);
+            if (c != 0) return c;
+        }
+    }
+    return al - bl;
 }
 McjObj* rt_Arrays_stream_Obj(McjObj* a) { return rt_Stream_of_arr(a); }
 McjObj* rt_Arrays_stream_I(McjObj* a) { return rt_IntStream_of_arr(a); }
