@@ -2479,10 +2479,10 @@ MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", "invokeWithArguments", "([Lj
 MCJ_BUILTIN_CLASS("java/lang/Package", "McjObj", "MCJ_CLS_java_lang_Package", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/io/UTFDataFormatException", "McjThrowable", "MCJ_CLS_java_io_UTFDataFormatException", "java/io/IOException", "mcj_new_UTFDataFormatException")
 MCJ_BUILTIN_CLASS("java/io/ObjectStreamClass", "McjObj", "MCJ_CLS_java_io_ObjectStreamClass", "java/lang/Object", "")
-MCJ_BUILTIN_CLASS("java/lang/ref/Reference", "McjObj", "MCJ_CLS_java_lang_ref_Reference", "java/lang/Object", "")
-MCJ_BUILTIN_CLASS("java/lang/ref/WeakReference", "McjObj", "MCJ_CLS_java_lang_ref_WeakReference", "java/lang/ref/Reference", "mcj_new_WeakReference")
-MCJ_BUILTIN_CLASS("java/lang/ref/SoftReference", "McjObj", "MCJ_CLS_java_lang_ref_SoftReference", "java/lang/ref/Reference", "mcj_new_SoftReference")
-MCJ_BUILTIN_CLASS("java/lang/ref/PhantomReference", "McjObj", "MCJ_CLS_java_lang_ref_PhantomReference", "java/lang/ref/Reference", "mcj_new_PhantomReference")
+MCJ_BUILTIN_CLASS("java/lang/ref/Reference", "McjRefObj", "MCJ_CLS_java_lang_ref_Reference", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/lang/ref/WeakReference", "McjRefObj", "MCJ_CLS_java_lang_ref_WeakReference", "java/lang/ref/Reference", "mcj_new_WeakReference")
+MCJ_BUILTIN_CLASS("java/lang/ref/SoftReference", "McjRefObj", "MCJ_CLS_java_lang_ref_SoftReference", "java/lang/ref/Reference", "mcj_new_SoftReference")
+MCJ_BUILTIN_CLASS("java/lang/ref/PhantomReference", "McjRefObj", "MCJ_CLS_java_lang_ref_PhantomReference", "java/lang/ref/Reference", "mcj_new_PhantomReference")
 MCJ_BUILTIN_CLASS("java/lang/ref/ReferenceQueue", "McjObj", "MCJ_CLS_java_lang_ref_ReferenceQueue", "java/lang/Object", "mcj_new_ReferenceQueue")
 MCJ_BUILTIN_CLASS("java/util/concurrent/CyclicBarrier", "McjObj", "MCJ_CLS_java_util_concurrent_CyclicBarrier", "java/lang/Object", "mcj_new_CyclicBarrier")
 MCJ_BUILTIN_CLASS("java/util/concurrent/BrokenBarrierException", "McjThrowable", "MCJ_CLS_java_util_concurrent_BrokenBarrierException", "java/lang/Exception", "mcj_new_BrokenBarrierException")
@@ -2602,6 +2602,7 @@ MCJ_BUILTIN_METHOD("java/lang/ref/PhantomReference", "<init>", "(Ljava/lang/Obje
 MCJ_BUILTIN_METHOD("java/lang/ref/ReferenceQueue", "<init>", "()V", "rt_ReferenceQueue_init", MCJ_BM_CTOR)
 MCJ_BUILTIN_METHOD("java/lang/ref/ReferenceQueue", "poll", "()Ljava/lang/ref/Reference;", "rt_ReferenceQueue_poll", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/ref/ReferenceQueue", "remove", "()Ljava/lang/ref/Reference;", "rt_ReferenceQueue_remove", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/ref/ReferenceQueue", "remove", "(J)Ljava/lang/ref/Reference;", "rt_ReferenceQueue_remove_J", MCJ_BM_VIRTUAL)
 
 // Thread.dumpStack & CyclicBarrier & PriorityBlockingQueue
 MCJ_BUILTIN_METHOD("java/lang/Thread", "dumpStack", "()V", "rt_Thread_dumpStack", MCJ_BM_STATIC)

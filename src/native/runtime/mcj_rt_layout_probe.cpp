@@ -31,6 +31,7 @@ static_assert(alignof(McjListBase) <= 16);
 static_assert(alignof(McjSetBase) <= 16);
 static_assert(alignof(McjMapBase) <= 16);
 static_assert(alignof(McjThread) <= 16);
+static_assert(alignof(McjRefObj) <= 16);
 
 static_assert(sizeof(McjSlot) == 8);
 static_assert(sizeof(void*) == 8);
@@ -43,7 +44,7 @@ static_assert(offsetof(McjClassInfo, hooks) + sizeof(const McjObjHooks*) == size
 static_assert(offsetof(McjFieldInfo, offset) == 24);
 static_assert(offsetof(McjMethodInfo, invoke) == 24);
 
-extern "C" const uint32_t mcj_rt_layout_info[31] = {
+extern "C" const uint32_t mcj_rt_layout_info[32] = {
     ru8(sizeof(McjObj)),                  // [0]  MCJ_BASE_OBJ
     ru8(sizeof(McjThrowable)),            // [1]  MCJ_BASE_THROWABLE
     ru8(sizeof(McjEnumBase)),             // [2]  MCJ_BASE_ENUM
@@ -79,6 +80,7 @@ extern "C" const uint32_t mcj_rt_layout_info[31] = {
 #else
     0,
 #endif
+    ru8(sizeof(McjRefObj)),                                   // [31] MCJ_BASE_REF
 };
 
 #pragma GCC diagnostic pop

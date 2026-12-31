@@ -598,7 +598,8 @@ enum McjBaseKind : int32_t {
     MCJ_BASE_MAP = 15,
     MCJ_BASE_THREAD = 16,
     MCJ_BASE_URL_LOADER = 17,
-    MCJ_BASE_COUNT = 18,
+    MCJ_BASE_REF = 18,
+    MCJ_BASE_COUNT = 19,
 };
 
 struct McjObjHooks {
@@ -2976,6 +2977,52 @@ McjObj* mcjc_obj_base_clone(McjObj* o);
 
 // Runtime factory & method API declarations
 #include "mcj_rt_api.h"
+
+// Native base for java.lang.ref.{Reference,WeakReference,SoftReference,PhantomReference}
+// and their Java subclasses (user fields start at align_up_8(sizeof(McjRefObj))).
+struct McjRefObj : McjObj {
+    enum : uint8_t {
+        KIND_WEAK = 0,
+        KIND_SOFT = 1,
+        KIND_PHANTOM = 2,
+    };
+    enum : uint8_t {
+        STATE_ACTIVE = 0,   // not yet enqueued (or no queue)
+        STATE_PENDING = 1,  // cleared during GC STW, awaiting post-STW enqueue
+        STATE_ENQUEUED = 2, // currently stored in its ReferenceQueue
+        STATE_DEQUEUED = 3, // already removed/polled from ReferenceQueue (cannot re-enqueue)
+    };
+    std::atomic<McjObj*> referent{nullptr};
+    McjObj* queue = nullptr;
+    uint8_t kind = KIND_WEAK;
+    std::atomic<uint8_t> state{STATE_ACTIVE};
+
+    static uint8_t kind_for_class(const McjClassInfo* k) noexcept {
+        for (const McjClassInfo* c = k; c; c = c->super_class) {
+            if (c->cls_id == MCJ_CID_SOFT_REFERENCE) return KIND_SOFT;
+            if (c->cls_id == MCJ_CID_PHANTOM_REFERENCE) return KIND_PHANTOM;
+            if (c->cls_id == MCJ_CID_WEAK_REFERENCE) return KIND_WEAK;
+        }
+        return KIND_WEAK;
+    }
+
+    explicit McjRefObj(const McjClassInfo* ci = &MCJ_CLS_java_lang_ref_Reference)
+        : McjObj(ci), kind(kind_for_class(ci)) {}
+
+    void mcj_trace(McjGcVisitor& v) override {
+        // Deliberately do NOT trace referent (weak/soft/phantom)!
+        v.visit(queue);
+    }
+
+    McjObj* j_clone() override {
+        mcj_throw_clone_not_supported(klass ? klass->dot_name : "java.lang.ref.Reference");
+    }
+};
+#if MCJ_GC_MODE != 0
+template <> struct McjGcTrivialPayload<McjRefObj> : std::true_type {};
+#endif
+static_assert(std::is_trivially_destructible_v<std::atomic<McjObj*>>);
+static_assert(std::is_trivially_destructible_v<std::atomic<uint8_t>>);
 
 #ifdef MCJ_PLUGIN_HOST
 // Subclasses need a real native URLClassLoader prefix, including GC tracing.

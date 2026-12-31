@@ -168,6 +168,7 @@ McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_
         case MCJ_BASE_SET:                  return alloc_subobj_impl<McjSetBase>(ci, total_size);
         case MCJ_BASE_MAP:                  return alloc_subobj_impl<McjMapBase>(ci, total_size);
         case MCJ_BASE_THREAD:               return alloc_subobj_impl<McjThread>(ci, total_size);
+        case MCJ_BASE_REF:                  return alloc_subobj_impl<McjRefObj>(ci, total_size);
         default:                            return alloc_subobj_impl<McjObj>(ci, total_size);
     }
 }
@@ -194,6 +195,7 @@ McjObj* mcjc_clone_subobj(const McjObj* src) {
         case MCJ_BASE_MAP:                  return clone_subobj_map(src);
         case MCJ_BASE_RANDOM:
         case MCJ_BASE_THREAD:
+        case MCJ_BASE_REF:
         default:
             mcj_throw_clone_not_supported(ci ? ci->dot_name : nullptr);
     }

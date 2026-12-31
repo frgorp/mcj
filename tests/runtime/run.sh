@@ -43,6 +43,25 @@ run_case CopyOnWriteArraySetTest COW_SET_OK
 run_case ReadWriteLockTest RWLOCK_OK
 run_case ListDispatchTest LIST_DISPATCH_OK
 
+# ReferenceTest: MCJ_BK_REF subclass layout, ReferenceQueue, and pressure-gated SoftReference.
+ref_src="$root/tests/runtime/ReferenceTest.java"
+if [[ -n "$java_bin" ]]; then
+  ref_out=$("$java_bin" "$ref_src" --mode=jvm)
+  [[ "$ref_out" == "REFERENCE_OK" ]] || { echo "FAIL (ReferenceTest JVM ref): $ref_out"; exit 1; }
+  echo "ReferenceTest JVM ref: $ref_out"
+fi
+for gc in stw none; do
+  ref_bin="$t/ReferenceTest_${gc}"
+  "$mcj" aot --no-android --gc="$gc" -O1 "$ref_src" -o "$ref_bin"
+  if [[ "$gc" == "stw" ]]; then
+    ref_out=$(MCJ_GC_THRESHOLD_MB=8 "$ref_bin" --mode=stw)
+  else
+    ref_out=$("$ref_bin" --mode=none)
+  fi
+  [[ "$ref_out" == "REFERENCE_OK" ]] || { echo "FAIL (ReferenceTest --gc=$gc): $ref_out"; exit 1; }
+  echo "ReferenceTest AOT --gc=$gc: $ref_out"
+done
+
 # Compile FunctionalHooksTest with javac so real invokedynamic LambdaMetafactory
 # IndyLambda classes (and inherited default-method hooks like Guava Predicate) are exercised.
 javac_bin="${JAVA_HOME:+$JAVA_HOME/bin/javac}"

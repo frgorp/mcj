@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <iostream>
 #include <mutex>
 #include <pthread.h>
@@ -684,6 +685,7 @@ struct GcGlobal {
     MmapVec<McjObj*> mark_stack;
     MmapVec<McjObj*> marked_unmanaged;
     MmapVec<McjObj*> marked_weaks;
+    MmapVec<McjObj*> pending_enqueues;
     MmapVec<McjObj*> pending_dtors;
     MmapVec<GcLargeObj*> pending_large_dtors;
 
@@ -698,6 +700,9 @@ struct GcGlobal {
 
     GcThreadSlot slots[kMaxThreads]{};
 };
+
+// Deferred post-STW enqueue helper defined alongside McjRefQueueObj.
+void gc_enqueue_pending_refs(McjObj* const* refs, size_t count);
 
 // Immortal storage so static destructors at process exit never race with daemon threads.
 GcGlobal& gc_global() {
@@ -1047,10 +1052,15 @@ inline void gc_trace_obj(McjObj* cur, Visitor& visitor, MmapVec<McjObj*>& weaks)
         return;
     }
     int32_t cid = k->cls_id;
-    if (cid == MCJ_CID_WEAK_REFERENCE || cid == MCJ_CID_SOFT_REFERENCE || cid == MCJ_CID_PHANTOM_REFERENCE) {
+    const McjObjHooks* h = k->hooks;
+    const bool is_ref = (h && h->base_kind == MCJ_BASE_REF) ||
+                        cid == MCJ_CID_WEAK_REFERENCE ||
+                        cid == MCJ_CID_SOFT_REFERENCE ||
+                        cid == MCJ_CID_PHANTOM_REFERENCE ||
+                        cid == MCJ_CID_REFERENCE;
+    if (is_ref) {
         weaks.push(cur);
     }
-    const McjObjHooks* h = k->hooks;
     if (!h || h->base_kind != 0) {
         cur->mcj_trace(visitor);
     }
@@ -1063,7 +1073,7 @@ inline void gc_trace_obj(McjObj* cur, Visitor& visitor, MmapVec<McjObj*>& weaks)
             std::memcpy(&ref, base + offs[i], sizeof(ref));
             if (ref) visitor.visit_nonnull(ref);
         }
-    } else if (k->instance_size > sizeof(McjObj)) {
+    } else if (!is_ref && k->instance_size > sizeof(McjObj)) {
         const uint8_t* base = reinterpret_cast<const uint8_t*>(cur);
         size_t sz = k->instance_size;
         for (size_t off = sizeof(McjObj); off + sizeof(uintptr_t) <= sz; off += sizeof(uintptr_t)) {
@@ -1546,6 +1556,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
     g.mark_stack.clear();
     g.marked_unmanaged.clear();
     g.marked_weaks.clear();
+    g.pending_enqueues.clear();
     g.pending_dtors.clear();
     g.pending_large_dtors.clear();
 
@@ -1613,13 +1624,78 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
 
     auto t_marked = std::chrono::steady_clock::now();
 
-    // 6. Clear Weak/Soft/Phantom references pointing to unmarked managed objects
-    for (size_t i = 0; i < g.marked_weaks.len; ++i) {
-        McjObj* obj = g.marked_weaks.data[i];
-        auto* ref = reinterpret_cast<McjObj**>(reinterpret_cast<uint8_t*>(obj) + sizeof(McjObj));
-        McjObj* target = *ref;
-        if (target && (target->gc_bits & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
-            *ref = nullptr;
+    // 6. Process Soft/Weak/Phantom references (direct and subclassed McjRefObj).
+    // SoftReferences survive normal low-pressure GC cycles (transitively re-marking
+    // their referents to a fixed point before clearing Weak/Phantom references) and
+    // are cleared on forced cycles (System.gc / arena exhaustion / OOM retry) or when
+    // live marked bytes reach >= 75% of gc_threshold or active arena capacity.
+    if (!g.marked_weaks.empty()) {
+        bool has_unmarked_soft = false;
+        if (!forced) {
+            for (size_t i = 0; i < g.marked_weaks.len; ++i) {
+                auto* r = static_cast<McjRefObj*>(g.marked_weaks.data[i]);
+                if (r->kind != McjRefObj::KIND_SOFT) continue;
+                McjObj* target = r->referent.load(std::memory_order_relaxed);
+                if (target && (target->gc_bits & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
+                    has_unmarked_soft = true;
+                    break;
+                }
+            }
+        }
+        bool clear_soft = forced;
+        if (!clear_soft && has_unmarked_soft) {
+            size_t total_arena_bytes = 0;
+            for (uint32_t i = 0; i < g.arena_hwm; ++i) {
+                if (g.arenas[i].active) total_arena_bytes += g.arenas[i].bytes;
+            }
+            size_t marked_bytes = 0;
+            for (GcSlab* s = g.all_slabs; s; s = s->all_next) {
+                if (s->state == SLAB_FREE) continue;
+                uint32_t words = (s->bump_idx + 63u) >> 6;
+                uint32_t live = 0;
+                for (uint32_t wi = 0; wi < words; ++wi) {
+                    live += static_cast<uint32_t>(__builtin_popcountll(s->alloc_bits[wi] & s->mark_bits[wi]));
+                }
+                marked_bytes += static_cast<size_t>(live) * s->slot_size;
+            }
+            for (GcLargeObj* lo = g.large_head; lo; lo = lo->next) {
+                if (lo->marked) marked_bytes += lo->obj_size;
+            }
+            size_t thresh = g.gc_threshold.load(std::memory_order_relaxed);
+            size_t hi_thresh = (thresh / 4u) * 3u;
+            size_t hi_arena = (total_arena_bytes / 4u) * 3u;
+            clear_soft = (g.arena_count.load(std::memory_order_relaxed) >= kMaxArenas) ||
+                         (hi_thresh > 0 && marked_bytes >= hi_thresh) ||
+                         (hi_arena > 0 && marked_bytes >= hi_arena);
+        }
+        if (!clear_soft && has_unmarked_soft) {
+            size_t scan_idx = 0;
+            while (scan_idx < g.marked_weaks.len) {
+                while (scan_idx < g.marked_weaks.len) {
+                    auto* r = static_cast<McjRefObj*>(g.marked_weaks.data[scan_idx++]);
+                    if (r->kind != McjRefObj::KIND_SOFT) continue;
+                    McjObj* target = r->referent.load(std::memory_order_relaxed);
+                    if (target && (target->gc_bits & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
+                        visitor.visit_nonnull(target);
+                    }
+                }
+                while (!g.mark_stack.empty()) {
+                    McjObj* cur = g.mark_stack.pop_back();
+                    gc_trace_obj(cur, visitor, g.marked_weaks);
+                }
+            }
+        }
+        for (size_t i = 0; i < g.marked_weaks.len; ++i) {
+            auto* r = static_cast<McjRefObj*>(g.marked_weaks.data[i]);
+            McjObj* target = r->referent.load(std::memory_order_relaxed);
+            if (target && (target->gc_bits & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
+                r->referent.store(nullptr, std::memory_order_relaxed);
+                // Defer ReferenceQueue insertion until after STW resume (never lock queue mutex in STW).
+                if (r->queue && r->state.load(std::memory_order_relaxed) == McjRefObj::STATE_ACTIVE) {
+                    r->state.store(McjRefObj::STATE_PENDING, std::memory_order_relaxed);
+                    g.pending_enqueues.push(r);
+                }
+            }
         }
     }
 
@@ -1787,6 +1863,13 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
     g.total_dtor_us.fetch_add(
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_dtor1 - t_dtor0).count()),
         std::memory_order_relaxed);
+
+    // Enqueue cleared References into their ReferenceQueues outside STW & heap_mu (stw_mu still held
+    // so both each ref and its queue remain protected from subsequent GC cycles until inserted).
+    if (!g.pending_enqueues.empty()) {
+        gc_enqueue_pending_refs(g.pending_enqueues.data, g.pending_enqueues.len);
+        g.pending_enqueues.clear();
+    }
 
     // 12. Recycle drained slabs, grow if post-GC free headroom is tight, & release excess arenas.
     {
@@ -2030,6 +2113,18 @@ void* mcj_gc_alloc_slow(size_t size) {
         if (size > SIZE_MAX - sizeof(GcLargeObj) - 4096u) gc_throw_oom();
         size_t map_sz = (sizeof(GcLargeObj) + size + 4095u) & ~size_t(4095u);
         void* p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED && cur_d <= 1u && g.enabled && std::uncaught_exceptions() == 0) {
+            if (cur_d == 1u) {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+                __atomic_store_n(&g_mcj_gc_tls.defer_depth, 0u, __ATOMIC_RELAXED);
+            }
+            gc_collect_internal(/*forced=*/true);
+            if (cur_d == 1u) {
+                __atomic_store_n(&g_mcj_gc_tls.defer_depth, 1u, __ATOMIC_RELAXED);
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
+            p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        }
         if (p == MAP_FAILED) gc_throw_oom();
         auto* lo = static_cast<GcLargeObj*>(p);
         lo->magic = kLargeMagic;
@@ -3216,10 +3311,10 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_invoke_MethodHandles_Lookup, MCJ_CID_MET
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Package, MCJ_CID_PACKAGE, "java/lang/Package", "java.lang.Package", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_UTFDataFormatException, MCJ_CID_UTF_DATA_FORMAT_EXCEPTION, "java/io/UTFDataFormatException", "java.io.UTFDataFormatException", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_IOException, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjThrowable), nullptr, mcj_new_UTFDataFormatException);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_ObjectStreamClass, MCJ_CID_OBJECT_STREAM_CLASS, "java/io/ObjectStreamClass", "java.io.ObjectStreamClass", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_Reference, MCJ_CID_REFERENCE, "java/lang/ref/Reference", "java.lang.ref.Reference", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_WeakReference, MCJ_CID_WEAK_REFERENCE, "java/lang/ref/WeakReference", "java.lang.ref.WeakReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ref_Reference, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_WeakReference);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_SoftReference, MCJ_CID_SOFT_REFERENCE, "java/lang/ref/SoftReference", "java.lang.ref.SoftReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ref_Reference, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_SoftReference);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_PhantomReference, MCJ_CID_PHANTOM_REFERENCE, "java/lang/ref/PhantomReference", "java.lang.ref.PhantomReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ref_Reference, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_PhantomReference);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_Reference, MCJ_CID_REFERENCE, "java/lang/ref/Reference", "java.lang.ref.Reference", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjRefObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_WeakReference, MCJ_CID_WEAK_REFERENCE, "java/lang/ref/WeakReference", "java.lang.ref.WeakReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ref_Reference, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjRefObj), nullptr, mcj_new_WeakReference);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_SoftReference, MCJ_CID_SOFT_REFERENCE, "java/lang/ref/SoftReference", "java.lang.ref.SoftReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ref_Reference, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjRefObj), nullptr, mcj_new_SoftReference);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_PhantomReference, MCJ_CID_PHANTOM_REFERENCE, "java/lang/ref/PhantomReference", "java.lang.ref.PhantomReference", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_ref_Reference, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjRefObj), nullptr, mcj_new_PhantomReference);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ref_ReferenceQueue, MCJ_CID_REFERENCE_QUEUE, "java/lang/ref/ReferenceQueue", "java.lang.ref.ReferenceQueue", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_ReferenceQueue);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_CyclicBarrier, MCJ_CID_CYCLIC_BARRIER, "java/util/concurrent/CyclicBarrier", "java.util.concurrent.CyclicBarrier", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_CyclicBarrier);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_BrokenBarrierException, MCJ_CID_BROKEN_BARRIER_EXCEPTION, "java/util/concurrent/BrokenBarrierException", "java.util.concurrent.BrokenBarrierException", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Exception, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjThrowable), nullptr, mcj_new_BrokenBarrierException);
@@ -4206,20 +4301,51 @@ void rt_UnsupportedCharsetException_init_S(McjObj* self, McjObj* name) {
 }
 
 namespace {
-// IMPORTANT: referent MUST be the first field right after McjObj so GC sweep clearing works!
-struct McjRefObj : McjObj {
-    McjObj* referent = nullptr;
-    McjObj* queue = nullptr;
-    bool enqueued = false;
-    explicit McjRefObj(const McjClassInfo* k) : McjObj(k) {}
+struct McjRefQueueObj : McjObj {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<McjObj*> items;
+    McjRefQueueObj() : McjObj(&MCJ_CLS_java_lang_ref_ReferenceQueue) {}
     void mcj_trace(McjGcVisitor& v) override {
-        // Deliberately do NOT trace referent (weak/soft/phantom)!
-        v.visit(queue);
+        for (McjObj* r : items) v.visit(r);
     }
 };
-struct McjRefQueueObj : McjObj {
-    McjRefQueueObj() : McjObj(&MCJ_CLS_java_lang_ref_ReferenceQueue) {}
-};
+
+bool ref_enqueue_locked(McjRefQueueObj* q, McjRefObj* r, uint8_t expected_state) {
+    uint8_t exp = expected_state;
+    if (!r->state.compare_exchange_strong(exp, McjRefObj::STATE_ENQUEUED,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+        return false;
+    }
+    try {
+        McjGcDeferGuard _gd;
+        q->items.push_back(r);
+    } catch (...) {
+        r->state.store(expected_state, std::memory_order_release);
+        throw;
+    }
+    return true;
+}
+
+#if MCJ_GC_MODE != 0
+void gc_enqueue_pending_refs(McjObj* const* refs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        auto* r = static_cast<McjRefObj*>(refs[i]);
+        auto* q = static_cast<McjRefQueueObj*>(r->queue);
+        if (!q) {
+            r->state.store(McjRefObj::STATE_DEQUEUED, std::memory_order_release);
+            continue;
+        }
+        bool pushed = false;
+        {
+            std::unique_lock<std::mutex> lk(q->mu);
+            pushed = ref_enqueue_locked(q, r, McjRefObj::STATE_PENDING);
+        }
+        if (pushed) q->cv.notify_all();
+    }
+}
+#endif
 } // namespace
 
 McjObj* mcj_new_WeakReference() { return mcj_alloc<McjRefObj>(&MCJ_CLS_java_lang_ref_WeakReference); }
@@ -4227,39 +4353,114 @@ McjObj* mcj_new_SoftReference() { return mcj_alloc<McjRefObj>(&MCJ_CLS_java_lang
 McjObj* mcj_new_PhantomReference() { return mcj_alloc<McjRefObj>(&MCJ_CLS_java_lang_ref_PhantomReference); }
 McjObj* mcj_new_ReferenceQueue() { return mcj_alloc<McjRefQueueObj>(); }
 void rt_Reference_init_O(McjObj* self, McjObj* referent) {
-    static_cast<McjRefObj*>(mcj_check_null(self))->referent = referent;
+    static_cast<McjRefObj*>(mcj_check_null(self))->referent.store(referent, std::memory_order_release);
 }
 void rt_Reference_init_OQ(McjObj* self, McjObj* referent, McjObj* queue) {
     auto* r = static_cast<McjRefObj*>(mcj_check_null(self));
-    r->referent = referent;
     r->queue = queue;
+    r->referent.store(referent, std::memory_order_release);
 }
 McjObj* rt_Reference_get(McjObj* self) {
     auto* r = static_cast<McjRefObj*>(mcj_check_null(self));
-    if (r->klass->cls_id == MCJ_CID_PHANTOM_REFERENCE) return nullptr;
-    return r->referent;
+    if (r->kind == McjRefObj::KIND_PHANTOM) return nullptr;
+    return r->referent.load(std::memory_order_acquire);
 }
-void rt_Reference_clear(McjObj* self) { static_cast<McjRefObj*>(mcj_check_null(self))->referent = nullptr; }
+void rt_Reference_clear(McjObj* self) {
+    static_cast<McjRefObj*>(mcj_check_null(self))->referent.store(nullptr, std::memory_order_release);
+}
 int32_t rt_Reference_enqueue(McjObj* self) {
     auto* r = static_cast<McjRefObj*>(mcj_check_null(self));
-    r->referent = nullptr;
-    if (!r->queue || r->enqueued) return 0;
-    r->enqueued = true;
-    return 1;
+    McjGcKeep _kr(r);
+    r->referent.store(nullptr, std::memory_order_release);
+    auto* q = static_cast<McjRefQueueObj*>(r->queue);
+    if (!q) return 0;
+    McjGcKeep _kq(q);
+    bool pushed = false;
+    {
+        std::unique_lock<std::mutex> lk(q->mu);
+        pushed = ref_enqueue_locked(q, r, McjRefObj::STATE_ACTIVE);
+    }
+    if (pushed) q->cv.notify_all();
+    return pushed ? 1 : 0;
 }
 int32_t rt_Reference_isEnqueued(McjObj* self) {
-    return static_cast<McjRefObj*>(mcj_check_null(self))->enqueued ? 1 : 0;
+    auto st = static_cast<McjRefObj*>(mcj_check_null(self))->state.load(std::memory_order_acquire);
+    return st == McjRefObj::STATE_ENQUEUED ? 1 : 0;
 }
 int32_t rt_Reference_refersTo(McjObj* self, McjObj* obj) {
-    return static_cast<McjRefObj*>(mcj_check_null(self))->referent == obj ? 1 : 0;
+    return static_cast<McjRefObj*>(mcj_check_null(self))->referent.load(std::memory_order_acquire) == obj ? 1 : 0;
 }
 void rt_Reference_reachabilityFence(McjObj* ref) {
     volatile McjObj* volatile sink = ref;
     (void)sink;
 }
 void rt_ReferenceQueue_init(McjObj* self) { mcj_check_null(self); }
-McjObj* rt_ReferenceQueue_poll(McjObj* self) { mcj_check_null(self); return nullptr; }
-McjObj* rt_ReferenceQueue_remove(McjObj* self) { mcj_check_null(self); return nullptr; }
+McjObj* rt_ReferenceQueue_poll(McjObj* self) {
+    auto* q = static_cast<McjRefQueueObj*>(mcj_check_null(self));
+    McjGcKeep _kq(q);
+    McjObj* popped = nullptr;
+    std::unique_lock<std::mutex> lk(q->mu);
+    if (!q->items.empty()) {
+        popped = q->items.front();
+        {
+            McjGcDeferGuard _gd;
+            q->items.pop_front();
+        }
+        static_cast<McjRefObj*>(popped)->state.store(McjRefObj::STATE_DEQUEUED, std::memory_order_release);
+    }
+    McjGcKeep _kp(popped);
+    lk.unlock();
+    return popped;
+}
+McjObj* rt_ReferenceQueue_remove_J(McjObj* self, int64_t timeout) {
+    auto* q = static_cast<McjRefQueueObj*>(mcj_check_null(self));
+    McjGcKeep _kq(q);
+    if (timeout < 0) mcj_throw_iae("Negative timeout value");
+    std::unique_lock<std::mutex> lk(q->mu);
+    if (q->items.empty()) {
+        if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+            lk.unlock();
+            mcj_throw_interrupted();
+        }
+        mcj_rt_internal::thread_set_waiting_cv(&q->cv);
+        auto pred = [&]() {
+            return !q->items.empty() || mcj_rt_internal::thread_is_interrupted();
+        };
+        if (timeout == 0) {
+            q->cv.wait(lk, pred);
+        } else {
+            auto now = std::chrono::steady_clock::now();
+            auto max_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::time_point::max() - now)
+                              .count();
+            if (timeout >= max_ms) {
+                q->cv.wait(lk, pred);
+            } else {
+                q->cv.wait_until(lk, now + std::chrono::milliseconds(timeout), pred);
+            }
+        }
+        mcj_rt_internal::thread_set_waiting_cv(nullptr);
+        if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+            lk.unlock();
+            mcj_throw_interrupted();
+        }
+    }
+    McjObj* popped = nullptr;
+    if (!q->items.empty()) {
+        popped = q->items.front();
+        {
+            McjGcDeferGuard _gd;
+            q->items.pop_front();
+        }
+        static_cast<McjRefObj*>(popped)->state.store(McjRefObj::STATE_DEQUEUED, std::memory_order_release);
+    }
+    McjGcKeep _kp(popped);
+    lk.unlock();
+    return popped;
+}
+McjObj* rt_ReferenceQueue_remove(McjObj* self) {
+    return rt_ReferenceQueue_remove_J(self, 0);
+}
 [[noreturn]] void mcj_throw_ioobe(const char* detail) {
     throw static_cast<McjObj*>(make_ex(&MCJ_CLS_java_lang_IndexOutOfBoundsException, detail));
 }

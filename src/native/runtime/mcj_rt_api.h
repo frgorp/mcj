@@ -1951,6 +1951,7 @@ void rt_Reference_reachabilityFence(McjObj* ref);
 void rt_ReferenceQueue_init(McjObj* self);
 McjObj* rt_ReferenceQueue_poll(McjObj* self);
 McjObj* rt_ReferenceQueue_remove(McjObj* self);
+McjObj* rt_ReferenceQueue_remove_J(McjObj* self, int64_t timeout);
 
 // Thread.dumpStack
 void rt_Thread_dumpStack();
