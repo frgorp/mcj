@@ -1204,19 +1204,6 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const ParsedC
             store_ret(llvm_emit_call(em, ret_ty, bm->cpp_fn, load_args_ir(true, true), unwind_lpad));
             return false;
         }
-        // Temporary allowlist for 2 spec tests (PrimitiveConversionTests, NegativeInitSize)
-        // that previously passed via legacy no-op builtin <init>. Queued for @runtime after
-        // Phase B3 — every other unmatched <init> now throws NoSuchMethodError loudly!
-        if (n == "<init>" &&
-            ((o == "java/math/BigInteger" && dc == "(ILjava/util/Random;)V") ||
-             (o == "java/io/CharArrayReader" && dc == "([C)V") ||
-             (o == "java/io/PushbackReader" && dc == "(Ljava/io/Reader;I)V") ||
-             (o == "java/io/PushbackInputStream" && dc == "(Ljava/io/InputStream;I)V") ||
-             (o == "java/io/CharArrayWriter" && dc == "(I)V"))) {
-            std::string recv = load_slot(em, "%S_" + std::to_string(base), "Ljava/lang/Object;");
-            emit_null_check(em, recv, "Null receiver in <init>", unwind_lpad);
-            return false;
-        }
         std::string ms = em.intern_cstr(o + "." + n + dc);
         em.decl_fn("mcjc_throw_no_such_method", "void", "ptr", false, true, false);
         llvm_emit_call(em, "void", "mcjc_throw_no_such_method", "ptr " + ms, unwind_lpad, true, false);
