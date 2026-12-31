@@ -654,6 +654,65 @@ void remove_nos_entry_locked(const std::string& nos_dir, const std::string& stem
     lock.reset();
 }
 
+// Reclaim stale `upg-<hash>-<pid>` / `old-<hash>-<pid>` directories left behind if a prior
+// mcj process was killed mid-upgrade. Safe against live upgraders because an active upgrader
+// holds LOCK_EX on `<hash>.lock` for the full lifetime of its staging/backup directories.
+size_t sweep_stale_upgrade_dirs(const std::string& nos_dir, const std::string& locked_hash) {
+    std::error_code ec;
+    if (!fs::is_directory(nos_dir, ec)) return 0;
+
+    pid_t self_pid = ::getpid();
+    size_t swept = 0;
+    for (const auto& entry : fs::directory_iterator(nos_dir, ec)) {
+        std::string name = entry.path().filename().string();
+        if (!starts_with(name, "upg-") && !starts_with(name, "old-")) continue;
+        fs::file_status st = entry.symlink_status(ec);
+        if (ec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
+
+        size_t dash = name.rfind('-');
+        if (dash == std::string::npos || dash <= 4 || dash + 1 >= name.size()) continue;
+        std::string hash_part = name.substr(4, dash - 4);
+        std::string pid_part = name.substr(dash + 1);
+        if (hash_part.empty() || hash_part.find('.') != std::string::npos ||
+            hash_part.find('/') != std::string::npos) {
+            continue;
+        }
+        bool pid_digits = !pid_part.empty() && pid_part.size() <= 9;
+        for (char c : pid_part) {
+            if (c < '0' || c > '9') { pid_digits = false; break; }
+        }
+        if (!pid_digits) continue;
+        pid_t owner_pid = static_cast<pid_t>(std::atoi(pid_part.c_str()));
+        if (owner_pid == self_pid) continue;
+
+        if (!locked_hash.empty() && hash_part == locked_hash) {
+            // Caller already holds LOCK_EX on locked_hash.lock; no other upgrader can own this slot.
+            fs::remove_all(entry.path(), ec);
+            if (!ec) ++swept;
+            continue;
+        }
+
+        std::string img = nos_dir + "/" + hash_part;
+        std::string hlock = img + ".lock";
+        if (fs::exists(hlock, ec)) {
+            FlockGuard lk = acquire_nos_lock(hlock, /*shared=*/false, /*nonblocking=*/true);
+            if (!lk.valid()) continue;
+            fs::remove_all(entry.path(), ec);
+            if (!ec) ++swept;
+            bool has_any = fs::exists(img, ec) || fs::exists(img + ".key", ec) ||
+                           fs::exists(img + ".fail", ec) || fs::exists(img + ".used", ec) ||
+                           fs::exists(img + ".chain", ec) || fs::exists(img + ".ic", ec);
+            if (!has_any) {
+                ::unlink(hlock.c_str());
+            }
+        } else if (owner_pid <= 0 || (::kill(owner_pid, 0) == -1 && errno == ESRCH)) {
+            fs::remove_all(entry.path(), ec);
+            if (!ec) ++swept;
+        }
+    }
+    return swept;
+}
+
 // FR-23: Prune stale zygote images (superseded nos_sig, invalid/missing meta.bin, mismatched
 // boot_id, or orphaned .key/.fail/.used sidecars) and enforce per-directory LRU cap.
 // Always skips home/, tmp/, active_hash, and any image whose .lock cannot be acquired via
@@ -699,7 +758,7 @@ void prune_nos_images(const std::string& nos_dir,
         LruStamp lru;
     };
     std::vector<ValidCandidate> valid_others;
-    size_t pruned_count = 0;
+    size_t pruned_count = sweep_stale_upgrade_dirs(nos_dir, active_hash);
 
     // Pass 1: evict stale images and orphaned sidecars.
     for (const auto& stem : stems) {
@@ -1433,10 +1492,11 @@ bool try_compile_via_nos(const std::string& nos_bin,
         FlockGuard upg_lock = acquire_nos_lock(lock_file, /*shared=*/false, /*nonblocking=*/true);
         if (upg_lock.valid() &&
             fs::is_directory(image_dir, ec) && fs::is_regular_file(key_file, ec) &&
-            !fs::is_regular_file(ic_marker_file, ec)) {
+            !fs::is_regular_file(ic_marker_file, ec) &&
+            read_chain_depth(chain_file) < kMaxNosChainDepth) {
             std::vector<fs::path> forbid_prefixes = collect_forbid_prefixes(
                 req, mutable_roots, rcp_entries, req.plugin_jars, java_bin, cache_root);
-            std::string upg_dir = nos_dir + "/upg-" + std::to_string(getpid()) + "-" + hash.substr(0, 8);
+            std::string upg_dir = nos_dir + "/upg-" + hash + "-" + std::to_string(getpid());
             fs::remove_all(upg_dir, ec);
 
             BaseImageCandidate self_base;
@@ -1463,7 +1523,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
                     return true;
                 }
                 if (ckpt_ok) {
-                    std::string old_dir = nos_dir + "/old-" + std::to_string(getpid()) + "-" + hash.substr(0, 8);
+                    std::string old_dir = nos_dir + "/old-" + hash + "-" + std::to_string(getpid());
                     fs::remove_all(old_dir, ec);
                     std::error_code ren_ec;
                     fs::rename(image_dir, old_dir, ren_ec);
@@ -1472,13 +1532,22 @@ bool try_compile_via_nos(const std::string& nos_bin,
                         if (ren_ec) {
                             std::error_code rb_ec;
                             fs::rename(old_dir, image_dir, rb_ec);
-                            fs::remove_all(upg_dir, rb_ec);
-                            write_file_mode(ic_marker_file, "skipped\n", 0600);
+                            fs::remove_all(upg_dir, ec);
+                            if (rb_ec) {
+                                // Both publish and rollback failed: image_dir is gone, so clear
+                                // orphaned sidecars so the next build regenerates cleanly.
+                                fs::remove(key_file, ec);
+                                fs::remove(ic_marker_file, ec);
+                                fs::remove(chain_file, ec);
+                            } else {
+                                write_file_mode(ic_marker_file, "skipped\n", 0600);
+                            }
                         } else {
                             fs::remove_all(old_dir, ec);
                             write_file_mode(ic_marker_file, "1\n", 0600);
                             write_file_mode(chain_file, std::to_string(self_base.chain_depth + 1) + "\n", 0600);
                             touch_nos_used(image_dir);
+                            sweep_stale_upgrade_dirs(nos_dir, hash);
                             double mb = static_cast<double>(dir_size_bytes(image_dir)) / (1024.0 * 1024.0);
                             std::ostringstream msg;
                             msg << "[mcj-nos] upgraded snapshot with incremental warmup in "

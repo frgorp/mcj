@@ -5,6 +5,7 @@
 #   3. --clean + rebuild restores directly from nos-proj/<hash>/ with 0 re-warm and 0 mutable paths in meta.bin
 #   4. Cross-project / variant warm snapshot reuse (restore-then-checkpoint chaining) & toolchain isolation
 set -euo pipefail
+unset MCJ_NOS_GC_THREADS MCJ_NOS_CI_THREADS MCJ_NOS_IC_UPGRADE
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MCJ="${MCJ:-$ROOT/build/mcj}"
@@ -362,7 +363,8 @@ EOF
     grep -q -- "-XX:CICompilerCount=3" "$OVR_KEY"
     AUDIT_MAX_THREADS=36 audit_meta_no_mutable "$META6_OVR" "$PROJ6"
 
-    # Invalid env values must warn and fall back to defaults (restoring META6_DEF directly).
+    # Invalid env values (including boundary values 257, -1, trailing junk) must warn and
+    # fall back to defaults (restoring META6_DEF directly).
     ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE6" \
         MCJ_NOS_GC_THREADS=bad MCJ_NOS_CI_THREADS=1 \
         "$MCJ" build "$PROJ6" --clean --no-dex >"$WORK/t6-inv.out" 2>"$WORK/t6-inv.err"
@@ -371,7 +373,36 @@ EOF
     ! grep -q "piggyback snapshot" "$WORK/t6-inv.err" || {
         echo "FAIL: invalid env fallback did not reuse default snapshot"; cat "$WORK/t6-inv.err"; exit 1;
     }
-    echo "Test 6 PASS (GC=2/CI=2 default clamping, key isolation, invalid env fallback)"
+
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE6" \
+        MCJ_NOS_GC_THREADS=257 MCJ_NOS_CI_THREADS=-1 \
+        "$MCJ" build "$PROJ6" --clean --no-dex >"$WORK/t6-inv2.out" 2>"$WORK/t6-inv2.err"
+    grep -q "ignoring invalid MCJ_NOS_GC_THREADS='257'" "$WORK/t6-inv2.err"
+    grep -q "ignoring invalid MCJ_NOS_CI_THREADS='-1'" "$WORK/t6-inv2.err"
+    ! grep -q "piggyback snapshot" "$WORK/t6-inv2.err"
+
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE6" \
+        MCJ_NOS_CI_THREADS=2abc \
+        "$MCJ" build "$PROJ6" --clean --no-dex >"$WORK/t6-inv3.out" 2>"$WORK/t6-inv3.err"
+    grep -q "ignoring invalid MCJ_NOS_CI_THREADS='2abc'" "$WORK/t6-inv3.err"
+    ! grep -q "piggyback snapshot" "$WORK/t6-inv3.err"
+
+    # Explicit 0 omits both flags and creates a distinct isolated snapshot key.
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE6" \
+        MCJ_NOS_GC_THREADS=0 MCJ_NOS_CI_THREADS=0 \
+        "$MCJ" build "$PROJ6" --clean --no-dex >"$WORK/t6-zero.out" 2>"$WORK/t6-zero.err"
+    grep -q "compiling Kotlin .* with piggyback snapshot" "$WORK/t6-zero.err"
+    [[ "$(find "$CACHE6/nos-proj" -name 'meta.bin' | wc -l)" -eq 3 ]]
+    META6_ZERO="$(find "$CACHE6/nos-proj" -name 'meta.bin' | grep -vxF "$META6_DEF" | grep -vxF "$META6_OVR" | head -n 1)"
+    [[ -n "$META6_ZERO" ]]
+    ZERO_KEY="${META6_ZERO%/meta.bin}.key"
+    ! grep -q -- "-XX:ParallelGCThreads=" "$ZERO_KEY" || {
+        echo "FAIL: =0 key unexpectedly contains -XX:ParallelGCThreads="; cat "$ZERO_KEY"; exit 1;
+    }
+    ! grep -q -- "-XX:CICompilerCount=" "$ZERO_KEY" || {
+        echo "FAIL: =0 key unexpectedly contains -XX:CICompilerCount="; cat "$ZERO_KEY"; exit 1;
+    }
+    echo "Test 6 PASS (GC=2/CI=2 default clamping, =0 omission, key isolation, invalid/boundary env fallback)"
 
     # =========================================================================
     # Test 7: Lazy 1-edit incremental snapshot upgrade (gen=0 -> gen=1)
@@ -412,6 +443,15 @@ EOF
     [[ "$(stat -c '%i' "$META7")" == "$GEN0_INODE" ]] || { echo "FAIL: gen=0 replaced on failed edit"; exit 1; }
     [[ ! -e "$IC7" ]] || { echo "FAIL: .ic marker written after failed edit"; exit 1; }
 
+    # Plant simulated crashed upgrade scratch dirs (same-hash + orphaned dead-PID hash) before edit #1b;
+    # the upgrade swap / prune must reclaim stale upg-<hash>-<pid> and old-<hash>-<pid> dirs cleanly.
+    HASH7="$(basename "$(dirname "$META7")")"
+    STALE_UPG_SAME="$CACHE7/nos-proj/upg-${HASH7}-99999999"
+    STALE_OLD_ORPHAN="$CACHE7/nos-proj/old-deadbeefdeadbeefdeadbeefdeadbeef-99999999"
+    mkdir -p "$STALE_UPG_SAME" "$STALE_OLD_ORPHAN"
+    printf 'stale\n' > "$STALE_UPG_SAME/dummy"
+    printf 'stale\n' > "$STALE_OLD_ORPHAN/dummy"
+
     # Edit #1b (first valid incremental edit): upgrades gen=0 -> gen=1 cleanly in 1 run!
     cat > "$PROJ7/app/src/main/kotlin/com/example/fr36/MainActivity.kt" <<'EOF'
 package com.example.fr36
@@ -434,6 +474,8 @@ EOF
     [[ -f "$IC7" ]] || { echo "FAIL: .ic marker missing after gen=1 upgrade"; exit 1; }
     GEN1_INODE="$(stat -c '%i' "$META7")"
     [[ "$GEN1_INODE" != "$GEN0_INODE" ]] || { echo "FAIL: meta.bin inode did not update on gen=1 upgrade"; exit 1; }
+    [[ ! -e "$STALE_UPG_SAME" ]] || { echo "FAIL: stale same-hash upg-* dir not pruned"; exit 1; }
+    [[ ! -e "$STALE_OLD_ORPHAN" ]] || { echo "FAIL: stale orphan old-* dir not pruned"; exit 1; }
     AUDIT_MAX_THREADS=32 audit_meta_no_mutable "$META7" "$PROJ7"
 
     # Edit #2: restores directly from gen=1 (must NOT upgrade again!)
@@ -459,10 +501,15 @@ EOF
     HASH_REF7="$(hash_class_dir "$PROJ7/app/build/mcj/debug/classes")"
     diff -u <(printf '%s\n' "$HASH_REF7") <(printf '%s\n' "$HASH_GEN1")
 
-    # Opt-out check: MCJ_NOS_IC_UPGRADE=0 keeps gen=0 intact on incremental edit
+    # Opt-out check: MCJ_NOS_IC_UPGRADE=0 keeps gen=0 intact on incremental edit, and
+    # prune_nos_images sweeps stale upg-*/old-* dirs left behind by a crashed upgrade.
     rm -rf "$CACHE7/nos-proj" "$PROJ7/app/build"
+    STALE_PRUNE_UPG="$CACHE7/nos-proj/upg-cafebabecafebabecafebabecafebabe-99999999"
+    mkdir -p "$STALE_PRUNE_UPG"
+    printf 'stale\n' > "$STALE_PRUNE_UPG/dummy"
     ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE7" MCJ_NOS_IC_UPGRADE=0 \
         "$MCJ" build "$PROJ7" --no-dex >/dev/null 2>&1
+    [[ ! -e "$STALE_PRUNE_UPG" ]] || { echo "FAIL: prune_nos_images did not sweep stale upg-* dir"; exit 1; }
     META7_OFF="$(find "$CACHE7/nos-proj" -name 'meta.bin' | head -n 1)"
     OFF_INODE="$(stat -c '%i' "$META7_OFF")"
     sed -i 's/val label = R.string.app_name/val label = R.string.app_name + 0/' \

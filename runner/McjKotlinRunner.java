@@ -3,6 +3,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -453,19 +454,33 @@ public final class McjKotlinRunner {
                                 try {
                                     snapArr[idx] = getOrCreateClasspathSnapshot(
                                         svc, validCp.get(idx), localSnapDir, gSnap, mutableRoots, snapHits, snapMisses);
-                                } catch (Throwable ignored) {}
+                                } catch (Exception ignored) {}
                             }));
                         }
                         for (Future<?> f : futs) {
                             try {
                                 f.get();
-                            } catch (Throwable ignored) {}
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            } catch (ExecutionException ee) {
+                                if (ee.getCause() instanceof Error err) {
+                                    throw err;
+                                }
+                            }
                         }
                     } finally {
                         pool.shutdown();
                         try {
-                            pool.awaitTermination(30, TimeUnit.SECONDS);
+                            if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
+                                pool.shutdownNow();
+                                pool.awaitTermination(5, TimeUnit.SECONDS);
+                            }
                         } catch (InterruptedException ie) {
+                            pool.shutdownNow();
+                            try {
+                                pool.awaitTermination(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException ignored) {}
                             Thread.currentThread().interrupt();
                         }
                     }
