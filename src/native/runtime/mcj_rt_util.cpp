@@ -347,7 +347,20 @@ struct ListLockGuard {
 #ifdef MCJ_PLUGIN_HOST
 extern "C" McjTrampolineFn mcjc_plugin_lookup(McjObj* recv, const char* name, const char* desc) {
     if (!recv) mcj_throw_npe();
-    return find_user_method_rec(recv->klass, name, desc);
+    // Class metadata and LLVM string literals live for the lifetime of the
+    // loaded DSOs. Unlike the pointer-only runtime helper cache, the same
+    // signature can come from different TUs or DSOs. Hash stable signature
+    // bytes and compare the full key, including on cached misses.
+    static thread_local UserMethodCacheEntry cache[64];
+    const auto* ci = recv->klass;
+    const size_t hash = (reinterpret_cast<uintptr_t>(ci) >> 4) ^
+                        (static_cast<unsigned char>(name[0]) * 31u) ^
+                        (static_cast<unsigned char>(name[1]) * 7u) ^ static_cast<unsigned char>(desc[1]);
+    auto& e = cache[hash & 63u];
+    if (e.ci == ci && (e.name == name || !std::strcmp(e.name, name)) &&
+        (e.desc == desc || !std::strcmp(e.desc, desc))) return e.fn;
+    e = {ci, name, desc, find_user_method_rec_uncached(ci, name, desc)};
+    return e.fn;
 }
 #endif
 

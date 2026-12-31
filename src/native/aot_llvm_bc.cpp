@@ -1148,14 +1148,6 @@ bool emit_class_test(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutT
         // Preorder intervals are cheaper for classes and cover both bounds
         // with one unsigned comparison. Interfaces have no such interval.
         ctx.stats.intervals.fetch_add(1, std::memory_order_relaxed);
-        // A later plugin subclass can lie outside a host preorder interval.
-        // Failed casts already consult the runtime; instanceof must too.
-        if (ctx.open_world && !cast) {
-            auto dynamic = em.next_reg();
-            em.body() << "  " << dynamic << " = icmp sge i32 " << id << ", " << ctx.class_id_limit() << "\n"
-                      << "  br i1 " << dynamic << ", label %" << miss << ", label %" << in_range << "\n"
-                      << in_range << ":\n";
-        }
         em.body() << "  " << offset << " = sub i32 " << id << ", " << range.first << "\n"
                   << "  " << match << " = icmp ult i32 " << offset << ", " << range.count << "\n";
     } else {
@@ -1185,7 +1177,7 @@ bool emit_class_test(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutT
         auto result = em.next_reg();
         em.body() << "  " << result << " = zext i1 " << match << " to i32\n";
         store_slot(em, slot, "I", result);
-        if (!range.count || ctx.open_world) {
+        if (!range.count) {
             em.body() << "  br label %" << done << "\n" << miss << ":\n";
             em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr");
             store_slot(em, slot, "I", llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp));
@@ -1358,7 +1350,20 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
             em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true));
             store_ret(llvm_emit_call(em, ret_ty, fn, args, unwind_lpad));
         };
-        if (!targets.secondary) {
+        if (targets.guard_cid) {
+            auto cid = emit_class_id(em, lay, recv), match = em.next_reg();
+            auto id = std::to_string(em.next_tu_id());
+            em.body() << "  " << match << " = icmp eq i32 " << cid << ", " << targets.guard_cid << "\n"
+                      << "  br i1 " << match << ", label %primary_" << id << ", label %slow_" << id
+                      << em.cold_edge(false) << "\nprimary_" << id << ":\n";
+            direct(targets.primary);
+            em.body() << "  br label %join_" << id << "\nslow_" << id << ":\n";
+            std::string scope = ctx.resolve_declared_pkg_private_owner(o, n, dc);
+            auto vd = aot_vdisp_name(scope, n, dc);
+            em.decl_fn(vd, ret_ty, llvm_params_sig(mp, true));
+            store_ret(llvm_emit_call(em, ret_ty, vd, args, unwind_lpad));
+            em.body() << "  br label %join_" << id << "\njoin_" << id << ":\n";
+        } else if (!targets.secondary) {
             direct(targets.primary);
         } else {
             auto cid = emit_class_id(em, lay, recv), match = em.next_reg();

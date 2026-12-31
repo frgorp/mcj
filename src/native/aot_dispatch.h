@@ -170,6 +170,8 @@ public:
     // Set before analysis. Imported host classes are available for resolution,
     // but the plugin's local numbering is never a runtime class ID.
     bool open_world = false;
+    std::vector<std::string> open_packages; // slash-separated prefixes, empty means all
+    bool is_sealed(const ParsedClass& cls) const;
     std::unordered_set<std::string> imports;
     bool is_plugin() const { return open_world && !imports.empty(); }
     int32_t class_id_limit() const { return next_cid_; } // exclusive, includes synthetic types
@@ -192,6 +194,7 @@ public:
         const ParsedClass* primary = nullptr;
         const ParsedClass* secondary = nullptr;
         int32_t secondary_cid = 0;
+        int32_t guard_cid = 0; // speculative single-receiver target, else dispatch
     };
     CallTargets virtual_targets(const std::string& owner, const std::string& name,
                                 const std::string& desc) const;
@@ -317,6 +320,7 @@ private:
     std::unordered_map<std::string, ClassRange> class_ranges_;
     int32_t next_cid_ = first_user_cid;
     std::vector<uint8_t> subtype_bits_;
+    std::unordered_set<std::string> open_types_; // includes ancestors of exposed types
     std::unordered_set<const ParsedMethod*> nothrow_;
     void build_subtype_bitmap();
     void analyze_nothrow();

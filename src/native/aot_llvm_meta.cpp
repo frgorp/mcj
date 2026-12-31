@@ -1091,8 +1091,9 @@ void emit_plugin_fallback(LlvmTuEmitter& em, const AotContext& ctx, const Scoped
                           const std::vector<std::string>& params, const std::string& rty) {
     const int32_t limit = ctx.is_plugin() ? AotContext::first_user_cid : ctx.class_id_limit();
     em.decl_fn("mcjc_plugin_lookup", "ptr", "ptr, ptr, ptr");
+    // Keep the test on the default edge, after every compiled host case.
     em.body() << "  %dynamic = icmp sge i32 %cid, " << limit << "\n"
-              << "  br i1 %dynamic, label %plugin_lookup, label %builtin\n"
+              << "  br i1 %dynamic, label %plugin_lookup, label %builtin" << (ctx.is_plugin() ? "" : em.cold_edge(true)) << "\n"
               << "plugin_lookup:\n"
               << "  %trampoline = call ptr @mcjc_plugin_lookup(ptr %self, ptr " << em.intern_cstr(vk.name)
               << ", ptr " << em.intern_cstr(vk.desc) << ")\n"
@@ -1183,7 +1184,9 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         em.mark_defined_fn(vd_sym);
         em.reset_regs();
         const bool plugin = ctx.is_plugin();
-        em.body() << (plugin ? "define hidden " : "define ") << rty << " @" << vd_sym << "(ptr %self";
+        // Every DSO has its own dispatchers. -rdynamic is required for actual
+        // host methods/metadata, not these implementation-local wrappers.
+        em.body() << (ctx.open_world ? "define hidden " : "define ") << rty << " @" << vd_sym << "(ptr %self";
         for (size_t i = 0; i < params.size(); ++i) {
             em.body() << ", " << llvm_type_for_desc(params[i]) << " %a" << i;
         }
@@ -1366,7 +1369,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         // dozens of instanceof probes. Cache only successful builtin fallback
         // selections. The key is the immutable class, never a Java object.
         // Keep user-class dispatch independent of this cache.
-        const bool cache_builtin = ctx.opts.devirt && bms.size() >= 4;
+        const bool cache_builtin = ctx.opts.devirt && bms.size() >= (ctx.open_world ? 2 : 4);
         if (cache_builtin) {
             ctx.stats.cached_dispatchers.fetch_add(1, std::memory_order_relaxed);
             std::string cache = "@.dispatch_cache." + std::to_string(vi);

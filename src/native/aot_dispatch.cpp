@@ -575,11 +575,21 @@ int32_t AotContext::user_cid(const std::string& internal_name) const {
     return it != class_ranges_.end() ? it->second.first : 0;
 }
 
+bool AotContext::is_sealed(const ParsedClass& cls) const {
+    if (!open_world || (cls.access_flags & ACC_FINAL)) return true;
+    // Plugin classes may be extended by another loader and their local IDs
+    // are not runtime IDs. Keep all non-final types open there.
+    return !is_plugin() && !open_packages.empty() && !open_types_.contains(cls.name);
+}
+
 AotContext::ClassRange AotContext::class_range(const std::string& name) const {
     const auto* c = find_class(name);
     // Runtime classes and arrays have their own IDs; interfaces may also be
     // implemented by generated lambdas and annotation mirrors.
     if (!c || (c->access_flags & ACC_INTERFACE) || find_builtin_class(name)) return {};
+    // For open classes use the bitmap, whose out-of-range edge consults the
+    // runtime even for instanceof. An interval miss cannot prove non-membership.
+    if (!is_sealed(*c)) return {};
     return class_ranges_.at(name);
 }
 
@@ -593,17 +603,17 @@ AotContext::CallTargets AotContext::analyze_virtual_targets(const std::string& o
         const std::string& name, const std::string& desc, const std::string& scope) const {
     const auto* declared = find_class(owner);
     if (!declared || find_builtin_class(owner)) return {};
-    if (open_world) {
-        // The host's current concrete subtypes cannot rule out a later
-        // override. Private calls are already handled separately.
-        const auto* impl = resolve_virtual_impl(owner, scope, name, desc);
-        if (!impl) return {};
-        for (const auto& m : impl->methods) {
-            if (m.name == name && m.descriptor == desc &&
-                ((declared->access_flags | m.access_flags) & ACC_FINAL) && is_method_compiled(*impl, m))
-                return {impl};
+    const bool sealed = is_sealed(*declared);
+    if (!sealed) {
+        // A final method is safe even on an abstract or extensible receiver.
+        // Nestmate/private calls are lowered directly before virtual dispatch.
+        if (const auto* impl = resolve_virtual_impl(owner, scope, name, desc)) {
+            for (const auto& m : impl->methods) {
+                if (m.name == name && m.descriptor == desc && (m.access_flags & ACC_FINAL) &&
+                    is_method_compiled(*impl, m)) return {impl};
+            }
         }
-        return {};
+        if (is_plugin()) return {};
     }
     if (declared->access_flags & ACC_INTERFACE) {
         MethodSigKey key{name, desc};
@@ -616,6 +626,21 @@ AotContext::CallTargets AotContext::analyze_virtual_targets(const std::string& o
     // reflection. Missing or uncompiled targets require the normal dispatcher.
     CallTargets targets;
     const auto& candidates = found->second;
+    // For tiny monomorphic host calls a single exact-ID guard lets us inline
+    // getters and use a direct call on hits. Unknown receivers still route to
+    // the normal shared dispatcher, including any later plugin overrides.
+    if (!sealed) {
+        if (candidates.size() != 1) return {};
+        const auto* c = candidates.front();
+        const auto* impl = resolve_virtual_impl(c->name, scope, name, desc);
+        if (!impl) return {};
+        for (const auto& m : impl->methods) {
+            if (m.name == name && m.descriptor == desc && m.has_code &&
+                m.code.bytecode.size() <= 16 && is_method_compiled(*impl, m))
+                return {impl, nullptr, 0, user_cid(c->name)};
+        }
+        return {};
+    }
     for (const auto* c : candidates) {
         auto* impl = resolve_virtual_impl(c->name, scope, name, desc);
         if (!is_sig_compiled(impl, name, desc)) return {};
@@ -1155,6 +1180,7 @@ void AotContext::build_dispatch_tables() {
     call_targets_.clear();
     vdisp_list_.clear();
     vdisp_declared_owner_.clear();
+    open_types_.clear();
     all_superifaces_.clear();
     all_superifaces_set_.clear();
     concrete_subtypes_of_.clear();
@@ -1189,6 +1215,17 @@ void AotContext::build_dispatch_tables() {
                 cur = bc->super_internal;
             } else {
                 break;
+            }
+        }
+        // A new subclass of an exposed API is also a subtype of each of its
+        // internal bases and superinterfaces, even when the API is abstract.
+        if (open_world && !(c->access_flags & ACC_FINAL)) {
+            for (const auto& pkg : open_packages) {
+                if (c->name.starts_with(pkg) && c->name.size() > pkg.size() && c->name[pkg.size()] == '/') {
+                    open_types_.insert(cls_vis.begin(), cls_vis.end());
+                    open_types_.insert(ifaces.begin(), ifaces.end());
+                    break;
+                }
             }
         }
         if (is_concrete) {
@@ -1288,6 +1325,12 @@ void AotContext::build_dispatch_tables() {
                     c->cp_member(rd_u2(bc, pc + 1), o, n, dc);
                     if (is_anno_reflect_name(n)) uses_annotations_ = true;
                     if (op != 0xB7 && !n.empty() && !dc.empty() && !is_final_builtin_class(o)) {
+                        // Nestmate invokevirtual is bound directly before dispatch in the
+                        // emitter. Do not retain a redundant open-world dispatcher for it.
+                        if (open_world && find_private_method_owner(o, n, dc)) {
+                            pc += len;
+                            continue;
+                        }
                         MethodSigKey sig{n, dc};
                         std::string pp_owner = resolve_declared_pkg_private_owner(o, n, dc);
                         // Analyze once per declared receiver, not once per use in every TU.
@@ -1296,7 +1339,7 @@ void AotContext::build_dispatch_tables() {
                         if (opts.devirt && find_class(o)) {
                             auto [it, fresh] = call_targets_.try_emplace(ScopedVdispKey{o, n, dc});
                             if (fresh) it->second = analyze_virtual_targets(o, n, dc, pp_owner);
-                            if (it->second.primary) {
+                            if (it->second.primary && !it->second.guard_cid) {
                                 pc += len;
                                 continue;
                             }
@@ -1423,7 +1466,7 @@ void AotContext::analyze_nothrow() {
                         : find_private_method_owner(ref.owner, ref.name, ref.desc);
                     if (!target && op != 0xb7) {
                         auto targets = virtual_targets(ref.owner, ref.name, ref.desc);
-                        if (!targets.secondary) target = targets.primary;
+                        if (!targets.secondary && !targets.guard_cid) target = targets.primary;
                     }
                     safe = false;
                     if (target) for (const auto& called : target->methods) {
@@ -1649,7 +1692,7 @@ bool AotContext::check_forbidden_apis(std::string& err_out) const {
                 is_subclass_of(owner, "java/lang/ClassLoader") ||
                 is_subclass_of(owner, "java/security/SecureClassLoader") ||
                 is_subclass_of(owner, "java/net/URLClassLoader")) {
-                return true;
+                return !open_world || desc != "(Ljava/lang/String;[BII)Ljava/lang/Class;";
             }
         }
         if (owner == "java/lang/invoke/MethodHandles$Lookup" &&
