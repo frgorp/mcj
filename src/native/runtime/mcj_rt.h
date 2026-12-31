@@ -598,7 +598,7 @@ enum McjBaseKind : int32_t {
     MCJ_BASE_MAP = 15,
     MCJ_BASE_THREAD = 16,
     MCJ_BASE_URL_LOADER = 17,
-    MCJ_BASE_COUNT = 17,
+    MCJ_BASE_COUNT = 18,
 };
 
 struct McjObjHooks {

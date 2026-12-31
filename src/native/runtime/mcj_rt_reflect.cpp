@@ -1069,9 +1069,31 @@ struct McjProxyObj final : McjObj {
     }
     int32_t j_hashCode() override { return proxy_call(this, "hashCode", "()I", nullptr, 0).i; }
     void j_run() override { proxy_call(this, "run", "()V", nullptr, 0); }
-    McjObj* j_apply(McjObj* arg) override {
+    void j_close() override { proxy_call(this, "close", "()V", nullptr, 0); }
+    McjObj* j_iterator() override { return proxy_call(this, "iterator", "()Ljava/util/Iterator;", nullptr, 0).r; }
+    bool j_hasNext() override { return proxy_call(this, "hasNext", "()Z", nullptr, 0).i; }
+    McjObj* j_next() override { return proxy_call(this, "next", "()Ljava/lang/Object;", nullptr, 0).r; }
+    McjObj* j_get() override { return proxy_call(this, "get", "()Ljava/lang/Object;", nullptr, 0).r; }
+    McjSlot unary(const char* name, const char* desc, McjObj* arg) {
         McjSlot a{.r = arg};
-        return proxy_call(this, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", &a, 1).r;
+        return proxy_call(this, name, desc, &a, 1);
+    }
+    McjSlot binary(const char* name, const char* desc, McjObj* a, McjObj* b) {
+        McjSlot args[] = {{.r = a}, {.r = b}};
+        return proxy_call(this, name, desc, args, 2);
+    }
+    McjObj* j_apply(McjObj* a) override { return unary("apply", "(Ljava/lang/Object;)Ljava/lang/Object;", a).r; }
+    bool j_test(McjObj* a) override { return unary("test", "(Ljava/lang/Object;)Z", a).i; }
+    void j_accept(McjObj* a) override { unary("accept", "(Ljava/lang/Object;)V", a); }
+    int32_t j_compareTo(McjObj* a) override { return unary("compareTo", "(Ljava/lang/Object;)I", a).i; }
+    int32_t j_compare(McjObj* a, McjObj* b) override {
+        return binary("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", a, b).i;
+    }
+    McjObj* j_biApply(McjObj* a, McjObj* b) override {
+        return binary("apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", a, b).r;
+    }
+    void j_biAccept(McjObj* a, McjObj* b) override {
+        binary("accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", a, b);
     }
 };
 
@@ -1203,12 +1225,13 @@ McjSlot proxy_call(McjObj* self, const char* name, const char* desc, const McjSl
     auto* method = static_cast<const ProxyClass*>(self->klass)->find(name, desc);
     if (!method) throw_ex(&MCJ_CLS_java_lang_AbstractMethodError, name);
     auto* handler = static_cast<McjProxyObj*>(self)->handler;
-    McjObjArray* boxed = nullptr;
+    McjGcKeep keep_self(self), keep_handler(handler);
+    auto* boxed = argc ? mcj_new_obj_array(&MCJ_CLS_java_lang_Object, argc) : nullptr;
+    McjGcKeep keep_boxed(boxed);
     if (argc) {
         char ret;
         auto params = parse_param_type_chars(desc, ret);
         if (params.size() != static_cast<size_t>(argc)) mcj_throw_iae("wrong number of proxy arguments");
-        boxed = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, argc);
         for (int32_t i = 0; i < argc; ++i) boxed->elems[i] = box_from_slot(args[i], params[i]);
     }
     auto* mirror = mcj_alloc<McjReflectMethodObj>(method->owner, method->info);
@@ -1243,6 +1266,9 @@ McjObj* rt_Proxy_getInvocationHandler(McjObj* proxy) {
 McjObj* rt_Method_invoke(McjObj* self, McjObj* obj, McjObj* args_obj) {
     auto* rm = static_cast<McjReflectMethodObj*>(mcj_check_null(self));
 #ifdef MCJ_PROXY
+    // The C++ vector of slots below is not traced by STW. Keep the original
+    // Java array alive across allocation and recursive handler invocations.
+    McjGcKeep keep_args(args_obj), keep_target(obj), keep_method(self);
     bool is_static = (rm->info->flags & MCJ_ACC_STATIC) != 0;
     auto invoke = rm->info->invoke;
     bool receiver = !is_static && obj && mcj_is_assignable_from(rm->owner, obj->klass);

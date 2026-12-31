@@ -1,7 +1,10 @@
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 @SuppressWarnings({"deprecation", "unchecked"})
 public class ProxyTest {
@@ -98,6 +101,16 @@ public class ProxyTest {
                     return m.getName() + a[0];
                 });
         check(fn.apply("!").equals("apply!"), "builtin lambda");
+        ArrayList<String> values = new ArrayList<>();
+        values.add("two");
+        values.add("one");
+        Comparator<String> cmp = (Comparator<String>) Proxy.newProxyInstance(null,
+                new Class<?>[]{Comparator.class}, (q, m, a) -> ((String) a[0]).compareTo((String) a[1]));
+        values.sort(cmp);
+        check(values.get(0).equals("one"), "native sort callback");
+        Predicate<String> predicate = (Predicate<String>) Proxy.newProxyInstance(null,
+                new Class<?>[]{Predicate.class}, (q, m, a) -> a[0].equals("two"));
+        check(values.stream().filter(predicate).count() == 1, "native filter callback");
         check(fn.getClass() != Proxy.getProxyClass(loader, Runnable.class, Function.class), "loader key");
         try {
             Proxy.getProxyClass(loader, String.class);
