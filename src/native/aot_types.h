@@ -54,6 +54,113 @@ struct AotLoadOptions {
     int target_java_version = 25;
 };
 
+struct AotOptFlags {
+    bool devirt = true;
+    bool ir_meta = true;
+    bool nothrow_frame = true;
+    bool subtype_bitmap = true;
+    bool flat_vtable = true;
+    bool thinlto = false;
+    bool aggressive_inline = false;
+    bool native_cpu = false;
+
+    constexpr uint32_t mask() const;
+};
+
+// Order determines cache-key bits. Append new passes, never reorder existing ones.
+struct AotOptPass {
+    std::string_view name;
+    bool AotOptFlags::*flag;
+    std::string_view description;
+};
+inline constexpr AotOptPass kAotOptPasses[] = {
+    {"devirt", &AotOptFlags::devirt, "Specialize closed-world calls, getters and type checks"},
+    {"ir-meta", &AotOptFlags::ir_meta, "Emit LLVM optimizer hints and branch weights"},
+    {"nothrow-frame", &AotOptFlags::nothrow_frame, "Elide stack frames in proven non-throwing methods"},
+    {"subtype-bitmap", &AotOptFlags::subtype_bitmap, "Use a bitmap for class and interface checks"},
+    {"flat-vtable", &AotOptFlags::flat_vtable, "Use indexed dispatch tables for polymorphic calls"},
+    {"thinlto", &AotOptFlags::thinlto, "Enable LLVM ThinLTO"},
+    {"aggressive-inline", &AotOptFlags::aggressive_inline, "Raise LLVM inlining thresholds"},
+    {"native-cpu", &AotOptFlags::native_cpu, "Generate code for this CPU (-march=native, host only)"},
+};
+
+inline constexpr uint32_t AotOptFlags::mask() const {
+    uint32_t bits = 0, bit = 1;
+    for (const auto& pass : kAotOptPasses) {
+        if (this->*pass.flag) bits |= bit;
+        bit <<= 1;
+    }
+    return bits;
+}
+
+// A complete, replayable specification for --stats, independent of defaults.
+inline std::string format_aot_opt_flags(const AotOptFlags& flags) {
+    std::string spec;
+    for (const auto& pass : kAotOptPasses) {
+        if (!spec.empty()) spec += ',';
+        spec += flags.*pass.flag ? '+' : '-';
+        spec += pass.name;
+    }
+    return spec;
+}
+
+inline std::string aot_opt_list_help() {
+    std::string help =
+        "--aot-opt=<spec> (repeatable; MCJ_AOT_OPTS is applied first)\n"
+        "Comma-separated, left to right: default, none, all (host-only passes skipped on other targets),\n"
+        "list, pass or +pass to enable, -pass or no-pass to disable.\n\n"
+        "Pass                Default  Description\n";
+    for (const auto& pass : kAotOptPasses) {
+        help += pass.name;
+        help.append(20 - pass.name.size(), ' ');
+        help += AotOptFlags{}.*pass.flag ? "on       " : "off      ";
+        help += pass.description;
+        help += '\n';
+    }
+    return help;
+}
+
+// Apply each spec after resolving --target. Only `all` implicitly skips native-cpu;
+// the caller validates the explicit setting after applying all overrides.
+inline bool parse_aot_opt_spec(std::string_view spec, bool host, AotOptFlags& flags,
+                               bool& list, std::string& err) {
+    for (;;) {
+        const auto comma = spec.find(',');
+        auto token = spec.substr(0, comma);
+        constexpr std::string_view space = " \t\r\n";
+        token = token.substr(0, token.find_last_not_of(space) + 1);
+        if (!token.empty()) token.remove_prefix(token.find_first_not_of(space));
+        if (token == "list") {
+            list = true;
+        } else if (token == "default") {
+            flags = {};
+        } else if (token == "all" || token == "none") {
+            for (const auto& pass : kAotOptPasses) flags.*pass.flag = token == "all";
+            if (!host) flags.native_cpu = false;
+        } else {
+            auto name = token;
+            bool enable = !name.starts_with('-') && !name.starts_with("no-");
+            if (name.starts_with("no-")) name.remove_prefix(3);
+            else if (name.starts_with('+') || name.starts_with('-')) name.remove_prefix(1);
+            bool found = false;
+            for (const auto& pass : kAotOptPasses) {
+                if (name != pass.name) continue;
+                flags.*pass.flag = enable;
+                found = true;
+                break;
+            }
+            if (!found) {
+                err = "unknown AOT optimization '" + std::string(token) + "' (expected default, none, all, list";
+                for (const auto& pass : kAotOptPasses) err.append(", ").append(pass.name);
+                err += ')';
+                return false;
+            }
+        }
+        if (comma == std::string_view::npos) return true;
+        spec.remove_prefix(comma + 1);
+    }
+}
+
 struct AotOptions {
     std::string output_path;         // output binary or .so path
     std::string main_class;          // optional explicit main class (internal or dot name); overrides MANIFEST.MF
@@ -73,6 +180,7 @@ struct AotOptions {
     std::vector<std::string> classpath;     // extra -cp JARs/dirs
     bool stats = false;
     bool verbose = false;
+    AotOptFlags opt_flags;
 };
 
 } // namespace mcj
