@@ -31,20 +31,6 @@
 
 ---
 
-## FR-28 (P2): `libmcj_rt.a` JDK Stdlib Gaps Hit by Chromium `turbine.jar` & `trace_event_adder`
-
-**Current status (`642b3b4` + `d8fa178` `--jdk-home` + `e8452ef` `MCJ_BK_BYTEARRAY_INPUT_STREAM` landed; ONE single method left for Chromium `turbine.jar`!):**
-- **`bundletool.jar` (`1.18.3`) now runs natively** (`642b3b4` `BreakIterator`: `version` `43.5 ms` vs `207.8 ms` JDK 23 = **`4.78×`**, `help` `38.0 ms` vs `211.2 ms` = **`5.56×`**).
-- **Chromium's `turbine.jar` (`com.google.turbine.main.Main`)** — where **`824/830` (`99.3%`)** of `chrome_public_apk` `turbine.py` targets are pure non-AP (`processor_classes: []`) — compiles cleanly at `cfc950a` with `--jdk-home <JAVA_HOME>` (`16 MB` ELF), parses sources, AND **now parses all of `$JAVA_HOME/lib/ct.sym` (`--release 17`, 61 `module-info.sig` entries via `ByteReader$IndexedByteArrayInputStream`) cleanly in `71.4 ms`** (vs `377.9 ms` JDK 23)!
-- **Only ONE remaining method blocks end-to-end execution:** `Main.bind:281` -> `LanguageVersion.sourceVersion()` -> `javax.lang.model.SourceVersion.<clinit>` -> `SourceVersion.getLatestSupported()` calls **`java/lang/Runtime.version()Ljava/lang/Runtime$Version;`** (throwing `NoSuchMethodError` because `java.lang.Runtime` is an authoritative `libmcj_rt.a` builtin without `version()`, even under `--jdk-home <JAVA_HOME>`). Note `SourceVersion.getLatestSupported()` calls `Runtime.version().feature()` (returns JDK major e.g. `23` or parsed from `java.version`).
-
-**Acceptance criteria:**
-- *(Already landed via FR-25, `642b3b4`, `d8fa178`, and `e8452ef`: `jrt:/`, `FileSystems`, `Files.newByteChannel`, `File.toURI()`, `LocalDateTime`, `Duration`, `JarOutputStream`/`JarEntry`, `InflaterInputStream`, `LinkedHashMap.sequencedKeySet`, `BreakIterator`, `URLClassLoader.getResourceAsStream`, `--jdk-home` `jmods`, and `MCJ_BK_BYTEARRAY_INPUT/OUTPUT_STREAM`.)*
-- Bind `java.lang.Runtime.version()Ljava/lang/Runtime$Version;` (plus `Runtime$Version` or allow pure-Java `java.lang.Runtime$Version` from `java.base.jmod` alongside `rt_Runtime_version` returning `Runtime$Version.parse(...)`).
-- Verify AOT-compiled `turbine.jar` (`--jdk-home <JAVA_HOME> --aot-opt=all`) runs Chromium's real non-AP header compilation (`--classpath ... --sources @files --javacopts --release 17 -- --output out.jar --gensrc_output gensrc.jar`, e.g. `path_utils_java`, `base_java`, `ui_no_recycler_view_java`) with **100% SHA-256 parity** against OpenJDK 23.
-
----
-
 ## FR-29 (P2): Preloaded `mcj-nos` Zygote Support for `mcj aot` Binaries
 
 **Context / motivation:**
@@ -90,18 +76,16 @@
 
 ## FR-38 (P1): On-Demand Pure-Java JDK Module Bytecode Compilation (`jmods/*.jmod`) & `URLClassLoader` Polish for Open-World AOT
 
-**Current status:**
-- Commits `82237bf..df1d454` landed Open-World Linux AOT plugins (`--open-world`, `--open-pkg`), sealed baked JAR plugins (`9c8653f`), and native `java.lang.reflect.Proxy` (`8a74921`), removing the dynamic-classloading and `Proxy` compile-time blockers for Chromium's `turbine.jar` (`802` steps), `javac` (`jdk.compiler.jmod`, `830` steps), and `manifest-merger.jar`.
-- All three remain blocked at runtime by **pure-Java JDK module classes** missing from `libmcj_rt.a` (see also FR-28): `java.time.*` (`LocalDateTime`, `Duration`) in `java.base.jmod`, `javax.lang.model.*` / `javax.annotation.processing.*` / `javax.tools.*` (`64` classes in `turbine.jar`, `195` in `jdk.compiler.jmod`) in `java.compiler.jmod`, and `javax.xml.parsers.*` / `org.w3c.dom.*` in `java.xml.jmod`. Hand-stubbing hundreds of these classes in C++ (`mcj_rt_*.cpp`) does not scale.
-- Two related `URLClassLoader` / baked-plugin edge cases also surfaced in `df1d454`:
-  1. `rt_ClassLoader_getResourceAsStream` (`src/native/runtime/mcj_rt_reflect.cpp:655`) ignores `self` and only reads embedded host resources — it does not read entries from `URLClassLoader` JARs, breaking bytecode-inspection tools like Chromium's `trace_event_adder` (`MethodCheckerClassAdapter.java:149`: `jarClassLoader.getResourceAsStream(desc + ".class")`).
-  2. Default-on sealed plugin baking (`9c8653f`, `src/native/aot_loader.cpp` `use_baked_jars`) retains **every** class of every secondary positional JAR whenever `URLClassLoader` is reachable. Passing a tiny wrapper + library JAR positionally (e.g., `mcj aot --main org.chromium.build.CustomD8 custom_d8.jar r8.jar`, where `r8.jar`'s `JdkClassFileProvider` references `URLClassLoader`) silently defeats tree-shaking on `r8.jar` unless `-cp r8.jar` or `--no-bake-plugins` is passed.
+**Current status (`8f0e0e0` + `a1039dd` + `ac6257d` landed; `turbine.jar` runs bit-exact, `manifest-merger.jar` & `javac` remain blocked on missing native methods):**
+- On-demand `--jdk-home <JAVA_HOME>` `.jmod` pure-Java loading (`java.{base,compiler,xml,...}.jmod`), `URLClassLoader.getResourceAsStream`/`getResource` JAR lookup (unblocking bytecode-inspection tools like `trace_event_adder`), and the `use_baked_jars` tree-shaking guard have landed (`8f0e0e0`).
+- Combined with `ByteArrayInputStream`/`ByteArrayOutputStream` protected fields (`b6642ad`, `af27ba1`) and `Runtime.version()`/`Runtime$Version` + `List extends SequencedCollection` (`a1039dd`, `ac6257d`), AOT-compiled Chromium **`turbine.jar` runs end-to-end with bit-exact SHA-256 parity** against OpenJDK 23 in both non-AP mode and scoped `--open-pkg` AP mode on `--release 17` fixtures.
+- **Remaining gap:** Two larger Open-World targets still hit unimplemented JDK `native` methods inside loaded `.jmod` classes:
+  - **`manifest-merger.jar`**: `56` reachable native methods across `20` classes (including `InetAddress`, `Module`/`ResourceBundle`, `StackWalker`/`Continuation`, `Unsafe`).
+  - **`javac` (`jdk.compiler.jmod`)**: `65` reachable native methods across `21` classes.
 
-**Acceptance criteria:**
-- Allow `mcj aot` to load and AOT-compile pure-Java (non-`native`) JDK classes on demand from `--jdk-home <JAVA_HOME>` (`jmods/java.{base,compiler,xml,...}.jmod`) as sealed core bytecode when not provided by `libmcj_rt.a`, while keeping `libmcj_rt.a` builtins authoritative for native/VM-intrinsic classes.
-- Verify that AOT-compiled Chromium `turbine.jar` (non-AP and `--open-world` AP modes) and `manifest-merger.jar` run cleanly with bit-exact / semantically identical output vs. JDK 23 (and document remaining native gaps, if any, for `jdk.compiler.jmod` `javac`).
-- Teach `rt_ClassLoader_getResourceAsStream` (and `getResource`) to look up entries in `McjUrlClassLoaderObj`'s JAR URLs before falling back to embedded resources.
-- Emit a clear diagnostic (or gate full-JAR retention on explicit opt-in / actual `URLClassLoader.loadClass` / `META-INF/services` usage) so multi-JAR builds like `custom_d8.jar r8.jar` do not silently disable tree-shaking without warning.
+**Remaining acceptance criteria:**
+- Implement or stub the remaining native JDK methods required for `manifest-merger.jar` so AOT-compiled `manifest-merger.jar` runs cleanly with semantically identical output vs. OpenJDK 23.
+- Document or resolve the remaining native gaps for `jdk.compiler.jmod` `javac`.
 
 ---
 
