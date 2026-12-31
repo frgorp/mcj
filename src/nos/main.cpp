@@ -1,6 +1,8 @@
 // mcj-nos ("New Old Stock" / N2O) — local cooperative checkpoints.
 #include "host.h"
 #include <cpuid.h>
+#include <cstdlib>
+#include <memory>
 #include <sys/auxv.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
@@ -219,7 +221,34 @@ void validate_runs(const Image& im, int pages) {
     }
     require(run == im.h.runs, "unmapped image run");
 }
+string resolve_cwd(const Options& opt) {
+    if (opt.inherit_cwd) {
+        char buf[sizeof(Header::cwd)];
+        if (!getcwd(buf, sizeof buf)) {
+            int err = errno;
+            if (err == ERANGE)
+                throw std::runtime_error("--inherit-cwd: current working directory exceeds maximum length");
+            throw std::runtime_error(string("getcwd: ") + strerror(err));
+        }
+        require(buf[0] == '/', "invalid current working directory");
+        return buf;
+    }
+    if (!opt.has_cwd) return {};
+    require(!opt.cwd.empty(), "--cwd path must not be empty");
+    require(opt.cwd.size() < sizeof(Header::cwd), "--cwd path exceeds maximum length");
+    const string label = "--cwd " + opt.cwd;
+    std::unique_ptr<char, decltype(&free)> real(realpath(opt.cwd.c_str(), nullptr), free);
+    if (!real) check(-1, label);
+    string dir(real.get());
+    require(dir.size() < sizeof(Header::cwd), "--cwd path exceeds maximum length");
+    struct stat st;
+    check(stat(dir.c_str(), &st), label);
+    require(S_ISDIR(st.st_mode), label + ": Not a directory");
+    check(access(dir.c_str(), X_OK), label);
+    return dir;
+}
 void restore(const Options& opt) {
+    string target_cwd = resolve_cwd(opt);
     rlimit limit;
     check(getrlimit(RLIMIT_NOFILE, &limit), "getrlimit");
     require(limit.rlim_cur >= 1022, "need at least 1022 fd slots");
@@ -233,6 +262,7 @@ void restore(const Options& opt) {
     static Image saved;
     metadata(meta, saved, false);
     const auto& h = saved.h;
+    require(memchr(h.cwd, 0, sizeof h.cwd), "bad image cwd");
     Machine host = machine();
     require(!memcmp(&host, &h.host, sizeof host), "boot ID, kernel, vDSO, CPU or XSTATE mismatch");
     require(key(opt.key) == h.key, "image key mismatch");
@@ -250,6 +280,8 @@ void restore(const Options& opt) {
     memcpy(s->image.files, saved.files, h.files * sizeof(File));
     memcpy(s->image.runs, saved.runs, h.runs * sizeof(Run));
     memcpy(s->image.threads, saved.threads, h.threads * sizeof(Thread));
+    if (!target_cwd.empty()) copy(s->cwd, target_cwd);
+    else s->cwd[0] = 0;
     close(meta);
     s->pages = pages;
     files(*s);
@@ -290,7 +322,7 @@ int main(int argc, char** argv) {
     bool load = argc > 1 && !strcmp(argv[1], "restore");
     if (argc < 3 || (!save && !load)) {
         fprintf(stderr, "usage: mcj-nos checkpoint DIR --wait-stdin READY_FILE [--key-file FILE] [--timeout-ms N] -- CMD ...\n"
-                        "       mcj-nos restore DIR [--key-file FILE]\n");
+                        "       mcj-nos restore DIR [--key-file FILE] [--cwd DIR | --inherit-cwd]\n");
         return 2;
     }
     try {
@@ -299,11 +331,25 @@ int main(int argc, char** argv) {
         for (int i = 3; i < argc; ++i) {
             string arg(argv[i]);
             if (arg == "--key-file" && i+1 < argc) opt.key = argv[++i];
+            else if (load && arg == "--cwd" && i+1 < argc) {
+                opt.cwd = argv[++i];
+                require(!opt.cwd.empty(), "--cwd path must not be empty");
+                require(opt.cwd.size() < sizeof(Header::cwd), "--cwd path exceeds maximum length");
+                opt.has_cwd = true;
+            } else if (load && arg.starts_with("--cwd=")) {
+                opt.cwd = arg.substr(6);
+                require(!opt.cwd.empty(), "--cwd path must not be empty");
+                require(opt.cwd.size() < sizeof(Header::cwd), "--cwd path exceeds maximum length");
+                opt.has_cwd = true;
+            } else if (load && arg == "--inherit-cwd") {
+                opt.inherit_cwd = true;
+            }
             else if (save && arg == "--timeout-ms" && i+1 < argc) opt.timeout = std::stoi(argv[++i]);
             else if (save && arg == "--wait-stdin" && i+1 < argc) opt.marker = argv[++i];
             else if (save && arg == "--" && i+1 < argc) { opt.cmd = argv+i+1; break; }
             else throw std::runtime_error("unknown or incomplete option: " + arg);
         }
+        require(!(opt.has_cwd && opt.inherit_cwd), "cannot combine --cwd and --inherit-cwd");
         require(getuid() == geteuid() && getgid() == getegid(), "no set-id execution");
         if (save) {
             require(opt.cmd && opt.timeout > 0, "checkpoint requires a command and positive timeout");

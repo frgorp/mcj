@@ -36,8 +36,12 @@ private, empty stdin pipe and waits for the ready marker and idle threads.
 After capturing the child it kills it and publishes the image by atomic rename.
 The caller owns cleanup of the ready file. Restore replaces the launcher in
 place, restarting the read with the new caller's stdin. Stdout and stderr are
-also inherited; **environment and working directory are from checkpoint**.
-Restores can run in parallel if the application isolates its own outputs.
+also inherited; **environment is from checkpoint**, and the working directory
+defaults to the checkpoint directory unless overridden with `--cwd DIR` or
+`--inherit-cwd` (note that for JVMs, `--cwd` / `--inherit-cwd` updates the
+process OS working directory while the JVM's cached `user.dir` property remains
+from checkpoint). Restores can run in parallel if the application isolates its
+own outputs.
 
 Restore reads v3 `pages.bin` eagerly with four workers, including the launcher.
 Private dirty pages are copied into the restored mappings before threads resume,

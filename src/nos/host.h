@@ -45,7 +45,8 @@ inline void put(int fd, const void* buf, size_t len) {
 }
 inline string proc(int pid) { return "/proc/" + to_string(pid) + "/"; }
 struct Options {
-    string dir, key, marker;
+    string dir, key, marker, cwd;
+    bool has_cwd = false, inherit_cwd = false;
     int timeout = 120000;
     char** cmd = nullptr;
 };

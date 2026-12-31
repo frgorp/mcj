@@ -25,9 +25,14 @@ void print(const char* msg) {
     while (msg[n]) ++n;
     raw(SYS_write, 2, Word(msg), n);
 }
-[[noreturn]] void fail(const char* msg, long rc) {
+[[noreturn]] void fail(const char* msg, long rc, const char* detail = nullptr) {
     print("mcj-nos: restore: ");
     print(msg);
+    if (detail) {
+        print(" (");
+        print(detail);
+        print(")");
+    }
     char number[24];
     char* p = number + sizeof number;
     *--p = 0; *--p = '\n';
@@ -195,7 +200,8 @@ extern "C" void nos_restore(State* s) {
     for (int sig = 1; sig <= 64; ++sig) if (sig != SIGKILL && sig != SIGSTOP)
         ok(raw(SYS_rt_sigaction, sig, Word(h.handlers[sig]), 0, 8), "sigaction");
     ok(raw(SYS_prctl, PR_SET_MM, PR_SET_MM_MAP, Word(&h.mm), sizeof h.mm), "PR_SET_MM_MAP");
-    ok(raw(SYS_chdir, Word(h.cwd)), "chdir");
+    const char* cwd = s->cwd[0] ? s->cwd : h.cwd;
+    if (long rc = raw(SYS_chdir, Word(cwd)); rc < 0) fail("chdir", rc, cwd);
     raw(SYS_umask, h.mask);
     for (int i = 1; i < h.threads; ++i) {
         auto& t = im.threads[i];

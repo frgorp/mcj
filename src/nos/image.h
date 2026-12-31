@@ -64,6 +64,7 @@ struct State {
     Map old[MaxMaps];
     Word island_end, next_chunk;
     int old_count, pages, barrier, workers[Workers];
+    char cwd[sizeof(Header::cwd)];
     alignas(Page) char bounce[3][16 * Page];
     alignas(16) char stacks[MaxThreads + Workers][StackSize];
 };
