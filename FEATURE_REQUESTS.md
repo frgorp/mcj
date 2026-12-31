@@ -14,19 +14,6 @@
 
 ---
 
-## FR-25 (P0): Support `--lib <JAVA_HOME>` (`JdkClassFileProvider` / `jrt:/` or `jmods/*.jmod`) in `mcj aot` Runtime
-
-**Current status:**
-- Chromium's `dex.py:561` passes `--lib third_party/jdk/current` (a JDK 9+ directory containing `release` and `jmods/`) to `D8`/`CustomD8` on every desugared library target.
-- Under `mcj aot`, R8's `com.android.tools.r8.JdkClassFileProvider.fromJdkHome()` -> `fromSystemModulesJdk()` crashes with:
-  `java.lang.NoSuchMethodError: java/net/URLClassLoader.<init>([Ljava/net/URL;)V` (used by R8 to load `<JAVA_HOME>/lib/jrt-fs.jar` and open `FileSystems.newFileSystem(URI.create("jrt:/"), ...)`).
-- Workaround currently requires pre-extracting `jmods/*.jmod` `classes/*.class` into a flat uncompressed JAR and rewriting `--lib <JAVA_HOME>` -> `--lib jdk23_java_modules.jar` (which works bit-for-bit identically at ~160 ms).
-
-**Acceptance criteria:**
-- Running AOT-compiled `D8` / `CustomD8` with `--lib <JDK_HOME>` (e.g. OpenJDK 17–23 with `lib/modules` + `jmods/`) succeeds natively with bit-for-bit DEX parity against HotSpot JVM — either by supporting `FileSystems.newFileSystem(URI("jrt:/"), ...)` / reading `lib/modules` or `jmods/*.jmod` in `libmcj_rt.a`, or by providing a runtime `JdkClassFileProvider` / `URLClassLoader`+`jrt` bridge.
-
----
-
 ## FR-26 (P1): Fix Multi-Threaded `--gc=stw` Race Crash & Reduce XL D8 `sys`/Locking Overhead
 
 **Current status:**
@@ -52,4 +39,5 @@
 - Chromium's `trace_event_adder` (`build/android/bytecode/`) similarly hits `NoSuchMethodError: java/io/File.toURI()Ljava/net/URI;` (though it also relies on `URLClassLoader` for ASM `ClassWriter.getCommonSuperClass`), and `bundletool.jar` hits `NoSuchMethodError: java/text/BreakIterator.getLineInstance(Locale)`.
 
 **Acceptance criteria:**
-- Implement the missing pure-Java/NIO/Jar/Time stdlib entries (`LocalDateTime.of`, `Duration.ofNanos`, `JarOutputStream`/`JarEntry`, `LinkedHashMap.sequencedKeySet`, `File.toURI`, `Files.newByteChannel`/`newDirectoryStream`, `Path.resolve(Path)`, plus `jrt:/` from FR-25) so AOT-compiled `turbine.jar` runs non-AP header compilation (`--classpath android.jar --sources @files --javacopts --release 17 -- --output out.jar --gensrc_output gensrc.jar`) with SHA-256 parity against JDK 23.
+- *(Already landed via FR-25: `jrt:/`, `FileSystems.{new,get}FileSystem`, `Files.newDirectoryStream`, `Path.{resolve(Path),getFileSystem}`, and `File.toURI()`.)*
+- Implement the remaining pure-Java/NIO/Jar/Time stdlib entries (`LocalDateTime.of`, `Duration.ofNanos`, `JarOutputStream`/`JarEntry`, `LinkedHashMap.sequencedKeySet`, `Files.newByteChannel`, `BreakIterator.getLineInstance`) so AOT-compiled `turbine.jar` runs non-AP header compilation (`--classpath android.jar --sources @files --javacopts --release 17 -- --output out.jar --gensrc_output gensrc.jar`) with SHA-256 parity against JDK 23.
