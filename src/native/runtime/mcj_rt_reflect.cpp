@@ -1,8 +1,11 @@
 #include "mcj_rt.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #ifdef MCJ_PROXY
 #include <map>
 #endif
@@ -112,9 +115,170 @@ McjObj* lookup_resource_stream(const std::string& raw_path) {
     }
     auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(sz)));
     if (sz > 0 && data) std::memcpy(arr->elems.data(), data, sz);
+    McjGcKeep k_arr(arr);
     McjObj* bais = mcj_new_ByteArrayInputStream();
     rt_BAIS_init_B(bais, arr);
     return bais;
+}
+
+bool is_url_classloader(McjObj* obj) {
+    return obj && obj->klass && mcj_is_assignable_from(&MCJ_CLS_java_net_URLClassLoader, obj->klass);
+}
+
+bool is_safe_relative_resource(std::string_view key) {
+    if (key.empty() || key.find('\0') != std::string_view::npos) return false;
+    size_t pos = 0;
+    while (pos < key.size()) {
+        size_t slash = key.find('/', pos);
+        std::string_view seg = (slash == std::string_view::npos)
+            ? key.substr(pos)
+            : key.substr(pos, slash - pos);
+        if (seg == "..") return false;
+        if (slash == std::string_view::npos) break;
+        pos = slash + 1;
+    }
+    return true;
+}
+
+McjObj* make_url_from_spec(const std::string& spec) {
+    McjObj* s = mcj_str_from_utf8(spec);
+    McjGcKeep k_s(s);
+    McjObj* uri = rt_URI_create(s);
+    McjGcKeep k_uri(uri);
+    return rt_URI_toURL(uri);
+}
+
+McjObj* read_file_as_bais(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary | std::ios::ate);
+    if (!in) return nullptr;
+    std::streamoff end_pos = in.tellg();
+    if (end_pos < 0 || static_cast<uint64_t>(end_pos) > static_cast<uint64_t>(INT32_MAX)) return nullptr;
+    size_t sz = static_cast<size_t>(end_pos);
+    in.seekg(0, std::ios::beg);
+    auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(sz)));
+    if (sz > 0) {
+        in.read(reinterpret_cast<char*>(arr->elems.data()), static_cast<std::streamsize>(sz));
+        if (!in || static_cast<size_t>(in.gcount()) != sz) return nullptr;
+    }
+    McjGcKeep k_arr(arr);
+    McjObj* bais = mcj_new_ByteArrayInputStream();
+    rt_BAIS_init_B(bais, arr);
+    return bais;
+}
+
+// Search URLClassLoader (and any parent URLClassLoaders in parent-first order)
+// for a resource before falling back to embedded host resources.
+McjObj* lookup_url_classloader_resource(McjObj* self, const std::string& raw_path, bool as_stream) {
+    if (!is_url_classloader(self)) return nullptr;
+    McjGcKeep k_self(self);
+    std::string key = raw_path;
+    while (!key.empty() && key[0] == '/') key.erase(key.begin());
+    if (key.empty() || key.find('\0') != std::string::npos) return nullptr;
+
+    std::vector<McjObj*> chain;
+    chain.push_back(self);
+#ifdef MCJ_PLUGIN_HOST
+    for (McjObj* cur = self; cur; ) {
+        auto* ucl = dynamic_cast<McjUrlClassLoaderObj*>(cur);
+        if (!ucl || !ucl->parent) break;
+        McjObj* par = ucl->parent;
+        if (std::find(chain.begin(), chain.end(), par) != chain.end()) break;
+        chain.push_back(par);
+        cur = par;
+    }
+    std::reverse(chain.begin(), chain.end());
+#endif
+
+    namespace fs = std::filesystem;
+    for (McjObj* loader : chain) {
+        if (!is_url_classloader(loader)) continue;
+        McjGcKeep k_loader(loader);
+#ifdef MCJ_PLUGIN_HOST
+        if (auto* ucl = dynamic_cast<McjUrlClassLoaderObj*>(loader); ucl && ucl->closed.load()) {
+            continue;
+        }
+#endif
+        McjObj* urls_obj = nullptr;
+        try {
+            urls_obj = rt_URLClassLoader_getURLs(loader);
+        } catch (...) {
+            continue;
+        }
+        if (!urls_obj) continue;
+        McjGcKeep k_urls(urls_obj);
+        auto* urls = static_cast<McjObjArray*>(urls_obj);
+        for (size_t i = 0; i < urls->elems.size(); ++i) {
+            McjObj* elem = urls->elems[i];
+            if (!elem) continue;
+            McjGcKeep k_elem(elem);
+            std::string prot;
+            std::string path;
+            try {
+                McjObj* ps = rt_URL_getProtocol(elem);
+                if (!ps) continue;
+                McjGcKeep k_ps(ps);
+                prot = static_cast<McjString*>(ps)->to_utf8();
+                if (prot != "file") continue;
+                McjObj* pth = rt_URL_getPath(elem);
+                if (!pth) continue;
+                McjGcKeep k_pth(pth);
+                path = static_cast<McjString*>(pth)->to_utf8();
+            } catch (...) {
+                continue;
+            }
+            if (path.empty() || path.find('\0') != std::string::npos) continue;
+
+            std::error_code ec;
+            fs::file_status st = fs::status(path, ec);
+            if (ec) continue;
+
+            if (fs::is_directory(st)) {
+                if (!is_safe_relative_resource(key)) continue;
+                fs::path target = (fs::path(path) / key).lexically_normal();
+                if (!fs::is_regular_file(target, ec)) continue;
+                if (as_stream) {
+                    if (McjObj* is = read_file_as_bais(target)) return is;
+                } else {
+                    fs::path abs_p = fs::absolute(target, ec);
+                    std::string s = ec ? target.string() : abs_p.string();
+                    try {
+                        return make_url_from_spec("file://" + s);
+                    } catch (...) {
+                        continue;
+                    }
+                }
+            } else if (fs::is_regular_file(st)) {
+                try {
+                    McjObj* zip = mcj_new_ZipFile();
+                    McjGcKeep k_zip(zip);
+                    McjObj* pstr = mcj_str_from_utf8(path);
+                    McjGcKeep k_pstr(pstr);
+                    rt_ZipFile_init_S(zip, pstr);
+                    struct CloseZip {
+                        McjObj* z;
+                        ~CloseZip() {
+                            try { rt_ZipFile_close(z); } catch (...) {}
+                        }
+                    } close_guard{zip};
+                    McjObj* kstr = mcj_str_from_utf8(key);
+                    McjGcKeep k_kstr(kstr);
+                    McjObj* entry = rt_ZipFile_getEntry(zip, kstr);
+                    if (!entry) continue;
+                    McjGcKeep k_entry(entry);
+                    if (as_stream) {
+                        if (McjObj* is = rt_ZipFile_getInputStream(zip, entry)) return is;
+                    } else {
+                        fs::path abs_p = fs::absolute(path, ec);
+                        std::string s = ec ? path : abs_p.string();
+                        return make_url_from_spec("jar:file://" + s + "!/" + key);
+                    }
+                } catch (...) {
+                    continue;
+                }
+            }
+        }
+    }
+    return nullptr;
 }
 
 struct McjClassLoaderObj : McjObj {
@@ -459,7 +623,11 @@ McjObj* rt_Class_getResource(McjObj* self, McjObj* name_obj) {
 }
 McjObj* rt_ClassLoader_getResource(McjObj* self, McjObj* name_obj) {
     mcj_check_null(self);
-    return lookup_resource_url(static_cast<McjString*>(mcj_check_null(name_obj))->to_utf8());
+    std::string nm = static_cast<McjString*>(mcj_check_null(name_obj))->to_utf8();
+    if (McjObj* url = lookup_url_classloader_resource(self, nm, /*as_stream=*/false)) {
+        return url;
+    }
+    return lookup_resource_url(nm);
 }
 int32_t rt_Class_isInstance(McjObj* self, McjObj* obj) { return mcj_instanceof(obj, as_ci(self)); }
 int32_t rt_Class_isAssignableFrom(McjObj* self, McjObj* cls) {
@@ -652,9 +820,14 @@ McjObj* rt_ClassLoader_getSystemClassLoader() {
     return cl;
 }
 
-McjObj* rt_ClassLoader_getResourceAsStream(McjObj* /*self*/, McjObj* name_obj) {
-    mcj_check_null(name_obj);
-    return lookup_resource_stream(static_cast<McjString*>(name_obj)->to_utf8());
+McjObj* rt_ClassLoader_getResourceAsStream(McjObj* self, McjObj* name_obj) {
+    std::string nm = static_cast<McjString*>(mcj_check_null(name_obj))->to_utf8();
+    if (self) {
+        if (McjObj* is = lookup_url_classloader_resource(self, nm, /*as_stream=*/true)) {
+            return is;
+        }
+    }
+    return lookup_resource_stream(nm);
 }
 
 McjObj* rt_ClassLoader_getSystemResourceAsStream(McjObj* name_obj) {

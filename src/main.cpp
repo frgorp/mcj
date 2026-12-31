@@ -53,7 +53,9 @@ void print_usage() {
         "  --target <arch>            AOT target: host (default) or android-arm64 (NDK)\n"
         "  --shared                   AOT-compile as shared library (.so) instead of executable\n"
         "  --open-world, --allow-plugins  mcj aot: trusted Linux plugin host (retains all classes)\n"
+        "  --bake-plugins             Force-retain secondary positional JARs for URLClassLoader lookups\n"
         "  --no-bake-plugins          Do not bind URL/service lookups to sealed input JARs\n"
+        "  --jdk-home <path>          mcj aot: JDK root (with jmods/*.jmod) for on-demand pure-Java JDK classes\n"
         "  --open-pkg PREFIX          Open only this host package and descendants (repeatable)\n"
         "  --emit-host-manifest PATH  Host ABI manifest (default: <output>.mcjhost)\n"
         "  --plugin-host PATH         --shared: import host ABI, then ordered parent ABIs (repeatable)\n"
@@ -484,6 +486,8 @@ int run_aot_subcommand(int argc, char** argv) {
     std::vector<std::string> keep_patterns;
     bool all_classes = false;
     bool bake_plugins = true;
+    mcj::AotBakeMode bake_mode = mcj::AotBakeMode::Auto;
+    std::string jdk_home;
     bool shake_methods = mcj::AotLoadOptions{}.shake_methods;
     bool embed_resources = true;
     int release_version = 25;
@@ -510,7 +514,10 @@ int run_aot_subcommand(int argc, char** argv) {
         else if (a == "--main" && i + 1 < args.size()) opts.main_class = args[++i];
         else if (a == "--target" && i + 1 < args.size()) opts.target = args[++i];
         else if (a == "--shared") opts.shared_lib = true;
-        else if (a == "--no-bake-plugins") bake_plugins = false;
+        else if (a == "--bake-plugins") { bake_plugins = true; bake_mode = mcj::AotBakeMode::Explicit; }
+        else if (a == "--no-bake-plugins") { bake_plugins = false; bake_mode = mcj::AotBakeMode::Disabled; }
+        else if (a == "--jdk-home" && i + 1 < args.size()) jdk_home = args[++i];
+        else if (mcj::starts_with(a, "--jdk-home=")) jdk_home = a.substr(11);
         else if (a == "--allow-plugins" || a == "--open-world") opts.allow_plugins = true;
         else if (a == "--open-pkg" && i + 1 < args.size()) {
             auto prefix = mcj::dot_to_slash(args[++i]);
@@ -660,20 +667,35 @@ int run_aot_subcommand(int argc, char** argv) {
     }
 
     mcj::AotProgram program;
+    std::unordered_set<std::string> jmod_classes;
+    std::unordered_map<std::string, std::string> jmod_native_callers;
+    size_t jmod_loaded = 0;
+    mcj::AotLoadExtra load_extra;
+    load_extra.jdk_home = jdk_home;
+    load_extra.bake_mode = load_opts.bake_plugins ? bake_mode : mcj::AotBakeMode::Disabled;
+    if (!jdk_home.empty()) {
+        load_extra.jmod_classes_out = &jmod_classes;
+        load_extra.jmod_native_callers_out = &jmod_native_callers;
+        load_extra.jmod_classes_loaded_out = &jmod_loaded;
+    }
     std::string err;
-    if (!mcj::load_aot_program(load_opts, program, err)) {
+    if (!mcj::load_aot_program(load_opts, load_extra, program, err)) {
         std::cerr << "mcj aot: " << err << "\n";
         return 1;
     }
-    if (verbose) {
-        for (const auto& w : program.warnings) {
+    for (const auto& w : program.warnings) {
+        if (verbose || mcj::starts_with(w, "baked-plugins: retaining ")) {
             std::cerr << "[mcj aot] warning: " << w << "\n";
         }
     }
     if (opts.stats || verbose) {
         std::cerr << "[mcj aot] loaded " << program.load_stats.classes_kept << "/"
                   << program.load_stats.total_classes_scanned << " classes (pruned "
-                  << program.load_stats.classes_pruned << ", resources "
+                  << program.load_stats.classes_pruned;
+        if (jmod_loaded > 0) {
+            std::cerr << ", jmod " << jmod_classes.size() << "/" << jmod_loaded;
+        }
+        std::cerr << ", resources "
                   << program.load_stats.resources_embedded << ", main="
                   << (program.main_class.empty() ? "<none>" : mcj::slash_to_dot(program.main_class))
                   << ") in " << program.load_stats.load_ms << " ms\n";
@@ -694,7 +716,13 @@ int run_aot_subcommand(int argc, char** argv) {
     opts.keep_patterns = keep_patterns;
     opts.classpath = cp_entries;
     opts.verbose = verbose;
-    if (!mcj::compile_program_to_native(program, opts, err)) {
+    mcj::AotCompileExtra compile_extra;
+    compile_extra.jdk_home = jdk_home;
+    if (!jmod_classes.empty()) {
+        compile_extra.jmod_classes = &jmod_classes;
+        compile_extra.jmod_native_callers = &jmod_native_callers;
+    }
+    if (!mcj::compile_program_to_native(program, opts, compile_extra, err)) {
         std::cerr << "mcj aot: " << err << "\n";
         return 1;
     }

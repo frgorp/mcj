@@ -54,8 +54,24 @@ struct AotLoadOptions {
 #endif
 
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace mcj {
+
+enum class AotBakeMode : uint8_t {
+    Auto,     // retain service providers; retain full secondary JARs only on dynamic class loading (with warning)
+    Explicit, // --bake-plugins: retain full secondary positional JARs whenever URLClassLoader is reachable
+    Disabled, // --no-bake-plugins: disable baked-JAR retention
+};
+
+struct AotLoadExtra {
+    std::string jdk_home;       // optional <JAVA_HOME> containing jmods/*.jmod for on-demand pure-Java JDK loading
+    AotBakeMode bake_mode = AotBakeMode::Auto;
+    std::unordered_set<std::string>* jmod_classes_out = nullptr;
+    std::unordered_map<std::string, std::string>* jmod_native_callers_out = nullptr; // "owner#name#desc" -> chain
+    size_t* jmod_classes_loaded_out = nullptr;
+};
 
 // Parse a JAR META-INF/MANIFEST.MF (handling CRLF/LF/CR and 72-byte continuation lines)
 // into main-section header key->value pairs.
@@ -68,6 +84,12 @@ std::string manifest_get(const std::unordered_map<std::string, std::string>& att
 // Load, deduplicate (first-wins + Multi-Release JAR), extract resources/services,
 // detect Main-Class, and optionally tree-shake an AotProgram.
 bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& err_out);
+
+// Extended overload supporting on-demand --jdk-home .jmod loading and baked-JAR gating.
+bool load_aot_program(const AotLoadOptions& opts,
+                      const AotLoadExtra& extra,
+                      AotProgram& out,
+                      std::string& err_out);
 
 // Convenience overload accepting CLI inputs + AotOptions directly.
 bool load_aot_program(const std::vector<std::string>& inputs,

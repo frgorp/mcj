@@ -673,6 +673,14 @@ bool compile_program_to_native(
     const AotProgram& input,
     const AotOptions& opts,
     std::string& err_out) {
+    return compile_program_to_native(input, opts, AotCompileExtra{}, err_out);
+}
+
+bool compile_program_to_native(
+    const AotProgram& input,
+    const AotOptions& opts,
+    const AotCompileExtra& extra,
+    std::string& err_out) {
     Timer t_total;
     if (input.classes.empty()) {
         err_out = "no classes provided for AOT compilation";
@@ -745,6 +753,62 @@ bool compile_program_to_native(
     aot_discover_indy_sites(ctx);
     if (!ctx.check_forbidden_apis(err_out)) {
         return false;
+    }
+    if (extra.jmod_classes && !extra.jmod_classes->empty()) {
+        std::vector<std::string> native_hits;
+        std::vector<std::string> native_owners;
+        for (const ParsedClass* c : ctx.topo_order()) {
+            if (!extra.jmod_classes->count(c->name)) continue;
+            bool owner_added = false;
+            for (const auto& m : c->methods) {
+                if (!(m.access_flags & ACC_NATIVE)) continue;
+                if (!ctx.is_method_compiled(*c, m)) continue;
+                const bool is_static = (m.access_flags & ACC_STATIC) != 0;
+                const auto* bm = ctx.find_builtin_method(c->name, m.name, m.descriptor, is_static, false);
+                if (bm && bm->owner == c->name) continue;
+                if (!owner_added) {
+                    native_owners.push_back(slash_to_dot(c->name));
+                    owner_added = true;
+                }
+                std::string key = c->name + "#" + m.name + "#" + m.descriptor;
+                std::string line = slash_to_dot(c->name) + "." + m.name + m.descriptor;
+                if (extra.jmod_native_callers) {
+                    auto it = extra.jmod_native_callers->find(key);
+                    if (it != extra.jmod_native_callers->end() && !it->second.empty()) {
+                        line += "\n      caller chain: " + it->second;
+                    }
+                }
+                native_hits.push_back(std::move(line));
+            }
+        }
+        if (!native_hits.empty()) {
+            std::sort(native_owners.begin(), native_owners.end());
+            std::ostringstream oss;
+            oss << "JDK module AOT compilation refused: " << native_hits.size()
+                << " reachable native method" << (native_hits.size() == 1 ? "" : "s")
+                << " across " << native_owners.size() << " class"
+                << (native_owners.size() == 1 ? "" : "es")
+                << " loaded from --jdk-home jmods ha" << (native_hits.size() == 1 ? "s" : "ve")
+                << " no libmcj_rt.a implementation (classes: ";
+            for (size_t i = 0; i < native_owners.size(); ++i) {
+                if (i > 0) oss << ", ";
+                oss << native_owners[i];
+            }
+            oss << "):\n";
+            constexpr size_t kMaxShown = 15;
+            size_t shown = std::min(native_hits.size(), kMaxShown);
+            for (size_t i = 0; i < shown; ++i) {
+                oss << "  - " << native_hits[i] << "\n";
+            }
+            if (native_hits.size() > shown) {
+                oss << "  ... and " << (native_hits.size() - shown) << " more\n";
+            }
+            oss << "Only pure-Java JDK module classes (or classes backed by libmcj_rt.a builtins) "
+                << "can be AOT-compiled via --jdk-home; add a runtime builtin or avoid reaching "
+                << "the native method (ensure --shake-methods is enabled).";
+            err_out = oss.str();
+            return false;
+        }
     }
     bool needs_openssl = opts.allow_plugins || !program.baked_plugins.empty() || ctx.uses_openssl_crypto();
 
@@ -1299,8 +1363,11 @@ bool compile_program_to_native(
         return false;
     }
     if (opts.stats) {
-        std::cerr << "[mcj aot] " << nclasses << " class(es)"
-                  << " [" << tus.size() << " LLVM TU" << (tus.size() == 1 ? "" : "s")
+        std::cerr << "[mcj aot] " << nclasses << " class(es)";
+        if (extra.jmod_classes && !extra.jmod_classes->empty()) {
+            std::cerr << " (incl. " << extra.jmod_classes->size() << " from --jdk-home)";
+        }
+        std::cerr << " [" << tus.size() << " LLVM TU" << (tus.size() == 1 ? "" : "s")
                   << ", cache=" << cache_hits << "/" << tus.size()
                   << ", jobs=" << eff_jobs << "]"
                   << " -> " << opts.output_path << " (" << opts.target

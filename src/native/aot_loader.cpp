@@ -8,8 +8,10 @@
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <queue>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -244,21 +246,136 @@ size_t bc_insn_len(const std::vector<uint8_t>& bc, size_t pc) {
     }
 }
 
+bool is_aot_intrinsic_bsm(std::string_view owner) {
+    return owner == "java/lang/invoke/StringConcatFactory" ||
+           owner == "java/lang/invoke/LambdaMetafactory" ||
+           owner == "java/lang/invoke/ConstantBootstraps" ||
+           owner == "java/lang/runtime/ObjectMethods" ||
+           owner == "java/lang/runtime/SwitchBootstraps";
+}
+
+bool is_aot_intrinsic_class(std::string_view name) {
+    return is_aot_intrinsic_bsm(name) ||
+           name == "java/lang/invoke/CallSite" ||
+           name == "java/lang/invoke/ConstantCallSite" ||
+           name == "java/lang/invoke/MutableCallSite" ||
+           name == "java/lang/invoke/VolatileCallSite" ||
+           name == "java/lang/invoke/VarHandle";
+}
+
+bool is_jdk_module_class(std::string_view name) {
+    return starts_with(name, "java/") ||
+           starts_with(name, "javax/") ||
+           starts_with(name, "jdk/") ||
+           starts_with(name, "sun/") ||
+           starts_with(name, "org/w3c/") ||
+           starts_with(name, "org/xml/") ||
+           starts_with(name, "com/sun/");
+}
+
+bool is_dynamic_class_load_call(std::string_view owner, std::string_view name, std::string_view desc) {
+    if ((owner == "java/net/URLClassLoader" || owner == "java/lang/ClassLoader") &&
+        (name == "loadClass" || name == "findClass")) {
+        return true;
+    }
+    if (owner == "java/lang/Class" && name == "forName" &&
+        (desc == "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;" ||
+         desc == "(Ljava/lang/Module;Ljava/lang/String;)Ljava/lang/Class;")) {
+        return true;
+    }
+    return false;
+}
+
+struct JmodIndex {
+    struct EntryRef {
+        size_t archive_idx = 0;
+        size_t entry_idx = 0;
+    };
+    std::vector<std::string> archive_paths;
+    std::vector<ZipArchive> archives;
+    std::unordered_map<std::string, EntryRef> classes;
+
+    bool open(const std::string& jdk_home, std::string& err_out) {
+        std::error_code ec;
+        fs::path jmods_dir = fs::path(jdk_home) / "jmods";
+        if (!fs::is_directory(jmods_dir, ec)) {
+            err_out = "--jdk-home '" + jdk_home + "' does not contain a jmods/ directory";
+            return false;
+        }
+        archive_paths.clear();
+        for (const auto& entry : fs::directory_iterator(jmods_dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string p = entry.path().string();
+            if (ends_with(to_lower_ascii(p), ".jmod")) {
+                archive_paths.push_back(std::move(p));
+            }
+        }
+        if (archive_paths.empty()) {
+            err_out = "--jdk-home '" + jdk_home + "' has no .jmod files under jmods/";
+            return false;
+        }
+        std::sort(archive_paths.begin(), archive_paths.end());
+        archives.resize(archive_paths.size());
+        std::vector<uint8_t> ok_flags(archive_paths.size(), 0);
+        parallel_for(archive_paths.size(), [&](size_t i) {
+            if (archives[i].open_file(archive_paths[i])) ok_flags[i] = 1;
+        });
+        size_t opened = 0;
+        classes.reserve(32768);
+        for (size_t i = 0; i < archive_paths.size(); ++i) {
+            if (!ok_flags[i]) continue;
+            ++opened;
+            const auto& ents = archives[i].entries();
+            for (size_t ei = 0; ei < ents.size(); ++ei) {
+                const auto& e = ents[ei];
+                if (e.is_directory()) continue;
+                std::string_view sv = e.name;
+                if (!starts_with(sv, "classes/") || !ends_with(sv, ".class")) continue;
+                sv.remove_prefix(8);
+                if (is_module_info_path(sv) || starts_with(sv, "META-INF/versions/")) continue;
+                sv.remove_suffix(6);
+                if (sv.empty()) continue;
+                classes.try_emplace(std::string(sv), EntryRef{i, ei});
+            }
+        }
+        if (opened == 0) {
+            err_out = "--jdk-home '" + jdk_home + "': failed to open any .jmod archive under jmods/";
+            return false;
+        }
+        return true;
+    }
+
+    bool extract_class(const std::string& internal_name, ParsedClass& out) const {
+        auto it = classes.find(internal_name);
+        if (it == classes.end()) return false;
+        const auto& za = archives[it->second.archive_idx];
+        std::vector<uint8_t> raw;
+        if (!za.extract_entry(za.entries()[it->second.entry_idx], raw)) return false;
+        return parse_class_full(raw.data(), raw.size(), out);
+    }
+};
+
 struct LoadedClassEntry {
     ParsedClass cls;
     bool is_primary = false;
+    bool from_jmod = false;
 };
 
 struct LoaderState {
     const AotLoadOptions& opts;
+    const AotLoadExtra& extra;
     AotProgram& out;
     std::string& err;
 
-    LoaderState(const AotLoadOptions& o, AotProgram& p, std::string& e)
-        : opts(o), out(p), err(e) {}
+    LoaderState(const AotLoadOptions& o, const AotLoadExtra& ex, AotProgram& p, std::string& e)
+        : opts(o), extra(ex), out(p), err(e) {}
 
-    std::vector<LoadedClassEntry> loaded_classes;
+    // std::deque preserves element pointers across on-demand .jmod push_back during RTA.
+    std::deque<LoadedClassEntry> loaded_classes;
     std::unordered_map<std::string, size_t> class_index; // internal_name -> index in loaded_classes
+    std::unique_ptr<JmodIndex> jmod_index;
+    std::unordered_set<std::string> jmod_failed;
+    size_t jmod_loaded_count = 0;
     std::unordered_set<std::string> seen_resources;
     std::unordered_map<std::string, size_t> service_resource_idx; // "META-INF/services/X" -> index in out.resources
     std::unordered_map<std::string, std::unordered_set<std::string>> seen_service_providers;
@@ -269,61 +386,151 @@ struct LoaderState {
     // Only explicit primary JAR inputs qualify; never promote -cp, manifest
     // Class-Path, or nested AAR libraries to dynamically accessible plugins.
     struct BakeInput {
+        std::string label;
         std::string digest;
         size_t begin, end; // first-wins classes inserted by this archive
         std::vector<std::pair<std::string, std::string>> services;
     };
     std::vector<BakeInput> bake_inputs;
     bool baked_urls = false;
+    bool baked_manifest_has_classes = false;
+    bool baked_services_kept = false;
+    bool saw_url_classloader = false;
+    bool saw_dynamic_class_load = false;
+    std::string dynamic_load_reason;
 
     template <typename Keep>
-    void use_baked_jars(std::string_view owner, Keep&& keep) {
-        if (bake_inputs.size() < 2 || baked_urls || !err.empty()) return;
-        bool urls = owner == "java/net/URLClassLoader";
-        if (!urls && owner != "java/util/ServiceLoader") return;
-        const size_t main = class_index.at(out.main_class);
-        if (out.baked_plugins.empty()) {
-            // NUL-delimited records: digest, plugin classes, empty, pairs of
-            // (descriptor path, provider), empty. intern_cstr adds end sentinel.
-            auto put = [&](std::string_view s) {
-                if (s.find('\0') != std::string_view::npos) {
-                    err = "Invalid NUL in baked class or service name";
-                    return;
+    void emit_baked_manifest(bool include_classes, Keep&& keep) {
+        if (!out.baked_plugins.empty() && (!include_classes || baked_manifest_has_classes)) {
+            if (!baked_services_kept) {
+                baked_services_kept = true;
+                for (const auto& jar : bake_inputs) {
+                    for (const auto& entry : jar.services) keep(dot_to_slash(entry.second));
                 }
-                out.baked_plugins += s;
-                out.baked_plugins += '\0';
-            };
-            for (const auto& jar : bake_inputs) {
-                if (jar.digest.empty()) {
-                    err = "Cannot SHA-256 baked JARs; build mcj with OpenSSL or use --no-bake-plugins";
-                    return;
-                }
-                put(jar.digest);
-                if (main < jar.begin || main >= jar.end) {
-                    for (size_t i = jar.begin; i < jar.end; ++i) put(loaded_classes[i].cls.name);
-                }
-                put({});
-                for (const auto& [path, provider] : jar.services) {
-                    put(path);
-                    put(provider);
-                }
-                put({});
             }
+            return;
+        }
+        const size_t main = class_index.at(out.main_class);
+        out.baked_plugins.clear();
+        // NUL-delimited records: digest, plugin classes, empty, pairs of
+        // (descriptor path, provider), empty. intern_cstr adds end sentinel.
+        auto put = [&](std::string_view s) {
+            if (s.find('\0') != std::string_view::npos) {
+                err = "Invalid NUL in baked class or service name";
+                return;
+            }
+            out.baked_plugins += s;
+            out.baked_plugins += '\0';
+        };
+        for (const auto& jar : bake_inputs) {
+            if (jar.digest.empty()) {
+                err = "Cannot SHA-256 baked JARs; build mcj with OpenSSL or use --no-bake-plugins";
+                return;
+            }
+            put(jar.digest);
+            if (include_classes && (main < jar.begin || main >= jar.end)) {
+                for (size_t i = jar.begin; i < jar.end; ++i) put(loaded_classes[i].cls.name);
+            }
+            put({});
+            for (const auto& [path, provider] : jar.services) {
+                put(path);
+                put(provider);
+            }
+            put({});
+        }
+        baked_manifest_has_classes = include_classes;
+        if (!baked_services_kept) {
+            baked_services_kept = true;
             // Descriptors are roots even if the service type is looked up by
             // name. Retain provider constructors and interface implementations.
             for (const auto& jar : bake_inputs) {
                 for (const auto& entry : jar.services) keep(dot_to_slash(entry.second));
             }
         }
-        if (urls) {
-            // URLClassLoader can request arbitrary names. Preserve just the
-            // additional inputs, not all methods of the host or classpath.
-            baked_urls = true;
-            for (const auto& jar : bake_inputs) {
-                if (main >= jar.begin && main < jar.end) continue;
-                for (size_t i = jar.begin; i < jar.end; ++i) keep(loaded_classes[i].cls.name);
+    }
+
+    template <typename Keep>
+    void maybe_retain_baked_urls(Keep&& keep) {
+        if (baked_urls || !saw_url_classloader || !err.empty()) return;
+        const bool allow_full = (extra.bake_mode == AotBakeMode::Explicit) || saw_dynamic_class_load;
+        if (!allow_full) return;
+        emit_baked_manifest(/*include_classes=*/true, keep);
+        if (!err.empty()) return;
+        baked_urls = true;
+        const size_t main = class_index.at(out.main_class);
+        size_t retained = 0;
+        size_t sec_count = 0;
+        std::string jar_list;
+        for (const auto& jar : bake_inputs) {
+            if (main >= jar.begin && main < jar.end) continue;
+            ++sec_count;
+            retained += (jar.end - jar.begin);
+            if (sec_count <= 3) {
+                if (!jar_list.empty()) jar_list += ", ";
+                jar_list += jar.label;
             }
+            for (size_t i = jar.begin; i < jar.end; ++i) keep(loaded_classes[i].cls.name);
         }
+        if (sec_count > 3) jar_list += ", ...";
+        if (extra.bake_mode == AotBakeMode::Auto && sec_count > 0) {
+            std::string reason = dynamic_load_reason.empty() ? "dynamic class loading" : dynamic_load_reason;
+            out.warnings.push_back(
+                "baked-plugins: retaining all " + std::to_string(retained) + " class" +
+                (retained == 1 ? "" : "es") + " across " + std::to_string(sec_count) +
+                " secondary positional JAR" + (sec_count == 1 ? "" : "s") + " (" + jar_list +
+                ") because URLClassLoader and " + reason +
+                " are reachable; pass -cp instead of positional JARs or --no-bake-plugins to enable "
+                "tree-shaking, or --bake-plugins to silence this warning");
+        }
+    }
+
+    template <typename Keep>
+    void note_bake_owner(std::string_view owner, Keep&& keep) {
+        if (bake_inputs.size() < 2 || extra.bake_mode == AotBakeMode::Disabled || !err.empty()) return;
+        if (owner == "java/util/ServiceLoader") {
+            emit_baked_manifest(/*include_classes=*/baked_manifest_has_classes, keep);
+            return;
+        }
+        if (owner == "java/net/URLClassLoader") {
+            saw_url_classloader = true;
+            maybe_retain_baked_urls(keep);
+        }
+    }
+
+    template <typename Keep>
+    void note_bake_call(std::string_view owner, std::string_view name, std::string_view desc, Keep&& keep) {
+        if (bake_inputs.size() < 2 || extra.bake_mode == AotBakeMode::Disabled || !err.empty()) return;
+        if (!saw_dynamic_class_load && is_dynamic_class_load_call(owner, name, desc)) {
+            saw_dynamic_class_load = true;
+            dynamic_load_reason = slash_to_dot(owner) + "." + std::string(name);
+            maybe_retain_baked_urls(keep);
+        }
+        note_bake_owner(owner, keep);
+    }
+
+    const ParsedClass* load_jmod_class(const std::string& name) {
+        if (!jmod_index || name.empty() || !is_jdk_module_class(name) || is_aot_intrinsic_class(name)) return nullptr;
+        if (class_index.find(name) != class_index.end()) return nullptr;
+        if (builtin_hierarchy().classes.count(name)) return nullptr;
+        if (jmod_failed.count(name)) return nullptr;
+        ParsedClass pc;
+        if (!jmod_index->extract_class(name, pc)) {
+            if (jmod_index->classes.count(name)) {
+                jmod_failed.insert(name);
+                out.warnings.push_back("failed to parse class '" + name + "' from --jdk-home jmods");
+            }
+            return nullptr;
+        }
+        if (pc.name.empty() || pc.name != name || (pc.access_flags & ACC_MODULE)) {
+            jmod_failed.insert(name);
+            return nullptr;
+        }
+        out.load_stats.total_classes_scanned++;
+        ++jmod_loaded_count;
+        size_t idx = loaded_classes.size();
+        class_index.emplace(pc.name, idx);
+        loaded_classes.push_back({std::move(pc), /*is_primary=*/false, /*from_jmod=*/true});
+        return &loaded_classes[idx].cls;
     }
 
     void add_class(ParsedClass&& pc, bool is_primary) {
@@ -332,7 +539,7 @@ struct LoaderState {
         if (class_index.find(pc.name) != class_index.end()) return; // first-wins
         size_t idx = loaded_classes.size();
         class_index.emplace(pc.name, idx);
-        loaded_classes.push_back({std::move(pc), is_primary});
+        loaded_classes.push_back({std::move(pc), is_primary, /*from_jmod=*/false});
     }
 
     void add_service_file(const std::string& resource_path, const std::vector<uint8_t>& bytes, BakeInput* bake) {
@@ -665,8 +872,11 @@ struct LoaderState {
             }
             std::vector<std::string> manifest_cp;
             BakeInput* bake = nullptr;
-            if (is_primary && opts.bake_plugins && opts.inputs.size() > 1 && ends_with(low, ".jar")) {
+            if (is_primary && opts.bake_plugins && extra.bake_mode != AotBakeMode::Disabled &&
+                opts.inputs.size() > 1 && ends_with(low, ".jar")) {
                 bake = &bake_inputs.emplace_back();
+                bake->label = fs::path(raw_path).filename().string();
+                if (bake->label.empty()) bake->label = raw_path;
                 bake->digest = bytes_sha256_hex(za.bytes().data(), za.bytes().size());
                 bake->begin = loaded_classes.size();
             }
@@ -773,7 +983,9 @@ struct LoaderState {
         mark = [&](const std::string& cls_name) {
             if (cls_name.empty()) return;
             trigger_services(cls_name);
-            if (class_index.find(cls_name) == class_index.end()) return;
+            if (class_index.find(cls_name) == class_index.end()) {
+                if (!jmod_index || !load_jmod_class(cls_name)) return;
+            }
             if (reachable.insert(cls_name).second) {
                 worklist.push(cls_name);
             }
@@ -782,16 +994,38 @@ struct LoaderState {
         // Seed roots: main_class + --keep patterns
         if (!out.main_class.empty()) mark(out.main_class);
         for (const auto& pat : opts.keep_patterns) {
-            for (const auto& e : loaded_classes) {
-                if (match_keep_pattern(pat, e.cls.name)) mark(e.cls.name);
+            const size_t cur_n = loaded_classes.size();
+            for (size_t i = 0; i < cur_n; ++i) {
+                if (match_keep_pattern(pat, loaded_classes[i].cls.name)) mark(loaded_classes[i].cls.name);
             }
+        }
+        if (jmod_index && !opts.keep_patterns.empty()) {
+            const auto& bclasses = builtin_hierarchy().classes;
+            std::vector<std::string> matched;
+            for (const auto& kv : jmod_index->classes) {
+                if (bclasses.count(kv.first) || !is_jdk_module_class(kv.first)) continue;
+                for (const auto& pat : opts.keep_patterns) {
+                    if (match_keep_pattern(pat, kv.first)) {
+                        matched.push_back(kv.first);
+                        break;
+                    }
+                }
+            }
+            std::sort(matched.begin(), matched.end());
+            for (const auto& cn : matched) mark(cn);
         }
 
         bool jni_reachable = false;
         auto keep_jni_callbacks = [&]() {
             if (jni_reachable) return;
             jni_reachable = true;
-            for (const auto& e : loaded_classes) if (e.is_primary) mark(e.cls.name);
+            const size_t n = loaded_classes.size();
+            for (size_t i = 0; i < n; ++i) {
+                if (loaded_classes[i].is_primary) {
+                    std::string nm = loaded_classes[i].cls.name;
+                    mark(nm);
+                }
+            }
         };
         while (!worklist.empty()) {
             std::string cur_name = std::move(worklist.front());
@@ -801,7 +1035,9 @@ struct LoaderState {
 
             auto idx_it = class_index.find(cur_name);
             if (idx_it == class_index.end()) continue;
-            const ParsedClass& c = loaded_classes[idx_it->second].cls;
+            const auto& entry_ref = loaded_classes[idx_it->second];
+            const ParsedClass& c = entry_ref.cls;
+            const bool is_jmod_cls = entry_ref.from_jmod;
 
             mark(c.super_name);
             for (const auto& iface : c.interfaces) mark(iface);
@@ -813,14 +1049,20 @@ struct LoaderState {
                 const auto& e = c.cp[i];
                 if (e.tag == CP_CLASS) {
                     std::string cn = extract_class_from_cp_class(c.cp_utf8(e.idx1));
-                    use_baked_jars(cn, mark);
+                    if (!is_jmod_cls) note_bake_owner(cn, mark);
                     mark(cn);
-                    if (cn == "java/lang/Class" || cn == "java/lang/ClassLoader") {
+                    if (!is_jmod_cls && (cn == "java/lang/Class" || cn == "java/lang/ClassLoader")) {
                         uses_reflection_lookup = true;
                     }
-                } else if (!jni_reachable && e.tag == CP_METHODREF) {
+                } else if (e.tag == CP_METHODREF || e.tag == CP_INTERFACE_METHODREF) {
                     auto ref = c.cp_member_ref(static_cast<uint16_t>(i));
-                    if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
+                    if (ref.valid() && !is_jmod_cls) {
+                        note_bake_call(ref.owner, ref.name, ref.desc, mark);
+                        if (!jni_reachable && e.tag == CP_METHODREF &&
+                            aot_jni_loader(ref.owner, ref.name, ref.desc)) {
+                            keep_jni_callbacks();
+                        }
+                    }
                 } else if (e.tag == CP_NAME_AND_TYPE) {
                     for_each_desc_class(c.cp_utf8(e.idx2), mark);
                 } else if (e.tag == CP_METHOD_TYPE) {
@@ -832,7 +1074,9 @@ struct LoaderState {
                 for (size_t i = 1; i < c.cp.size(); ++i) {
                     if (c.cp[i].tag == CP_STRING) {
                         std::string cand = dot_to_slash(c.cp_utf8(c.cp[i].idx1));
-                        mark(cand);
+                        if (!jmod_index || class_index.find(cand) != class_index.end()) {
+                            mark(cand);
+                        }
                     }
                 }
             }
@@ -847,7 +1091,7 @@ struct LoaderState {
                 for (const auto& a : rc.annotations) for_each_anno_class(a, mark);
             }
             for (const auto& m : c.methods) {
-                if (m.access_flags & ACC_NATIVE) keep_jni_callbacks();
+                if ((m.access_flags & ACC_NATIVE) && !is_jmod_cls) keep_jni_callbacks();
                 for_each_desc_class(m.descriptor, mark);
                 for (const auto& ex : m.thrown_exceptions) mark(ex);
                 for (const auto& eh : m.code.exceptions) mark(eh.catch_type);
@@ -863,6 +1107,9 @@ struct LoaderState {
         out.classes.reserve(reachable.size());
         for (auto& e : loaded_classes) {
             if (reachable.count(e.cls.name)) {
+                if (e.from_jmod && extra.jmod_classes_out) {
+                    extra.jmod_classes_out->insert(e.cls.name);
+                }
                 out.classes.push_back(std::move(e.cls));
             }
         }
@@ -873,6 +1120,7 @@ struct LoaderState {
     // Builtin class hierarchy loaded once from mcj_rt_builtins.def so RTA subtype checks
     // cross JDK/runtime classes (e.g. AbstractQueue -> Queue, AbstractList -> List).
     struct BuiltinHierarchy {
+        std::unordered_set<std::string> classes;
         std::unordered_map<std::string, std::string> super_of;
         std::unordered_map<std::string, std::vector<std::string>> ifaces_of;
     };
@@ -882,7 +1130,7 @@ struct LoaderState {
             BuiltinHierarchy bh;
 #if __has_include("native/runtime/mcj_rt_builtins.def")
 #define MCJ_BUILTIN_CLASS(iname, cstruct, cisym, sup, allocfn) \
-    do { const char* s_ = (sup); if (s_ && s_[0] != '\0') bh.super_of[iname] = s_; } while (0);
+    do { bh.classes.emplace(iname); const char* s_ = (sup); if (s_ && s_[0] != '\0') bh.super_of[iname] = s_; } while (0);
 #define MCJ_BUILTIN_IFACE(iname, iface) \
     do { bh.ifaces_of[iname].emplace_back(iface); } while (0);
 #define MCJ_BUILTIN_METHOD(owner, name, desc, cppfn, flags)
@@ -904,8 +1152,9 @@ struct LoaderState {
     // Uses dense integer node/signature IDs, memoized ancestor sets, inverted
     // instantiated/dispatch indexes, 128-bit runtime-hook masks, and default-method
     // existence flags to stay near-linear even on 6,500+-class JARs like d8.jar/r8.jar.
-    void tree_shake_methods_rta() {
+    void tree_shake_methods_rta(bool keep_all_non_jmod = false) {
         const BuiltinHierarchy& builtins = builtin_hierarchy();
+        const bool track_callers = (jmod_index != nullptr && extra.jmod_native_callers_out != nullptr);
 
         static constexpr uint32_t kInvalidId = 0xFFFFFFFFU;
         static constexpr std::pair<const char*, const char*> kRuntimeHooks[] = {
@@ -1072,12 +1321,21 @@ struct LoaderState {
             bool ancestors_ready = false;
             bool is_reachable = false;
             bool is_instantiated = false;
+            bool from_jmod = false;
+            bool jmod_checked = false;
+            bool builtin_edges_ready = false;
             std::vector<uint32_t> instantiated_subtypes;
             std::vector<uint32_t> dispatched_sigs;
         };
 
         std::vector<NodeInfo> nodes;
         nodes.reserve(loaded_classes.size() + 512);
+        std::vector<uint8_t> iface_has_any_default;
+        iface_has_any_default.reserve(loaded_classes.size() + 512);
+        std::vector<uint32_t> vis_stamp;
+        vis_stamp.reserve(loaded_classes.size() + 512);
+        std::vector<uint8_t> forname_seeded;
+        forname_seeded.reserve(loaded_classes.size() + 512);
         std::unordered_map<std::string, uint32_t> node_id_map;
         node_id_map.reserve(loaded_classes.size() * 2 + 512);
 
@@ -1098,6 +1356,9 @@ struct LoaderState {
             ni.name = name;
             ni.pkg_id = get_pkg_id(name);
             nodes.push_back(std::move(ni));
+            iface_has_any_default.push_back(0);
+            vis_stamp.push_back(0);
+            forname_seeded.push_back(0);
             return id;
         };
 
@@ -1137,11 +1398,37 @@ struct LoaderState {
                 }
                 nodes[id].super_id = sup;
                 nodes[id].iface_ids = std::move(ifcs);
+                nodes[id].builtin_edges_ready = true;
             }
             for (size_t nid = prev_sz; nid < nodes.size(); ++nid) {
                 init_queue.push_back(static_cast<uint32_t>(nid));
             }
         }
+
+        auto populate_builtin_edges = [&](uint32_t start_id) {
+            if (start_id == kInvalidId || nodes[start_id].pc || nodes[start_id].builtin_edges_ready) return;
+            std::vector<uint32_t> bq{start_id};
+            for (size_t qi = 0; qi < bq.size(); ++qi) {
+                uint32_t id = bq[qi];
+                if (nodes[id].pc || nodes[id].builtin_edges_ready) continue;
+                nodes[id].builtin_edges_ready = true;
+                std::string nm = nodes[id].name;
+                if (!builtins.classes.count(nm)) continue;
+                size_t prev_sz = nodes.size();
+                uint32_t sup = kInvalidId;
+                if (auto sit = builtins.super_of.find(nm); sit != builtins.super_of.end()) {
+                    sup = ensure_node(sit->second);
+                }
+                std::vector<uint32_t> ifcs;
+                if (auto iit = builtins.ifaces_of.find(nm); iit != builtins.ifaces_of.end()) {
+                    ifcs.reserve(iit->second.size());
+                    for (const auto& iname : iit->second) ifcs.push_back(ensure_node(iname));
+                }
+                nodes[id].super_id = sup;
+                nodes[id].iface_ids = std::move(ifcs);
+                for (size_t nid = prev_sz; nid < nodes.size(); ++nid) bq.push_back(static_cast<uint32_t>(nid));
+            }
+        };
 
         auto find_node = [&](const std::string& name) -> uint32_t {
             auto it = node_id_map.find(name);
@@ -1183,12 +1470,12 @@ struct LoaderState {
 
         // Index every loaded class's declared methods (keeping first occurrence on duplicates)
         // and track which signatures have any default interface implementation.
-        std::vector<uint8_t> iface_has_any_default(nodes.size(), 0);
-        for (uint32_t id = 0; id < nodes.size(); ++id) {
+        auto index_node_methods = [&](uint32_t id) {
             const ParsedClass* pc = nodes[id].pc;
-            if (!pc) continue;
+            if (!pc) return;
             bool is_ifc = (pc->access_flags & ACC_INTERFACE) != 0;
             auto& mlist = nodes[id].methods_by_sig;
+            mlist.clear();
             mlist.reserve(pc->methods.size());
             for (const auto& m : pc->methods) {
                 uint32_t sid = intern_sig(m.name, m.descriptor);
@@ -1212,7 +1499,52 @@ struct LoaderState {
                 }
             }
             mlist.resize(wr);
+        };
+        for (uint32_t id = 0; id < nodes.size(); ++id) {
+            index_node_methods(id);
         }
+
+        auto maybe_load_jmod_node = [&](uint32_t id) {
+            if (!jmod_index || id == kInvalidId) return;
+            if (nodes[id].pc || nodes[id].jmod_checked) return;
+            nodes[id].jmod_checked = true;
+            std::string name = nodes[id].name;
+            if (builtins.classes.count(name) || !is_jdk_module_class(name)) {
+                populate_builtin_edges(id);
+                return;
+            }
+            const ParsedClass* pc = load_jmod_class(name);
+            if (!pc) return;
+            nodes[id].pc = pc;
+            nodes[id].from_jmod = true;
+            index_node_methods(id);
+            uint32_t sup = pc->super_name.empty() ? kInvalidId : ensure_node(pc->super_name);
+            std::vector<uint32_t> ifcs;
+            ifcs.reserve(pc->interfaces.size());
+            for (const auto& iname : pc->interfaces) ifcs.push_back(ensure_node(iname));
+            nodes[id].super_id = sup;
+            nodes[id].iface_ids = std::move(ifcs);
+        };
+
+        auto resolve_or_load_node = [&](const std::string& name, bool include_builtins = false) -> uint32_t {
+            uint32_t id = find_node(name);
+            if (id != kInvalidId) {
+                if (jmod_index && !nodes[id].pc) maybe_load_jmod_node(id);
+                return id;
+            }
+            if (!jmod_index || name.empty()) return kInvalidId;
+            if (builtins.classes.count(name)) {
+                if (!include_builtins) return kInvalidId;
+                id = ensure_node(name);
+                populate_builtin_edges(id);
+                return id;
+            }
+            if (!is_jdk_module_class(name)) return kInvalidId;
+            if (jmod_index->classes.find(name) == jmod_index->classes.end()) return kInvalidId;
+            id = ensure_node(name);
+            maybe_load_jmod_node(id);
+            return id;
+        };
 
         auto find_declared_method = [&](uint32_t cid, uint32_t sid) -> const ParsedMethod* {
             if (cid == kInvalidId || sid == kInvalidId || !nodes[cid].pc) return nullptr;
@@ -1223,7 +1555,6 @@ struct LoaderState {
         };
 
         // Reusable stamp array for allocation-free BFS/DFS inside RTA
-        std::vector<uint32_t> vis_stamp(nodes.size(), 0);
         uint32_t cur_stamp = 0;
         auto next_stamp = [&]() -> uint32_t {
             if (++cur_stamp == 0) {
@@ -1237,6 +1568,23 @@ struct LoaderState {
 
         auto ensure_ancestors = [&](uint32_t id) {
             if (nodes[id].ancestors_ready) return;
+            if (jmod_index) {
+                std::vector<uint32_t> stack{id};
+                std::unordered_set<uint32_t> seen{id};
+                while (!stack.empty()) {
+                    uint32_t c = stack.back();
+                    stack.pop_back();
+                    maybe_load_jmod_node(c);
+                    populate_builtin_edges(c);
+                    if (nodes[c].super_id != kInvalidId && seen.insert(nodes[c].super_id).second) {
+                        stack.push_back(nodes[c].super_id);
+                    }
+                    auto ifcs = nodes[c].iface_ids;
+                    for (uint32_t ifc : ifcs) {
+                        if (ifc != kInvalidId && seen.insert(ifc).second) stack.push_back(ifc);
+                    }
+                }
+            }
             uint32_t st = next_stamp();
             bfs_q.clear();
             auto push = [&](uint32_t x) {
@@ -1317,6 +1665,18 @@ struct LoaderState {
                                    uint32_t declared_owner_id,
                                    std::vector<ResolvedMethod>& result) {
             result.clear();
+            if (jmod_index) {
+                maybe_load_jmod_node(start_id);
+                if (declared_owner_id != kInvalidId) maybe_load_jmod_node(declared_owner_id);
+                if (start_id != kInvalidId) {
+                    uint32_t cur = start_id;
+                    std::unordered_set<uint32_t> seen;
+                    while (cur != kInvalidId && seen.insert(cur).second) {
+                        maybe_load_jmod_node(cur);
+                        cur = nodes[cur].super_id;
+                    }
+                }
+            }
             if (start_id == kInvalidId || sid == kInvalidId || !nodes[start_id].pc) return;
             const ParsedClass* start_pc = nodes[start_id].pc;
 
@@ -1428,6 +1788,7 @@ struct LoaderState {
 
         auto resolve_field_owner = [&](uint32_t start_id, std::string_view fname) -> uint32_t {
             if (start_id == kInvalidId) return kInvalidId;
+            if (jmod_index) ensure_ancestors(start_id);
             uint32_t st = next_stamp();
             bfs_q.clear();
             auto push = [&](uint32_t x) {
@@ -1459,8 +1820,25 @@ struct LoaderState {
         std::vector<ResolvedMethod> res_tmp;
         res_tmp.reserve(8);
         bool any_class_for_name = false;
-        std::vector<uint8_t> forname_seeded(nodes.size(), 0);
         std::vector<uint32_t> pending_forname_cids;
+
+        constexpr uint64_t kRootCaller = ~uint64_t(0);
+        uint64_t cur_caller_key = kRootCaller;
+        std::string cur_caller_reason;
+        std::unordered_map<uint64_t, uint64_t> method_caller;
+        std::unordered_map<uint64_t, std::string> method_root_reason;
+        struct CallerGuard {
+            uint64_t& k;
+            std::string& r;
+            uint64_t prev_k;
+            std::string prev_r;
+            CallerGuard(uint64_t& key_ref, std::string& reason_ref, uint64_t nk, std::string nr)
+                : k(key_ref), r(reason_ref), prev_k(key_ref), prev_r(std::move(reason_ref)) {
+                k = nk;
+                r = std::move(nr);
+            }
+            ~CallerGuard() { k = prev_k; r = std::move(prev_r); }
+        };
 
         auto pack_key = [](uint32_t a, uint32_t b) -> uint64_t {
             return (uint64_t(a) << 32) | uint64_t(b);
@@ -1474,7 +1852,7 @@ struct LoaderState {
 
         auto mark_class = [&](const std::string& name) {
             if (name.empty()) return;
-            uint32_t id = find_node(name);
+            uint32_t id = resolve_or_load_node(name);
             if (id != kInvalidId) {
                 mark_class_id(id);
             } else {
@@ -1490,21 +1868,32 @@ struct LoaderState {
 
         auto mark_instantiated = [&](const std::string& name) {
             if (name.empty()) return;
-            uint32_t id = find_node(name);
+            uint32_t id = resolve_or_load_node(name);
             if (id != kInvalidId) mark_instantiated_id(id);
         };
 
         mark_method_id = [&](uint32_t owner_id, uint32_t sid) {
-            if (owner_id == kInvalidId || sid == kInvalidId || !nodes[owner_id].pc) return;
+            if (owner_id == kInvalidId || sid == kInvalidId) return;
+            if (jmod_index && !nodes[owner_id].pc) maybe_load_jmod_node(owner_id);
+            if (!nodes[owner_id].pc) return;
             if (!find_declared_method(owner_id, sid)) return;
-            if (reachable_method_keys.insert(pack_key(owner_id, sid)).second) {
+            uint64_t mkey = pack_key(owner_id, sid);
+            if (reachable_method_keys.insert(mkey).second) {
+                if (track_callers) {
+                    method_caller.emplace(mkey, cur_caller_key);
+                    if (cur_caller_key == kRootCaller && !cur_caller_reason.empty()) {
+                        method_root_reason.emplace(mkey, cur_caller_reason);
+                    }
+                }
                 mark_class_id(owner_id);
                 method_worklist.emplace_back(owner_id, sid);
             }
         };
 
         mark_all_methods_of_id = [&](uint32_t cid) {
-            if (cid == kInvalidId || !nodes[cid].pc) return;
+            if (cid == kInvalidId) return;
+            if (jmod_index && !nodes[cid].pc) maybe_load_jmod_node(cid);
+            if (!nodes[cid].pc) return;
             mark_instantiated_id(cid);
             const ParsedClass* pc = nodes[cid].pc;
             for (const auto& m : pc->methods) {
@@ -1515,12 +1904,14 @@ struct LoaderState {
 
         mark_class_id = [&](uint32_t cid) {
             if (cid == kInvalidId) return;
+            if (jmod_index && !nodes[cid].pc) maybe_load_jmod_node(cid);
             const ParsedClass* pc = nodes[cid].pc;
             if (!pc) {
                 // Even if service interface is a JDK type not in loaded_classes, check service_providers!
                 if (!nodes[cid].is_reachable) {
                     nodes[cid].is_reachable = true;
-                    auto sit = out.service_providers.find(nodes[cid].name);
+                    std::string cname = nodes[cid].name;
+                    auto sit = out.service_providers.find(cname);
                     if (sit != out.service_providers.end()) {
                         for (const auto& prov : sit->second) {
                             uint32_t pid = find_node(prov);
@@ -1532,9 +1923,12 @@ struct LoaderState {
             }
             if (nodes[cid].is_reachable) return;
             nodes[cid].is_reachable = true;
+            const bool is_jmod_cls = nodes[cid].from_jmod;
 
-            if (nodes[cid].super_id != kInvalidId) mark_class_id(nodes[cid].super_id);
-            for (uint32_t ifc : nodes[cid].iface_ids) mark_class_id(ifc);
+            uint32_t sup_id = nodes[cid].super_id;
+            if (sup_id != kInvalidId) mark_class_id(sup_id);
+            auto ifcs = nodes[cid].iface_ids;
+            for (uint32_t ifc : ifcs) mark_class_id(ifc);
             if (pc->enclosing_method.present) mark_class(pc->enclosing_method.class_name);
             mark_class(pc->nest_host);
 
@@ -1579,10 +1973,11 @@ struct LoaderState {
                 for (const auto& a : f.annotations) {
                     if (a.visibility == 1) {
                         for_each_anno_class(a, mark_class);
-                        if (is_reflective_runtime_anno(a)) has_reflective_member_anno = true;
+                        if (!is_jmod_cls && is_reflective_runtime_anno(a)) has_reflective_member_anno = true;
                     }
                 }
-                if ((f.access_flags & (ACC_STATIC | ACC_FINAL)) == (ACC_STATIC | ACC_FINAL) &&
+                if (!is_jmod_cls &&
+                    (f.access_flags & (ACC_STATIC | ACC_FINAL)) == (ACC_STATIC | ACC_FINAL) &&
                     f.const_value.kind == ConstValue::STRING &&
                     f.const_value.s.find('.') != std::string::npos) {
                     uint32_t fcid = find_node(dot_to_slash(f.const_value.s));
@@ -1599,7 +1994,7 @@ struct LoaderState {
                 for (const auto& a : m.annotations) {
                     if (a.visibility == 1) {
                         for_each_anno_class(a, mark_class);
-                        if (is_reflective_runtime_anno(a)) {
+                        if (!is_jmod_cls && is_reflective_runtime_anno(a)) {
                             keep_m = true;
                             has_reflective_member_anno = true;
                         }
@@ -1621,7 +2016,8 @@ struct LoaderState {
             }
 
             // Trigger ServiceLoader providers for this class/interface
-            auto sit = out.service_providers.find(nodes[cid].name);
+            std::string cname = nodes[cid].name;
+            auto sit = out.service_providers.find(cname);
             if (sit != out.service_providers.end()) {
                 for (const auto& prov : sit->second) {
                     uint32_t pid = find_node(prov);
@@ -1639,7 +2035,9 @@ struct LoaderState {
         };
 
         mark_instantiated_id = [&](uint32_t cid) {
-            if (cid == kInvalidId || !nodes[cid].pc) return;
+            if (cid == kInvalidId) return;
+            if (jmod_index && !nodes[cid].pc) maybe_load_jmod_node(cid);
+            if (!nodes[cid].pc) return;
             mark_class_id(cid);
             if (nodes[cid].is_instantiated) return;
             nodes[cid].is_instantiated = true;
@@ -1715,20 +2113,28 @@ struct LoaderState {
         auto keep_jni_callbacks = [&]() {
             if (jni_reachable) return;
             jni_reachable = true;
-            for (const auto& e : loaded_classes) {
-                if (e.is_primary) mark_all_methods_of_id(find_node(e.cls.name));
+            const size_t n = loaded_classes.size();
+            for (size_t i = 0; i < n; ++i) {
+                if (loaded_classes[i].is_primary) {
+                    std::string nm = loaded_classes[i].cls.name;
+                    mark_all_methods_of_id(find_node(nm));
+                }
             }
         };
 
         auto keep_baked = [&](const std::string& name) { mark_all_methods_of_id(find_node(name)); };
+        bool cur_from_jmod = false;
         auto trace_method_handle = [&](const CpMethodHandle& mh) {
             if (!mh.valid()) return;
-            use_baked_jars(mh.owner, keep_baked);
-            if (aot_jni_loader(mh.owner, mh.name, mh.desc)) keep_jni_callbacks();
-            uint32_t owner_id = find_node(mh.owner);
+            if (!cur_from_jmod) {
+                note_bake_call(mh.owner, mh.name, mh.desc, keep_baked);
+                if (aot_jni_loader(mh.owner, mh.name, mh.desc)) keep_jni_callbacks();
+            }
+            bool is_virt = (mh.ref_kind == REF_INVOKE_VIRTUAL || mh.ref_kind == REF_INVOKE_INTERFACE);
+            uint32_t owner_id = resolve_or_load_node(mh.owner, is_virt);
             if (owner_id != kInvalidId) mark_class_id(owner_id);
             for_each_desc_class(mh.desc, mark_class);
-            uint32_t sid = find_sig(mh.name, mh.desc);
+            uint32_t sid = jmod_index ? intern_sig(mh.name, mh.desc) : find_sig(mh.name, mh.desc);
             switch (mh.ref_kind) {
                 case REF_GET_FIELD:
                 case REF_PUT_FIELD:
@@ -1763,7 +2169,9 @@ struct LoaderState {
             for_each_desc_class(dyn.desc, mark_class);
             if (dyn.bsm_attr_idx >= c.bootstrap_methods.size()) return;
             const auto& bm = c.bootstrap_methods[dyn.bsm_attr_idx];
-            trace_method_handle(c.cp_method_handle(bm.method_ref_idx));
+            if (!jmod_index || !is_aot_intrinsic_bsm(bm.owner)) {
+                trace_method_handle(c.cp_method_handle(bm.method_ref_idx));
+            }
             for (uint16_t arg_idx : bm.args) {
                 trace_cp_loadable(c, arg_idx);
             }
@@ -1817,7 +2225,17 @@ struct LoaderState {
         };
 
         // Seed roots
+        const size_t initial_loaded_count = loaded_classes.size();
+        if (keep_all_non_jmod) {
+            CallerGuard cg(cur_caller_key, cur_caller_reason, kRootCaller, "--all-classes/--open-world");
+            for (size_t i = 0; i < initial_loaded_count; ++i) {
+                std::string nm = loaded_classes[i].cls.name;
+                uint32_t id = find_node(nm);
+                if (id != kInvalidId) mark_all_methods_of_id(id);
+            }
+        }
         if (!out.main_class.empty()) {
+            CallerGuard cg(cur_caller_key, cur_caller_reason, kRootCaller, "main entry");
             uint32_t mid = find_node(out.main_class);
             if (mid != kInvalidId) {
                 mark_instantiated_id(mid);
@@ -1825,10 +2243,31 @@ struct LoaderState {
             }
         }
         for (const auto& pat : opts.keep_patterns) {
-            for (const auto& e : loaded_classes) {
-                if (match_keep_pattern(pat, e.cls.name)) {
-                    mark_all_methods_of_id(find_node(e.cls.name));
+            CallerGuard cg(cur_caller_key, cur_caller_reason, kRootCaller, "--keep " + pat);
+            for (size_t i = 0; i < initial_loaded_count; ++i) {
+                std::string nm = loaded_classes[i].cls.name;
+                if (match_keep_pattern(pat, nm)) {
+                    mark_all_methods_of_id(find_node(nm));
                 }
+            }
+        }
+        if (jmod_index && !opts.keep_patterns.empty()) {
+            std::vector<std::string> matched;
+            for (const auto& kv : jmod_index->classes) {
+                if (builtins.classes.count(kv.first) || !is_jdk_module_class(kv.first)) continue;
+                if (class_index.find(kv.first) != class_index.end()) continue;
+                for (const auto& pat : opts.keep_patterns) {
+                    if (match_keep_pattern(pat, kv.first)) {
+                        matched.push_back(kv.first);
+                        break;
+                    }
+                }
+            }
+            std::sort(matched.begin(), matched.end());
+            for (const auto& cn : matched) {
+                CallerGuard cg(cur_caller_key, cur_caller_reason, kRootCaller, "--keep " + cn);
+                uint32_t id = resolve_or_load_node(cn);
+                if (id != kInvalidId) mark_all_methods_of_id(id);
             }
         }
 
@@ -1861,6 +2300,8 @@ struct LoaderState {
             const ParsedClass* pc = nodes[owner_id].pc;
             const ParsedMethod* pm = find_declared_method(owner_id, sid);
             if (!pc || !pm) continue;
+            cur_from_jmod = nodes[owner_id].from_jmod;
+            CallerGuard cg(cur_caller_key, cur_caller_reason, pack_key(owner_id, sid), "");
 
             for_each_desc_class(pm->descriptor, mark_class);
             for (const auto& ex : pm->thrown_exceptions) mark_class(ex);
@@ -1870,7 +2311,7 @@ struct LoaderState {
             }
             if (pm->has_annotation_default) for_each_anno_value_class(pm->annotation_default, mark_class);
 
-            if (pm->access_flags & ACC_NATIVE) {
+            if ((pm->access_flags & ACC_NATIVE) && !cur_from_jmod) {
                 keep_jni_callbacks();
                 mark_all_methods_of_id(owner_id);
             }
@@ -1888,7 +2329,7 @@ struct LoaderState {
                     case 0x12: { // ldc
                         uint16_t idx = bc[pc_off + 1];
                         if (idx > 0 && idx < pc->cp.size() && pc->cp[idx].tag == CP_STRING) {
-                            record_forname_cp_string(*pc, idx);
+                            if (!cur_from_jmod) record_forname_cp_string(*pc, idx);
                         } else {
                             trace_cp_loadable(*pc, idx);
                         }
@@ -1898,7 +2339,7 @@ struct LoaderState {
                     case 0x14: { // ldc2_w
                         uint16_t idx = bc_u2(bc, pc_off + 1);
                         if (idx > 0 && idx < pc->cp.size() && pc->cp[idx].tag == CP_STRING) {
-                            record_forname_cp_string(*pc, idx);
+                            if (!cur_from_jmod) record_forname_cp_string(*pc, idx);
                         } else {
                             trace_cp_loadable(*pc, idx);
                         }
@@ -1923,7 +2364,7 @@ struct LoaderState {
                     case 0xB5: { // putfield
                         auto ref = pc->cp_member_ref(bc_u2(bc, pc_off + 1));
                         if (ref.valid()) {
-                            uint32_t rid = find_node(ref.owner);
+                            uint32_t rid = resolve_or_load_node(ref.owner);
                             if (rid != kInvalidId) {
                                 mark_class_id(rid);
                                 uint32_t fowner = resolve_field_owner(rid, ref.name);
@@ -1937,17 +2378,20 @@ struct LoaderState {
                     case 0xB8: { // invokestatic
                         auto ref = pc->cp_member_ref(bc_u2(bc, pc_off + 1));
                         if (ref.valid()) {
-                            uint32_t rid = find_node(ref.owner);
+                            uint32_t rid = resolve_or_load_node(ref.owner);
                             if (rid != kInvalidId) mark_class_id(rid);
                             for_each_desc_class(ref.desc, mark_class);
-                            use_baked_jars(ref.owner, keep_baked);
-                            if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
-                            if ((ref.owner == "java/lang/Class" && ref.name == "forName") ||
-                                (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass")) {
-                                trigger_class_for_name();
+                            if (!cur_from_jmod) {
+                                note_bake_call(ref.owner, ref.name, ref.desc, keep_baked);
+                                if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
+                                if ((ref.owner == "java/lang/Class" && ref.name == "forName") ||
+                                    (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass")) {
+                                    trigger_class_for_name();
+                                }
                             }
                             ResolveKind rkind = (op == 0xB8) ? ResolveKind::STATIC : ResolveKind::SPECIAL;
-                            mark_resolved(rid, find_sig(ref.name, ref.desc), rkind, kInvalidId);
+                            uint32_t rsid = jmod_index ? intern_sig(ref.name, ref.desc) : find_sig(ref.name, ref.desc);
+                            mark_resolved(rid, rsid, rkind, kInvalidId);
                         }
                         break;
                     }
@@ -1956,12 +2400,16 @@ struct LoaderState {
                         auto ref = pc->cp_member_ref(bc_u2(bc, pc_off + 1));
                         if (ref.valid()) {
                             for_each_desc_class(ref.desc, mark_class);
-                            use_baked_jars(ref.owner, keep_baked);
-                            if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
-                            if (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass") {
-                                trigger_class_for_name();
+                            if (!cur_from_jmod) {
+                                note_bake_call(ref.owner, ref.name, ref.desc, keep_baked);
+                                if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
+                                if (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass") {
+                                    trigger_class_for_name();
+                                }
                             }
-                            mark_virtual_dispatch_id(find_node(ref.owner), find_sig(ref.name, ref.desc));
+                            uint32_t rid = resolve_or_load_node(ref.owner, /*include_builtins=*/true);
+                            uint32_t rsid = jmod_index ? intern_sig(ref.name, ref.desc) : find_sig(ref.name, ref.desc);
+                            mark_virtual_dispatch_id(rid, rsid);
                         }
                         break;
                     }
@@ -1990,6 +2438,38 @@ struct LoaderState {
             full += sp.first;
             full.push_back('#');
             full += sp.second;
+            if (track_callers && nodes[oid].from_jmod) {
+                const ParsedMethod* pm = find_declared_method(oid, sid);
+                if (pm && (pm->access_flags & ACC_NATIVE)) {
+                    std::vector<std::string> frames;
+                    std::unordered_set<uint64_t> seen_k;
+                    uint64_t cur = key;
+                    bool truncated = false;
+                    while (cur != kRootCaller && seen_k.insert(cur).second) {
+                        if (frames.size() >= 16) { truncated = true; break; }
+                        uint32_t co = static_cast<uint32_t>(cur >> 32);
+                        uint32_t cs = static_cast<uint32_t>(cur & 0xFFFFFFFFU);
+                        frames.push_back(slash_to_dot(nodes[co].name) + "." + sig_table[cs].first + sig_table[cs].second);
+                        auto cit = method_caller.find(cur);
+                        if (cit == method_caller.end()) break;
+                        if (cit->second == kRootCaller) {
+                            auto rit = method_root_reason.find(cur);
+                            if (rit != method_root_reason.end() && !rit->second.empty()) {
+                                frames.push_back("[" + rit->second + "]");
+                            }
+                            break;
+                        }
+                        cur = cit->second;
+                    }
+                    std::reverse(frames.begin(), frames.end());
+                    std::string chain = truncated ? "... -> " : "";
+                    for (size_t fi = 0; fi < frames.size(); ++fi) {
+                        if (fi > 0) chain += " -> ";
+                        chain += frames[fi];
+                    }
+                    extra.jmod_native_callers_out->emplace(full, std::move(chain));
+                }
+            }
             out.reachable_methods.insert(std::move(full));
         }
 
@@ -1998,6 +2478,9 @@ struct LoaderState {
         for (auto& e : loaded_classes) {
             uint32_t id = find_node(e.cls.name);
             if (id != kInvalidId && nodes[id].is_reachable) {
+                if (e.from_jmod && extra.jmod_classes_out) {
+                    extra.jmod_classes_out->insert(e.cls.name);
+                }
                 out.classes.push_back(std::move(e.cls));
             }
         }
@@ -2083,11 +2566,26 @@ std::string manifest_get(const std::unordered_map<std::string, std::string>& att
 }
 
 bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& err_out) {
+    return load_aot_program(opts, AotLoadExtra{}, out, err_out);
+}
+
+bool load_aot_program(const AotLoadOptions& opts,
+                      const AotLoadExtra& extra,
+                      AotProgram& out,
+                      std::string& err_out) {
     Timer t;
     out = AotProgram{};
     err_out.clear();
+    if (extra.jmod_classes_out) extra.jmod_classes_out->clear();
+    if (extra.jmod_native_callers_out) extra.jmod_native_callers_out->clear();
+    if (extra.jmod_classes_loaded_out) *extra.jmod_classes_loaded_out = 0;
 
-    LoaderState state{opts, out, err_out};
+    LoaderState state{opts, extra, out, err_out};
+    if (!extra.jdk_home.empty()) {
+        auto idx = std::make_unique<JmodIndex>();
+        if (!idx->open(extra.jdk_home, err_out)) return false;
+        state.jmod_index = std::move(idx);
+    }
 
     // 1. Load in-memory compiled classes first (highest priority, primary)
     if (!opts.memory_classes.empty()) {
@@ -2141,8 +2639,10 @@ bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& 
     // 4. Resolve main class
     out.main_class = state.detect_main_class();
     if (!out.main_class.empty() && state.class_index.find(out.main_class) == state.class_index.end()) {
-        err_out = "main class not found: " + slash_to_dot(out.main_class);
-        return false;
+        if (!state.jmod_index || !state.load_jmod_class(out.main_class)) {
+            err_out = "main class not found: " + slash_to_dot(out.main_class);
+            return false;
+        }
     }
 
     // 5. Tree-shake or keep all classes
@@ -2155,12 +2655,22 @@ bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& 
         } else {
             state.tree_shake_classes();
         }
+    } else if (state.jmod_index) {
+        // Keep 100% of non-jmod classes/methods while loading & shaking .jmod classes on demand.
+        state.tree_shake_methods_rta(/*keep_all_non_jmod=*/true);
     } else {
         if (state.bake_inputs.size() >= 2) {
+            auto noop = [](const auto&) {};
             for (const auto& e : state.loaded_classes) {
                 if (state.baked_urls) break;
-                for (const auto& cp : e.cls.cp) {
-                    if (cp.tag == CP_CLASS) state.use_baked_jars(e.cls.cp_utf8(cp.idx1), [](const auto&) {});
+                for (size_t i = 1; i < e.cls.cp.size(); ++i) {
+                    const auto& cp = e.cls.cp[i];
+                    if (cp.tag == CP_CLASS) {
+                        state.note_bake_owner(e.cls.cp_utf8(cp.idx1), noop);
+                    } else if (cp.tag == CP_METHODREF || cp.tag == CP_INTERFACE_METHODREF) {
+                        auto ref = e.cls.cp_member_ref(static_cast<uint16_t>(i));
+                        if (ref.valid()) state.note_bake_call(ref.owner, ref.name, ref.desc, noop);
+                    }
                 }
             }
         }
@@ -2172,6 +2682,15 @@ bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& 
         out.load_stats.classes_pruned = 0;
     }
 
+    if (state.saw_url_classloader && !state.baked_urls &&
+        extra.bake_mode == AotBakeMode::Auto && state.bake_inputs.size() >= 2) {
+        out.warnings.push_back(
+            "baked-plugins: URLClassLoader is referenced without loadClass/findClass; "
+            "keeping tree-shaking enabled on secondary positional JARs "
+            "(pass --bake-plugins to retain all classes for URL lookups)");
+    }
+
+    if (extra.jmod_classes_loaded_out) *extra.jmod_classes_loaded_out = state.jmod_loaded_count;
     if (!err_out.empty()) return false;
     out.load_stats.resources_embedded = out.resources.size();
     out.load_stats.load_ms = t.elapsed_ms();
