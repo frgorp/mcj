@@ -238,7 +238,7 @@ def render_cpu_savings(theme_name: str) -> str:
     top_y = 92
     row_h = 44
     chart_h = len(rows) * row_h
-    h = top_y + chart_h + 84
+    h = top_y + chart_h + 69
 
     out = svg_open(w, h, "CPU Time Saved: mcj vs. Baseline (user + sys, lower is better)", t)
     out.append(text_el(pad_l, 34, "CPU Time Saved: mcj vs. Baseline", fill=t["text"], size=16, weight="700"))
@@ -303,7 +303,6 @@ def render_cpu_savings(theme_name: str) -> str:
     out.append(text_el(pad_l, fy, "CPU time (user + sys, /usr/bin/time) — lower CPU time reduces CPU energy/power draw; hardware RAPL joules not separately sampled.", fill=t["muted"], size=10))
     out.append(text_el(pad_l, fy + 15, "Clamped mcj-nos (gc=2, ci=2) also cuts memories cold-build CPU 292.3 → 127.7 s (−56% vs unclamped JVM 17), OS threads 121 → 17, and hot RSS by 334 MB.", fill=t["muted"], size=10))
     out.append(text_el(pad_l, fy + 30, "*R8 mem154: 479.1 vs 641.9 s user-only (−25%); wall 154.4 vs 70.1 s. chrome_java voluntary context switches: 61.8k → 21.4k (−65% vs OpenJDK 23 C1).", fill=t["muted"], size=10))
-    out.append(text_el(pad_l, fy + 45, "External Chromium prototype pool harness (2,669 steps, clean Java+Kotlin+DEX+APK): 3.10× wall, 4.59× less CPU vs stock OpenJDK (not plotted above).", fill=t["muted"], size=10))
     out.append("</svg>\n")
     return "\n".join(out)
 

@@ -17,8 +17,8 @@ export MCJ_PLUGIN_CACHE="$t/plugin-cache"
 jdk=""
 for cand in "${JDK_HOME:-}" "${JAVA_HOME:-}" \
             "/usr/lib/jvm/java-21-openjdk-amd64" \
-            "$HOME/.cache/mulingo-toolchain/jdk-17" \
-           ; do
+            "/usr/lib/jvm/java-17-openjdk-amd64" \
+            "$HOME/.cache/mulingo-toolchain/jdk-17"; do
     if [[ -n "$cand" && -d "$cand/jmods" ]] && ls "$cand/jmods"/*.jmod >/dev/null 2>&1; then
         jdk="$cand"
         break

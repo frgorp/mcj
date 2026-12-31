@@ -791,7 +791,11 @@ def main() -> int:
                 ("synth-200 (200 files)", b200, ["--no-android"], []),
             ]
             # Optional SDL2 Android Java from sibling classicmac
-            sdl_dir = Path("../classicmac")
+            sdl_dir = (
+                Path(os.environ["CLASSICMAC_DIR"])
+                if os.environ.get("CLASSICMAC_DIR")
+                else Path(__file__).resolve().parents[3] / "classicmac"
+            )
             if sdl_dir.is_dir():
                 sdl_files = sorted(sdl_dir.glob("**/org/libsdl/app/*.java"))
                 if not sdl_files:

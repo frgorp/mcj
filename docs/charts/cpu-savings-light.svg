@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 572" width="880" height="572" role="img" aria-label="CPU Time Saved: mcj vs. Baseline (user + sys, lower is better)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 557" width="880" height="557" role="img" aria-label="CPU Time Saved: mcj vs. Baseline (user + sys, lower is better)">
   <title>CPU Time Saved: mcj vs. Baseline (user + sys, lower is better)</title>
-  <rect x="0.5" y="0.5" width="879" height="571" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+  <rect x="0.5" y="0.5" width="879" height="556" rx="12" fill="#ffffff" stroke="#d0d7de"/>
   <text x="28.0" y="34.0" fill="#1f2328" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" text-anchor="start">CPU Time Saved: mcj vs. Baseline</text>
   <text x="28.0" y="53.0" fill="#57606a" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">Lower is better · CPU time (user + sys, /usr/bin/time) normalized to baseline = 100%</text>
   <rect x="612" y="21" width="12" height="12" rx="3" fill="#0d9488"/>
@@ -101,5 +101,4 @@
   <text x="28.0" y="506.0" fill="#656d76" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">CPU time (user + sys, /usr/bin/time) — lower CPU time reduces CPU energy/power draw; hardware RAPL joules not separately sampled.</text>
   <text x="28.0" y="521.0" fill="#656d76" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">Clamped mcj-nos (gc=2, ci=2) also cuts memories cold-build CPU 292.3 → 127.7 s (−56% vs unclamped JVM 17), OS threads 121 → 17, and hot RSS by 334 MB.</text>
   <text x="28.0" y="536.0" fill="#656d76" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">*R8 mem154: 479.1 vs 641.9 s user-only (−25%); wall 154.4 vs 70.1 s. chrome_java voluntary context switches: 61.8k → 21.4k (−65% vs OpenJDK 23 C1).</text>
-  <text x="28.0" y="551.0" fill="#656d76" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">External Chromium prototype pool harness (2,669 steps, clean Java+Kotlin+DEX+APK): 3.10× wall, 4.59× less CPU vs stock OpenJDK (not plotted above).</text>
 </svg>

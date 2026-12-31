@@ -115,7 +115,7 @@ For checks, run the scripts under `tests/aot_plugins/` with a JDK 17+ on `PATH` 
 
 ### Highlights
 
-Measured on a many-core Linux `x86_64` host; every benchmark output is verified SHA-256 bit-exact and/or `dexdump`-clean. CPU-time bars report **`user + sys` CPU-seconds via `/usr/bin/time`** as a proxy for CPU compute energy (lower CPU time reduces CPU energy/power draw; hardware RAPL joules were not separately sampled). Regenerate all SVGs with `python3 scripts/gen_readme_charts.py`.
+All benchmarks compare matched runs on the same Linux `x86_64` machine and are verified SHA-256 bit-exact and/or `dexdump`-clean. CPU-time bars report **`user + sys` CPU-seconds via `/usr/bin/time`** as a proxy for CPU compute energy (lower CPU time reduces CPU energy/power draw; hardware RAPL joules were not separately sampled). Regenerate all SVGs with `python3 scripts/gen_readme_charts.py`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/aot-wall-time-dark.svg">
