@@ -38,6 +38,7 @@ add_executable(mcj
   src/native/aot_indy.cpp
   src/native/aot_llvm_bc.cpp
   src/native/aot_llvm_meta.cpp
+  src/native/aot_plugin.cpp
   src/native/aot_compiler.cpp
 )
 

@@ -166,6 +166,9 @@ struct AotOptions {
     std::string main_class;          // optional explicit main class (internal or dot name); overrides MANIFEST.MF
     std::string target = "host";     // "host" (native Linux x86_64) or "android-arm64" (Android NDK aarch64)
     std::string gc_mode = "stw";     // "stw" (-DMCJ_GC_MODE=1) or "none" (-DMCJ_GC_MODE=0)
+    bool allow_plugins = false;       // trusted, open-world host executable
+    std::string host_manifest;        // host ABI output
+    std::string plugin_host;          // host ABI input for a loadable plugin
     bool shared_lib = false;         // emit .so instead of executable
     bool emit_llvm_only = false;     // write merged generated LLVM IR (.ll) directly to output_path
     bool keep_ir = false;            // keep intermediate generated .ll files alongside binary

@@ -167,6 +167,12 @@ class AotContext {
 public:
     explicit AotContext(const AotProgram& program, AotOptFlags flags = {});
     const AotOptFlags opts;
+    // Set before analysis. Imported host classes are available for resolution,
+    // but the plugin's local numbering is never a runtime class ID.
+    bool open_world = false;
+    std::unordered_set<std::string> imports;
+    bool is_plugin() const { return open_world && !imports.empty(); }
+    int32_t class_id_limit() const { return next_cid_; } // exclusive, includes synthetic types
     mutable AotPassStats stats;
     static constexpr int32_t first_user_cid = 1000;
     size_t subtype_stride() const { return (topo_order_.size() + 7) / 8; }

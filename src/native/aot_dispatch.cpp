@@ -593,6 +593,18 @@ AotContext::CallTargets AotContext::analyze_virtual_targets(const std::string& o
         const std::string& name, const std::string& desc, const std::string& scope) const {
     const auto* declared = find_class(owner);
     if (!declared || find_builtin_class(owner)) return {};
+    if (open_world) {
+        // The host's current concrete subtypes cannot rule out a later
+        // override. Private calls are already handled separately.
+        const auto* impl = resolve_virtual_impl(owner, scope, name, desc);
+        if (!impl) return {};
+        for (const auto& m : impl->methods) {
+            if (m.name == name && m.descriptor == desc &&
+                ((declared->access_flags | m.access_flags) & ACC_FINAL) && is_method_compiled(*impl, m))
+                return {impl};
+        }
+        return {};
+    }
     if (declared->access_flags & ACC_INTERFACE) {
         MethodSigKey key{name, desc};
         if ((declared->access_flags & ACC_ANNOTATION) || sig_indy_lambdas_.count(key) ||
@@ -751,7 +763,14 @@ std::vector<const BuiltinMethodSpec*> AotContext::find_all_builtin_virtuals(cons
             bm->owner == "java/util/Map" || bm->owner == "java/lang/Comparable" ||
             bm->owner == "java/util/Comparator" || bm->owner == "java/lang/Runnable" ||
             bm->owner == "java/lang/AutoCloseable") return 1;
-        return 2;
+        // Open-world virtual calls include builtin-only signatures. Ensure
+        // URLClassLoader.loadClass precedes ClassLoader.loadClass, etc.
+        int rank = 2;
+        if (open_world) {
+            for (auto* c = find_builtin_class(bm->owner); c && !c->super_internal.empty();
+                 c = find_builtin_class(c->super_internal)) ++rank;
+        }
+        return rank;
     };
     std::stable_sort(res.begin(), res.end(), [&](const BuiltinMethodSpec* a, const BuiltinMethodSpec* b) {
         return specificity(a) > specificity(b);
@@ -1256,6 +1275,7 @@ void AotContext::build_dispatch_tables() {
     uses_annotations_ = false;
 
     for (const auto* c : topo_order_) {
+        if (is_plugin() && imports.contains(c->name)) continue;
         for (const auto& m : c->methods) {
             if (!is_method_compiled(*c, m)) continue;
             const auto& bc = m.code.bytecode;
@@ -1288,7 +1308,7 @@ void AotContext::build_dispatch_tables() {
                             ScopedVdispKey sk{pp_owner, n, dc};
                             vdisp_keys_.insert(sk);
                             vdisp_declared_owner_[sk] = pp_owner;
-                        } else if (user_virtual_sigs_.count(sig) || find_class(o) != nullptr) {
+                        } else if (open_world || user_virtual_sigs_.count(sig) || find_class(o) != nullptr) {
                             vdisp_keys_.insert({"", n, dc});
                         }
                     }
@@ -1308,7 +1328,7 @@ void AotContext::build_dispatch_tables() {
                 ScopedVdispKey sk{pp_owner, lam.impl_name, lam.impl_desc};
                 vdisp_keys_.insert(sk);
                 vdisp_declared_owner_[sk] = pp_owner;
-            } else if (user_virtual_sigs_.count(sig) || find_class(lam.impl_owner)) {
+            } else if (open_world || user_virtual_sigs_.count(sig) || find_class(lam.impl_owner)) {
                 vdisp_keys_.insert({"", lam.impl_name, lam.impl_desc});
             }
         }
@@ -1333,7 +1353,7 @@ void AotContext::build_dispatch_tables() {
         }
     }
     vdisp_list_.assign(vdisp_keys_.begin(), vdisp_keys_.end());
-    if (opts.subtype_bitmap) build_subtype_bitmap();
+    if (opts.subtype_bitmap && !is_plugin()) build_subtype_bitmap();
     if (opts.nothrow_frame) analyze_nothrow();
 }
 

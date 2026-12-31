@@ -1128,6 +1128,8 @@ std::string emit_class_id(LlvmTuEmitter& em, const LlvmLayoutTable& lay, const s
 bool emit_class_test(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
                      const std::string& name, const std::string& obj, const std::string& ci,
                      const std::string& slot, bool cast, const std::string& lp) {
+    // A plugin's class IDs are assigned at registration, not by this TU.
+    if (ctx.is_plugin()) return false;
     auto range = ctx.class_range(name);
     int32_t target = ctx.user_cid(name);
     bool bitmap = !ctx.subtype_bits().empty() && target && !ctx.find_builtin_class(name);
@@ -1146,6 +1148,14 @@ bool emit_class_test(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutT
         // Preorder intervals are cheaper for classes and cover both bounds
         // with one unsigned comparison. Interfaces have no such interval.
         ctx.stats.intervals.fetch_add(1, std::memory_order_relaxed);
+        // A later plugin subclass can lie outside a host preorder interval.
+        // Failed casts already consult the runtime; instanceof must too.
+        if (ctx.open_world && !cast) {
+            auto dynamic = em.next_reg();
+            em.body() << "  " << dynamic << " = icmp sge i32 " << id << ", " << ctx.class_id_limit() << "\n"
+                      << "  br i1 " << dynamic << ", label %" << miss << ", label %" << in_range << "\n"
+                      << in_range << ":\n";
+        }
         em.body() << "  " << offset << " = sub i32 " << id << ", " << range.first << "\n"
                   << "  " << match << " = icmp ult i32 " << offset << ", " << range.count << "\n";
     } else {
@@ -1175,7 +1185,7 @@ bool emit_class_test(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutT
         auto result = em.next_reg();
         em.body() << "  " << result << " = zext i1 " << match << " to i32\n";
         store_slot(em, slot, "I", result);
-        if (!range.count) {
+        if (!range.count || ctx.open_world) {
             em.body() << "  br label %" << done << "\n" << miss << ":\n";
             em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr");
             store_slot(em, slot, "I", llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp));

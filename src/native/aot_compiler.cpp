@@ -1,4 +1,5 @@
 #include "native/aot_compiler.h"
+#include "native/aot_plugin.h"
 #include "native/aot_verifier.h"
 #include "native/aot_dispatch.h"
 #include "native/aot_indy.h"
@@ -477,13 +478,14 @@ std::string locate_runtime_dir() {
     return "";
 }
 
-uint64_t hash_runtime_headers(const std::string& rt_dir) {
+uint64_t hash_runtime_headers(const std::string& rt_dir, bool include_sources = false) {
     std::vector<fs::path> hdrs;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(rt_dir, ec)) {
         if (!e.is_regular_file()) continue;
         std::string p = e.path().string();
-        if (ends_with(p, ".h") || ends_with(p, ".def") || ends_with(p, ".hpp")) {
+        if (ends_with(p, ".h") || ends_with(p, ".def") || ends_with(p, ".hpp") ||
+            (include_sources && ends_with(p, ".cpp"))) {
             hdrs.push_back(e.path());
         }
     }
@@ -658,11 +660,11 @@ struct ClassMethodSlice {
 } // namespace
 
 bool compile_program_to_native(
-    const AotProgram& program,
+    const AotProgram& input,
     const AotOptions& opts,
     std::string& err_out) {
     Timer t_total;
-    if (program.classes.empty()) {
+    if (input.classes.empty()) {
         err_out = "no classes provided for AOT compilation";
         return false;
     }
@@ -689,15 +691,28 @@ bool compile_program_to_native(
         return false;
     }
 
+    const bool plugin = !opts.plugin_host.empty();
+    const bool open_world = opts.allow_plugins || plugin;
+    AotPluginAbi abi;
+    AotProgram combined;
+    uint64_t rt_hdr_hash = hash_runtime_headers(rt_dir, open_world);
+    if (plugin) {
+        combined = input;
+        if (!abi.import_host(opts, rt_hdr_hash, combined, err_out)) return false;
+    }
+    const auto& program = plugin ? combined : input;
+
     // Pass 0 (fail-fast): JVMS §4.10 Pass 3 compile-time bytecode verification (0 runtime overhead)
     Timer t_verify;
-    if (!verify_aot_program(program, err_out)) {
+    if (!verify_aot_program(program, err_out, input.classes.size())) {
         return false;
     }
     double ms_verify = t_verify.elapsed_ms();
 
     // Pass 1 (early, fail-fast): Context, Indy discovery, closed-world forbidden API refusal & dep detection
     AotContext ctx(program, opts.opt_flags);
+    ctx.open_world = open_world;
+    for (const auto& [name, id] : abi.host_ids) ctx.imports.emplace(name);
     auto report_passes = [&] {
         if (!opts.stats) return;
         const auto& st = ctx.stats;
@@ -718,7 +733,7 @@ bool compile_program_to_native(
     if (!ctx.check_forbidden_apis(err_out)) {
         return false;
     }
-    bool needs_openssl = ctx.uses_openssl_crypto();
+    bool needs_openssl = opts.allow_plugins || ctx.uses_openssl_crypto();
 
     size_t hw_threads = std::thread::hardware_concurrency();
     if (hw_threads == 0) hw_threads = 4;
@@ -817,7 +832,15 @@ bool compile_program_to_native(
     }
     std::string layout_def_flags = gc_flag + (has_openssl ? " -DMCJ_HAS_OPENSSL=1" : " -DMCJ_HAS_OPENSSL=0");
     std::string rt_def_flags = layout_def_flags + ossl_inc_flag + cc_extra;
-    uint64_t rt_hdr_hash = hash_runtime_headers(rt_dir);
+    if (opts.allow_plugins) {
+        rt_def_flags += " -DMCJ_PLUGIN_HOST=1";
+        ld_extra += " -rdynamic -ldl";
+    } else if (plugin) {
+        // Bind generated helpers (including lambda factories, clinit, vdisp and
+        // class globals) to this DSO, never to a same-named host definition.
+        // Undefined references still resolve to host API/runtime exports.
+        ld_extra += " -Wl,-Bsymbolic";
+    }
 
     // Run TargetLayout probe + libmcj_rt.a check/build in parallel (skip libmcj_rt.a for --emit-llvm)
     Timer t_rt;
@@ -826,7 +849,7 @@ bool compile_program_to_native(
     std::string layout_err, rt_err;
     bool layout_ok = false, rt_ok = true;
 
-    if (opts.emit_llvm_only) {
+    if (opts.emit_llvm_only || plugin) {
         layout_ok = ensure_target_layout(rt_dir, clangxx_bin, gcc_dir_flag, layout_def_flags, rt_hdr_hash,
                                          opts, target_layout, layout_err);
     } else {
@@ -846,7 +869,12 @@ bool compile_program_to_native(
     Timer t_gen2;
     ctx.build_dispatch_tables();
     LlvmLayoutTable layout_table(ctx, target_layout);
-    std::string main_cls = ctx.resolve_main_class(opts.main_class);
+    if (open_world && !abi.prepare(opts, rt_hdr_hash, ctx, layout_table, err_out)) return false;
+    std::string main_cls = plugin ? "" : ctx.resolve_main_class(opts.main_class);
+    auto emit_meta = [&](LlvmTuEmitter& em, bool per_class) {
+        if (open_world) abi.emit(em, opts);
+        llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib, opts.embed_resources, per_class);
+    };
 
     // Single-file --emit-llvm / --emit-ir mode
     if (opts.emit_llvm_only) {
@@ -854,11 +882,12 @@ bool compile_program_to_native(
         llvm_emit_dispatch_preamble(em, ctx, layout_table);
         llvm_emit_vdisp_range(em, ctx, layout_table, 0, ctx.vdisp_count());
         for (const auto* c : ctx.topo_order()) {
+            if (plugin && ctx.imports.count(c->name)) continue;
             for (const auto& m : c->methods) {
                 if (ctx.is_method_compiled(*c, m)) llvm_emit_method_body(em, ctx, layout_table, *c, m);
             }
         }
-        llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib, opts.embed_resources, true);
+        emit_meta(em, true);
         std::string ll_src = em.finish();
         report_passes();
         if (!write_file_bytes(opts.output_path, reinterpret_cast<const uint8_t*>(ll_src.data()), ll_src.size())) {
@@ -869,7 +898,7 @@ bool compile_program_to_native(
     }
 
     // Decide single-TU vs LOC-budgeted sharded multi-TU pure LLVM IR emission
-    size_t nclasses = ctx.topo_order().size();
+    size_t nclasses = ctx.topo_order().size() - ctx.imports.size();
     size_t max_per_tu = opts.max_classes_per_tu > 0 ? size_t(opts.max_classes_per_tu) : 24;
     size_t loc_budget = opts.max_loc_per_tu > 0 ? size_t(opts.max_loc_per_tu) : 0;
 
@@ -882,6 +911,7 @@ bool compile_program_to_native(
 
     size_t total_cls_loc = 0;
     for (const auto* c : ctx.topo_order()) {
+        if (plugin && ctx.imports.count(c->name)) continue;
         total_cls_loc += est_meta_loc(*c);
         for (const auto& m : c->methods) {
             if (ctx.is_method_compiled(*c, m)) total_cls_loc += est_method_loc(m);
@@ -907,11 +937,12 @@ bool compile_program_to_native(
         llvm_emit_dispatch_preamble(em, ctx, layout_table);
         llvm_emit_vdisp_range(em, ctx, layout_table, 0, ctx.vdisp_count());
         for (const auto* c : ctx.topo_order()) {
+            if (plugin && ctx.imports.count(c->name)) continue;
             for (const auto& m : c->methods) {
                 if (ctx.is_method_compiled(*c, m)) llvm_emit_method_body(em, ctx, layout_table, *c, m);
             }
         }
-        llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib, opts.embed_resources, true);
+        emit_meta(em, true);
         GeneratedTu tu;
         tu.name = "aot_all.ll";
         tu.has_jni = em.has_jni();
@@ -933,6 +964,7 @@ bool compile_program_to_native(
         };
 
         for (const auto* c : ctx.topo_order()) {
+            if (plugin && ctx.imports.count(c->name)) continue;
             size_t mloc = est_meta_loc(*c);
             if (!cur_unit.empty() &&
                 ((eff_loc_budget > 0 && cur_loc + mloc > eff_loc_budget) ||
@@ -1021,7 +1053,7 @@ bool compile_program_to_native(
             LlvmTuEmitter em(target_triple, ctx);
             if (idx == 0) {
                 tus[idx].name = "aot_meta.ll";
-                llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib, opts.embed_resources, false);
+                emit_meta(em, false);
             } else if (idx <= n_disp) {
                 size_t di = idx - 1;
                 tus[idx].name = (n_disp == 1) ? "aot_dispatch.ll" : ("aot_dispatch_" + std::to_string(di) + ".ll");
@@ -1199,7 +1231,10 @@ bool compile_program_to_native(
     std::ostringstream ld_cmd;
     ld_cmd << "\"" << clangxx_bin << "\"" << gcc_dir_flag;
     for (const auto& tu : tus) ld_cmd << " \"" << tu.obj_path << "\"";
-    ld_cmd << " \"" << rt_lib_path << "\"" << ld_extra << " -o \"" << opts.output_path << "\"";
+    if (opts.allow_plugins) ld_cmd << " -Wl,--whole-archive";
+    if (!plugin) ld_cmd << " \"" << rt_lib_path << "\"";
+    if (opts.allow_plugins) ld_cmd << " -Wl,--no-whole-archive";
+    ld_cmd << ld_extra << " -o \"" << opts.output_path << "\"";
     std::string ld_out;
     bool ok = run_shell_cmd(ld_cmd.str(), ld_out);
     double ms_link = t_link.elapsed_ms();
@@ -1216,6 +1251,11 @@ bool compile_program_to_native(
         return false;
     }
 
+    if (opts.allow_plugins && !write_file_bytes_atomic(opts.host_manifest,
+            reinterpret_cast<const uint8_t*>(abi.manifest.data()), abi.manifest.size())) {
+        err_out = "cannot write host manifest: " + opts.host_manifest;
+        return false;
+    }
     if (opts.stats) {
         std::cerr << "[mcj aot] " << nclasses << " class(es)"
                   << " [" << tus.size() << " LLVM TU" << (tus.size() == 1 ? "" : "s")

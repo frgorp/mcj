@@ -2655,12 +2655,12 @@ bool should_verify_method(const AotProgram& prog, const ParsedClass& c, const Pa
 
 } // namespace
 
-bool verify_aot_program(const AotProgram& prog, std::string& err_out) {
+bool verify_aot_program(const AotProgram& prog, std::string& err_out, size_t definitions) {
     err_out.clear();
     if (prog.classes.empty()) return true;
 
     TypeHierarchy hier(prog);
-    const size_t ncls = prog.classes.size();
+    const size_t ncls = std::min(definitions, prog.classes.size());
     std::vector<std::string> errors(ncls);
     std::atomic<size_t> first_fail{std::numeric_limits<size_t>::max()};
 

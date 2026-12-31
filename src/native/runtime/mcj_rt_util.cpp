@@ -17,6 +17,10 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#ifdef MCJ_PLUGIN_HOST
+#include <unordered_set>
+extern bool mcj_plugin_services(McjObj* cl, const std::string& path, std::string& text);
+#endif
 
 // ===========================================================================
 // Internal Helpers & Concrete Container Structs
@@ -339,6 +343,13 @@ struct ListLockGuard {
 
 // Forward-declare LBQ internal hook from mcj_rt_concurrent.cpp
 } // namespace
+
+#ifdef MCJ_PLUGIN_HOST
+extern "C" McjTrampolineFn mcjc_plugin_lookup(McjObj* recv, const char* name, const char* desc) {
+    if (!recv) mcj_throw_npe();
+    return find_user_method_rec(recv->klass, name, desc);
+}
+#endif
 
 namespace mcj_rt_internal {
 bool is_lbq(McjObj* o);
@@ -8306,18 +8317,39 @@ McjObj* rt_StreamSupport_stream(McjObj* spl, int32_t /*parallel*/) {
     }
     return ns;
 }
+#ifdef MCJ_PLUGIN_HOST
 McjObj* rt_ServiceLoader_load_1(McjObj* service) {
+    return rt_ServiceLoader_load_2(service, nullptr);
+}
+McjObj* rt_ServiceLoader_load_2(McjObj* service, McjObj* cl) {
+#else
+McjObj* rt_ServiceLoader_load_1(McjObj* service) {
+#endif
     auto* list = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ServiceLoader);
     if (!service) return list;
     McjObj* sname_obj = rt_Class_getName(service);
     if (!sname_obj) return list;
     std::string res_path = "META-INF/services/" + static_cast<McjString*>(sname_obj)->to_utf8();
+#ifdef MCJ_PLUGIN_HOST
+    McjGcKeep keep_list(list), keep_loader(cl), keep_service(service);
+    std::unordered_set<std::string> seen;
+    std::string text;
+    if (!mcj_plugin_services(cl, res_path, text)) {
+        auto* is = rt_ClassLoader_getSystemResourceAsStream(mcj_str_from_utf8(res_path));
+        if (!is) return list;
+        auto* bytes = static_cast<McjByteArray*>(rt_InputStream_readAllBytes(is));
+        rt_InputStream_close(is);
+        if (!bytes || bytes->elems.empty()) return list;
+        text.assign(reinterpret_cast<const char*>(bytes->elems.data()), bytes->elems.size());
+    }
+#else
     McjObj* is = rt_ClassLoader_getSystemResourceAsStream(mcj_str_from_utf8(res_path));
     if (!is) return list;
     auto* bytes = static_cast<McjByteArray*>(rt_InputStream_readAllBytes(is));
     rt_InputStream_close(is);
     if (!bytes) return list;
     std::string text(reinterpret_cast<const char*>(bytes->elems.data()), bytes->elems.size());
+#endif
     std::istringstream iss(text);
     std::string line;
     while (std::getline(iss, line)) {
@@ -8329,7 +8361,13 @@ McjObj* rt_ServiceLoader_load_1(McjObj* service) {
         if (a >= b) continue;
         std::string impl = line.substr(a, b - a);
         try {
+#ifdef MCJ_PLUGIN_HOST
+            if (!seen.insert(impl).second) continue;
+            McjObj* cls = rt_Class_forName_ZCL(mcj_str_from_utf8(impl), 0, cl);
+            if (!rt_Class_isAssignableFrom(service, cls)) continue;
+#else
             McjObj* cls = rt_Class_forName(mcj_str_from_utf8(impl));
+#endif
             McjObj* ctor = rt_Class_getDeclaredConstructor(cls, nullptr);
             McjObj* inst = rt_Constructor_newInstance(ctor, nullptr);
             if (inst) { McjGcDeferGuard _gd; list->items.push_back(inst); }
@@ -8339,9 +8377,11 @@ McjObj* rt_ServiceLoader_load_1(McjObj* service) {
     }
     return list;
 }
+#ifndef MCJ_PLUGIN_HOST
 McjObj* rt_ServiceLoader_load_2(McjObj* service, McjObj* /*cl*/) {
     return rt_ServiceLoader_load_1(service);
 }
+#endif
 
 // ConcurrentHashMap.KeySetView & ConcurrentSkipListMap/Set & ConcurrentLinkedDeque
 McjObj* rt_CHM_keySetView(McjObj* self) {

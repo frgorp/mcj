@@ -281,7 +281,11 @@ McjString* McjClass::j_toString() {
     return mcj_str_from_utf8(std::string("class ") + target->dot_name);
 }
 
+#ifdef MCJ_PLUGIN_HOST
+static McjObj* registered_class(McjObj* name) {
+#else
 McjObj* rt_Class_forName(McjObj* name) {
+#endif
     mcj_check_null(name);
     std::string dot = static_cast<McjString*>(name)->to_utf8();
     std::string internal = dot;
@@ -293,9 +297,31 @@ McjObj* rt_Class_forName(McjObj* name) {
     return mcj_get_class_obj(ci);
 }
 
+#ifdef MCJ_PLUGIN_HOST
+McjObj* rt_Class_forName(McjObj* name) {
+    return rt_Class_forName_ZCL(name, 1, nullptr);
+}
+
+McjObj* rt_Class_forName_ZCL(McjObj* name, int32_t init, McjObj* cl) {
+    auto* cls = rt_ClassLoader_loadClass(cl, name);
+    if (init) {
+        // Generated <clinit> trampolines run the thread-safe one-time guard.
+        auto* ci = as_ci(cls);
+        for (uint32_t i = 0; i < ci->method_count; ++i) {
+            const auto& m = ci->methods[i];
+            if (m.invoke && !std::strcmp(m.name, "<clinit>") && !std::strcmp(m.desc, "()V")) {
+                m.invoke(nullptr, nullptr, 0);
+                break;
+            }
+        }
+    }
+    return cls;
+}
+#else
 McjObj* rt_Class_forName_ZCL(McjObj* name, int32_t /*init*/, McjObj* /*cl*/) {
     return rt_Class_forName(name);
 }
+#endif
 
 McjObj* rt_Class_getName(McjObj* self) {
     return mcj_str_from_utf8(as_ci(self)->dot_name);
@@ -614,9 +640,17 @@ McjObj* rt_ClassLoader_getSystemResourceAsStream(McjObj* name_obj) {
     return rt_ClassLoader_getResourceAsStream(nullptr, name_obj);
 }
 
+#ifdef MCJ_PLUGIN_HOST
+McjObj* rt_ClassLoader_loadClass(McjObj* self, McjObj* name_obj) {
+    if (self && self->klass == &MCJ_CLS_java_net_URLClassLoader)
+        return rt_URLClassLoader_loadClass(self, name_obj);
+    return registered_class(name_obj);
+}
+#else
 McjObj* rt_ClassLoader_loadClass(McjObj* /*self*/, McjObj* name_obj) {
     return rt_Class_forName(name_obj);
 }
+#endif
 
 // ===========================================================================
 // 3. java.lang.reflect.Array

@@ -301,6 +301,50 @@ std::string infer_anno_val_desc_ll(const ParsedAnnoValue& v) {
     return "Ljava/lang/Object;";
 }
 
+// Convert McjSlot[] to native arguments, then pack the result in a single slot.
+// Both ordinary methods and SAMs may escape into an independently compiled DSO.
+void emit_trampoline_call(LlvmTuEmitter& em, const std::string& fn, const std::string& desc, bool is_stat) {
+    auto mp = parse_method_param_descs(desc);
+    std::string ret = parse_method_return_desc(desc);
+    std::string rty = llvm_type_for_desc(ret);
+    em.decl_fn(fn, rty, llvm_params_sig(mp, !is_stat));
+    std::string args_ir;
+    bool first = true;
+    if (!is_stat) { args_ir = "ptr %self"; first = false; }
+    for (size_t pi = 0; pi < mp.size(); ++pi) {
+        if (!first) args_ir += ", ";
+        std::string pty = llvm_type_for_desc(mp[pi]);
+        std::string ap = em.next_reg(), av = em.next_reg();
+        em.body() << "  " << ap << " = getelementptr inbounds i64, ptr %args, i64 " << pi << "\n"
+                  << "  " << av << " = load " << pty << ", ptr " << ap
+                  << ", align " << llvm_align_for_desc(mp[pi]) << "\n";
+        args_ir += pty + " " + av;
+        first = false;
+    }
+    if (ret == "V") {
+        em.body() << "  call void @" << fn << "(" << args_ir << ")\n  ret i64 0\n}\n\n";
+    } else {
+        std::string rv = em.next_reg();
+        em.body() << "  " << rv << " = call " << rty << " @" << fn << "(" << args_ir << ")\n";
+        if (rty == "i64") {
+            em.body() << "  ret i64 " << rv << "\n}\n\n";
+        } else if (rty == "i32") {
+            std::string r64 = em.next_reg();
+            em.body() << "  " << r64 << " = zext i32 " << rv << " to i64\n  ret i64 " << r64 << "\n}\n\n";
+        } else if (rty == "float") {
+            std::string ri = em.next_reg(), r64 = em.next_reg();
+            em.body() << "  " << ri << " = bitcast float " << rv << " to i32\n"
+                      << "  " << r64 << " = zext i32 " << ri << " to i64\n  ret i64 " << r64 << "\n}\n\n";
+        } else if (rty == "double") {
+            std::string r64 = em.next_reg();
+            em.body() << "  " << r64 << " = bitcast double " << rv << " to i64\n  ret i64 " << r64 << "\n}\n\n";
+        } else {
+            std::string r64 = em.next_reg();
+            em.body() << "  " << r64 << " = ptrtoint ptr " << rv << " to i64\n  ret i64 " << r64 << "\n}\n\n";
+        }
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -531,46 +575,7 @@ void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const Ll
                 em.body() << "  call void @" << clinit_sym << "()\n  ret i64 0\n}\n\n";
             } else {
                 if (is_stat) em.body() << "  call void @" << clinit_sym << "()\n";
-                auto mp = parse_method_param_descs(m.descriptor);
-                std::string ret = parse_method_return_desc(m.descriptor);
-                std::string rty = llvm_type_for_desc(ret);
-                std::string fn = aot_fn_name(c->name, m.name, m.descriptor);
-                em.decl_fn(fn, rty, llvm_params_sig(mp, !is_stat));
-                std::string args_ir;
-                bool first = true;
-                if (!is_stat) { args_ir = "ptr %self"; first = false; }
-                for (size_t pi = 0; pi < mp.size(); ++pi) {
-                    if (!first) args_ir += ", ";
-                    std::string pty = llvm_type_for_desc(mp[pi]);
-                    std::string ap = em.next_reg(), av = em.next_reg();
-                    em.body() << "  " << ap << " = getelementptr inbounds i64, ptr %args, i64 " << pi << "\n"
-                              << "  " << av << " = load " << pty << ", ptr " << ap
-                              << ", align " << llvm_align_for_desc(mp[pi]) << "\n";
-                    args_ir += pty + " " + av;
-                    first = false;
-                }
-                if (ret == "V") {
-                    em.body() << "  call void @" << fn << "(" << args_ir << ")\n  ret i64 0\n}\n\n";
-                } else {
-                    std::string rv = em.next_reg();
-                    em.body() << "  " << rv << " = call " << rty << " @" << fn << "(" << args_ir << ")\n";
-                    if (rty == "i64") {
-                        em.body() << "  ret i64 " << rv << "\n}\n\n";
-                    } else if (rty == "i32") {
-                        std::string r64 = em.next_reg();
-                        em.body() << "  " << r64 << " = zext i32 " << rv << " to i64\n  ret i64 " << r64 << "\n}\n\n";
-                    } else if (rty == "float") {
-                        std::string ri = em.next_reg(), r64 = em.next_reg();
-                        em.body() << "  " << ri << " = bitcast float " << rv << " to i32\n"
-                                  << "  " << r64 << " = zext i32 " << ri << " to i64\n  ret i64 " << r64 << "\n}\n\n";
-                    } else if (rty == "double") {
-                        std::string r64 = em.next_reg();
-                        em.body() << "  " << r64 << " = bitcast double " << rv << " to i64\n  ret i64 " << r64 << "\n}\n\n";
-                    } else {
-                        std::string r64 = em.next_reg();
-                        em.body() << "  " << r64 << " = ptrtoint ptr " << rv << " to i64\n  ret i64 " << r64 << "\n}\n\n";
-                    }
-                }
+                emit_trampoline_call(em, aot_fn_name(c->name, m.name, m.descriptor), m.descriptor, is_stat);
             }
             tr_ptrs[mi] = "@" + tsym;
         }
@@ -616,7 +621,7 @@ void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const Ll
     std::string dot_s = em.intern_cstr(slash_to_dot(c->name));
     em.mark_defined_global(ci_sym);
     em.body() << "@" << ci_sym << " = global %McjClassInfo {\n"
-              << "  i32 " << ctx.user_cid(c->name) << ", ptr " << name_s << ", ptr " << dot_s
+              << "  i32 " << (!ctx.is_plugin() ? ctx.user_cid(c->name) : 0) << ", ptr " << name_s << ", ptr " << dot_s
               << ", i32 " << cls_flags << ",\n"
               << "  ptr " << super_ptr << ", ptr " << ifaces_ptr << ", i32 " << c->interfaces.size() << ",\n"
               << "  ptr null, ptr null, i8 0, i8 0,\n"
@@ -654,8 +659,9 @@ void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const Ll
                                         "ptr " + cs + ", i64 " + std::to_string(sval.size()), "");
         em.body() << "  store ptr " << sr << ", ptr @" << sf << ", align 8\n";
     }
-    em.decl_fn("mcjc_register_class", "void", "ptr");
-    em.body() << "  call void @mcjc_register_class(ptr @" << ci_sym << ")\n";
+    const char* reg = !ctx.is_plugin() ? "mcjc_register_class" : "mcjc_register_dynamic_class";
+    em.decl_fn(reg, "void", "ptr");
+    em.body() << "  call void @" << reg << "(ptr @" << ci_sym << ")\n";
 
     auto bit = ctx.anno_bindings_by_class().find(c->name);
     if (bit != ctx.anno_bindings_by_class().end() && !bit->second.empty()) {
@@ -854,18 +860,39 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
         std::string lhooks = emit_hooks_struct_global(em, "g_hooks_lam_" + std::to_string(lam.id),
                                                       MCJ_BK_OBJ, ll.ref_offsets, lslots);
 
+        std::string methods = "null";
+        size_t method_count = 0;
+        if (ctx.open_world) {
+            method_count = 1 + lam.bridges.size();
+            methods = "@g_methods_lam_" + std::to_string(lam.id);
+            std::ostringstream entries;
+            for (size_t mi = 0; mi < method_count; ++mi) {
+                const auto& name = mi ? lam.bridges[mi-1].name : lam.sam_name;
+                const auto& desc = mi ? lam.bridges[mi-1].desc : lam.sam_desc;
+                const auto fn = aot_lambda_sam_fn_name(lam.id, mi-1);
+                const auto tr = "tr_lam_" + std::to_string(lam.id) + "_" + std::to_string(mi);
+                em.reset_regs();
+                em.body() << "define internal i64 @" << tr << "(ptr %self, ptr %args, i32 %argc) uwtable {\nentry:\n";
+                emit_trampoline_call(em, fn, desc, false);
+                if (mi) entries << ", ";
+                entries << "%McjMethodInfo { ptr " << em.intern_cstr(name) << ", ptr " << em.intern_cstr(desc)
+                        << ", i32 " << (ACC_PUBLIC | ACC_FINAL) << ", ptr @" << tr << " }";
+            }
+            em.body() << methods << " = internal constant [" << method_count << " x %McjMethodInfo] ["
+                      << entries.str() << "], align 8\n";
+        }
         std::string lci = aot_lambda_ci_name(lam.id);
         std::string lname_s = em.intern_cstr(lam.synthetic_name);
         std::string ldot_s = em.intern_cstr(slash_to_dot(lam.synthetic_name));
         em.decl_global("MCJ_CLS_java_lang_Object", "%McjClassInfo", true);
         em.mark_defined_global(lci);
         em.body() << "@" << lci << " = global %McjClassInfo {\n"
-                  << "  i32 " << lam.cls_id << ", ptr " << lname_s << ", ptr " << ldot_s
+                  << "  i32 " << (!ctx.is_plugin() ? lam.cls_id : 0) << ", ptr " << lname_s << ", ptr " << ldot_s
                   << ", i32 " << (ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC) << ",\n"
                   << "  ptr @MCJ_CLS_java_lang_Object, ptr " << ifaces_ptr << ", i32 " << all_ifaces.size() << ",\n"
                   << "  ptr null, ptr null, i8 0, i8 0,\n"
                   << "  i64 " << ll.total_size << ", ptr null, ptr null,\n"
-                  << "  ptr null, i32 0, ptr null, i32 0,\n"
+                  << "  ptr null, i32 0, ptr " << methods << ", i32 " << method_count << ",\n"
                   << "  ptr null, ptr " << lhooks << "\n"
                   << "}, align 8\n";
 
@@ -1013,7 +1040,7 @@ void llvm_emit_anno_preamble(LlvmTuEmitter& em, const AotContext& ctx, const Llv
         em.decl_global("MCJ_CLS_java_lang_Object", "%McjClassInfo", true);
         em.mark_defined_global(aci_sym);
         em.body() << "@" << aci_sym << " = global %McjClassInfo {\n"
-                  << "  i32 " << at.cls_id << ", ptr " << sn_s << ", ptr " << sd_s
+                  << "  i32 " << (!ctx.is_plugin() ? at.cls_id : 0) << ", ptr " << sn_s << ", ptr " << sd_s
                   << ", i32 " << (ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC) << ",\n"
                   << "  ptr @MCJ_CLS_java_lang_Object, ptr @" << aif_sym << ", i32 2,\n"
                   << "  ptr null, ptr null, i8 0, i8 0,\n"
@@ -1040,7 +1067,7 @@ struct VdispCase {
     std::string label;
     std::string target_fn; // non-empty for normal call
     int kind = 0;          // 0=normal fn call, 1=anno annotationType(), 2=anno attr getter
-    int32_t anno_id = 0;
+    int32_t synthetic_id = 0; // lambda or annotation index
     uint32_t attr_off = 0;
     bool attr_is_array = false;
     std::string anno_internal;
@@ -1055,6 +1082,43 @@ void emit_dispatch_tail(LlvmTuEmitter& em, const std::string& rty, const std::st
         em.body() << "  " << rv << " = tail call " << rty << " " << callee << "(" << args << ")\n"
                   << "  ret " << rty << " " << rv << "\n";
     }
+}
+
+// A dynamically loaded receiver may override any user or builtin method. Use
+// the reflection trampoline ABI (one 8-byte slot per argument, not per JVM
+// stack word), then fall through to the builtin paths for inherited methods.
+void emit_plugin_fallback(LlvmTuEmitter& em, const AotContext& ctx, const ScopedVdispKey& vk,
+                          const std::vector<std::string>& params, const std::string& rty) {
+    const int32_t limit = ctx.is_plugin() ? AotContext::first_user_cid : ctx.class_id_limit();
+    em.decl_fn("mcjc_plugin_lookup", "ptr", "ptr, ptr, ptr");
+    em.body() << "  %dynamic = icmp sge i32 %cid, " << limit << "\n"
+              << "  br i1 %dynamic, label %plugin_lookup, label %builtin\n"
+              << "plugin_lookup:\n"
+              << "  %trampoline = call ptr @mcjc_plugin_lookup(ptr %self, ptr " << em.intern_cstr(vk.name)
+              << ", ptr " << em.intern_cstr(vk.desc) << ")\n"
+              << "  %resolved = icmp ne ptr %trampoline, null\n"
+              << "  br i1 %resolved, label %plugin_call, label %builtin\n"
+              << "plugin_call:\n";
+    if (!params.empty()) {
+        em.body() << "  %args = alloca i64, i32 " << params.size() << ", align 8\n";
+        for (size_t i = 0; i < params.size(); ++i) {
+            auto p = em.next_reg();
+            em.body() << "  " << p << " = getelementptr inbounds i64, ptr %args, i32 " << i << "\n"
+                      << "  store " << llvm_type_for_desc(params[i]) << " %a" << i << ", ptr " << p << ", align 8\n";
+        }
+    }
+    em.body() << "  %raw = call i64 %trampoline(ptr %self, ptr " << (params.empty() ? "null" : "%args")
+              << ", i32 " << params.size() << ")\n";
+    if (rty == "void") em.body() << "  ret void\n";
+    else if (rty == "i64") em.body() << "  ret i64 %raw\n";
+    else {
+        if (rty == "ptr") em.body() << "  %res = inttoptr i64 %raw to ptr\n";
+        else if (rty == "double") em.body() << "  %res = bitcast i64 %raw to double\n";
+        else if (rty == "float") em.body() << "  %bits = trunc i64 %raw to i32\n  %res = bitcast i32 %bits to float\n";
+        else em.body() << "  %res = trunc i64 %raw to i32\n";
+        em.body() << "  ret " << rty << " %res\n";
+    }
+    em.body() << "builtin:\n";
 }
 
 // Only ordinary calls have a uniform ABI. Leave annotation proxy actions in
@@ -1118,7 +1182,8 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
 
         em.mark_defined_fn(vd_sym);
         em.reset_regs();
-        em.body() << "define " << rty << " @" << vd_sym << "(ptr %self";
+        const bool plugin = ctx.is_plugin();
+        em.body() << (plugin ? "define hidden " : "define ") << rty << " @" << vd_sym << "(ptr %self";
         for (size_t i = 0; i < params.size(); ++i) {
             em.body() << ", " << llvm_type_for_desc(params[i]) << " %a" << i;
         }
@@ -1154,7 +1219,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         std::unordered_set<int32_t> seen_cids;
 
         MethodSigKey sig_key{vk.name, vk.desc};
-        if (auto sdit = ctx.sig_defining_classes().find(sig_key); sdit != ctx.sig_defining_classes().end()) {
+        if (auto sdit = ctx.sig_defining_classes().find(sig_key); !plugin && sdit != ctx.sig_defining_classes().end()) {
             std::vector<const ParsedClass*> cand_classes;
             const auto& csub_map = ctx.concrete_subtypes_of();
             if (sdit->second.size() == 1) {
@@ -1191,7 +1256,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     if (!seen_cids.insert(lam.cls_id).second) continue;
                     std::string fn = aot_lambda_sam_fn_name(lam.id, bi);
                     em.decl_fn(fn, rty, param_sig);
-                    cases.push_back({lam.cls_id, "c_" + std::to_string(lam.cls_id), fn, 0, 0, 0, false, ""});
+                    cases.push_back({lam.cls_id, "c_" + std::to_string(lam.cls_id), fn, 0, lam.id, 0, false, ""});
                 }
             }
             if (auto ldit = ctx.sig_indy_defaults().find(sig_key); ldit != ctx.sig_indy_defaults().end()) {
@@ -1200,12 +1265,12 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     if (!seen_cids.insert(lam.cls_id).second) continue;
                     std::string fn = aot_fn_name(def_impl->name, vk.name, vk.desc);
                     em.decl_fn(fn, rty, param_sig);
-                    cases.push_back({lam.cls_id, "c_" + std::to_string(lam.cls_id), fn, 0, 0, 0, false, ""});
+                    cases.push_back({lam.cls_id, "c_" + std::to_string(lam.cls_id), fn, 0, lam.id, 0, false, ""});
                 }
             }
         }
 
-        if (try_emit_flat_vtable(em, ctx, vi, cases, rty, call_args)) cases.clear();
+        if (!plugin && try_emit_flat_vtable(em, ctx, vi, cases, rty, call_args)) cases.clear();
 
         if (vk.scope_pkg.empty()) {
             if (!ctx.anno_types().empty()) {
@@ -1227,7 +1292,20 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
         }
 
-        if (!cases.empty()) {
+        if (plugin && !cases.empty()) {
+            // Annotation proxies lack reflection trampolines. Identify local
+            // lambdas and annotation proxies by address, never compile-time ID.
+            for (const auto& ci : cases) {
+                auto sym = ci.kind == 0 ? aot_lambda_ci_name(ci.synthetic_id)
+                                       : "g_ci_anno_" + std::to_string(ci.synthetic_id);
+                em.decl_global(sym, "%McjClassInfo");
+                auto hit = em.next_reg();
+                em.body() << "  " << hit << " = icmp eq ptr %klass, @" << sym << "\n"
+                          << "  br i1 " << hit << ", label %" << ci.label << ", label %next_" << ci.label << "\n"
+                          << "next_" << ci.label << ":\n";
+            }
+            em.body() << "  br label %def\n";
+        } else if (!cases.empty()) {
             em.body() << "  switch i32 %cid, label %def [\n";
             for (const auto& ci : cases) {
                 em.body() << "    i32 " << ci.cid << ", label %" << ci.label << "\n";
@@ -1240,7 +1318,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             if (ci.kind == 0) {
                 emit_dispatch_tail(em, rty, "@" + ci.target_fn, call_args);
             } else if (ci.kind == 1) {
-                std::string tg = "g_anno_target_ci_" + std::to_string(ci.anno_id);
+                std::string tg = "g_anno_target_ci_" + std::to_string(ci.synthetic_id);
                 em.decl_global(tg, "ptr", false);
                 em.decl_fn("mcjc_get_class_obj", "ptr", "ptr");
                 std::string t0 = em.next_reg(), is_n = em.next_reg();
@@ -1282,6 +1360,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
 
         // Default: builtin polymorphic fallbacks
         if (!cases.empty()) em.body() << "def:\n";
+        if (ctx.open_world) emit_plugin_fallback(em, ctx, vk, params, rty);
         auto bms = ctx.find_all_builtin_virtuals(vk.name, vk.desc);
         // Overloaded collection signatures (e.g. size, isEmpty) can require
         // dozens of instanceof probes. Cache only successful builtin fallback
@@ -1377,7 +1456,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     }
     if (emit_per_class_meta) {
         for (const auto* c : ctx.topo_order()) {
-            llvm_emit_class_metadata(em, ctx, lay, *c);
+            if (!ctx.is_plugin() || !ctx.imports.count(c->name)) llvm_emit_class_metadata(em, ctx, lay, *c);
         }
     }
 
@@ -1567,11 +1646,12 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         em.body() << "  call void @mcjc_register_resources(ptr @" << res_sym
                   << ", i64 " << ctx.program().resources.size() << ")\n";
     }
-    em.decl_fn("mcjc_register_class", "void", "ptr");
+    const char* reg = !ctx.is_plugin() ? "mcjc_register_class" : "mcjc_register_dynamic_class";
+    em.decl_fn(reg, "void", "ptr");
     for (const auto& lam : ctx.indy_lambdas()) {
         std::string lci = aot_lambda_ci_name(lam.id);
         em.decl_global(lci, "%McjClassInfo", false);
-        em.body() << "  call void @mcjc_register_class(ptr @" << lci << ")\n";
+        em.body() << "  call void @" << reg << "(ptr @" << lci << ")\n";
     }
     if (!ctx.anno_types().empty()) {
         for (const auto& at : ctx.anno_types()) {
@@ -1588,7 +1668,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
                       << "  store ptr " << ci_val << ", ptr @" << aif_g << ", align 8\n"
                       << "  " << gp1 << " = getelementptr inbounds ptr, ptr @" << aif_g << ", i64 1\n"
                       << "  store ptr " << ann_ci << ", ptr " << gp1 << ", align 8\n"
-                      << "  call void @mcjc_register_class(ptr @" << aci_g << ")\n";
+                      << "  call void @" << reg << "(ptr @" << aci_g << ")\n";
         }
         for (const auto& at : ctx.anno_types()) {
             if (at.has_inherited) {
@@ -1608,11 +1688,27 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         }
     }
     for (const auto* c : ctx.topo_order()) {
+        if (ctx.is_plugin() && ctx.imports.count(c->name)) continue;
         std::string ifn = "mcj_init_cls_" + aot_mangle(c->name);
         em.decl_fn(ifn, "void", "");
         em.body() << "  call void @" << ifn << "()\n";
     }
     em.body() << "  ret void\n}\n\n";
+
+    if (ctx.is_plugin()) {
+        // Keep the DSO resident: the host retains static roots and method pointers.
+        em.body() << "@mcj_plugin_register = alias void (), ptr @mcj_program_init\n";
+        const auto n = ctx.topo_order().size() - ctx.imports.size();
+        em.body() << "@plugin_classes = internal constant [" << n + 1 << " x ptr] [";
+        for (const auto* c : ctx.topo_order()) {
+            if (ctx.is_plugin() && ctx.imports.count(c->name)) continue;
+            auto ci = aot_ci_name(c->name);
+            em.decl_global(ci, "%McjClassInfo", false);
+            em.body() << "ptr @" << ci << ", ";
+        }
+        em.body() << "ptr null]\ndefine ptr @mcj_plugin_classes() { ret ptr @plugin_classes }\n";
+        return;
+    }
 
     // 4. Program entry point: main(i32, ptr) or dso_local mcj_aot_main()
     if (!main_cls.empty()) {

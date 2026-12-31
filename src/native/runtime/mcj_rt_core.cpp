@@ -3428,12 +3428,20 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_locks_ReentrantReadWriteLock_
 // ===========================================================================
 namespace {
 
+#ifdef MCJ_PLUGIN_HOST
+extern "C" int32_t mcj_host_class_limit();
+#endif
 struct ClassRegistry {
     std::mutex mu;
     std::unordered_map<std::string, const McjClassInfo*> by_internal;
     std::unordered_map<std::string, const McjClassInfo*> by_dot;
     std::unordered_map<const McjClassInfo*, const McjClassInfo*> array_of;
+#ifdef MCJ_PLUGIN_HOST
+    // Allocate stubs, array mirrors and plugins from one disjoint range.
+    std::atomic<int32_t> dynamic_cid{mcj_host_class_limit()};
+#else
     std::atomic<int32_t> dynamic_cid{900000};
+#endif
     bool initialized = false;
 
     void init_builtins_locked() {
@@ -3680,6 +3688,13 @@ static std::string dot_to_internal(std::string_view in) {
 }
 
 } // namespace
+
+#ifdef MCJ_PLUGIN_HOST
+extern "C" void mcjc_register_dynamic_class(McjClassInfo* ci) {
+    ci->cls_id = class_registry().dynamic_cid.fetch_add(1, std::memory_order_relaxed);
+    mcj_register_class(ci);
+}
+#endif
 
 void mcj_register_class(const McjClassInfo* ci) {
     if (!ci) return;
