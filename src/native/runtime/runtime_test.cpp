@@ -2454,6 +2454,159 @@ void test_phase_b5() {
         }
         rt_System_gc();
     }
+
+    // b6b-4: 16-thread stress for IdentityHashMap seqlock reads, sharded ConcurrentHashMap,
+    // CHM.newKeySet(), and ConcurrentKeyGuard waiter-gated computeIfAbsent/merge under GC.
+    {
+        struct CountingFn : McjObj {
+            std::atomic<int> calls{0};
+            CountingFn() : McjObj(&MCJ_CLS_java_util_function_Function) {}
+            McjObj* j_apply(McjObj* k) override {
+                calls.fetch_add(1, std::memory_order_relaxed);
+                return k;
+            }
+        };
+        struct SumBiFn : McjObj {
+            SumBiFn() : McjObj(&MCJ_CLS_java_util_function_BiFunction) {}
+            McjObj* j_biApply(McjObj* a, McjObj* b) override {
+                return rt_Integer_valueOf_I(rt_Number_intValue(a) + rt_Number_intValue(b));
+            }
+        };
+        struct ReentrantKey : McjObj {
+            McjObj* map = nullptr;
+            int32_t id = 0;
+            ReentrantKey(McjObj* m, int32_t i) : McjObj(&MCJ_CLS_java_lang_Object), map(m), id(i) {}
+            int32_t j_hashCode() override { return 42; } // force hash collision on same shard
+            bool j_equals(McjObj* o) override {
+                if (this == o) return true;
+                auto* rk = dynamic_cast<ReentrantKey*>(o);
+                if (!rk) return false;
+                // Re-entrant read of same map inside equals must never deadlock.
+                (void)rt_Map_containsKey(map, S("other"));
+                return id == rk->id;
+            }
+            void mcj_trace(McjGcVisitor& v) override { v.visit(map); }
+        };
+
+        constexpr int kThreads = 16;
+        constexpr int kKeys = 256;
+        auto* id_keys = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, kKeys);
+        auto* id_vals = mcj_new_obj_array(&MCJ_CLS_java_lang_Integer, kKeys);
+        McjObj* ihm = mcj_new_IdentityHashMap();
+        McjObj* ihm_set = rt_Collections_newSetFromMap(mcj_new_IdentityHashMap());
+        McjObj* chm = mcj_new_ConcurrentHashMap();
+        McjObj* kset = rt_CHM_newKeySet();
+        auto* cfn = mcj_alloc<CountingFn>();
+        auto* sfn = mcj_alloc<SumBiFn>();
+        McjObj* def_obj = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+        McjObj* hot_key = S("hot-key");
+        McjGcKeep _kik(id_keys), _kiv(id_vals), _kihm(ihm), _kihms(ihm_set),
+                  _kchm(chm), _kks(kset), _kcfn(cfn), _ksfn(sfn), _kdef(def_obj), _khk(hot_key);
+        for (int i = 0; i < kKeys; ++i) {
+            id_keys->elems[static_cast<size_t>(i)] = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
+            id_vals->elems[static_cast<size_t>(i)] = rt_Integer_valueOf_I(1000 + i);
+        }
+        // Null key support in IdentityHashMap via seqlock read.
+        rt_Map_put(ihm, nullptr, id_vals->elems[0]);
+        CHECK(rt_Map_get(ihm, nullptr) == id_vals->elems[0]);
+        CHECK(rt_Map_containsKey(ihm, nullptr) == 1);
+        CHECK(rt_Map_getOrDefault(ihm, def_obj, def_obj) == def_obj);
+        rt_Map_remove(ihm, nullptr);
+
+        // Re-entrant equals + collision on sharded CHM.
+        auto* rk1 = mcj_alloc<ReentrantKey>(chm, 1);
+        auto* rk2 = mcj_alloc<ReentrantKey>(chm, 2);
+        auto* rk1b = mcj_alloc<ReentrantKey>(chm, 1);
+        McjGcKeep _kr1(rk1), _kr2(rk2), _kr1b(rk1b);
+        rt_Map_put(chm, rk1, S("v1"));
+        rt_Map_put(chm, rk2, S("v2"));
+        CHECK_EQ_STR(rt_Map_get(chm, rk1b), "v1");
+        CHECK_EQ_STR(rt_Map_get(chm, rk2), "v2");
+        rt_Map_remove(chm, rk1);
+        rt_Map_remove(chm, rk2);
+
+        std::atomic<int> err{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                // IdentityHashMap: 2 writers + 14 concurrent seqlock readers
+                for (int r = 0; r < 800; ++r) {
+                    int idx = (r * 7 + t) & (kKeys - 1);
+                    McjObj* k = id_keys->elems[static_cast<size_t>(idx)];
+                    McjObj* v = id_vals->elems[static_cast<size_t>(idx)];
+                    if (t < 2) {
+                        if ((r & 3) == 0) {
+                            rt_Map_remove(ihm, k);
+                        } else {
+                            rt_Map_put(ihm, k, v);
+                            rt_Collection_add(ihm_set, k);
+                        }
+                    } else {
+                        McjObj* got = rt_Map_get(ihm, k);
+                        if (got != nullptr && got != v) err.fetch_add(1);
+                        (void)rt_Map_containsKey(ihm, k);
+                        McjObj* gd = rt_Map_getOrDefault(ihm, k, def_obj);
+                        if (gd != def_obj && gd != v) err.fetch_add(1);
+                        (void)rt_Collection_contains(ihm_set, k);
+                    }
+                }
+                // Contended computeIfAbsent on a single hot key across all 16 threads
+                McjObj* hv = rt_Map_computeIfAbsent(chm, hot_key, cfn);
+                if (!hv || !hv->j_equals(hot_key)) err.fetch_add(1);
+
+                // Sharded CHM: disjoint string-key put/get/remove + fresh-String lookup + merge
+                for (int i = 0; i < 400; ++i) {
+                    std::string ks = "k-" + std::to_string(t) + "-" + std::to_string(i);
+                    McjObj* k1 = mcj_str_from_utf8(ks);
+                    McjObj* k2 = mcj_str_from_utf8(ks); // distinct McjString instance (tests j_equals path)
+                    McjObj* v = rt_Integer_valueOf_I(t * 1000 + i);
+                    rt_Map_put(chm, k1, v);
+                    McjObj* got = rt_Map_get(chm, k2);
+                    if (!got || rt_Number_intValue(got) != t * 1000 + i) err.fetch_add(1);
+                    if (rt_Map_containsKey(chm, k2) != 1) err.fetch_add(1);
+                    rt_Collection_add(kset, k1);
+                    if (rt_Collection_contains(kset, k2) != 1) err.fetch_add(1);
+                    if (i >= 200) {
+                        rt_Map_remove(chm, k2);
+                        if (rt_Map_get(chm, k1) != nullptr) err.fetch_add(1);
+                        rt_Collection_remove_Obj(kset, k2);
+                    }
+                }
+                // Concurrent merge on 8 shared buckets across all 16 threads (100 adds each)
+                for (int i = 0; i < 100; ++i) {
+                    McjObj* mk = mcj_str_from_utf8("m-" + std::to_string(i & 7));
+                    rt_Map_merge(chm, mk, rt_Integer_valueOf_I(1), sfn);
+                }
+                // Concurrent snapshot iteration & size
+                (void)rt_Map_size(chm);
+                McjObj* it = rt_Map_entrySet(chm)->j_iterator();
+                int seen = 0;
+                while (it->j_hasNext()) { (void)it->j_next(); ++seen; }
+                if (seen == 0) err.fetch_add(1);
+                if (t == 0) rt_System_gc();
+            });
+        }
+        for (auto& th : threads) th.join();
+        CHECK(err.load() == 0);
+        CHECK(cfn->calls.load() == 1);
+        // 1 hot_key + 16*200 kept disjoint keys + 8 merge keys = 3209
+        CHECK(rt_Map_size(chm) == 1 + kThreads * 200 + 8);
+        CHECK(rt_Collection_size(kset) == kThreads * 200);
+        int merge_sum = 0;
+        for (int b = 0; b < 8; ++b) {
+            McjObj* mk = mcj_str_from_utf8("m-" + std::to_string(b));
+            McjObj* mv = rt_Map_get(chm, mk);
+            CHECK(mv != nullptr);
+            merge_sum += rt_Number_intValue(mv);
+        }
+        CHECK(merge_sum == kThreads * 100);
+        // Clone & equals & clear on sharded CHM
+        McjObj* chm_copy = chm->j_clone();
+        CHECK(chm_copy->j_equals(chm));
+        rt_Map_clear(chm);
+        CHECK(rt_Map_size(chm) == 0);
+        CHECK(rt_Map_get(chm, hot_key) == nullptr);
+    }
 }
 
 } // namespace

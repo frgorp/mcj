@@ -2699,7 +2699,8 @@ McjObj::~McjObj() {
 }
 
 static uint32_t compute_identity_hash(McjObj* obj) {
-    if (obj->identity_hash != 0) return obj->identity_hash;
+    uint32_t cached = __atomic_load_n(&obj->identity_hash, __ATOMIC_RELAXED);
+    if (cached != 0) return cached;
     // Fast xorshift mix of pointer address (guaranteed non-zero)
     uint64_t x = reinterpret_cast<uintptr_t>(obj);
     x ^= x >> 33;
@@ -2707,7 +2708,7 @@ static uint32_t compute_identity_hash(McjObj* obj) {
     x ^= x >> 33;
     uint32_t h = static_cast<uint32_t>(x & 0x7fffffffULL);
     if (h == 0) h = 1;
-    obj->identity_hash = h;
+    __atomic_store_n(&obj->identity_hash, h, __ATOMIC_RELAXED);
     return h;
 }
 
