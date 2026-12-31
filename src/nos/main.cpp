@@ -1,5 +1,6 @@
 // mcj-nos ("New Old Stock" / N2O) — local cooperative checkpoints.
 #include "host.h"
+#include "pool.h"
 #include <cpuid.h>
 #include <cstdlib>
 #include <memory>
@@ -323,12 +324,15 @@ int main(int argc, char** argv) {
     using namespace nos;
     bool save = argc > 1 && !strcmp(argv[1], "checkpoint");
     bool load = argc > 1 && !strcmp(argv[1], "restore");
-    if (argc < 3 || (!save && !load)) {
+    bool pool = argc > 1 && !strcmp(argv[1], "pool");
+    if (!pool && (argc < 3 || (!save && !load))) {
         fprintf(stderr, "usage: mcj-nos checkpoint DIR --wait-stdin READY_FILE [--stdin-file FILE] [--forbid-prefix DIR]... [--key-file FILE] [--timeout-ms N] -- CMD ...\n"
-                        "       mcj-nos restore DIR [--key-file FILE] [--cwd DIR | --inherit-cwd]\n");
+                        "       mcj-nos restore DIR [--key-file FILE] [--cwd DIR | --inherit-cwd]\n"
+                        "       mcj-nos pool --help\n");
         return 2;
     }
     try {
+        if (pool) return pool_main(argc, argv);
         Options opt;
         opt.dir = argv[2];
         for (int i = 3; i < argc; ++i) {

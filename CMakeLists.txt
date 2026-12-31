@@ -59,7 +59,7 @@ target_compile_options(mcj PRIVATE
 
 # mcj-nos: "New Old Stock" / N2O. Linux x86-64 kernel and glibc ABIs only.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
-  add_executable(mcj-nos src/nos/main.cpp src/nos/checkpoint.cpp src/nos/blob.cpp)
+  add_executable(mcj-nos src/nos/main.cpp src/nos/checkpoint.cpp src/nos/blob.cpp src/nos/pool.cpp)
   target_compile_options(mcj-nos PRIVATE -Wall -Wextra)
   # The restorer runs after libc and the original executable are unmapped.
   set_source_files_properties(src/nos/blob.cpp PROPERTIES COMPILE_OPTIONS
