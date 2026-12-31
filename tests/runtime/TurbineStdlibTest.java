@@ -341,6 +341,16 @@ public class TurbineStdlibTest {
         boolean npe = false;
         try { Runtime.Version.parse(null); } catch (NullPointerException e) { npe = true; }
         check(npe, "expected NPE for null version");
+
+        for (String ovf : new String[]{"9999999999", "21+9999999999"}) {
+            boolean nfe = false;
+            try { Runtime.Version.parse(ovf); } catch (NumberFormatException e) { nfe = true; }
+            check(nfe, "expected NFE for overflow version: " + ovf);
+        }
+
+        boolean uoe = false;
+        try { v.version().add(99); } catch (UnsupportedOperationException e) { uoe = true; }
+        check(uoe, "expected UOE for mutating Runtime.Version.version()");
     }
 
     public static void main(String[] args) throws Exception {

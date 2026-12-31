@@ -74,7 +74,42 @@ public class TurbineStdlibJdk21Test {
             @Override public int size() { return data.length; }
         };
         check("x".equals(ro.getFirst()) && "z".equals(ro.getLast()), "custom List first/last");
+        threw = false;
+        try { ro.addFirst("w"); } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "ro addFirst uoe");
+        threw = false;
+        try { ro.removeLast(); } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "ro removeLast uoe");
+
+        // Mutable custom AbstractList subclass.
+        List<String> mut = new java.util.AbstractList<String>() {
+            private final ArrayList<String> inner = new ArrayList<>();
+            @Override public String get(int i) { return inner.get(i); }
+            @Override public int size() { return inner.size(); }
+            @Override public void add(int i, String s) { inner.add(i, s); }
+            @Override public String remove(int i) { return inner.remove(i); }
+        };
+        mut.addLast("b");
+        mut.addFirst("a");
+        mut.addLast("c");
+        check("a".equals(mut.getFirst()) && "c".equals(mut.getLast()), "mut first/last");
+        check("a".equals(mut.removeFirst()) && "c".equals(mut.removeLast()), "mut removeFirst/Last");
+        check("b".equals(mut.removeLast()), "mut removeLast final");
+        threw = false;
+        try { mut.getLast(); } catch (NoSuchElementException e) { threw = true; }
+        check(threw, "mut empty getLast");
+        threw = false;
+        try { mut.removeFirst(); } catch (NoSuchElementException e) { threw = true; }
+        check(threw, "mut empty removeFirst");
+
+        // Empty unmodifiable List.of() throws UOE on removeFirst/removeLast.
         check("x".equals(List.of("x", "y").getFirst()) && "y".equals(List.of("x", "y").getLast()), "List.of first/last");
+        threw = false;
+        try { List.<String>of().removeFirst(); } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "empty List.of removeFirst uoe");
+        threw = false;
+        try { List.<String>of().removeLast(); } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "empty List.of removeLast uoe");
 
         System.out.println("TURBINE_JDK21_OK");
     }

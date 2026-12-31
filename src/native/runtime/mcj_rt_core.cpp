@@ -5674,7 +5674,10 @@ McjRuntimeVersionObj* parse_runtime_version(std::string_view sv) {
         int64_t val = 0;
         while (p < sv.size() && sv[p] >= '0' && sv[p] <= '9') {
             val = val * 10 + (sv[p] - '0');
-            if (val > INT32_MAX) bad();
+            if (val > INT32_MAX) {
+                std::string tok(sv.data() + start, sv.size() - start);
+                mcj_throw_nfe(tok.c_str());
+            }
             ++p;
         }
         if (p - start > 1 && sv[start] == '0') bad();
@@ -5763,7 +5766,14 @@ McjObj* rt_Runtime_version() {
         auto it = props.find("java.version");
         ver = (it != props.end() && !it->second.empty()) ? it->second : "21";
     }
-    return parse_runtime_version(ver);
+    try {
+        return parse_runtime_version(ver);
+    } catch (McjObj* ex) {
+        if (mcj_instanceof(ex, &MCJ_CLS_java_lang_IllegalArgumentException)) {
+            return parse_runtime_version("21");
+        }
+        throw;
+    }
 }
 McjObj* rt_RuntimeVersion_parse(McjObj* s) {
     std::string sv = static_cast<McjString*>(mcj_check_null(s))->to_utf8();

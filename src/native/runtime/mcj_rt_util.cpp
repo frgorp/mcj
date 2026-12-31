@@ -8946,6 +8946,10 @@ McjObj* rt_SequencedCollection_getFirst(McjObj* self) {
         if (rt_Collection_size(l) == 0) mcj_throw_nsee();
         return rt_List_get(l, 0);
     }
+    if (mcj_instanceof(self, &MCJ_CLS_java_util_List)) {
+        if (rt_Collection_size(self) == 0) mcj_throw_nsee();
+        return rt_List_get(self, 0);
+    }
     if (is_set_like(self)) return rt_SortedSet_first(self);
     McjObj* it = self->j_iterator();
     McjGcKeep _ki(it);
@@ -8962,6 +8966,11 @@ McjObj* rt_SequencedCollection_getLast(McjObj* self) {
         int32_t n = rt_Collection_size(l);
         if (n == 0) mcj_throw_nsee();
         return rt_List_get(l, n - 1);
+    }
+    if (mcj_instanceof(self, &MCJ_CLS_java_util_List)) {
+        int32_t n = rt_Collection_size(self);
+        if (n == 0) mcj_throw_nsee();
+        return rt_List_get(self, n - 1);
     }
     if (is_set_like(self)) return rt_SortedSet_last(self);
     McjObj* it = self->j_iterator();
@@ -8980,8 +8989,13 @@ McjObj* rt_SequencedCollection_removeFirst(McjObj* self) {
         return rt_MapEntry_getKey(e);
     }
     if (auto* l = as_concrete_list(self)) {
+        if (l->unmodifiable) mcj_throw_uoe();
         if (rt_Collection_size(l) == 0) mcj_throw_nsee();
         return rt_List_remove_I(l, 0);
+    }
+    if (mcj_instanceof(self, &MCJ_CLS_java_util_List)) {
+        if (rt_Collection_size(self) == 0) mcj_throw_nsee();
+        return rt_List_remove_I(self, 0);
     }
     McjObj* it = self->j_iterator();
     McjGcKeep _ki(it);
@@ -9000,22 +9014,32 @@ McjObj* rt_SequencedCollection_removeLast(McjObj* self) {
         return rt_MapEntry_getKey(e);
     }
     if (auto* l = as_concrete_list(self)) {
+        if (l->unmodifiable) mcj_throw_uoe();
         int32_t n = rt_Collection_size(l);
         if (n == 0) mcj_throw_nsee();
         return rt_List_remove_I(l, n - 1);
     }
+    if (mcj_instanceof(self, &MCJ_CLS_java_util_List)) {
+        int32_t n = rt_Collection_size(self);
+        if (n == 0) mcj_throw_nsee();
+        return rt_List_remove_I(self, n - 1);
+    }
     mcj_throw_uoe("SequencedCollection.removeLast");
 }
 void rt_SequencedCollection_addFirst(McjObj* self, McjObj* e) {
+    McjGcKeep _ks(self), _ke(e);
     mcj_check_null(self);
     if (as_map_key_set(self)) mcj_throw_uoe();
     if (auto* l = as_concrete_list(self)) { rt_List_add_I(l, 0, e); return; }
+    if (mcj_instanceof(self, &MCJ_CLS_java_util_List)) { rt_List_add_I(self, 0, e); return; }
     mcj_throw_uoe("SequencedCollection.addFirst");
 }
 void rt_SequencedCollection_addLast(McjObj* self, McjObj* e) {
+    McjGcKeep _ks(self), _ke(e);
     mcj_check_null(self);
     if (as_map_key_set(self)) mcj_throw_uoe();
     if (auto* l = as_concrete_list(self)) { rt_Collection_add(l, e); return; }
+    if (mcj_instanceof(self, &MCJ_CLS_java_util_List)) { rt_Collection_add(self, e); return; }
     mcj_throw_uoe("SequencedCollection.addLast");
 }
 McjObj* rt_SequencedCollection_reversed(McjObj* self) {
