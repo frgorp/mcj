@@ -1,5 +1,6 @@
 #include "native/aot_compiler.h"
 #include "native/aot_plugin.h"
+#include "native/aot_bake.h"
 #include "native/aot_verifier.h"
 #include "native/aot_dispatch.h"
 #include "native/aot_indy.h"
@@ -744,7 +745,7 @@ bool compile_program_to_native(
     if (!ctx.check_forbidden_apis(err_out)) {
         return false;
     }
-    bool needs_openssl = opts.allow_plugins || ctx.uses_openssl_crypto();
+    bool needs_openssl = opts.allow_plugins || !program.baked_plugins.empty() || ctx.uses_openssl_crypto();
 
     size_t hw_threads = std::thread::hardware_concurrency();
     if (hw_threads == 0) hw_threads = 4;
@@ -850,6 +851,7 @@ bool compile_program_to_native(
         abi.linker_path = fs::absolute(abi.linker_path).string();
     }
     std::string rt_def_flags = layout_def_flags + ossl_inc_flag + cc_extra;
+    if (!program.baked_plugins.empty()) rt_def_flags += " -DMCJ_BAKED_PLUGINS=1";
     if (opts.allow_plugins) {
         std::string clang_version, ld_version;
         if (!run_shell_cmd(shell_arg(abi.clang_path) + " --version", clang_version) ||
@@ -893,6 +895,7 @@ bool compile_program_to_native(
     auto emit_meta = [&](LlvmTuEmitter& em, bool per_class) {
         if (open_world) abi.emit(em, opts);
         llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib, opts.embed_resources, per_class);
+        if (!program.baked_plugins.empty()) emit_baked_plugins(em, program.baked_plugins);
     };
 
     // Single-file --emit-llvm / --emit-ir mode

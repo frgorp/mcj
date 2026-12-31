@@ -42,6 +42,13 @@ add_executable(mcj
   src/native/aot_compiler.cpp
 )
 
+# Optional host-side digest support for sealed multi-JAR plugin baking.
+find_package(OpenSSL QUIET)
+if(OpenSSL_FOUND)
+  target_link_libraries(mcj PRIVATE OpenSSL::Crypto)
+  target_compile_definitions(mcj PRIVATE MCJ_HAS_OPENSSL=1)
+endif()
+
 target_include_directories(mcj PRIVATE src)
 target_link_libraries(mcj PRIVATE ZLIB::ZLIB Threads::Threads)
 target_compile_options(mcj PRIVATE

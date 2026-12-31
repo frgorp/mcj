@@ -31,6 +31,7 @@ struct AotLoadStats {
 };
 
 struct AotProgram {
+    std::string baked_plugins; // SHA-256-indexed URL and service descriptors for sealed inputs
     std::vector<ParsedClass> classes;                            // deduplicated, MR-JAR resolved, optionally tree-shaken
     std::string main_class;                                      // internal name e.g. "com/example/App"
     std::vector<AotResource> resources;                          // embedded non-.class JAR resources
@@ -42,6 +43,7 @@ struct AotProgram {
 };
 
 struct AotLoadOptions {
+    bool bake_plugins = true;
     std::vector<std::string> inputs;
     std::vector<std::string> classpath;
     std::vector<std::vector<uint8_t>> memory_classes;

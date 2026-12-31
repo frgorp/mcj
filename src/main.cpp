@@ -53,6 +53,7 @@ void print_usage() {
         "  --target <arch>            AOT target: host (default) or android-arm64 (NDK)\n"
         "  --shared                   AOT-compile as shared library (.so) instead of executable\n"
         "  --open-world, --allow-plugins  mcj aot: trusted Linux plugin host (retains all classes)\n"
+        "  --no-bake-plugins          Do not bind URL/service lookups to sealed input JARs\n"
         "  --open-pkg PREFIX          Open only this host package and descendants (repeatable)\n"
         "  --emit-host-manifest PATH  Host ABI manifest (default: <output>.mcjhost)\n"
         "  --plugin-host PATH         --shared: import host ABI, then ordered parent ABIs (repeatable)\n"
@@ -482,6 +483,7 @@ int run_aot_subcommand(int argc, char** argv) {
     std::vector<std::string> cp_entries;
     std::vector<std::string> keep_patterns;
     bool all_classes = false;
+    bool bake_plugins = true;
     bool shake_methods = mcj::AotLoadOptions{}.shake_methods;
     bool embed_resources = true;
     int release_version = 25;
@@ -508,6 +510,7 @@ int run_aot_subcommand(int argc, char** argv) {
         else if (a == "--main" && i + 1 < args.size()) opts.main_class = args[++i];
         else if (a == "--target" && i + 1 < args.size()) opts.target = args[++i];
         else if (a == "--shared") opts.shared_lib = true;
+        else if (a == "--no-bake-plugins") bake_plugins = false;
         else if (a == "--allow-plugins" || a == "--open-world") opts.allow_plugins = true;
         else if (a == "--open-pkg" && i + 1 < args.size()) {
             auto prefix = mcj::dot_to_slash(args[++i]);
@@ -594,6 +597,7 @@ int run_aot_subcommand(int argc, char** argv) {
     }
 
     mcj::AotLoadOptions load_opts;
+    load_opts.bake_plugins = bake_plugins && !opts.allow_plugins && !plugin;
     load_opts.inputs = bin_inputs;
     load_opts.classpath = cp_entries;
     load_opts.main_class = opts.main_class;

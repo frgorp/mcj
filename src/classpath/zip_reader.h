@@ -22,6 +22,7 @@ public:
     bool open_memory(std::vector<uint8_t> data);
 
     const std::vector<ZipEntry>& entries() const { return entries_; }
+    const std::vector<uint8_t>& bytes() const { return buf_; }
     bool extract_entry(const ZipEntry& e, std::vector<uint8_t>& out) const;
     bool extract_by_name(const std::string& name, std::vector<uint8_t>& out) const;
 

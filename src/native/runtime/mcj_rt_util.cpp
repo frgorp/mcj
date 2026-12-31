@@ -17,7 +17,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
-#ifdef MCJ_PLUGIN_HOST
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
 #include <unordered_set>
 extern bool mcj_plugin_services(McjObj* cl, const std::string& path, std::string& text);
 #endif
@@ -8330,7 +8330,7 @@ McjObj* rt_StreamSupport_stream(McjObj* spl, int32_t /*parallel*/) {
     }
     return ns;
 }
-#ifdef MCJ_PLUGIN_HOST
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
 McjObj* rt_ServiceLoader_load_1(McjObj* service) {
     return rt_ServiceLoader_load_2(service, nullptr);
 }
@@ -8343,7 +8343,7 @@ McjObj* rt_ServiceLoader_load_1(McjObj* service) {
     McjObj* sname_obj = rt_Class_getName(service);
     if (!sname_obj) return list;
     std::string res_path = "META-INF/services/" + static_cast<McjString*>(sname_obj)->to_utf8();
-#ifdef MCJ_PLUGIN_HOST
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
     McjGcKeep keep_list(list), keep_loader(cl), keep_service(service);
     std::unordered_set<std::string> seen;
     std::string text;
@@ -8374,7 +8374,7 @@ McjObj* rt_ServiceLoader_load_1(McjObj* service) {
         if (a >= b) continue;
         std::string impl = line.substr(a, b - a);
         try {
-#ifdef MCJ_PLUGIN_HOST
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
             if (!seen.insert(impl).second) continue;
             McjObj* cls = rt_Class_forName_ZCL(mcj_str_from_utf8(impl), 0, cl);
             if (!rt_Class_isAssignableFrom(service, cls)) continue;
@@ -8390,7 +8390,7 @@ McjObj* rt_ServiceLoader_load_1(McjObj* service) {
     }
     return list;
 }
-#ifndef MCJ_PLUGIN_HOST
+#if !defined(MCJ_PLUGIN_HOST) && !defined(MCJ_BAKED_PLUGINS)
 McjObj* rt_ServiceLoader_load_2(McjObj* service, McjObj* /*cl*/) {
     return rt_ServiceLoader_load_1(service);
 }

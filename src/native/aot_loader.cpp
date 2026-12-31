@@ -1,4 +1,5 @@
 #include "native/aot_loader.h"
+#include "native/runtime/mcj_rt_bake_hash.h"
 #include "classpath/zip_reader.h"
 #include "common/util.h"
 
@@ -265,6 +266,66 @@ struct LoaderState {
     std::queue<std::string> pending_manifest_cp;
     bool captured_primary_manifest = false;
 
+    // Only explicit primary JAR inputs qualify; never promote -cp, manifest
+    // Class-Path, or nested AAR libraries to dynamically accessible plugins.
+    struct BakeInput {
+        std::string digest;
+        size_t begin, end; // first-wins classes inserted by this archive
+        std::vector<std::pair<std::string, std::string>> services;
+    };
+    std::vector<BakeInput> bake_inputs;
+    bool baked_urls = false;
+
+    template <typename Keep>
+    void use_baked_jars(std::string_view owner, Keep&& keep) {
+        if (bake_inputs.size() < 2 || baked_urls || !err.empty()) return;
+        bool urls = owner == "java/net/URLClassLoader";
+        if (!urls && owner != "java/util/ServiceLoader") return;
+        const size_t main = class_index.at(out.main_class);
+        if (out.baked_plugins.empty()) {
+            // NUL-delimited records: digest, plugin classes, empty, pairs of
+            // (descriptor path, provider), empty. intern_cstr adds end sentinel.
+            auto put = [&](std::string_view s) {
+                if (s.find('\0') != std::string_view::npos) {
+                    err = "Invalid NUL in baked class or service name";
+                    return;
+                }
+                out.baked_plugins += s;
+                out.baked_plugins += '\0';
+            };
+            for (const auto& jar : bake_inputs) {
+                if (jar.digest.empty()) {
+                    err = "Cannot SHA-256 baked JARs; build mcj with OpenSSL or use --no-bake-plugins";
+                    return;
+                }
+                put(jar.digest);
+                if (main < jar.begin || main >= jar.end) {
+                    for (size_t i = jar.begin; i < jar.end; ++i) put(loaded_classes[i].cls.name);
+                }
+                put({});
+                for (const auto& [path, provider] : jar.services) {
+                    put(path);
+                    put(provider);
+                }
+                put({});
+            }
+            // Descriptors are roots even if the service type is looked up by
+            // name. Retain provider constructors and interface implementations.
+            for (const auto& jar : bake_inputs) {
+                for (const auto& entry : jar.services) keep(dot_to_slash(entry.second));
+            }
+        }
+        if (urls) {
+            // URLClassLoader can request arbitrary names. Preserve just the
+            // additional inputs, not all methods of the host or classpath.
+            baked_urls = true;
+            for (const auto& jar : bake_inputs) {
+                if (main >= jar.begin && main < jar.end) continue;
+                for (size_t i = jar.begin; i < jar.end; ++i) keep(loaded_classes[i].cls.name);
+            }
+        }
+    }
+
     void add_class(ParsedClass&& pc, bool is_primary) {
         if (pc.name.empty() || (pc.access_flags & ACC_MODULE)) return;
         out.load_stats.total_classes_scanned++;
@@ -274,7 +335,7 @@ struct LoaderState {
         loaded_classes.push_back({std::move(pc), is_primary});
     }
 
-    void add_service_file(const std::string& resource_path, const std::vector<uint8_t>& bytes) {
+    void add_service_file(const std::string& resource_path, const std::vector<uint8_t>& bytes, BakeInput* bake) {
         constexpr std::string_view kSvcPrefix = "META-INF/services/";
         if (!starts_with(resource_path, kSvcPrefix)) return;
         std::string svc_raw = resource_path.substr(kSvcPrefix.size());
@@ -295,6 +356,7 @@ struct LoaderState {
             if (hash != std::string_view::npos) line = line.substr(0, hash);
             std::string prov = trim(line);
             if (prov.empty()) continue;
+            if (bake) bake->services.emplace_back(resource_path, prov);
             std::string prov_internal = dot_to_slash(prov);
             if (seen_service_providers[svc_internal].insert(prov_internal).second) {
                 out.service_providers[svc_internal].push_back(prov_internal);
@@ -324,12 +386,12 @@ struct LoaderState {
         }
     }
 
-    void add_resource(const std::string& resource_path, std::vector<uint8_t>&& bytes) {
+    void add_resource(const std::string& resource_path, std::vector<uint8_t>&& bytes, BakeInput* bake = nullptr) {
         if (resource_path.empty() || is_signature_metadata(resource_path)) return;
         if (starts_with(resource_path, "META-INF/services/") &&
             resource_path.size() > 18 &&
             resource_path.find('/', 18) == std::string::npos) {
-            add_service_file(resource_path, bytes);
+            add_service_file(resource_path, bytes, bake);
             return;
         }
         if (!opts.embed_resources) return;
@@ -342,7 +404,8 @@ struct LoaderState {
                           const std::string& source_path,
                           bool is_primary,
                           bool is_jmod,
-                          std::vector<std::string>& manifest_cp_out) {
+                          std::vector<std::string>& manifest_cp_out,
+                          BakeInput* bake = nullptr) {
         // 1. Parse META-INF/MANIFEST.MF if present (case-insensitive fallback)
         std::unordered_map<std::string, std::string> mf;
         std::vector<uint8_t> mf_bytes;
@@ -460,7 +523,7 @@ struct LoaderState {
             if (!is_svc && seen_resources.count(re.first)) continue;
             std::vector<uint8_t> raw;
             if (za.extract_entry(*re.second, raw)) {
-                add_resource(re.first, std::move(raw));
+                add_resource(re.first, std::move(raw), bake);
             }
         }
 
@@ -601,7 +664,14 @@ struct LoaderState {
                 return true;
             }
             std::vector<std::string> manifest_cp;
-            load_zip_archive(za, raw_path, is_primary, ends_with(low, ".jmod"), manifest_cp);
+            BakeInput* bake = nullptr;
+            if (is_primary && opts.bake_plugins && opts.inputs.size() > 1 && ends_with(low, ".jar")) {
+                bake = &bake_inputs.emplace_back();
+                bake->digest = bytes_sha256_hex(za.bytes().data(), za.bytes().size());
+                bake->begin = loaded_classes.size();
+            }
+            load_zip_archive(za, raw_path, is_primary, ends_with(low, ".jmod"), manifest_cp, bake);
+            if (bake) bake->end = loaded_classes.size();
             // Defer manifest Class-Path entries so all explicit primary CLI inputs are loaded first
             for (auto& dep : manifest_cp) {
                 pending_manifest_cp.push(std::move(dep));
@@ -743,6 +813,7 @@ struct LoaderState {
                 const auto& e = c.cp[i];
                 if (e.tag == CP_CLASS) {
                     std::string cn = extract_class_from_cp_class(c.cp_utf8(e.idx1));
+                    use_baked_jars(cn, mark);
                     mark(cn);
                     if (cn == "java/lang/Class" || cn == "java/lang/ClassLoader") {
                         uses_reflection_lookup = true;
@@ -1647,8 +1718,10 @@ struct LoaderState {
             }
         };
 
+        auto keep_baked = [&](const std::string& name) { mark_all_methods_of_id(find_node(name)); };
         auto trace_method_handle = [&](const CpMethodHandle& mh) {
             if (!mh.valid()) return;
+            use_baked_jars(mh.owner, keep_baked);
             if (aot_jni_loader(mh.owner, mh.name, mh.desc)) keep_jni_callbacks();
             uint32_t owner_id = find_node(mh.owner);
             if (owner_id != kInvalidId) mark_class_id(owner_id);
@@ -1865,6 +1938,7 @@ struct LoaderState {
                             uint32_t rid = find_node(ref.owner);
                             if (rid != kInvalidId) mark_class_id(rid);
                             for_each_desc_class(ref.desc, mark_class);
+                            use_baked_jars(ref.owner, keep_baked);
                             if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
                             if ((ref.owner == "java/lang/Class" && ref.name == "forName") ||
                                 (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass")) {
@@ -1880,6 +1954,7 @@ struct LoaderState {
                         auto ref = pc->cp_member_ref(bc_u2(bc, pc_off + 1));
                         if (ref.valid()) {
                             for_each_desc_class(ref.desc, mark_class);
+                            use_baked_jars(ref.owner, keep_baked);
                             if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
                             if (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass") {
                                 trigger_class_for_name();
@@ -2069,6 +2144,7 @@ bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& 
     }
 
     // 5. Tree-shake or keep all classes
+    if (out.main_class.empty()) state.bake_inputs.clear();
     bool do_shake = opts.tree_shake && !opts.all_classes &&
                     (!out.main_class.empty() || !opts.keep_patterns.empty());
     if (do_shake) {
@@ -2078,6 +2154,14 @@ bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& 
             state.tree_shake_classes();
         }
     } else {
+        if (state.bake_inputs.size() >= 2) {
+            for (const auto& e : state.loaded_classes) {
+                if (state.baked_urls) break;
+                for (const auto& cp : e.cls.cp) {
+                    if (cp.tag == CP_CLASS) state.use_baked_jars(e.cls.cp_utf8(cp.idx1), [](const auto&) {});
+                }
+            }
+        }
         out.classes.reserve(state.loaded_classes.size());
         for (auto& e : state.loaded_classes) {
             out.classes.push_back(std::move(e.cls));
@@ -2086,6 +2170,7 @@ bool load_aot_program(const AotLoadOptions& opts, AotProgram& out, std::string& 
         out.load_stats.classes_pruned = 0;
     }
 
+    if (!err_out.empty()) return false;
     out.load_stats.resources_embedded = out.resources.size();
     out.load_stats.load_ms = t.elapsed_ms();
     return true;
@@ -2102,6 +2187,7 @@ bool load_aot_program(const std::vector<std::string>& inputs,
     lopts.classpath = opts.classpath;
     lopts.keep_patterns = opts.keep_patterns;
     lopts.all_classes = opts.all_classes || opts.shared_lib;
+    lopts.bake_plugins = !opts.allow_plugins && !opts.shared_lib;
     lopts.embed_resources = opts.embed_resources;
 #else
     lopts.all_classes = opts.shared_lib;

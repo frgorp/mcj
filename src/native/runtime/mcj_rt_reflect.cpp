@@ -281,7 +281,7 @@ McjString* McjClass::j_toString() {
     return mcj_str_from_utf8(std::string("class ") + target->dot_name);
 }
 
-#ifdef MCJ_PLUGIN_HOST
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
 static McjObj* registered_class(McjObj* name) {
 #else
 McjObj* rt_Class_forName(McjObj* name) {
@@ -297,7 +297,7 @@ McjObj* rt_Class_forName(McjObj* name) {
     return mcj_get_class_obj(ci);
 }
 
-#ifdef MCJ_PLUGIN_HOST
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
 McjObj* rt_Class_forName(McjObj* name) {
     return rt_Class_forName_ZCL(name, 1, nullptr);
 }
@@ -643,9 +643,13 @@ McjObj* rt_ClassLoader_getSystemResourceAsStream(McjObj* name_obj) {
     return rt_ClassLoader_getResourceAsStream(nullptr, name_obj);
 }
 
-#ifdef MCJ_PLUGIN_HOST
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
 McjObj* rt_ClassLoader_loadClass(McjObj* self, McjObj* name_obj) {
+#ifdef MCJ_PLUGIN_HOST
     if (dynamic_cast<McjUrlClassLoaderObj*>(self) || mcj_has_plugin_classes(self))
+#else
+    if (self && self->klass == &MCJ_CLS_java_net_URLClassLoader)
+#endif
         return rt_URLClassLoader_loadClass(self, name_obj);
     return registered_class(name_obj);
 }

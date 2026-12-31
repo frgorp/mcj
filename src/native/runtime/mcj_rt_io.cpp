@@ -19,6 +19,11 @@
 #include <vector>
 #include <zlib.h>
 
+#ifdef MCJ_BAKED_PLUGINS
+#include "mcj_rt_bake_hash.h"
+extern "C" const char* mcj_baked_plugins();
+#endif
+
 #ifdef MCJ_PLUGIN_HOST
 #include "mcj_rt_plugin.h"
 extern "C" int32_t mcj_host_class_limit();
@@ -3367,7 +3372,19 @@ struct JrtState {
 };
 
 #ifndef MCJ_PLUGIN_HOST
+#ifdef MCJ_BAKED_PLUGINS
+struct McjBakedJar {
+    std::string_view digest;
+    std::unordered_set<std::string_view> classes;
+    std::vector<std::pair<std::string_view, std::string_view>> services;
+};
+#endif
+
 struct McjUrlClassLoaderObj : McjObj {
+#ifdef MCJ_BAKED_PLUGINS
+    std::once_flag resolve_baked;
+    std::vector<const McjBakedJar*> baked;
+#endif
     McjObjArray* urls = nullptr;
     bool closed = false;
     McjUrlClassLoaderObj() : McjObj(&MCJ_CLS_java_net_URLClassLoader) {}
@@ -4014,6 +4031,95 @@ McjObj* rt_File_toURI(McjObj* self) {
     return mcj_alloc<McjUriObj>("file://" + s);
 }
 
+#ifdef MCJ_BAKED_PLUGINS
+// Strings are views into the compiler's private NUL-delimited index; no
+// resource ZIP, dynamic linker, subprocess or writable cache is needed.
+static const std::vector<McjBakedJar>& baked_jars() {
+    static const auto jars = [] {
+        std::vector<McjBakedJar> result;
+        const char* p = mcj_baked_plugins();
+        auto take = [&] {
+            std::string_view value(p);
+            p += value.size() + 1;
+            return value;
+        };
+        while (*p) {
+            auto& jar = result.emplace_back();
+            jar.digest = take();
+            while (*p) jar.classes.insert(take());
+            ++p;
+            while (*p) {
+                auto path = take();
+                jar.services.emplace_back(path, take());
+            }
+            ++p;
+        }
+        return result;
+    }();
+    return jars;
+}
+
+// Bind once on first use. Validate every URL before publishing any result,
+// including when a class of the requested name already exists in the host.
+static void resolve_baked_jars(McjUrlClassLoaderObj* loader) {
+    std::call_once(loader->resolve_baked, [&] {
+        std::vector<const McjBakedJar*> selected;
+        if (!loader->urls) return;
+        for (auto* elem : loader->urls->elems) {
+            auto* url = dynamic_cast<McjUrlObj*>(mcj_check_null(elem));
+            auto path = url ? file_uri_to_path(url->spec) : std::string{};
+            std::error_code ec;
+            std::string digest;
+            if (path.starts_with('/') && path.find('\0') == std::string::npos && fs::is_regular_file(path, ec))
+                digest = mcj::file_sha256_hex(path);
+            const auto& jars = baked_jars();
+            auto it = std::find_if(jars.begin(), jars.end(), [&](const auto& jar) { return jar.digest == digest; });
+            if (it == jars.end()) {
+                mcj_throw_cnfe((std::string("JAR not baked into sealed executable: ") +
+                                (url ? url->spec : "invalid URL")).c_str());
+            }
+            selected.push_back(&*it);
+        }
+        loader->baked = std::move(selected);
+    });
+}
+
+static McjObj* baked_load_class(McjObj* self, McjObj* name, bool parent_first) {
+    auto* loader = static_cast<McjUrlClassLoaderObj*>(mcj_check_null(self));
+    McjGcKeep keep(loader), keep_name(mcj_check_null(name));
+    auto dot = static_cast<McjString*>(name)->to_utf8();
+    std::string internal = dot;
+    std::replace(internal.begin(), internal.end(), '.', '/');
+    if (!loader->closed) {
+        resolve_baked_jars(loader);
+        for (const auto* jar : loader->baked) {
+            if (jar->classes.contains(internal)) return rt_Class_forName_ZCL(name, 0, nullptr);
+        }
+    }
+    if (parent_first) {
+        // Only host and builtin classes may fall through to the global table.
+        for (const auto& jar : baked_jars()) {
+            if (jar.classes.contains(internal)) mcj_throw_cnfe(dot.c_str());
+        }
+        return rt_Class_forName_ZCL(name, 0, nullptr);
+    }
+    mcj_throw_cnfe(dot.c_str());
+}
+
+bool mcj_plugin_services(McjObj* cl, const std::string& path, std::string& text) {
+    auto* loader = dynamic_cast<McjUrlClassLoaderObj*>(cl);
+    if (!loader) return false; // use the normal merged classpath descriptors
+    if (loader->closed) return true;
+    resolve_baked_jars(loader);
+    for (const auto* jar : loader->baked) {
+        for (const auto& [resource, provider] : jar->services) {
+            if (resource == path) text.append(provider).push_back('\n');
+        }
+    }
+    return true;
+}
+#endif
+
 #ifdef MCJ_PLUGIN_HOST
 namespace {
 static std::string local_plugin_jar(McjObj* elem) {
@@ -4232,6 +4338,8 @@ void rt_URLClassLoader_close(McjObj* self) { mcj_check_null(self)->j_close(); }
 McjObj* rt_URLClassLoader_findClass(McjObj* self, McjObj* name) {
 #ifdef MCJ_PLUGIN_HOST
     return plugin_load_class(self, name, false);
+#elif defined(MCJ_BAKED_PLUGINS)
+    return baked_load_class(self, name, false);
 #else
     mcj_check_null(self);
     std::string n = name ? static_cast<McjString*>(name)->to_utf8() : "null";
@@ -4241,12 +4349,14 @@ McjObj* rt_URLClassLoader_findClass(McjObj* self, McjObj* name) {
 McjObj* rt_URLClassLoader_loadClass(McjObj* self, McjObj* name) {
 #ifdef MCJ_PLUGIN_HOST
     return plugin_load_class(self, name, true);
+#elif defined(MCJ_BAKED_PLUGINS)
+    return baked_load_class(self, name, true);
 #else
     return rt_URLClassLoader_findClass(self, name);
 #endif
 }
 McjObj* rt_URLClassLoader_loadClass_Z(McjObj* self, McjObj* name, int32_t /*resolve*/) {
-#ifdef MCJ_PLUGIN_HOST
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
     return rt_URLClassLoader_loadClass(self, name);
 #else
     return rt_URLClassLoader_findClass(self, name);
