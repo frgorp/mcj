@@ -10,10 +10,10 @@ An ultra-fast native C++20 Android-targeted Java & Kotlin compiler that emits JV
 >
 > `mcj` intentionally grabs official third-party Java JARs and native C/C++ libraries (cached locally under `~/.cache/mcj/`, never committed as blobs) and compiles them **directly into self-contained native binaries**. **Code duplication across binaries is explicitly preferred over shared-library indirection or deduplication** whenever it improves execution speed, startup latency, or zero-dependency simplicity. For Android builds, `mcj`'s north star is dogfooding `mcj aot` to compile the Android SDK's own Java tools (`apksigner.jar`, `d8.jar` `D8`/`R8`) into cached native executables. Where Android ART and modern OpenJDK (17–25) diverge, `mcj aot` follows **OpenJDK semantics**.
 
-> **Scope & Design Assumptions for `mcj aot` (Short-Lived Tools & Strictly Sealed World)**
+> **Scope & Design Assumptions for `mcj aot` (Short-Lived Tools, Sealed by Default)**
 >
 > - **Short-lived CLI / build-tool applications:** `mcj aot` is designed for **short-lived command-line and build-tool processes** (such as Android SDK tools like `apksigner`, `d8`, and `r8`), not long-running server daemons. To maximize startup speed, peak throughput, and runtime simplicity, it intentionally makes runtime concessions — most notably its memory management (**simple stop-the-world conservative mark-sweep `--gc=stw`** or a **no-GC bump-pointer TLAB block allocator `--gc=none`** that reclaims memory at process exit, rather than a concurrent/generational GC) and **no runtime JIT or speculative deoptimization tiering**.
-> - **Strictly sealed (closed) world:** The complete set of classes is **sealed at AOT compile time**. Applications that define, synthesize, or load new bytecode/types at runtime — including `ClassLoader.defineClass`, `SecureClassLoader.defineClass`, `MethodHandles.Lookup.defineClass` / `defineHiddenClass`, `Unsafe.defineClass` / `defineAnonymousClass`, `java.lang.reflect.Proxy.newProxyInstance` / `getProxyClass`, or dynamically loading unseen class files — **will not work** and are **refused at compile time** with a diagnostic whenever RTA-reachable.
+> - **Sealed by default:** `mcj aot` compiles the application and its known plugins together. Ordinary sealed binaries have no runtime compiler dependency. Reflection proxies do not require runtime bytecode generation. To load previously unseen, trusted JARs on a Linux development machine, explicitly enable [AOT plugins](#aot-plugins).
 
 ## Quick Start
 
@@ -85,6 +85,31 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 ./build/mcj aot app.jar --keep-ir --max-loc-per-tu=3000 --no-obj-cache --stats -o ./app
 ./build/mcj --no-android --native ./myapp MyApp.java                           # single-command native build
 ```
+
+### AOT plugins
+
+**If the JARs are known at build time**, pass them as explicit inputs, not just `-cp` entries:
+
+```bash
+./build/mcj aot --main app.Main host.jar plugin.jar dep.jar -o host
+```
+
+A sealed host using `URLClassLoader` or `ServiceLoader` can bind the original JAR contents to compiled classes and service descriptors. A relocated byte-identical JAR works; an unbaked or changed JAR raises `ClassNotFoundException`. No plugin DSO or compiler is needed at runtime. This uses OpenSSL for SHA-256 (install `libssl-dev` before building `mcj`). `--no-bake-plugins` disables baking. Sealed baking shares one class namespace: avoid duplicate classes and rebuild the executable when a plugin changes.
+
+**If JARs are selected at runtime**, use an experimental Linux development host:
+
+```bash
+./build/mcj aot --open-world host.jar -o host       # alias: --allow-plugins
+./build/mcj aot --open-pkg app.api host.jar -o host # restrict direct extension to this package tree
+```
+
+Unrestricted mode retains all input classes and methods. `--open-pkg` is repeatable; it retains matching APIs and allows the compiler to prune and specialize unrelated host code. This is an optimization contract, **not a sandbox**. Only use trusted JARs, toolchains and cache directories. Keep the `host.mcjhost` manifest, `mcj` binary, runtime sources, Clang and native `ld` available. Open mode is not available with ThinLTO or Android cross-compilation.
+
+`URLClassLoader` compiles its local JAR URLs as one bundle on first lookup. Add URLs before loading; adding a new URL afterwards throws `UnsupportedOperationException`. A parent loader supplies its own classes and layout metadata to children. Each loader owns its class identities, and registered code, static roots and defining loaders remain resident until process exit. `ClassLoader.defineClass(String, byte[], int, int)` compiles a new layer per definition, so prefer a JAR bundle for many classes. Arbitrary custom loader policies, class unloading and JVM-complete reflection are not provided.
+
+`MCJ_PLUGIN_CACHE` overrides the executable cache directory (default: `$MCJ_CACHE_DIR/plugin-cache` or `~/.cache/mcj/plugin-cache`). `MCJ_PLUGIN_OPT=0|1|2|3` selects the plugin optimization level (default `1`). Cache identity covers the host ABI, compiler/toolchain, GC, optimization flags, ordered JAR contents and parent manifests. A miss runs `mcj aot --shared --plugin-host host.mcjhost ...`, then loads the resulting DSO locally against the host runtime. The native toolchain cost is paid per miss.
+
+For checks, run the scripts under `tests/aot_plugins/` with a JDK 17+ on `PATH` and `MCJ` pointing at the built compiler.
 
 ## Conformance & Benchmarks
 
@@ -159,7 +184,7 @@ Verified on a live Android 16 (API 36 `x86_64`) emulator (`cmd package compile -
 ### `mcj aot` (14 / 276 remaining spec gaps)
 - **Conservative stack-scanning GC (`--gc=stw`)**: Dead stack/register references can keep a `WeakReference` alive across `System.gc()` (`art-core/072-reachability-fence`). Under `--gc=none`, memory is reclaimed only at process exit (`System.gc()` is a no-op).
 - **StrictMath 1-ULP difference**: `StrictMath.atan2` delegates to host glibc `libm` rather than bit-exact `fdlibm` (`art-opcodes/123-inline-execute2`).
-- **Closed-world / dynamic bytecode generation**: Reachable calls to `ClassLoader.defineClass`, `SecureClassLoader.defineClass`, `MethodHandles.Lookup.defineClass`/`defineHiddenClass`, `Unsafe.defineClass`/`defineAnonymousClass`, and `java.lang.reflect.Proxy.newProxyInstance`/`getProxyClass` are **refused at compile time** with a clear caller/callee diagnostic (and JNI `DefineClass` is refused at runtime with `UnsupportedOperationException`). Standard third-party JNI 1.8 `.so` libraries (`System.load`/`loadLibrary`, `JNI_OnLoad`, `RegisterNatives`, zero-copy arrays/UTF-16/direct `ByteBuffer`s) **are supported** (`tests/aot_jni/README.md`, pass `--keep` for dependency-only C callbacks). Runtime `MethodHandles.Lookup.findVirtual` / direct `StringConcatFactory.makeConcat*` invocation (`openjdk-hotspot/indy/{FinalVirtualCallFromInterface,StringConcatBasic,StringConcatFactoryRepeatedConstants}`) remain unsupported (compile-time `invokedynamic` lambdas, string concat, record `ObjectMethods`, and Java 21 `SwitchBootstraps` work natively).
+- **Dynamic bytecode generation**: Sealed mode refuses reachable `ClassLoader.defineClass` and `SecureClassLoader.defineClass` calls. `MethodHandles.Lookup.defineClass`/`defineHiddenClass` and `Unsafe.defineClass`/`defineAnonymousClass` remain unsupported in either mode (and JNI `DefineClass` is refused at runtime with `UnsupportedOperationException`). Standard third-party JNI 1.8 `.so` libraries (`System.load`/`loadLibrary`, `JNI_OnLoad`, `RegisterNatives`, zero-copy arrays/UTF-16/direct `ByteBuffer`s) **are supported** (`tests/aot_jni/README.md`, pass `--keep` for dependency-only C callbacks). Runtime `MethodHandles.Lookup.findVirtual` / direct `StringConcatFactory.makeConcat*` invocation (`openjdk-hotspot/indy/{FinalVirtualCallFromInterface,StringConcatBasic,StringConcatFactoryRepeatedConstants}`) remain unsupported (compile-time `invokedynamic` lambdas, string concat, record `ObjectMethods`, and Java 21 `SwitchBootstraps` work natively).
 - **Unimplemented JDK APIs in the remaining 9 spec tests**: Java serialization (`ObjectOutputStream.writeObject`), `BigDecimal.add(BigDecimal, MathContext)`, `RandomGenerator$JumpableGenerator.of`, and minor collection edge cases (`BitSet/StickySize`, `Collections/NCopies` Java 21 `List.reversed()`, `HashMap/NullKeyAtResize`, `PriorityQueue/{ForgetMeNot,NoNulls}`).
 - **Android SDK Java tools (`apksigner.jar`, `d8.jar` `D8`/`R8`)**: `apksigner.jar` runs **natively** for `verify` (v2/v3/v4) and `sign` (v1/v2/v3/v4, PKCS#12 & JKS) via OpenSSL `libcrypto` (auto-fetched & statically built on demand under `~/.cache/mcj/third_party/` when system OpenSSL headers are absent or cross-compiling `--target android-arm64`; legacy v1-only native *verify* needs `Field.getGenericType()` `ParameterizedType` metadata; v1 *signing* works). `d8.jar` **`D8` runs 100% natively** (bit-for-bit identical DEX to SDK JVM `d8` on `Hello`, `mcj-test.jar`, `gson` at `0.80 s` vs `1.41 s` JVM, and `dexdump -f` verified on `androidx.core` / `barcode-scanning` / 20 `memories` AAR JARs). **`R8` runs natively with parity** under the Phase B4 arena + parallel-mark STW GC (`--gc=stw`, tunable via `--mcj-gc-arena=<size>`, optimal `4G` for `memories`-scale `R8`) on `Hello.class` (`1.39 s` at `2G` / `1.75 s` at `100M` vs `2.05 s` JVM, bit-exact SHA-256), `androidx.core-1.13.1` (`3.28 s`), `gson` (`5.58 s` at `500M`, `12.6 s` user vs `57.5 s` JVM), and 20-JAR `memories` (`17.73 s` at `3G`, 32/32 STW stress + 12/12 ASan bit-exact), while full 154-JAR `memories` `R8` (bounded at `6.82 GiB` RSS vs `13.57 GB` JVM, 0 crashes) awaits Phase B5 compiler `vdisp`/`McjStackFrame` speedups to finish faster than JVM R8.
 

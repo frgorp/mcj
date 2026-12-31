@@ -33,7 +33,7 @@ public final class Layers {
         check(ServiceLoader.load(Job.class, bundle).iterator().next().call() == 17);
         if (args.length > 0) {
             boolean rejected = false;
-            try { bundle.append(url("dep.jar")); }
+            try { bundle.append(url("parent.jar")); }
             catch (UnsupportedOperationException expected) { rejected = true; }
             check(rejected);
         }
