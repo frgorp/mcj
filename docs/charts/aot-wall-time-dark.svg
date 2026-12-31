@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 478" width="880" height="478" role="img" aria-label="Native AOT Wall-Clock Time vs. OpenJDK (lower is better)">
+  <title>Native AOT Wall-Clock Time vs. OpenJDK (lower is better)</title>
+  <rect x="0.5" y="0.5" width="879" height="477" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <text x="28.0" y="34.0" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" text-anchor="start">Native AOT Wall-Clock Time vs. OpenJDK</text>
+  <text x="28.0" y="53.0" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">Lower is better · Median wall-clock seconds · All outputs bit-exact / dexdump verified</text>
+  <rect x="598" y="21" width="12" height="12" rx="3" fill="#58a6ff"/>
+  <text x="616.0" y="31.0" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" text-anchor="start">mcj AOT (native ELF)</text>
+  <rect x="752" y="21" width="12" height="12" rx="3" fill="#484f58"/>
+  <text x="770.0" y="31.0" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" text-anchor="start">OpenJDK JVM</text>
+  <line x1="264.0" y1="82" x2="264.0" y2="412" stroke="#21262d" stroke-width="1"/>
+  <text x="264.0" y="76.0" fill="#7d8590" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" text-anchor="middle">0s</text>
+  <line x1="336.0" y1="82" x2="336.0" y2="412" stroke="#21262d" stroke-width="1"/>
+  <text x="336.0" y="76.0" fill="#7d8590" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" text-anchor="middle">2s</text>
+  <line x1="408.0" y1="82" x2="408.0" y2="412" stroke="#21262d" stroke-width="1"/>
+  <text x="408.0" y="76.0" fill="#7d8590" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" text-anchor="middle">4s</text>
+  <line x1="480.0" y1="82" x2="480.0" y2="412" stroke="#21262d" stroke-width="1"/>
+  <text x="480.0" y="76.0" fill="#7d8590" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" text-anchor="middle">6s</text>
+  <line x1="552.0" y1="82" x2="552.0" y2="412" stroke="#21262d" stroke-width="1"/>
+  <text x="552.0" y="76.0" fill="#7d8590" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" text-anchor="middle">8s</text>
+  <line x1="624.0" y1="82" x2="624.0" y2="412" stroke="#21262d" stroke-width="1"/>
+  <text x="624.0" y="76.0" fill="#7d8590" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" text-anchor="middle">10s</text>
+  <line x1="696.0" y1="82" x2="696.0" y2="412" stroke="#21262d" stroke-width="1"/>
+  <text x="696.0" y="76.0" fill="#7d8590" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" text-anchor="middle">12s</text>
+  <text x="28.0" y="112.0" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" text-anchor="start">D8 gson</text>
+  <text x="28.0" y="127.0" fill="#7d8590" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">SDK 35 · 4G arena · vs OpenJDK 17</text>
+  <rect x="264" y="100.0" width="12.2" height="13" rx="4" fill="#58a6ff"/>
+  <text x="283.2" y="110.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start">0.34s</text>
+  <rect x="264" y="117.0" width="55.1" height="13" rx="4" fill="#484f58"/>
+  <text x="326.1" y="127.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="400" text-anchor="start">1.53s</text>
+  <rect x="752.0" y="104.0" width="100.0" height="22.0" rx="11.0" fill="#121d2f" stroke="#1f6feb" stroke-width="1"/>
+  <text x="802.0" y="119.0" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="middle">4.5× faster</text>
+  <line x1="28" y1="142" x2="852" y2="142" stroke="#21262d" stroke-width="1" stroke-opacity="0.7"/>
+  <text x="28.0" y="166.0" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" text-anchor="start">R8 Hello</text>
+  <text x="28.0" y="181.0" fill="#7d8590" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">SDK 35 · 4G arena · vs OpenJDK 17</text>
+  <rect x="264" y="154.0" width="29.2" height="13" rx="4" fill="#58a6ff"/>
+  <text x="300.2" y="164.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start">0.81s</text>
+  <rect x="264" y="171.0" width="69.5" height="13" rx="4" fill="#484f58"/>
+  <text x="340.5" y="181.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="400" text-anchor="start">1.93s</text>
+  <rect x="752.0" y="158.0" width="100.0" height="22.0" rx="11.0" fill="#121d2f" stroke="#1f6feb" stroke-width="1"/>
+  <text x="802.0" y="173.0" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="middle">2.4× faster</text>
+  <line x1="28" y1="196" x2="852" y2="196" stroke="#21262d" stroke-width="1" stroke-opacity="0.7"/>
+  <text x="28.0" y="220.0" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" text-anchor="start">R8 gson</text>
+  <text x="28.0" y="235.0" fill="#7d8590" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">SDK 35 · 4G arena · vs OpenJDK 17</text>
+  <rect x="264" y="208.0" width="74.2" height="13" rx="4" fill="#58a6ff"/>
+  <text x="345.2" y="218.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start">2.06s</text>
+  <rect x="264" y="225.0" width="185.0" height="13" rx="4" fill="#484f58"/>
+  <text x="456.0" y="235.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="400" text-anchor="start">5.14s</text>
+  <rect x="752.0" y="212.0" width="100.0" height="22.0" rx="11.0" fill="#121d2f" stroke="#1f6feb" stroke-width="1"/>
+  <text x="802.0" y="227.0" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="middle">2.5× faster</text>
+  <line x1="28" y1="250" x2="852" y2="250" stroke="#21262d" stroke-width="1" stroke-opacity="0.7"/>
+  <text x="28.0" y="274.0" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" text-anchor="start">D8 byte-buddy</text>
+  <text x="28.0" y="289.0" fill="#7d8590" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">SDK 36.1 · 1 run · vs OpenJDK 23</text>
+  <rect x="264" y="262.0" width="99.0" height="13" rx="4" fill="#58a6ff"/>
+  <text x="370.0" y="272.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start">2.75s</text>
+  <rect x="264" y="279.0" width="109.4" height="13" rx="4" fill="#484f58"/>
+  <text x="380.4" y="289.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="400" text-anchor="start">3.04s</text>
+  <rect x="752.0" y="266.0" width="100.0" height="22.0" rx="11.0" fill="#121d2f" stroke="#1f6feb" stroke-width="1"/>
+  <text x="802.0" y="281.0" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="middle">1.11× faster</text>
+  <line x1="28" y1="304" x2="852" y2="304" stroke="#21262d" stroke-width="1" stroke-opacity="0.7"/>
+  <text x="28.0" y="328.0" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" text-anchor="start">CustomD8 chrome_java</text>
+  <text x="28.0" y="343.0" fill="#7d8590" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">SDK 36.1 · 3,708 DEX · 1G · vs OpenJDK 23 C1</text>
+  <rect x="264" y="316.0" width="115.6" height="13" rx="4" fill="#58a6ff"/>
+  <text x="386.6" y="326.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start">3.21s</text>
+  <rect x="264" y="333.0" width="126.0" height="13" rx="4" fill="#484f58"/>
+  <text x="397.0" y="343.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="400" text-anchor="start">3.50s</text>
+  <rect x="752.0" y="320.0" width="100.0" height="22.0" rx="11.0" fill="#121d2f" stroke="#1f6feb" stroke-width="1"/>
+  <text x="802.0" y="335.0" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="middle">1.09× faster</text>
+  <line x1="28" y1="358" x2="852" y2="358" stroke="#21262d" stroke-width="1" stroke-opacity="0.7"/>
+  <text x="28.0" y="382.0" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" text-anchor="start">R8 mem20</text>
+  <text x="28.0" y="397.0" fill="#7d8590" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">SDK 35 · 20 JARs · 4G arena · vs OpenJDK 17</text>
+  <rect x="264" y="370.0" width="226.8" height="13" rx="4" fill="#58a6ff"/>
+  <text x="497.8" y="380.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start">6.30s</text>
+  <rect x="264" y="387.0" width="364.0" height="13" rx="4" fill="#484f58"/>
+  <text x="635.0" y="397.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="400" text-anchor="start">10.11s</text>
+  <rect x="752.0" y="374.0" width="100.0" height="22.0" rx="11.0" fill="#121d2f" stroke="#1f6feb" stroke-width="1"/>
+  <text x="802.0" y="389.0" fill="#79c0ff" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="middle">1.6× faster</text>
+  <text x="28.0" y="438.0" fill="#7d8590" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">CoreTest cold startup (20-run avg): 2.18 ms vs 33.3 ms (15.3×) · SDK 35: --gc=stw --aot-opt=all; SDK 36.1: --gc=stw (CustomD8 with 1G arena).</text>
+  <text x="28.0" y="453.0" fill="#7d8590" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" text-anchor="start">Omitted for scale: R8 mem154 (154 JARs) takes 154.4 s vs 70.1 s OpenJDK 17 wall time while using 24% less total CPU (25% less user CPU).</text>
+</svg>
