@@ -17,7 +17,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <vector>
 
@@ -65,6 +67,8 @@ void print_usage() {
         "  --emit-llvm, --emit-ir     Write generated AOT LLVM IR (.ll) instead of invoking Clang\n"
         "  --keep-ir                  Keep generated intermediate .ll file(s) alongside AOT binary\n"
         "  -O0..-O3                   AOT native optimization level (default: -O3)\n"
+        "  --aot-opt <spec>           Comma-separated AOT passes (repeatable; overrides MCJ_AOT_OPTS)\n"
+        "                             Use --aot-opt=list for defaults, pass names and syntax\n"
         "  --verbose                  Verbose loader & AOT diagnostics\n"
         "  --stats                    Print phase timing breakdown\n"
         "  -v, --version              Show version\n"
@@ -279,6 +283,35 @@ bool validate_gc_mode(const std::string& mode, const char* prefix) {
     return false;
 }
 
+// Resolve after the entire command line: --target may come after --aot-opt=all.
+// A return value means exit before loading or compiling any inputs.
+std::optional<int> resolve_aot_opts(const char* prefix, const std::vector<std::string_view>& specs,
+                                    mcj::AotOptions& opts) {
+    const bool host = opts.target == "host";
+    bool list = false;
+    std::string err;
+    const char* env = std::getenv("MCJ_AOT_OPTS");
+    if (env && *env && !mcj::parse_aot_opt_spec(env, host, opts.opt_flags, list, err)) {
+        std::cerr << prefix << ": MCJ_AOT_OPTS: " << err << '\n';
+        return 1;
+    }
+    for (auto spec : specs) {
+        if (!mcj::parse_aot_opt_spec(spec, host, opts.opt_flags, list, err)) {
+            std::cerr << prefix << ": --aot-opt: " << err << '\n';
+            return 1;
+        }
+    }
+    if (list) {
+        std::cout << mcj::aot_opt_list_help();
+        return 0;
+    }
+    if (!host && opts.opt_flags.native_cpu) {
+        std::cerr << prefix << ": native-cpu requires --target host (got " << opts.target << ")\n";
+        return 1;
+    }
+    return std::nullopt;
+}
+
 bool try_parse_aot_shared_flag(
     const std::vector<std::string>& args,
     size_t& i,
@@ -288,10 +321,25 @@ bool try_parse_aot_shared_flag(
     int& max_classes_per_tu,
     int& max_loc_per_tu,
     bool& no_obj_cache,
+    std::vector<std::string_view>& opt_specs,
     bool& ok_out) {
     const std::string& a = args[i];
     ok_out = true;
 
+    if (a == "--aot-opt") {
+        if (i + 1 >= args.size()) {
+            std::cerr << prefix << ": --aot-opt requires a spec (see --aot-opt=list)\n";
+            ok_out = false;
+        } else {
+            opt_specs.push_back(args[++i]);
+        }
+        return true;
+    }
+    constexpr std::string_view opt_prefix = "--aot-opt=";
+    if (a.starts_with(opt_prefix)) {
+        opt_specs.push_back(std::string_view(a).substr(opt_prefix.size()));
+        return true;
+    }
     if (a == "--gc") {
         if (i + 1 >= args.size()) {
             std::cerr << prefix << ": --gc requires a value ('stw' or 'none')\n";
@@ -423,6 +471,7 @@ bool try_parse_aot_shared_flag(
 int run_aot_subcommand(int argc, char** argv) {
     mcj::Timer total_t;
     mcj::AotOptions opts;
+    std::vector<std::string_view> opt_specs;
     std::vector<std::string> java_files;
     std::vector<std::string> kt_files;
     std::vector<std::string> bin_inputs;
@@ -447,7 +496,7 @@ int run_aot_subcommand(int argc, char** argv) {
         const std::string& a = args[i];
         bool flag_ok = true;
         if (try_parse_aot_shared_flag(args, i, "mcj aot", gc_mode, jobs, max_classes_per_tu,
-                                      max_loc_per_tu, no_obj_cache, flag_ok)) {
+                                      max_loc_per_tu, no_obj_cache, opt_specs, flag_ok)) {
             if (!flag_ok) return 1;
             continue;
         }
@@ -488,6 +537,7 @@ int run_aot_subcommand(int argc, char** argv) {
         else bin_inputs.push_back(a);
     }
 
+    if (auto exit_code = resolve_aot_opts("mcj aot", opt_specs, opts)) return *exit_code;
     if (java_files.empty() && kt_files.empty() && bin_inputs.empty()) {
         std::cerr << "mcj aot: no input .java/.kt/.class/.jar/directory specified\n";
         return 1;
@@ -932,6 +982,7 @@ int main(int argc, char** argv) {
     std::string dex_out;
     std::string native_out;
     mcj::AotOptions aot_opts;
+    std::vector<std::string_view> opt_specs;
     std::vector<std::string> aot_keep_patterns;
     bool aot_all_classes = false;
     bool aot_shake_methods = mcj::AotLoadOptions{}.shake_methods;
@@ -958,7 +1009,7 @@ int main(int argc, char** argv) {
         const std::string& a = args[i];
         bool flag_ok = true;
         if (try_parse_aot_shared_flag(args, i, "mcj", aot_gc_mode, aot_jobs, aot_max_classes_per_tu,
-                                      aot_max_loc_per_tu, aot_no_obj_cache, flag_ok)) {
+                                      aot_max_loc_per_tu, aot_no_obj_cache, opt_specs, flag_ok)) {
             if (!flag_ok) return 1;
             continue;
         }
@@ -1022,6 +1073,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!native_out.empty() || !opt_specs.empty()) {
+        if (auto exit_code = resolve_aot_opts("mcj", opt_specs, aot_opts)) return *exit_code;
+    }
     if (java_files.empty() && kt_files.empty()) {
         std::cerr << "mcj: no source files specified\n";
         return 1;
