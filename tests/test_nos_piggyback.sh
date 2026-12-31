@@ -36,7 +36,7 @@ if len(data) < 6504:
 magic = data[:8]
 if magic != b"MCJNOS\x00\x03":
     raise SystemExit(f"FAIL: bad v3 magic {magic!r} in {meta_path}")
-n_maps, n_files = struct.unpack_from("<ii", data, 200)
+n_maps, n_files, n_runs, n_threads = struct.unpack_from("<iiii", data, 200)
 cwd = data[220:220 + 4096].split(b"\x00", 1)[0].decode("utf-8", "replace")
 
 def matches(path):
@@ -60,7 +60,10 @@ for i in range(n_files):
         leaks.append((path, hit))
 if leaks:
     raise SystemExit(f"FAIL: mutable path(s) leaked in {meta_path}: {leaks}")
-print(f"meta.bin OK: {n_files} files, {n_maps} maps, cwd={cwd}, 0 mutable leaks")
+max_threads = int(os.environ.get("AUDIT_MAX_THREADS", "0"))
+if max_threads > 0 and n_threads > max_threads:
+    raise SystemExit(f"FAIL: thread count {n_threads} exceeds limit {max_threads} in {meta_path}")
+print(f"meta.bin OK: {n_threads} threads, {n_files} files, {n_maps} maps, cwd={cwd}, 0 mutable leaks")
 PY
 }
 
@@ -313,11 +316,165 @@ EOF
     grep -q "piggyback snapshot ready" "$WORK/t5.err"
     [[ "$(find "$CACHE4/nos-proj" -name 'meta.bin' | wc -l)" -eq 3 ]]
     for m in "$CACHE4/nos-proj"/*/meta.bin; do
-        audit_meta_no_mutable "$m" "$PROJ4" "$PROJ5"
+        AUDIT_MAX_THREADS=32 audit_meta_no_mutable "$m" "$PROJ4" "$PROJ5"
     done
     echo "Test 5 PASS (mismatched plugin toolchain isolated -> clean cold piggyback)"
+
+    # =========================================================================
+    # Test 6: FR-37a Ergonomic GC/JIT thread clamping + env override isolation
+    # =========================================================================
+    echo "=== FR-37a Test 6: GC/JIT thread clamping, key isolation & invalid env fallback ==="
+    DBG_KEY="${META4_DBG%/meta.bin}.key"
+    grep -q -- "-XX:ParallelGCThreads=2" "$DBG_KEY" || {
+        echo "FAIL: default key missing -XX:ParallelGCThreads=2"; cat "$DBG_KEY"; exit 1;
+    }
+    grep -q -- "-XX:CICompilerCount=2" "$DBG_KEY" || {
+        echo "FAIL: default key missing -XX:CICompilerCount=2"; cat "$DBG_KEY"; exit 1;
+    }
+    AUDIT_MAX_THREADS=32 audit_meta_no_mutable "$META4_DBG" "$PROJ4"
+
+    # Override MCJ_NOS_GC_THREADS / MCJ_NOS_CI_THREADS -> must create an isolated snapshot
+    # (not reuse the gc=2/ci=2 snapshot) and embed the overridden flags in its .key.
+    CACHE6="$WORK/cache6"
+    PROJ6="$WORK/android-app-tune"
+    cp -a "$PROJ4" "$PROJ6"
+    rm -rf "$PROJ6/app/build"
+    mkdir -p "$CACHE6"
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE6" \
+        "$MCJ" build "$PROJ6" --no-dex >"$WORK/t6-def.out" 2>"$WORK/t6-def.err"
+    META6_DEF="$(find "$CACHE6/nos-proj" -name 'meta.bin' | head -n 1)"
+    [[ -n "$META6_DEF" ]]
+    AUDIT_MAX_THREADS=32 audit_meta_no_mutable "$META6_DEF" "$PROJ6"
+
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE6" \
+        MCJ_NOS_GC_THREADS=4 MCJ_NOS_CI_THREADS=3 \
+        "$MCJ" build "$PROJ6" --clean --no-dex >"$WORK/t6-ovr.out" 2>"$WORK/t6-ovr.err"
+    cat "$WORK/t6-ovr.err"
+    grep -q "compiling Kotlin .* with piggyback snapshot" "$WORK/t6-ovr.err"
+    ! grep -q "bootstrapping Kotlin .* build from warm snapshot" "$WORK/t6-ovr.err" || {
+        echo "FAIL: mismatched GC/CI thread snapshot was reused as warm base!"; exit 1;
+    }
+    [[ "$(find "$CACHE6/nos-proj" -name 'meta.bin' | wc -l)" -eq 2 ]]
+    META6_OVR="$(find "$CACHE6/nos-proj" -name 'meta.bin' | grep -vxF "$META6_DEF" | head -n 1)"
+    [[ -n "$META6_OVR" ]]
+    OVR_KEY="${META6_OVR%/meta.bin}.key"
+    grep -q -- "-XX:ParallelGCThreads=4" "$OVR_KEY"
+    grep -q -- "-XX:CICompilerCount=3" "$OVR_KEY"
+    AUDIT_MAX_THREADS=36 audit_meta_no_mutable "$META6_OVR" "$PROJ6"
+
+    # Invalid env values must warn and fall back to defaults (restoring META6_DEF directly).
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE6" \
+        MCJ_NOS_GC_THREADS=bad MCJ_NOS_CI_THREADS=1 \
+        "$MCJ" build "$PROJ6" --clean --no-dex >"$WORK/t6-inv.out" 2>"$WORK/t6-inv.err"
+    grep -q "ignoring invalid MCJ_NOS_GC_THREADS" "$WORK/t6-inv.err"
+    grep -q "ignoring invalid MCJ_NOS_CI_THREADS" "$WORK/t6-inv.err"
+    ! grep -q "piggyback snapshot" "$WORK/t6-inv.err" || {
+        echo "FAIL: invalid env fallback did not reuse default snapshot"; cat "$WORK/t6-inv.err"; exit 1;
+    }
+    echo "Test 6 PASS (GC=2/CI=2 default clamping, key isolation, invalid env fallback)"
+
+    # =========================================================================
+    # Test 7: Lazy 1-edit incremental snapshot upgrade (gen=0 -> gen=1)
+    # =========================================================================
+    echo "=== Test 7: Lazy 1-edit incremental snapshot upgrade (gen=0 -> gen=1) ==="
+    CACHE7="$WORK/cache7"
+    PROJ7="$WORK/android-app-ic"
+    cp -a "$PROJ4" "$PROJ7"
+    rm -rf "$PROJ7/app/build"
+    mkdir -p "$CACHE7"
+
+    # Build #0 (clean): creates gen=0 snapshot (no .ic marker yet)
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE7" \
+        "$MCJ" build "$PROJ7" --no-dex >"$WORK/t7-b0.out" 2>"$WORK/t7-b0.err"
+    META7="$(find "$CACHE7/nos-proj" -name 'meta.bin' | head -n 1)"
+    [[ -n "$META7" ]]
+    IC7="${META7%/meta.bin}.ic"
+    [[ ! -e "$IC7" ]] || { echo "FAIL: .ic marker should not exist after clean gen=0 build"; exit 1; }
+    GEN0_INODE="$(stat -c '%i' "$META7")"
+    AUDIT_MAX_THREADS=32 audit_meta_no_mutable "$META7" "$PROJ7"
+
+    # Edit #1a (compile error): must fail cleanly, preserve gen=0 inode, and NOT create .ic
+    cp "$PROJ7/app/src/main/kotlin/com/example/fr36/MainActivity.kt" "$WORK/MainActivity.orig.kt"
+    cat > "$PROJ7/app/src/main/kotlin/com/example/fr36/MainActivity.kt" <<'EOF'
+package com.example.fr36
+import android.app.Activity
+import android.os.Bundle
+class MainActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val bad: Int = "broken"
+    }
+}
+EOF
+    t7_err=0
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE7" \
+        "$MCJ" build "$PROJ7" --no-dex >"$WORK/t7-err.out" 2>"$WORK/t7-err.err" || t7_err=$?
+    [[ "$t7_err" -ne 0 ]] || { echo "FAIL: expected compile error on broken edit #1a"; exit 1; }
+    [[ "$(stat -c '%i' "$META7")" == "$GEN0_INODE" ]] || { echo "FAIL: gen=0 replaced on failed edit"; exit 1; }
+    [[ ! -e "$IC7" ]] || { echo "FAIL: .ic marker written after failed edit"; exit 1; }
+
+    # Edit #1b (first valid incremental edit): upgrades gen=0 -> gen=1 cleanly in 1 run!
+    cat > "$PROJ7/app/src/main/kotlin/com/example/fr36/MainActivity.kt" <<'EOF'
+package com.example.fr36
+import android.app.Activity
+import android.os.Bundle
+class MainActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val label = R.string.app_name
+        val ver = BuildConfig.VERSION_NAME
+        val tag = 1
+        if (label == 0 || ver.isEmpty() || tag < 0) throw IllegalStateException()
+    }
+}
+EOF
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE7" \
+        "$MCJ" build "$PROJ7" --no-dex >"$WORK/t7-e1.out" 2>"$WORK/t7-e1.err"
+    cat "$WORK/t7-e1.err"
+    grep -q "upgraded snapshot with incremental warmup" "$WORK/t7-e1.err"
+    [[ -f "$IC7" ]] || { echo "FAIL: .ic marker missing after gen=1 upgrade"; exit 1; }
+    GEN1_INODE="$(stat -c '%i' "$META7")"
+    [[ "$GEN1_INODE" != "$GEN0_INODE" ]] || { echo "FAIL: meta.bin inode did not update on gen=1 upgrade"; exit 1; }
+    AUDIT_MAX_THREADS=32 audit_meta_no_mutable "$META7" "$PROJ7"
+
+    # Edit #2: restores directly from gen=1 (must NOT upgrade again!)
+    sed -i 's/val tag = 1/val tag = 2/' "$PROJ7/app/src/main/kotlin/com/example/fr36/MainActivity.kt"
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE7" \
+        "$MCJ" build "$PROJ7" --no-dex >"$WORK/t7-e2.out" 2>"$WORK/t7-e2.err"
+    ! grep -qE "upgraded snapshot|piggyback snapshot|bootstrapping Kotlin" "$WORK/t7-e2.err" || {
+        echo "FAIL: edit #2 triggered unexpected re-upgrade"; cat "$WORK/t7-e2.err"; exit 1;
+    }
+    [[ "$(stat -c '%i' "$META7")" == "$GEN1_INODE" ]] || { echo "FAIL: gen=1 inode changed on edit #2"; exit 1; }
+
+    # --clean rebuild from gen=1: 0 re-warm, inode unchanged, SHA-256 parity vs MCJ_NOS=0
+    cp "$WORK/MainActivity.orig.kt" "$PROJ7/app/src/main/kotlin/com/example/fr36/MainActivity.kt"
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE7" \
+        "$MCJ" build "$PROJ7" --clean --no-dex >"$WORK/t7-cln.out" 2>"$WORK/t7-cln.err"
+    ! grep -qE "upgraded snapshot|piggyback snapshot|bootstrapping Kotlin|stale" "$WORK/t7-cln.err" || {
+        echo "FAIL: --clean from gen=1 triggered re-warm"; cat "$WORK/t7-cln.err"; exit 1;
+    }
+    [[ "$(stat -c '%i' "$META7")" == "$GEN1_INODE" ]]
+    HASH_GEN1="$(hash_class_dir "$PROJ7/app/build/mcj/debug/classes")"
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE7" MCJ_NOS=0 \
+        "$MCJ" build "$PROJ7" --clean --no-dex >/dev/null 2>&1
+    HASH_REF7="$(hash_class_dir "$PROJ7/app/build/mcj/debug/classes")"
+    diff -u <(printf '%s\n' "$HASH_REF7") <(printf '%s\n' "$HASH_GEN1")
+
+    # Opt-out check: MCJ_NOS_IC_UPGRADE=0 keeps gen=0 intact on incremental edit
+    rm -rf "$CACHE7/nos-proj" "$PROJ7/app/build"
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE7" MCJ_NOS_IC_UPGRADE=0 \
+        "$MCJ" build "$PROJ7" --no-dex >/dev/null 2>&1
+    META7_OFF="$(find "$CACHE7/nos-proj" -name 'meta.bin' | head -n 1)"
+    OFF_INODE="$(stat -c '%i' "$META7_OFF")"
+    sed -i 's/val label = R.string.app_name/val label = R.string.app_name + 0/' \
+        "$PROJ7/app/src/main/kotlin/com/example/fr36/MainActivity.kt"
+    ANDROID_HOME="$SDK_FOUND" JAVA_HOME="$JDK" MCJ_CACHE_DIR="$CACHE7" MCJ_NOS_IC_UPGRADE=0 \
+        "$MCJ" build "$PROJ7" --no-dex >"$WORK/t7-off.out" 2>"$WORK/t7-off.err"
+    ! grep -q "upgraded snapshot" "$WORK/t7-off.err"
+    [[ "$(stat -c '%i' "$META7_OFF")" == "$OFF_INODE" ]]
+    [[ ! -e "${META7_OFF%/meta.bin}.ic" ]]
+    echo "Test 7 PASS (lazy 1-edit gen=0->gen=1 upgrade, error safety, no loop, --clean parity, opt-out)"
 else
-    echo "SKIP Test 4-5: Android SDK not found"
+    echo "SKIP Test 4-7: Android SDK not found"
 fi
 
 echo "ALL_FR36_NOS_PIGGYBACK_TESTS_OK"

@@ -341,8 +341,69 @@ int waitpid_eintr(pid_t pid, int* status) {
 
 #if defined(__linux__) && defined(__x86_64__)
 
-constexpr const char* kNosJvmFlags =
-    "-Xms64m -Xmx2g -XX:+UseParallelGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20 -XX:-UsePerfData -XX:+DisableAttachMechanism";
+// Ergonomic HotSpot GC/JIT thread clamping for mcj-nos JVM launches (FR-37a).
+// Defaults to ParallelGCThreads=2 and CICompilerCount=2 (overridable via
+// MCJ_NOS_GC_THREADS / MCJ_NOS_CI_THREADS; 0 = omit flag / JVM ergonomic default).
+constexpr int kDefaultNosGcThreads = 2;
+constexpr int kDefaultNosCiThreads = 2;
+
+int resolve_nos_thread_env(const char* env_name, int def_val, int min_nonzero) {
+    const char* env = std::getenv(env_name);
+    if (!env || !*env) return def_val;
+    std::string_view sv(env);
+    bool valid = !sv.empty() && sv.size() <= 4;
+    for (char c : sv) {
+        if (c < '0' || c > '9') { valid = false; break; }
+    }
+    if (valid) {
+        int val = std::atoi(std::string(sv).c_str());
+        if (val == 0 || (val >= min_nonzero && val <= 256)) return val;
+    }
+    std::cerr << "[mcj-nos] ignoring invalid " << env_name << "='" << sv
+              << "' (expected 0 or " << min_nonzero << "..256), using " << def_val << "\n";
+    return def_val;
+}
+
+std::vector<std::string> build_nos_jvm_args(int gc_threads, int ci_threads) {
+    std::vector<std::string> args = {
+        "-Xms64m",
+        "-Xmx2g",
+        "-XX:+UseParallelGC",
+        "-XX:MinHeapFreeRatio=10",
+        "-XX:MaxHeapFreeRatio=20",
+        "-XX:-UsePerfData",
+        "-XX:+DisableAttachMechanism",
+    };
+    if (gc_threads > 0) {
+        args.push_back("-XX:ParallelGCThreads=" + std::to_string(gc_threads));
+    }
+    if (ci_threads > 0) {
+        args.push_back("-XX:CICompilerCount=" + std::to_string(ci_threads));
+    }
+    return args;
+}
+
+std::string join_nos_jvm_flags(const std::vector<std::string>& args) {
+    std::string out;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i) out.push_back(' ');
+        out += args[i];
+    }
+    return out;
+}
+
+bool nos_ic_upgrade_enabled() {
+    const char* env = std::getenv("MCJ_NOS_IC_UPGRADE");
+    return !(env && std::string_view(env) == "0");
+}
+
+bool is_incremental_edit_request(const KotlinCompileRequest& req) {
+    if (!req.incremental || req.clean_cache) return false;
+    if (req.modified_sources.empty() && req.removed_sources.empty()) return false;
+    std::error_code ec;
+    fs::path shrunk = fs::path(req.build_dir) / "ic-work/shrunk-classpath-snapshot.bin";
+    return fs::is_regular_file(shrunk, ec);
+}
 
 std::string find_mcj_nos() {
     std::string self = get_self_exe_path();
@@ -571,7 +632,11 @@ bool meta_header_valid(const std::string& meta_path, const std::string& current_
 
 bool is_prunable_nos_stem(const std::string& stem) {
     if (stem.empty() || stem == "home" || stem == "tmp") return false;
-    if (starts_with(stem, "ready-") || starts_with(stem, "warm-req-") || starts_with(stem, "req-")) return false;
+    if (starts_with(stem, "ready-") || starts_with(stem, "warm-req-") ||
+        starts_with(stem, "req-") || starts_with(stem, "upg-") ||
+        starts_with(stem, "old-")) {
+        return false;
+    }
     if (stem.find('.') != std::string::npos) return false;
     return true;
 }
@@ -583,6 +648,7 @@ void remove_nos_entry_locked(const std::string& nos_dir, const std::string& stem
     fs::remove(base + ".fail", ec);
     fs::remove(base + ".used", ec);
     fs::remove(base + ".chain", ec);
+    fs::remove(base + ".ic", ec);
     fs::remove_all(base, ec);
     ::unlink((base + ".lock").c_str());
     lock.reset();
@@ -614,6 +680,7 @@ void prune_nos_images(const std::string& nos_dir,
             else if (ends_with(name, ".fail")) stem = name.substr(0, name.size() - 5);
             else if (ends_with(name, ".used")) stem = name.substr(0, name.size() - 5);
             else if (ends_with(name, ".chain")) stem = name.substr(0, name.size() - 6);
+            else if (ends_with(name, ".ic")) stem = name.substr(0, name.size() - 3);
             if (!stem.empty() && is_prunable_nos_stem(stem)) stems.insert(stem);
         }
     }
@@ -644,7 +711,7 @@ void prune_nos_images(const std::string& nos_dir,
             // Re-check after acquiring lock in case a concurrent warmup just replaced it.
             bool has_any = fs::exists(img, ec) || fs::exists(img + ".key", ec) ||
                            fs::exists(img + ".fail", ec) || fs::exists(img + ".used", ec) ||
-                           fs::exists(img + ".chain", ec);
+                           fs::exists(img + ".chain", ec) || fs::exists(img + ".ic", ec);
             if (!has_any) {
                 ::unlink((img + ".lock").c_str());
                 continue;
@@ -875,6 +942,7 @@ bool is_permanent_host_ckpt_err(const std::string& diag) {
 // piggyback the resulting warmed snapshot into `image_dir`.
 bool run_nos_piggyback_checkpoint(const std::string& nos_bin,
                                   const std::string& java_bin,
+                                  const std::vector<std::string>& jvm_args,
                                   const std::string& rcp,
                                   const std::string& nos_dir,
                                   const std::string& image_dir,
@@ -958,13 +1026,9 @@ bool run_nos_piggyback_checkpoint(const std::string& nos_bin,
         arg_store.push_back(base->key_file);
     } else {
         arg_store.push_back(java_bin);
-        arg_store.push_back("-Xms64m");
-        arg_store.push_back("-Xmx2g");
-        arg_store.push_back("-XX:+UseParallelGC");
-        arg_store.push_back("-XX:MinHeapFreeRatio=10");
-        arg_store.push_back("-XX:MaxHeapFreeRatio=20");
-        arg_store.push_back("-XX:-UsePerfData");
-        arg_store.push_back("-XX:+DisableAttachMechanism");
+        for (const auto& flag : jvm_args) {
+            arg_store.push_back(flag);
+        }
         arg_store.push_back("-cp");
         arg_store.push_back(rcp);
         arg_store.push_back("McjKotlinRunner");
@@ -1274,6 +1338,11 @@ bool try_compile_via_nos(const std::string& nos_bin,
         plugin_sigs.push_back(file_stat_sig(pj, true));
     }
 
+    int gc_threads = resolve_nos_thread_env("MCJ_NOS_GC_THREADS", kDefaultNosGcThreads, 1);
+    int ci_threads = resolve_nos_thread_env("MCJ_NOS_CI_THREADS", kDefaultNosCiThreads, 2);
+    std::vector<std::string> jvm_args = build_nos_jvm_args(gc_threads, ci_threads);
+    std::string jvm_flags = join_nos_jvm_flags(jvm_args);
+
     // Exact Kotlin/JVM/plugin/runner toolchain compatibility key shared across compatible
     // nos-proj/ siblings and generic nos/ snapshots (FR-36).
     std::ostringstream tc_oss;
@@ -1281,7 +1350,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
     tc_oss << "nos=" << nos_sig << "\n";
     tc_oss << "java=" << java_sig << "\n";
     tc_oss << "jvm_target=" << req.jvm_target << "\n";
-    tc_oss << "jvm_flags=" << kNosJvmFlags << "\n";
+    tc_oss << "jvm_flags=" << jvm_flags << "\n";
     for (const auto& sig : rcp_sigs) tc_oss << "rcp=" << sig << "\n";
     for (const auto& sig : plugin_sigs) tc_oss << "plugin=" << sig << "\n";
     std::string toolchain_hash = sha1_hex_short(tc_oss.str());
@@ -1292,7 +1361,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
     key_oss << "nos=" << nos_sig << "\n";
     key_oss << "java=" << java_sig << "\n";
     key_oss << "jvm_target=" << req.jvm_target << "\n";
-    key_oss << "jvm_flags=" << kNosJvmFlags << "\n";
+    key_oss << "jvm_flags=" << jvm_flags << "\n";
     for (const auto& sig : rcp_sigs) key_oss << "rcp=" << sig << "\n";
     for (const auto& sig : plugin_sigs) key_oss << "plugin=" << sig << "\n";
     if (project_mode) {
@@ -1324,6 +1393,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
     std::string lock_file = nos_dir + "/" + hash + ".lock";
     std::string fail_file = nos_dir + "/" + hash + ".fail";
     std::string chain_file = nos_dir + "/" + hash + ".chain";
+    std::string ic_marker_file = nos_dir + "/" + hash + ".ic";
 
     auto fail_sidecar_active = [&]() -> bool {
         std::string content;
@@ -1350,6 +1420,92 @@ bool try_compile_via_nos(const std::string& nos_bin,
 
     std::string payload = build_compile_request_payload(req, global_snap_dir, backend_threads,
                                                         mutable_roots, /*absolutize_paths=*/true);
+
+    // Lazy 1-edit upgrade (gen=0 -> gen=1): on the first real incremental edit after a
+    // clean-build snapshot, piggyback-checkpoint an upgraded snapshot in that same run so
+    // edit #2+ has Kotlin's incremental-compilation path already loaded & C2-warmed.
+    // Uses non-blocking LOCK_EX so concurrent restores are never stalled.
+    bool inc_edit = project_mode && is_incremental_edit_request(req);
+    if (inc_edit && nos_ic_upgrade_enabled() &&
+        fs::is_directory(image_dir, ec) && fs::is_regular_file(key_file, ec) &&
+        !fs::is_regular_file(ic_marker_file, ec) &&
+        read_chain_depth(chain_file) < kMaxNosChainDepth) {
+        FlockGuard upg_lock = acquire_nos_lock(lock_file, /*shared=*/false, /*nonblocking=*/true);
+        if (upg_lock.valid() &&
+            fs::is_directory(image_dir, ec) && fs::is_regular_file(key_file, ec) &&
+            !fs::is_regular_file(ic_marker_file, ec)) {
+            std::vector<fs::path> forbid_prefixes = collect_forbid_prefixes(
+                req, mutable_roots, rcp_entries, req.plugin_jars, java_bin, cache_root);
+            std::string upg_dir = nos_dir + "/upg-" + std::to_string(getpid()) + "-" + hash.substr(0, 8);
+            fs::remove_all(upg_dir, ec);
+
+            BaseImageCandidate self_base;
+            self_base.nos_dir = nos_dir;
+            self_base.stem = hash;
+            self_base.image_dir = image_dir;
+            self_base.key_file = key_file;
+            self_base.lock_file = lock_file;
+            self_base.is_proj = true;
+            self_base.chain_depth = read_chain_depth(chain_file);
+
+            Timer t_upg;
+            bool saw_exit = false;
+            bool ckpt_ok = false;
+            std::string diag;
+            run_nos_piggyback_checkpoint(nos_bin, java_bin, jvm_args, rcp, nos_dir, upg_dir, key_file, hash,
+                                         global_snap_dir, backend_threads, mutable_roots, forbid_prefixes,
+                                         project_mode, req, &self_base, resp, saw_exit, ckpt_ok, diag);
+            if (saw_exit) {
+                if (!resp.ok) {
+                    // User compile error: preserve gen=0 untouched and do not mark .ic.
+                    fs::remove_all(upg_dir, ec);
+                    touch_nos_used(image_dir);
+                    return true;
+                }
+                if (ckpt_ok) {
+                    std::string old_dir = nos_dir + "/old-" + std::to_string(getpid()) + "-" + hash.substr(0, 8);
+                    fs::remove_all(old_dir, ec);
+                    std::error_code ren_ec;
+                    fs::rename(image_dir, old_dir, ren_ec);
+                    if (!ren_ec) {
+                        fs::rename(upg_dir, image_dir, ren_ec);
+                        if (ren_ec) {
+                            std::error_code rb_ec;
+                            fs::rename(old_dir, image_dir, rb_ec);
+                            fs::remove_all(upg_dir, rb_ec);
+                            write_file_mode(ic_marker_file, "skipped\n", 0600);
+                        } else {
+                            fs::remove_all(old_dir, ec);
+                            write_file_mode(ic_marker_file, "1\n", 0600);
+                            write_file_mode(chain_file, std::to_string(self_base.chain_depth + 1) + "\n", 0600);
+                            touch_nos_used(image_dir);
+                            double mb = static_cast<double>(dir_size_bytes(image_dir)) / (1024.0 * 1024.0);
+                            std::ostringstream msg;
+                            msg << "[mcj-nos] upgraded snapshot with incremental warmup in "
+                                << std::fixed << std::setprecision(1) << t_upg.elapsed_ms()
+                                << " ms (compile " << resp.compile_ms << " ms, " << mb << " MB)\n";
+                            std::cerr << msg.str();
+                        }
+                    } else {
+                        fs::remove_all(upg_dir, ec);
+                        write_file_mode(ic_marker_file, "skipped\n", 0600);
+                    }
+                    return true;
+                }
+                // Compile succeeded but upgrade checkpoint skipped: keep gen=0 intact and
+                // record .ic marker so future edits do not retry an un-checkpointable upgrade.
+                fs::remove_all(upg_dir, ec);
+                write_file_mode(ic_marker_file, "skipped\n", 0600);
+                touch_nos_used(image_dir);
+                std::cerr << "[mcj-nos] warning: incremental snapshot upgrade skipped ("
+                          << diag << ")\n";
+                return true;
+            }
+            // Restore of gen=0 failed before runner responded (e.g. stale image): fall through
+            // to standard fast-path / stale-refresh handling.
+            fs::remove_all(upg_dir, ec);
+        }
+    }
 
     // Fast path: exact warm snapshot already exists -> restore directly under LOCK_SH.
     bool force_replace = false;
@@ -1436,6 +1592,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
     if (force_replace) {
         fs::remove_all(image_dir, ec);
         fs::remove(chain_file, ec);
+        fs::remove(ic_marker_file, ec);
     }
 
     if (!write_file_mode(key_file, key_str, 0600)) {
@@ -1451,6 +1608,11 @@ bool try_compile_via_nos(const std::string& nos_bin,
             touch_nos_used(base->image_dir);
         } else {
             fs::remove(chain_file, ec);
+        }
+        if (inc_edit) {
+            write_file_mode(ic_marker_file, "1\n", 0600);
+        } else {
+            fs::remove(ic_marker_file, ec);
         }
         touch_nos_used(image_dir);
         base_lock.reset();
@@ -1502,7 +1664,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
         bool saw_exit = false;
         bool ckpt_ok = false;
         std::string diag;
-        run_nos_piggyback_checkpoint(nos_bin, java_bin, rcp, nos_dir, image_dir, key_file, hash,
+        run_nos_piggyback_checkpoint(nos_bin, java_bin, jvm_args, rcp, nos_dir, image_dir, key_file, hash,
                                      global_snap_dir, backend_threads, mutable_roots, forbid_prefixes,
                                      project_mode, req, &base, resp, saw_exit, ckpt_ok, diag);
         if (saw_exit) {
@@ -1534,7 +1696,7 @@ bool try_compile_via_nos(const std::string& nos_bin,
     bool saw_exit = false;
     bool ckpt_ok = false;
     std::string diag;
-    run_nos_piggyback_checkpoint(nos_bin, java_bin, rcp, nos_dir, image_dir, key_file, hash,
+    run_nos_piggyback_checkpoint(nos_bin, java_bin, jvm_args, rcp, nos_dir, image_dir, key_file, hash,
                                  global_snap_dir, backend_threads, mutable_roots, forbid_prefixes,
                                  project_mode, req, /*base=*/nullptr, resp, saw_exit, ckpt_ok, diag);
     if (saw_exit) {

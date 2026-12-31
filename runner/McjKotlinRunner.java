@@ -3,9 +3,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.IntStream;
 
 import org.jetbrains.kotlin.buildtools.api.*;
 import org.jetbrains.kotlin.buildtools.api.jvm.*;
@@ -242,6 +245,25 @@ public final class McjKotlinRunner {
         return false;
     }
 
+    private static File resolveRegularFileSnapshotPath(
+            File cpEntry,
+            File localSnapDir,
+            File globalSnapDir,
+            List<Path> mutableRoots) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-1");
+        File targetDir = localSnapDir;
+        Path canon = toCanonicalPath(cpEntry);
+        if (globalSnapDir != null && cpEntry.getName().endsWith(".jar") && !isUnderAny(canon, mutableRoots)) {
+            targetDir = globalSnapDir;
+        }
+        String key = canon.toString() + "|" + cpEntry.length() + "|" + cpEntry.lastModified();
+        md.update(key.getBytes(StandardCharsets.UTF_8));
+        byte[] digest = md.digest();
+        StringBuilder hex = new StringBuilder(digest.length * 2);
+        for (byte b : digest) hex.append(String.format("%02x", b));
+        return new File(targetDir, hex + ".snap");
+    }
+
     private static File getOrCreateClasspathSnapshot(
             CompilationService service,
             File cpEntry,
@@ -250,11 +272,11 @@ public final class McjKotlinRunner {
             List<Path> mutableRoots,
             AtomicInteger hits,
             AtomicInteger misses) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-1");
-        File targetDir = localSnapDir;
+        File snapFile;
         if (cpEntry.isDirectory()) {
             // Directory mtime/length do not change when nested .class files are rewritten;
             // hash sorted relative paths and file contents so ABI edits never hit stale snapshots.
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
             md.update(("DIR|" + cpEntry.getAbsolutePath() + "|").getBytes(StandardCharsets.UTF_8));
             Path root = cpEntry.toPath();
             List<Path> classFiles = new ArrayList<>();
@@ -269,18 +291,13 @@ public final class McjKotlinRunner {
                 md.update(Files.readAllBytes(p));
                 md.update((byte) 0);
             }
+            byte[] digest = md.digest();
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) hex.append(String.format("%02x", b));
+            snapFile = new File(localSnapDir, hex + ".snap");
         } else {
-            Path canon = toCanonicalPath(cpEntry);
-            if (globalSnapDir != null && cpEntry.getName().endsWith(".jar") && !isUnderAny(canon, mutableRoots)) {
-                targetDir = globalSnapDir;
-            }
-            String key = canon.toString() + "|" + cpEntry.length() + "|" + cpEntry.lastModified();
-            md.update(key.getBytes(StandardCharsets.UTF_8));
+            snapFile = resolveRegularFileSnapshotPath(cpEntry, localSnapDir, globalSnapDir, mutableRoots);
         }
-        byte[] digest = md.digest();
-        StringBuilder hex = new StringBuilder(digest.length * 2);
-        for (byte b : digest) hex.append(String.format("%02x", b));
-        File snapFile = new File(targetDir, hex + ".snap");
         if (snapFile.isFile()) {
             hits.incrementAndGet();
             return snapFile;
@@ -289,7 +306,8 @@ public final class McjKotlinRunner {
         ClasspathEntrySnapshot snap = service.calculateClasspathSnapshot(
             cpEntry, ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
         long rnd = ThreadLocalRandom.current().nextLong();
-        File tmpFile = new File(targetDir, hex + ".snap.tmp." + Long.toUnsignedString(rnd, 36));
+        String baseName = snapFile.getName();
+        File tmpFile = new File(snapFile.getParentFile(), baseName + ".tmp." + Long.toUnsignedString(rnd, 36));
         try {
             snap.saveSnapshot(tmpFile);
             try {
@@ -398,12 +416,60 @@ public final class McjKotlinRunner {
                 final AtomicInteger snapMisses = new AtomicInteger(0);
                 long snapT0 = System.nanoTime();
                 File[] snapArr = new File[validCp.size()];
-                IntStream.range(0, validCp.size()).parallel().forEach(idx -> {
+                // Fast sequential pass for cached regular-file JARs avoids touching
+                // ForkJoinPool.commonPool (which otherwise spawns nproc-1 persistent threads
+                // frozen into mcj-nos checkpoints). Any misses/directories run on a bounded
+                // local ExecutorService that terminates cleanly before checkpointing.
+                List<Integer> slowIndices = new ArrayList<>();
+                for (int idx = 0; idx < validCp.size(); idx++) {
+                    File cpEntry = validCp.get(idx);
+                    if (cpEntry.isFile()) {
+                        try {
+                            File snapFile = resolveRegularFileSnapshotPath(
+                                cpEntry, localSnapDir, gSnap, mutableRoots);
+                            if (snapFile.isFile()) {
+                                snapArr[idx] = snapFile;
+                                snapHits.incrementAndGet();
+                                continue;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    slowIndices.add(idx);
+                }
+                if (slowIndices.size() == 1) {
+                    int idx = slowIndices.get(0);
                     try {
                         snapArr[idx] = getOrCreateClasspathSnapshot(
                             svc, validCp.get(idx), localSnapDir, gSnap, mutableRoots, snapHits, snapMisses);
                     } catch (Throwable ignored) {}
-                });
+                } else if (slowIndices.size() > 1) {
+                    int threads = Math.min(Math.min(8, slowIndices.size()),
+                                           Math.max(1, Runtime.getRuntime().availableProcessors()));
+                    ExecutorService pool = Executors.newFixedThreadPool(threads);
+                    try {
+                        List<Future<?>> futs = new ArrayList<>(slowIndices.size());
+                        for (int idx : slowIndices) {
+                            futs.add(pool.submit(() -> {
+                                try {
+                                    snapArr[idx] = getOrCreateClasspathSnapshot(
+                                        svc, validCp.get(idx), localSnapDir, gSnap, mutableRoots, snapHits, snapMisses);
+                                } catch (Throwable ignored) {}
+                            }));
+                        }
+                        for (Future<?> f : futs) {
+                            try {
+                                f.get();
+                            } catch (Throwable ignored) {}
+                        }
+                    } finally {
+                        pool.shutdown();
+                        try {
+                            pool.awaitTermination(30, TimeUnit.SECONDS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
                 double snapMs = (System.nanoTime() - snapT0) / 1_000_000.0;
                 List<File> snapFiles = new ArrayList<>(validCp.size());
                 for (File sf : snapArr) if (sf != null) snapFiles.add(sf);
