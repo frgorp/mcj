@@ -42,6 +42,8 @@ run_case ArraysRangeTest ARRAYS_RANGE_OK
 run_case CopyOnWriteArraySetTest COW_SET_OK
 run_case ReadWriteLockTest RWLOCK_OK
 run_case ListDispatchTest LIST_DISPATCH_OK
+run_case ZipFileConcurrentTest ZIPFILE_CONCURRENT_OK
+run_case MonitorContentionTest MONITOR_CONTENTION_OK
 run_case TurbineStdlibTest TURBINE_STDLIB_OK
 
 # TurbineStdlibJdk21Test uses JDK 21 APIs (SequencedSet, StringBuilder.repeat,
@@ -116,8 +118,16 @@ else
 fi
 
 # C++ STW GC regression test: GcLargeObj landing between two arenas.
-rt_stw=$(ls -t "$MCJ_CACHE_DIR"/aot-rt/libmcj_rt_llvm_host_O1_gcstw_*.a 2>/dev/null | head -n1 || true)
-[[ -n "$rt_stw" ]] || { echo "FAIL: cached STW libmcj_rt archive not found under $MCJ_CACHE_DIR/aot-rt"; exit 1; }
+# Select the newest sealed (non-plugin-host) STW runtime archive so running
+# after tests/aot_plugins in the same MCJ_CACHE_DIR never links a plugin-host .a.
+rt_stw=""
+for cand in $(ls -t "$MCJ_CACHE_DIR"/aot-rt/libmcj_rt_llvm_host_O1_gcstw_*.a 2>/dev/null || true); do
+  if ! nm -g "$cand" 2>/dev/null | grep -q 'mcj_plugin_defining_loader'; then
+    rt_stw="$cand"
+    break
+  fi
+done
+[[ -n "$rt_stw" ]] || { echo "FAIL: cached sealed STW libmcj_rt archive not found under $MCJ_CACHE_DIR/aot-rt"; exit 1; }
 cxx_bin=${CXX:-$(command -v clang++-19 || command -v clang++ || command -v g++)}
 cxx_extra=()
 if [[ "$(basename "$cxx_bin")" == clang* ]] && command -v g++ >/dev/null 2>&1; then

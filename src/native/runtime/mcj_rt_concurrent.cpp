@@ -1634,7 +1634,7 @@ McjObj* rt_Future_get(McjObj* self) {
             f->waiters.fetch_add(1, std::memory_order_seq_cst);
             mcj_rt_internal::thread_set_waiting_cv(&f->cv);
             f->cv.wait_for(flk, std::chrono::milliseconds(1), [&]() {
-                return f->state.load(std::memory_order_acquire) >= 2 ||
+                return f->state.load(std::memory_order_seq_cst) >= 2 ||
                        mcj_rt_internal::thread_is_interrupted();
             });
             mcj_rt_internal::thread_set_waiting_cv(nullptr);
@@ -1648,7 +1648,7 @@ McjObj* rt_Future_get(McjObj* self) {
         f->waiters.fetch_add(1, std::memory_order_seq_cst);
         mcj_rt_internal::thread_set_waiting_cv(&f->cv);
         f->cv.wait(lk, [&]() {
-            return f->state.load(std::memory_order_acquire) >= 2 ||
+            return f->state.load(std::memory_order_seq_cst) >= 2 ||
                    mcj_rt_internal::thread_is_interrupted();
         });
         mcj_rt_internal::thread_set_waiting_cv(nullptr);
