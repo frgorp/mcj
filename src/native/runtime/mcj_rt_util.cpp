@@ -181,7 +181,8 @@ static inline bool is_builtin_list_cid(int32_t id) noexcept {
 static inline bool is_builtin_set_cid(int32_t id) noexcept {
     return id == MCJ_CID_HASHSET || id == MCJ_CID_LINKEDHASHSET || id == MCJ_CID_TREESET ||
            id == MCJ_CID_ENUM_SET || id == MCJ_CID_ABSTRACT_SET ||
-           id == MCJ_CID_CONCURRENT_SKIP_LIST_SET || id == MCJ_CID_CHM_KEY_SET_VIEW;
+           id == MCJ_CID_CONCURRENT_SKIP_LIST_SET || id == MCJ_CID_CHM_KEY_SET_VIEW ||
+           id == MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet.cls_id;
 }
 
 static inline bool is_list_like(McjObj* o) {
