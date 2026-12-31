@@ -1314,10 +1314,11 @@ void lbq_clear(McjObj* o) {
 // 5. Executors / ExecutorService / Future
 // ===========================================================================
 struct McjFutureObj : McjObj {
+    // 0 = pending, 1 = completing, 2 = done, 3 = cancelled
+    std::atomic<uint8_t> state{0};
+    std::atomic<uint32_t> waiters{0};
     std::mutex mu;
     std::condition_variable cv;
-    bool done = false;
-    bool cancelled = false;
     McjObj* result = nullptr;
     McjObj* exception = nullptr;
     McjFutureObj() : McjObj(&MCJ_CLS_java_util_concurrent_Future) {}
@@ -1333,7 +1334,18 @@ struct McjExecutorTask {
     McjFutureObj* future = nullptr;
 };
 
+static inline void exec_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
 struct McjExecutorObj : McjObj {
+    static constexpr int32_t kMaxSpinners = 2;
     std::mutex mu;
     std::condition_variable cv;
     std::condition_variable term_cv;
@@ -1341,8 +1353,13 @@ struct McjExecutorObj : McjObj {
     std::vector<std::thread> workers;
     int32_t max_workers = 1;
     int32_t active_workers = 0;
+    int32_t idle_workers = 0;
+    int32_t pending_wakes = 0;
     bool shutdown_flag = false;
     bool terminated = false;
+    std::atomic<int32_t> spinning_workers{0};
+    std::atomic<size_t> pending_tasks{0};
+    std::atomic<bool> shutdown_atomic{false};
 
     explicit McjExecutorObj(int32_t n)
         : McjObj(&MCJ_CLS_java_util_concurrent_ExecutorService), max_workers(n) {
@@ -1353,6 +1370,7 @@ struct McjExecutorObj : McjObj {
         {
             std::lock_guard<std::mutex> lk(mu);
             shutdown_flag = true;
+            shutdown_atomic.store(true, std::memory_order_release);
         }
         cv.notify_all();
         for (auto& w : workers) {
@@ -1386,9 +1404,8 @@ static McjObj* invoke_callable(McjObj* callable) {
 static thread_local McjExecutorObj* tl_cur_executor = nullptr;
 
 static void run_executor_task(const McjExecutorTask& task) {
-    if (task.future) {
-        std::lock_guard<std::mutex> flk(task.future->mu);
-        if (task.future->cancelled) return;
+    if (task.future && task.future->state.load(std::memory_order_acquire) != 0) {
+        return;
     }
     McjObj* res = nullptr;
     McjObj* err = nullptr;
@@ -1403,15 +1420,19 @@ static void run_executor_task(const McjExecutorTask& task) {
     } catch (...) {
     }
     if (task.future) {
-        {
-            std::lock_guard<std::mutex> flk(task.future->mu);
-            if (!task.future->done) {
-                task.future->result = res;
-                task.future->exception = err;
-                task.future->done = true;
+        McjGcKeep _kr(res);
+        McjGcKeep _ke(err);
+        uint8_t exp = 0;
+        if (task.future->state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+            task.future->result = res;
+            task.future->exception = err;
+            // seq_cst pairs with waiters.fetch_add(1, seq_cst) in rt_Future_get.
+            task.future->state.store(2, std::memory_order_seq_cst);
+            if (task.future->waiters.load(std::memory_order_seq_cst) > 0) [[unlikely]] {
+                std::lock_guard<std::mutex> flk(task.future->mu);
+                task.future->cv.notify_all();
             }
         }
-        task.future->cv.notify_all();
     } else if (err) {
         mcj_print_uncaught_exception(err);
     }
@@ -1433,9 +1454,33 @@ static void spawn_executor_worker(McjExecutorObj* ex) {
         bool last_worker = false;
         while (true) {
             McjExecutorTask task;
+            bool have_task = false;
+            if (ex->pending_tasks.load(std::memory_order_acquire) == 0 &&
+                !ex->shutdown_atomic.load(std::memory_order_acquire)) {
+                int32_t sp = ex->spinning_workers.load(std::memory_order_relaxed);
+                while (sp < McjExecutorObj::kMaxSpinners &&
+                       !ex->spinning_workers.compare_exchange_weak(
+                           sp, sp + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                }
+                if (sp < McjExecutorObj::kMaxSpinners) {
+                    for (int i = 0; i < 256; ++i) {
+                        if (ex->pending_tasks.load(std::memory_order_acquire) > 0 ||
+                            ex->shutdown_atomic.load(std::memory_order_acquire)) {
+                            break;
+                        }
+                        exec_cpu_relax();
+                    }
+                    ex->spinning_workers.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            }
             {
                 std::unique_lock<std::mutex> lk(ex->mu);
-                ex->cv.wait(lk, [&]() { return ex->shutdown_flag || !ex->tasks.empty(); });
+                while (ex->tasks.empty() && !ex->shutdown_flag) {
+                    ++ex->idle_workers;
+                    ex->cv.wait(lk);
+                    --ex->idle_workers;
+                    if (ex->pending_wakes > 0) --ex->pending_wakes;
+                }
                 if (ex->tasks.empty() && ex->shutdown_flag) {
                     --ex->active_workers;
                     if (ex->active_workers == 0) {
@@ -1447,8 +1492,10 @@ static void spawn_executor_worker(McjExecutorObj* ex) {
                 }
                 task = ex->tasks.front();
                 { McjGcDeferGuard _gd; ex->tasks.pop_front(); }
+                ex->pending_tasks.store(ex->tasks.size(), std::memory_order_release);
+                have_task = true;
             }
-            run_executor_task(task);
+            if (have_task) run_executor_task(task);
         }
         tl_cur_executor = nullptr;
         if (last_worker) {
@@ -1467,15 +1514,25 @@ static McjObj* enqueue_task(McjObj* self, McjObj* runnable, McjObj* callable, bo
     auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
     if (!runnable && !callable) mcj_throw_npe();
     McjFutureObj* fut = make_future ? mcj_alloc<McjFutureObj>() : nullptr;
+    bool wake = false;
     {
         std::lock_guard<std::mutex> lk(ex->mu);
         if (ex->shutdown_flag) mcj_throw_ise("ExecutorService has been shut down");
         { McjGcDeferGuard _gd; ex->tasks.push_back(McjExecutorTask{runnable, callable, fut}); }
-        if (static_cast<int32_t>(ex->workers.size()) < ex->max_workers) {
+        size_t qsz = ex->tasks.size();
+        ex->pending_tasks.store(qsz, std::memory_order_release);
+        int32_t spin = ex->spinning_workers.load(std::memory_order_acquire);
+        if (static_cast<int32_t>(ex->workers.size()) < ex->max_workers &&
+            static_cast<size_t>(ex->idle_workers + spin) < qsz) {
             spawn_executor_worker(ex);
         }
+        if (ex->idle_workers > ex->pending_wakes &&
+            static_cast<size_t>(spin + ex->pending_wakes) < qsz) {
+            ++ex->pending_wakes;
+            wake = true;
+        }
     }
-    ex->cv.notify_one();
+    if (wake) ex->cv.notify_one();
     return fut;
 }
 
@@ -1497,15 +1554,18 @@ McjObj* rt_ExecutorService_submit_C(McjObj* self, McjObj* callable) {
 }
 void rt_ExecutorService_shutdown(McjObj* self) {
     auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
+    bool wake = false;
     {
         std::lock_guard<std::mutex> lk(ex->mu);
         ex->shutdown_flag = true;
+        ex->shutdown_atomic.store(true, std::memory_order_release);
         if (ex->active_workers == 0 && ex->tasks.empty()) {
             ex->terminated = true;
             ex->term_cv.notify_all();
         }
+        wake = (ex->idle_workers > 0);
     }
-    ex->cv.notify_all();
+    if (wake) ex->cv.notify_all();
 }
 int32_t rt_ExecutorService_awaitTermination(McjObj* self, int64_t timeout, McjObj* unit) {
     auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
@@ -1531,8 +1591,7 @@ int32_t rt_ExecutorService_awaitTermination(McjObj* self, int64_t timeout, McjOb
 }
 int32_t rt_ExecutorService_isShutdown(McjObj* self) {
     auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
-    std::lock_guard<std::mutex> lk(ex->mu);
-    return ex->shutdown_flag ? 1 : 0;
+    return ex->shutdown_atomic.load(std::memory_order_acquire) ? 1 : 0;
 }
 int32_t rt_ExecutorService_isTerminated(McjObj* self) {
     auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
@@ -1542,23 +1601,28 @@ int32_t rt_ExecutorService_isTerminated(McjObj* self) {
 
 McjObj* rt_Future_get(McjObj* self) {
     auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
+    McjGcKeep _kf(f);
     if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    uint8_t st = f->state.load(std::memory_order_acquire);
+    if (st >= 2) {
+        if (st == 3) mcj_throw_ise("Task was cancelled");
+        if (f->exception) throw_execution_exception(f->exception);
+        return f->result;
+    }
     // If called on an executor worker (e.g. nested ForkJoinPool submit + awaitFutures),
     // help execute queued tasks from the same pool to prevent thread-starvation deadlock.
     if (McjExecutorObj* ex = tl_cur_executor) {
         while (true) {
-            {
-                std::lock_guard<std::mutex> flk(f->mu);
-                if (f->done) break;
-            }
+            if (f->state.load(std::memory_order_acquire) >= 2) break;
             if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
             McjExecutorTask helped;
             bool got = false;
-            {
+            if (ex->pending_tasks.load(std::memory_order_acquire) > 0) {
                 std::lock_guard<std::mutex> elk(ex->mu);
                 if (!ex->tasks.empty()) {
                     helped = ex->tasks.back();
                     { McjGcDeferGuard _gd; ex->tasks.pop_back(); }
+                    ex->pending_tasks.store(ex->tasks.size(), std::memory_order_release);
                     got = true;
                 }
             }
@@ -1567,48 +1631,53 @@ McjObj* rt_Future_get(McjObj* self) {
                 continue;
             }
             std::unique_lock<std::mutex> flk(f->mu);
+            f->waiters.fetch_add(1, std::memory_order_seq_cst);
             mcj_rt_internal::thread_set_waiting_cv(&f->cv);
             f->cv.wait_for(flk, std::chrono::milliseconds(1), [&]() {
-                return f->done || mcj_rt_internal::thread_is_interrupted();
+                return f->state.load(std::memory_order_acquire) >= 2 ||
+                       mcj_rt_internal::thread_is_interrupted();
             });
             mcj_rt_internal::thread_set_waiting_cv(nullptr);
-            if (f->done) break;
+            f->waiters.fetch_sub(1, std::memory_order_release);
+            if (f->state.load(std::memory_order_acquire) >= 2) break;
         }
     }
-    std::unique_lock<std::mutex> lk(f->mu);
-    mcj_rt_internal::thread_set_waiting_cv(&f->cv);
-    f->cv.wait(lk, [&]() { return f->done || mcj_rt_internal::thread_is_interrupted(); });
-    mcj_rt_internal::thread_set_waiting_cv(nullptr);
-    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
-        lk.unlock();
-        mcj_throw_interrupted();
+    st = f->state.load(std::memory_order_acquire);
+    if (st < 2) {
+        std::unique_lock<std::mutex> lk(f->mu);
+        f->waiters.fetch_add(1, std::memory_order_seq_cst);
+        mcj_rt_internal::thread_set_waiting_cv(&f->cv);
+        f->cv.wait(lk, [&]() {
+            return f->state.load(std::memory_order_acquire) >= 2 ||
+                   mcj_rt_internal::thread_is_interrupted();
+        });
+        mcj_rt_internal::thread_set_waiting_cv(nullptr);
+        f->waiters.fetch_sub(1, std::memory_order_release);
+        if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+            lk.unlock();
+            mcj_throw_interrupted();
+        }
+        st = f->state.load(std::memory_order_acquire);
     }
-    bool cancelled = f->cancelled;
-    McjObj* res = f->result;
-    McjObj* err = f->exception;
-    lk.unlock();
-    if (cancelled) mcj_throw_ise("Task was cancelled");
-    if (err) throw_execution_exception(err);
-    return res;
+    if (st == 3) mcj_throw_ise("Task was cancelled");
+    if (f->exception) throw_execution_exception(f->exception);
+    return f->result;
 }
 int32_t rt_Future_isDone(McjObj* self) {
     auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
-    std::lock_guard<std::mutex> lk(f->mu);
-    return f->done ? 1 : 0;
+    return f->state.load(std::memory_order_acquire) >= 2 ? 1 : 0;
 }
 int32_t rt_Future_cancel(McjObj* self, int32_t /*may_interrupt*/) {
     auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lk(f->mu);
-        if (!f->done) {
-            f->cancelled = true;
-            f->done = true;
-            ok = true;
+    uint8_t exp = 0;
+    if (f->state.compare_exchange_strong(exp, 3, std::memory_order_seq_cst)) {
+        if (f->waiters.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(f->mu);
+            f->cv.notify_all();
         }
+        return 1;
     }
-    if (ok) f->cv.notify_all();
-    return ok ? 1 : 0;
+    return 0;
 }
 
 // ===========================================================================

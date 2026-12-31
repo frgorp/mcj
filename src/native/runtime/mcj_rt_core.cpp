@@ -24,8 +24,10 @@
 #include <unordered_set>
 
 #if defined(__linux__) || defined(__ANDROID__)
+#include <linux/futex.h>
 #include <semaphore.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
@@ -2415,11 +2417,27 @@ double mcj_drem(double a, double b) { return std::fmod(a, b); }
 // never recycled), brief adaptive spin on contention, and waiter-gated
 // mutex/condvar sleep so uncontended exits avoid mutex and futex_wake.
 struct McjMonitor {
+#if defined(__linux__) || defined(__ANDROID__)
+    // Single-word futex mutex + private counting semaphore (Go sync.Mutex style):
+    // bit 0 = locked, bit 1 = woken/active spinner holds wakeup token, bits 2..31 = waiters.
+    // Avoids the double-futex (mutex + condvar) convoy on hot short synchronized blocks.
+    static constexpr uint32_t kLocked = 1u;
+    static constexpr uint32_t kWoken = 2u;
+    static constexpr uint32_t kWaiterShift = 2u;
+    static constexpr uint32_t kWaiterInc = 1u << kWaiterShift;
+
+    std::atomic<uint32_t> state{0};
+    std::atomic<uint32_t> sem{0};
+    uint32_t recursion_count = 0;
+    std::atomic<uint64_t> owner{0};
+    std::mutex wait_mu; // Used strictly by Object.wait/notify/notifyAll.
+#else
     std::atomic<uint64_t> owner{0};
     std::atomic<uint32_t> waiters{0};
     uint32_t recursion_count = 0;
     std::mutex mu;
     std::condition_variable cv;
+#endif
 };
 
 static uint64_t alloc_mon_tid() noexcept {
@@ -2443,6 +2461,14 @@ static inline void mon_cpu_relax() noexcept {
 #endif
 }
 
+static inline bool mon_gc_stw_active() noexcept {
+#if MCJ_GC_MODE != 0
+    return (gc_global().epoch.load(std::memory_order_relaxed) & 1u) != 0;
+#else
+    return false;
+#endif
+}
+
 static McjMonitor* get_or_create_monitor(McjObj* obj) {
     McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
     if (m) return m;
@@ -2460,6 +2486,118 @@ static McjMonitor* get_or_create_monitor(McjObj* obj) {
     return expected;
 }
 
+#if defined(__linux__) || defined(__ANDROID__)
+static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) &&
+              alignof(std::atomic<uint32_t>) == alignof(uint32_t));
+
+static inline void mon_sem_post(std::atomic<uint32_t>& sem) noexcept {
+    sem.fetch_add(1, std::memory_order_release);
+    (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&sem), FUTEX_WAKE_PRIVATE,
+                    1, nullptr, nullptr, 0);
+}
+
+static inline void mon_sem_wait(std::atomic<uint32_t>& sem) noexcept {
+    for (;;) {
+        uint32_t v = sem.load(std::memory_order_acquire);
+        while (v > 0) {
+            if (sem.compare_exchange_weak(v, v - 1,
+                                          std::memory_order_acquire,
+                                          std::memory_order_relaxed)) {
+                return;
+            }
+        }
+        // defer_depth is 0 here, so SIGUSR1 STW GC suspends cleanly; EINTR/EAGAIN just retry.
+        (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&sem), FUTEX_WAIT_PRIVATE,
+                        0, nullptr, nullptr, 0);
+    }
+}
+
+[[gnu::noinline]] static void monitorenter_slow(McjMonitor* m, uint64_t self) {
+    bool awoke = false;
+    int iter = 0;
+    uint32_t old = m->state.load(std::memory_order_relaxed);
+    for (;;) {
+        if ((old & McjMonitor::kLocked) != 0 && iter < 4 && !mon_gc_stw_active()) {
+            // Claim kWoken while spinning so unlock skips an unnecessary FUTEX_WAKE.
+            if (!awoke && (old & McjMonitor::kWoken) == 0 &&
+                (old >> McjMonitor::kWaiterShift) != 0 &&
+                m->state.compare_exchange_strong(old, old | McjMonitor::kWoken,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+                awoke = true;
+            }
+            for (int p = 0; p < 32; ++p) {
+                mon_cpu_relax();
+                if ((m->state.load(std::memory_order_relaxed) & McjMonitor::kLocked) == 0 ||
+                    mon_gc_stw_active()) {
+                    break;
+                }
+            }
+            ++iter;
+            old = m->state.load(std::memory_order_relaxed);
+            continue;
+        }
+        uint32_t next = old;
+        if ((old & McjMonitor::kLocked) == 0) {
+            next |= McjMonitor::kLocked;
+        } else {
+            next += McjMonitor::kWaiterInc;
+        }
+        if (awoke) {
+            next &= ~McjMonitor::kWoken;
+        }
+        if (m->state.compare_exchange_weak(old, next,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_relaxed)) {
+            if ((old & McjMonitor::kLocked) == 0) {
+                m->owner.store(self, std::memory_order_relaxed);
+                m->recursion_count = 1;
+                return;
+            }
+            mon_sem_wait(m->sem);
+            awoke = true;
+            iter = 0;
+            old = m->state.load(std::memory_order_relaxed);
+        }
+    }
+}
+
+[[gnu::noinline]] static void monitorexit_slow(McjMonitor* m, uint32_t cur) noexcept {
+    for (;;) {
+        if ((cur >> McjMonitor::kWaiterShift) == 0 ||
+            (cur & (McjMonitor::kLocked | McjMonitor::kWoken)) != 0) {
+            return;
+        }
+        uint32_t next = (cur - McjMonitor::kWaiterInc) | McjMonitor::kWoken;
+        if (m->state.compare_exchange_weak(cur, next,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+            mon_sem_post(m->sem);
+            return;
+        }
+    }
+}
+
+static inline void mon_lock_raw(McjMonitor* m, uint64_t self) {
+    uint32_t expected = 0;
+    if (m->state.compare_exchange_strong(expected, McjMonitor::kLocked,
+                                         std::memory_order_acquire,
+                                         std::memory_order_relaxed)) [[likely]] {
+        m->owner.store(self, std::memory_order_relaxed);
+        m->recursion_count = 1;
+        return;
+    }
+    monitorenter_slow(m, self);
+}
+
+static inline void mon_unlock_raw(McjMonitor* m) noexcept {
+    m->owner.store(0, std::memory_order_relaxed);
+    uint32_t prev = m->state.fetch_sub(McjMonitor::kLocked, std::memory_order_release);
+    if (prev != McjMonitor::kLocked) [[unlikely]] {
+        monitorexit_slow(m, prev - McjMonitor::kLocked);
+    }
+}
+#else
 [[gnu::noinline]] static void monitorenter_slow(McjMonitor* m, uint64_t self) {
     for (int i = 0; i < 64; ++i) {
         if (m->owner.load(std::memory_order_relaxed) == 0) {
@@ -2471,6 +2609,7 @@ static McjMonitor* get_or_create_monitor(McjObj* obj) {
                 return;
             }
         }
+        if (mon_gc_stw_active()) break;
         mon_cpu_relax();
     }
     std::unique_lock<std::mutex> lk(m->mu);
@@ -2494,6 +2633,7 @@ static McjMonitor* get_or_create_monitor(McjObj* obj) {
     std::lock_guard<std::mutex> lk(m->mu);
     m->cv.notify_one();
 }
+#endif
 
 void mcj_monitorenter(McjObj* obj) {
     mcj_check_null(obj);
@@ -2505,6 +2645,9 @@ void mcj_monitorenter(McjObj* obj) {
         ++m->recursion_count;
         return;
     }
+#if defined(__linux__) || defined(__ANDROID__)
+    mon_lock_raw(m, self);
+#else
     if (cur == 0 &&
         m->owner.compare_exchange_strong(cur, self,
                                          std::memory_order_acquire,
@@ -2513,6 +2656,7 @@ void mcj_monitorenter(McjObj* obj) {
         return;
     }
     monitorenter_slow(m, self);
+#endif
 }
 
 void mcj_monitorexit(McjObj* obj) {
@@ -2526,10 +2670,14 @@ void mcj_monitorexit(McjObj* obj) {
     if (--m->recursion_count > 0) [[unlikely]] {
         return;
     }
+#if defined(__linux__) || defined(__ANDROID__)
+    mon_unlock_raw(m);
+#else
     m->owner.store(0, std::memory_order_seq_cst);
     if (m->waiters.load(std::memory_order_seq_cst) > 0) [[unlikely]] {
         monitorexit_wake(m);
     }
+#endif
 }
 
 bool mcj_monitor_is_held_by_current_thread(McjObj* obj) {
@@ -2578,6 +2726,32 @@ void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
     }
 
     std::condition_variable* wcv = wait_queue().get(m);
+#if defined(__linux__) || defined(__ANDROID__)
+    // Lock order is strictly monitor -> wait_mu, preventing lost wakeups without deadlock.
+    std::unique_lock<std::mutex> lk(m->wait_mu);
+
+    if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+        mcj_throw_interrupted();
+    }
+
+    uint32_t saved_count = m->recursion_count;
+    m->recursion_count = 0;
+    mon_unlock_raw(m);
+
+    mcj_rt_internal::thread_set_waiting_cv(wcv);
+    if (timeout_ms == 0 && nanos == 0) {
+        wcv->wait(lk);
+    } else {
+        auto dur = std::chrono::milliseconds(timeout_ms) + std::chrono::nanoseconds(nanos);
+        wcv->wait_for(lk, dur);
+    }
+    mcj_rt_internal::thread_set_waiting_cv(nullptr);
+    lk.unlock();
+
+    // Reacquire monitor with exact saved recursion depth.
+    mon_lock_raw(m, self);
+    m->recursion_count = saved_count;
+#else
     std::unique_lock<std::mutex> lk(m->mu);
 
     if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
@@ -2614,6 +2788,7 @@ void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
     }
     m->recursion_count = saved_count;
     lk.unlock();
+#endif
 
     if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
         mcj_throw_interrupted();
@@ -2628,7 +2803,11 @@ void mcj_object_notify(McjObj* obj) {
     if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) {
         mcj_throw_illegal_monitor_state("current thread is not owner");
     }
+#if defined(__linux__) || defined(__ANDROID__)
+    std::lock_guard<std::mutex> lk(m->wait_mu);
+#else
     std::lock_guard<std::mutex> lk(m->mu);
+#endif
     wait_queue().get(m)->notify_one();
 }
 
@@ -2640,7 +2819,11 @@ void mcj_object_notify_all(McjObj* obj) {
     if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) {
         mcj_throw_illegal_monitor_state("current thread is not owner");
     }
+#if defined(__linux__) || defined(__ANDROID__)
+    std::lock_guard<std::mutex> lk(m->wait_mu);
+#else
     std::lock_guard<std::mutex> lk(m->mu);
+#endif
     wait_queue().get(m)->notify_all();
 }
 
