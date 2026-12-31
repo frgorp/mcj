@@ -228,6 +228,7 @@ struct McjBufferedOS : McjFilterOutputStream {
     size_t cap = 8192;
     McjBufferedOS() : McjFilterOutputStream(&MCJ_CLS_java_io_BufferedOutputStream) {}
     void flush_buf() {
+        McjGcKeep _kself(this);
         if (!buf.empty() && out) {
             auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, static_cast<int32_t>(buf.size()));
             arr->elems = buf;
@@ -1077,6 +1078,7 @@ void rt_BAOS_init_I(McjObj* self, int32_t cap) {
 }
 McjObj* rt_BAOS_toByteArray(McjObj* self) {
     auto* b = static_cast<McjByteArrayOS*>(mcj_check_null(self));
+    McjGcKeep _kb(b);
     auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, static_cast<int32_t>(b->buf.size()));
     arr->elems = b->buf;
     return arr;

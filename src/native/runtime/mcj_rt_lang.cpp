@@ -557,6 +557,12 @@ McjObj* mcj_new_String() { return mcj_alloc<McjString>(); }
 McjObj* mcj_new_StringBuilder() { return mcj_alloc<McjStringBuilder>(); }
 McjObj* mcj_new_StringBuffer() { return mcj_alloc<McjStringBuffer>(); }
 
+static inline void sync_string_dtor([[maybe_unused]] McjString* s) noexcept {
+#if MCJ_GC_MODE != 0
+    if (s->gc_needs_dtor()) mcj_gc_mark_needs_dtor(s);
+#endif
+}
+
 void rt_String_init(McjObj* self) {
     static_cast<McjString*>(mcj_check_null(self))->data.clear();
 }
@@ -566,6 +572,7 @@ void rt_String_init_S(McjObj* self, McjObj* orig) {
     s->data = o->data;
     s->cached_hash = o->cached_hash;
     s->hash_computed = o->hash_computed;
+    sync_string_dtor(s);
 }
 void rt_String_init_C(McjObj* self, McjObj* chars) {
     auto* arr = static_cast<McjCharArray*>(mcj_check_null(chars));
@@ -582,6 +589,7 @@ void rt_String_init_CII(McjObj* self, McjObj* chars, int32_t off, int32_t count)
         s->data[static_cast<size_t>(i)] = static_cast<char16_t>(arr->elems[static_cast<size_t>(off + i)]);
     }
     s->hash_computed = false;
+    sync_string_dtor(s);
 }
 void rt_String_init_B(McjObj* self, McjObj* bytes) {
     auto* arr = static_cast<McjByteArray*>(mcj_check_null(bytes));
@@ -604,6 +612,7 @@ void rt_String_init_BIICs(McjObj* self, McjObj* bytes, int32_t off, int32_t len,
     std::string cn = uppercase_ascii(mcj_rt_internal::charset_canonical_name(cs));
     s->data = decode_bytes_with_charset(arr->elems.data() + off, static_cast<size_t>(len), cn);
     s->hash_computed = false;
+    sync_string_dtor(s);
 }
 void rt_String_init_BS(McjObj* self, McjObj* bytes, McjObj* cs_name) {
     auto* arr = static_cast<McjByteArray*>(mcj_check_null(bytes));
@@ -619,6 +628,7 @@ void rt_String_init_BIIS(McjObj* self, McjObj* bytes, int32_t off, int32_t len, 
     std::string cn = uppercase_ascii(static_cast<McjString*>(cs_name)->to_utf8());
     s->data = decode_bytes_with_charset(arr->elems.data() + off, static_cast<size_t>(len), cn);
     s->hash_computed = false;
+    sync_string_dtor(s);
 }
 void rt_String_init_I_arr(McjObj* self, McjObj* cps, int32_t off, int32_t count) {
     auto* s = static_cast<McjString*>(mcj_check_null(self));
@@ -639,12 +649,14 @@ void rt_String_init_I_arr(McjObj* self, McjObj* cps, int32_t off, int32_t count)
         }
     }
     s->hash_computed = false;
+    sync_string_dtor(s);
 }
 void rt_String_init_SB(McjObj* self, McjObj* sb) {
     auto* s = static_cast<McjString*>(mcj_check_null(self));
     auto* b = static_cast<McjStringBuilder*>(mcj_check_null(sb));
     s->data = b->buf;
     s->hash_computed = false;
+    sync_string_dtor(s);
 }
 
 int32_t rt_String_length(McjObj* self) { return static_cast<McjString*>(mcj_check_null(self))->length(); }

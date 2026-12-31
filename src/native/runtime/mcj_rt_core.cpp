@@ -232,7 +232,7 @@ void parse_mcj_rt_args(int argc, char** argv) {
 // ===========================================================================
 #if MCJ_GC_MODE == 0
 
-thread_local McjTlab g_mcj_tlab{nullptr, nullptr, nullptr, 0};
+constinit thread_local McjTlab g_mcj_tlab{nullptr, nullptr, nullptr, 0};
 
 namespace {
 
@@ -369,7 +369,7 @@ void mcj_free_bytes(void* /*p*/) {}
 
 #else // MCJ_GC_MODE != 0 (stw)
 
-thread_local McjGcTlsFast g_mcj_gc_tls{};
+constinit thread_local McjGcTlsFast g_mcj_gc_tls{};
 
 namespace {
 
@@ -1030,6 +1030,15 @@ template <typename Visitor>
 inline void gc_trace_obj(McjObj* cur, Visitor& visitor, MmapVec<McjObj*>& weaks) {
     const McjClassInfo* k = cur->klass;
     if (gc_is_leaf_class(k)) return;
+    if (k->array_dims > 0) {
+        auto* arr = static_cast<McjObjArray*>(cur);
+        McjObj* const* p = arr->elems.data();
+        size_t n = arr->elems.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (McjObj* e = p[i]) visitor.visit_nonnull(e);
+        }
+        return;
+    }
     int32_t cid = k->cls_id;
     if (cid == MCJ_CID_WEAK_REFERENCE || cid == MCJ_CID_SOFT_REFERENCE || cid == MCJ_CID_PHANTOM_REFERENCE) {
         weaks.push(cur);
@@ -2178,7 +2187,7 @@ void mcj_gc_abort_raw(void* mem, size_t size) {
 }
 
 void mcj_gc_mark_needs_dtor(McjObj* obj) {
-    if (!obj) return;
+    if (!obj || (obj->gc_bits & MCJ_GC_MANAGED) == 0u) return;
     GcGlobal& g = gc_global();
     uintptr_t w = reinterpret_cast<uintptr_t>(obj);
     if (g.radix.test(w)) {
@@ -3594,8 +3603,16 @@ void mcj_register_class(const McjClassInfo* ci) {
     if (ci->dot_name) reg.by_dot[ci->dot_name] = ci;
 }
 
-const McjClassInfo* mcj_array_class(const McjClassInfo* comp) {
-    if (!comp) comp = &MCJ_CLS_java_lang_Object;
+namespace {
+struct ArrClassCacheEntry {
+    const McjClassInfo* comp;
+    const McjClassInfo* arr;
+};
+constexpr size_t kArrClassCacheMask = 127u;
+thread_local ArrClassCacheEntry g_mcj_arr_cls_cache[kArrClassCacheMask + 1u];
+} // namespace
+
+[[gnu::noinline]] static const McjClassInfo* mcj_array_class_slow(const McjClassInfo* comp) {
     auto& reg = class_registry();
     std::lock_guard<std::mutex> lk(reg.mu);
     reg.init_builtins_locked();
@@ -3644,6 +3661,18 @@ const McjClassInfo* mcj_array_class(const McjClassInfo* comp) {
     reg.by_internal[iname] = ci;
     reg.by_dot[dname] = ci;
     return ci;
+}
+
+const McjClassInfo* mcj_array_class(const McjClassInfo* comp) {
+    if (!comp) comp = &MCJ_CLS_java_lang_Object;
+    size_t h = reinterpret_cast<uintptr_t>(comp);
+    h = (h >> 4) ^ (h >> 11);
+    auto& e = g_mcj_arr_cls_cache[h & kArrClassCacheMask];
+    if (__builtin_expect(e.comp == comp, 1)) return e.arr;
+    const McjClassInfo* arr = mcj_array_class_slow(comp);
+    e.comp = comp;
+    e.arr = arr;
+    return arr;
 }
 
 const McjClassInfo* mcj_find_class_info_exact(const char* name) {
@@ -3814,6 +3843,16 @@ thread_local uint64_t g_mcj_assign_cache[kAssignCacheSize];
     return mcj_is_assignable_slow(target, src);
 }
 
+[[gnu::noinline, gnu::cold]] int32_t mcj_instanceof_slow(const McjClassInfo* target, const McjClassInfo* src) {
+    return mcj_is_assignable_slow(target, src) ? 1 : 0;
+}
+
+[[gnu::noinline, gnu::cold]] McjObj* mcj_checkcast_slow(McjObj* obj, const McjClassInfo* target) {
+    const McjClassInfo* src = obj->klass;
+    if (mcj_is_assignable_slow(target, src)) return obj;
+    mcj_throw_class_cast(src, target);
+}
+
 [[gnu::noinline, gnu::cold]] McjClass* mcj_get_class_obj_slow(const McjClassInfo* ci) {
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
@@ -3836,14 +3875,38 @@ bool mcj_is_assignable_from(const McjClassInfo* target, const McjClassInfo* src)
 
 int32_t mcj_instanceof(McjObj* obj, const McjClassInfo* target) {
     if (__builtin_expect(!obj || !target, 0)) return 0;
-    return mcj_is_assignable_ref_fast(target, obj->klass) ? 1 : 0;
+    const McjClassInfo* src = obj->klass;
+    if (__builtin_expect(src == target || src->super_class == target, 1)) return 1;
+    int32_t tcid = target->cls_id;
+    int32_t scid = src->cls_id;
+    if (__builtin_expect(tcid == MCJ_CID_OBJECT || scid == tcid, 0)) return 1;
+    if (__builtin_expect((src->array_dims | target->array_dims) == 0 && (scid > 0) && (tcid > 0), 1)) {
+        uint32_t us = static_cast<uint32_t>(scid);
+        uint32_t ut = static_cast<uint32_t>(tcid);
+        uint32_t slot = ((us * 2654435761u) ^ (ut * 2246822519u)) >> (32u - kAssignCacheBits);
+        uint64_t key = (static_cast<uint64_t>(us) << 32) | (static_cast<uint64_t>(ut) << 1);
+        uint64_t entry = g_mcj_assign_cache[slot];
+        if (__builtin_expect((entry & ~1ULL) == key, 1)) return static_cast<int32_t>(entry & 1ULL);
+    }
+    return mcj_instanceof_slow(target, src);
 }
 
 McjObj* mcj_checkcast(McjObj* obj, const McjClassInfo* target) {
     if (__builtin_expect(!obj || !target, 0)) return obj;
     const McjClassInfo* src = obj->klass;
-    if (__builtin_expect(mcj_is_assignable_ref_fast(target, src), 1)) return obj;
-    mcj_throw_class_cast(src, target);
+    if (__builtin_expect(src == target || src->super_class == target, 1)) return obj;
+    int32_t tcid = target->cls_id;
+    int32_t scid = src->cls_id;
+    if (__builtin_expect(tcid == MCJ_CID_OBJECT || scid == tcid, 0)) return obj;
+    if (__builtin_expect((src->array_dims | target->array_dims) == 0 && (scid > 0) && (tcid > 0), 1)) {
+        uint32_t us = static_cast<uint32_t>(scid);
+        uint32_t ut = static_cast<uint32_t>(tcid);
+        uint32_t slot = ((us * 2654435761u) ^ (ut * 2246822519u)) >> (32u - kAssignCacheBits);
+        uint64_t key = (static_cast<uint64_t>(us) << 32) | (static_cast<uint64_t>(ut) << 1);
+        uint64_t entry = g_mcj_assign_cache[slot];
+        if (__builtin_expect((entry & ~1ULL) == key && (entry & 1ULL) != 0ULL, 1)) return obj;
+    }
+    return mcj_checkcast_slow(obj, target);
 }
 
 McjClass* mcj_get_class_obj(const McjClassInfo* ci) {

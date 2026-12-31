@@ -2046,6 +2046,194 @@ void test_phase_b4() {
     CHECK(rt_CharArrayWriter_size(caw) == 0);
 }
 
+void test_phase_b5() {
+    // 1. Inline-tail arrays across all 4 size tiers (0, <=8128 inline slab, 8129..65536 calloc, >65536 mmap)
+    const int32_t lens[] = {0, 1, 8, 63, 64, 8128, 8129, 8192, 65536, 65537, 131072};
+    for (int32_t n : lens) {
+        auto* ba = static_cast<McjByteArray*>(mcj_new_prim_array(8, n));
+        CHECK(ba->length == n);
+        CHECK(static_cast<int32_t>(ba->elems.size()) == n);
+        if (n > 0) {
+            CHECK(ba->elems[0] == 0);
+            CHECK(ba->elems[static_cast<size_t>(n - 1)] == 0);
+            CHECK((reinterpret_cast<uintptr_t>(ba->elems.data()) & 7u) == 0u);
+#if MCJ_GC_MODE != 0
+            bool expect_heap = (n > 8128 && n <= 65536);
+            CHECK(ba->elems.owns_heap == expect_heap);
+            if (!expect_heap) {
+                CHECK(ba->elems.data() == reinterpret_cast<int8_t*>(reinterpret_cast<uint8_t*>(ba) + 64));
+            }
+#endif
+            ba->elems[0] = 42;
+            if (n > 1) ba->elems[static_cast<size_t>(n - 1)] = -17;
+        }
+        auto* cl = static_cast<McjByteArray*>(mcj_array_clone(ba));
+        CHECK(cl->length == n);
+        if (n > 0) {
+            CHECK(cl->elems[0] == 42 && (n == 1 || cl->elems[static_cast<size_t>(n - 1)] == -17));
+            CHECK(cl->elems.data() != ba->elems.data());
+        }
+    }
+    // Object arrays across tiers + GC tracing + interior pointer survival
+    const int32_t olens[] = {0, 1, 16, 1016, 1017, 4096, 10000};
+    for (int32_t n : olens) {
+        auto* oa = mcj_new_obj_array(&MCJ_CLS_java_lang_String, n);
+        CHECK(oa->length == n);
+        if (n > 0) {
+            oa->elems[0] = S("first");
+            if (n > 1) oa->elems[static_cast<size_t>(n - 1)] = S("last");
+        }
+        mcj_gc_collect();
+        if (n > 0) {
+            CHECK_EQ_STR(static_cast<McjString*>(oa->elems[0]), "first");
+            if (n > 1) CHECK_EQ_STR(static_cast<McjString*>(oa->elems[static_cast<size_t>(n - 1)]), "last");
+        }
+    }
+    // Same-size and mismatched-size operator= fallback + stack-allocated array (ASan leak check)
+    {
+        auto* ia = mcj_alloc<McjIntArray>(&MCJ_CLS_ARR_I, 4);
+        std::vector<int32_t> v4 = {10, 20, 30, 40};
+        ia->elems = v4;
+        CHECK(ia->elems[0] == 10 && ia->elems[3] == 40);
+#if MCJ_GC_MODE != 0
+        CHECK(!ia->elems.owns_heap);
+#endif
+        std::vector<int32_t> v7 = {1, 2, 3, 4, 5, 6, 7};
+        ia->elems = v7;
+        CHECK(ia->elems.size() == 7 && ia->elems[6] == 7);
+#if MCJ_GC_MODE != 0
+        CHECK(ia->elems.owns_heap);
+#endif
+        McjByteArray stack_arr(&MCJ_CLS_ARR_B, 128);
+        stack_arr.elems[127] = 99;
+        CHECK(stack_arr.elems[127] == 99);
+    }
+    // Sweep churn on inline arrays (must not crash or leak under ASan)
+    for (int i = 0; i < 4000; ++i) {
+        auto* tmp = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, (i % 1300));
+        if (tmp->length > 0) tmp->elems[0] = mcj_box_int(i);
+    }
+    mcj_gc_collect();
+
+    // 1b. Interior-pointer survival across GC for inline-tail slab & large arrays
+    {
+        auto* sa = static_cast<McjIntArray*>(mcj_new_prim_array(10, 128));
+        sa->elems[64] = 0x1234567;
+        int32_t* volatile inner_s = &sa->elems[64];
+        sa = nullptr;
+        mcj_gc_collect();
+        CHECK(*inner_s == 0x1234567);
+
+        auto* la = static_cast<McjIntArray*>(mcj_new_prim_array(10, 20000));
+        la->elems[15000] = 0x7654321;
+        int32_t* volatile inner_l = &la->elems[15000];
+        la = nullptr;
+        mcj_gc_collect();
+        CHECK(*inner_l == 0x7654321);
+    }
+
+    // 2. McjListVec SBO (<=4), ring-buffer wrap-around (addFirst/pollFirst/addLast/pollLast), linearize, sort
+    {
+        auto* dq = static_cast<McjListBase*>(mcj_new_ArrayDeque());
+        CHECK(!dq->items.has_heap());
+        for (int i = 0; i < 4; ++i) rt_Deque_addFirst(dq, mcj_box_int(i));
+        CHECK(!dq->items.has_heap());
+        CHECK(rt_Collection_size(dq) == 4);
+        CHECK(mcj_unbox_int(rt_Deque_pollFirst(dq)) == 3);
+        CHECK(mcj_unbox_int(rt_Deque_pollLast(dq)) == 0);
+        // Wrap-around past initial heap capacity 8
+        for (int i = 10; i < 40; ++i) rt_Deque_addLast(dq, mcj_box_int(i));
+        CHECK(dq->items.has_heap());
+        for (int i = 0; i < 20; ++i) (void)rt_Deque_pollFirst(dq);
+        for (int i = 100; i < 120; ++i) rt_Deque_addFirst(dq, mcj_box_int(i));
+        CHECK(mcj_unbox_int(rt_Deque_peekFirst(dq)) == 119);
+        CHECK(mcj_unbox_int(rt_Deque_peekLast(dq)) == 39);
+        mcj_gc_collect();
+        // Force linearize via sort / toArray
+        auto* arr = static_cast<McjObjArray*>(rt_Collection_toArray(dq));
+        CHECK(arr->length == rt_Collection_size(dq));
+        CHECK(mcj_unbox_int(arr->elems[0]) == 119);
+        rt_List_sort(dq, nullptr);
+        CHECK(mcj_unbox_int(rt_List_get(dq, 0)) == 28);
+        CHECK(mcj_unbox_int(rt_List_get(dq, rt_Collection_size(dq) - 1)) == 119);
+        // shrink_to_fit returns to inline when <= 4
+        while (rt_Collection_size(dq) > 2) (void)rt_Deque_pollLast(dq);
+        dq->items.shrink_to_fit();
+#if MCJ_GC_MODE != 0
+        CHECK(!dq->items.has_heap());
+#endif
+        CHECK(mcj_unbox_int(rt_List_get(dq, 0)) == 28 && mcj_unbox_int(rt_List_get(dq, 1)) == 29);
+    }
+
+    // 3. McjFastIter ListIterator operations (next/previous/set/add/remove/index)
+    {
+        McjObj* l = mcj_new_ArrayList();
+        rt_Collection_add(l, S("a"));
+        rt_Collection_add(l, S("b"));
+        rt_Collection_add(l, S("c"));
+        McjObj* it = rt_List_listIterator_I(l, 1);
+        CHECK(mcj_instanceof(it, &MCJ_CLS_java_util_ListIterator) == 1);
+        CHECK(rt_ListIterator_hasPrevious(it) == 1);
+        CHECK(rt_ListIterator_previousIndex(it) == 0);
+        CHECK(rt_ListIterator_nextIndex(it) == 1);
+        CHECK_EQ_STR(static_cast<McjString*>(rt_Iterator_next(it)), "b");
+        rt_ListIterator_set(it, S("B"));
+        rt_ListIterator_add(it, S("X"));
+        CHECK_EQ_STR(static_cast<McjString*>(rt_ListIterator_previous(it)), "X");
+        rt_Iterator_remove(it);
+        CHECK(rt_Collection_size(l) == 3);
+        CHECK_EQ_STR(static_cast<McjString*>(rt_List_get(l, 1)), "B");
+    }
+
+    // 4. Inline McjMapImpl & rt_Collection_addAll fast paths (incl. self & subList)
+    {
+        auto* hm = static_cast<McjMapBase*>(mcj_new_HashMap());
+        auto* ihm = static_cast<McjMapBase*>(mcj_new_IdentityHashMap());
+        CHECK(reinterpret_cast<uint8_t*>(hm->impl) == hm->impl_storage);
+        CHECK(reinterpret_cast<uint8_t*>(ihm->impl) == ihm->impl_storage);
+#if MCJ_GC_MODE != 0 && defined(__GLIBCXX__)
+        CHECK(!hm->gc_needs_dtor());
+        CHECK(!ihm->gc_needs_dtor());
+#endif
+        McjObj* k1 = S("k1");
+        rt_Map_put(hm, k1, mcj_box_int(7));
+        rt_Map_put(ihm, k1, mcj_box_int(9));
+#if MCJ_GC_MODE != 0 && defined(__GLIBCXX__)
+        CHECK(!hm->gc_needs_dtor());
+        CHECK(!ihm->gc_needs_dtor());
+        CHECK(!S("short")->gc_needs_dtor());
+        CHECK(S("a much longer heap-allocated string for test")->gc_needs_dtor());
+#endif
+        CHECK(mcj_unbox_int(rt_Map_get(hm, S("k1"))) == 7);
+        CHECK(mcj_unbox_int(rt_Map_get(ihm, k1)) == 9);
+        mcj_gc_collect();
+        CHECK(mcj_unbox_int(rt_Map_get(hm, S("k1"))) == 7);
+
+        McjObj* s1 = mcj_new_HashSet();
+        McjObj* s2 = mcj_new_HashSet();
+        rt_Collection_add(s1, S("x"));
+        rt_Collection_add(s2, S("x"));
+        rt_Collection_add(s2, S("y"));
+        CHECK(rt_Collection_addAll(s1, s2) == 1);
+        CHECK(rt_Collection_size(s1) == 2);
+        CHECK(rt_Collection_addAll(s1, s2) == 0);
+        CHECK(rt_Collection_addAll(s1, s1) == 0);
+
+        McjObj* l = mcj_new_ArrayList();
+        rt_Collection_add(l, S("1"));
+        rt_Collection_add(l, S("2"));
+        rt_Collection_addAll(l, rt_List_subList(l, 0, 2));
+        CHECK(rt_Collection_size(l) == 4);
+    }
+
+    // 5. mcj_array_class TLS cache
+    {
+        const McjClassInfo* a1 = mcj_array_class(&MCJ_CLS_java_lang_String);
+        const McjClassInfo* a2 = mcj_array_class(&MCJ_CLS_java_lang_String);
+        CHECK(a1 == a2 && a1 != nullptr && a1->array_dims == 1);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2068,6 +2256,7 @@ int main(int argc, char** argv) {
         test_phase_b_d8();
         test_phase_b3_gc();
         test_phase_b4();
+        test_phase_b5();
     } catch (McjObj* ex) {
         mcj_print_uncaught_exception(ex);
         return 2;

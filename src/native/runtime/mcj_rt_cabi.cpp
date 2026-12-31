@@ -24,23 +24,51 @@ McjObj* alloc_subobj_impl(const McjClassInfo* ci, size_t total_size) {
     return obj;
 #else
     McjGcDeferGuard defer_guard;
-    void* mem = mcj_gc_alloc_fast(sz);
+    const bool is_small = (sz <= kMcjGcMaxSmall);
+    uint32_t sc = 0;
+    void* mem = nullptr;
+    if (is_small) [[likely]] {
+        sc = mcj_gc_size_class(sz);
+        mem = mcj_gc_alloc_fast_sc(sc, sz);
+    } else {
+        mem = mcj_gc_alloc_slow(sz);
+    }
     Base* obj = nullptr;
-    try {
+    if constexpr (std::is_nothrow_constructible_v<Base, const McjClassInfo*>) {
         obj = ::new (mem) Base(ci);
-    } catch (...) {
-        mcj_gc_abort_raw(mem, sz);
-        throw;
+    } else {
+        try {
+            obj = ::new (mem) Base(ci);
+        } catch (...) {
+            mcj_gc_abort_raw(mem, sz);
+            throw;
+        }
     }
     if (sz > sizeof(Base)) {
-        std::memset(reinterpret_cast<uint8_t*>(mem) + sizeof(Base), 0, sz - sizeof(Base));
+        size_t tail = sz - sizeof(Base);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(mem) + sizeof(Base);
+        if constexpr ((sizeof(Base) & 7u) == 0u) {
+            if (tail <= 128u && (tail & 7u) == 0u) [[likely]] {
+                for (size_t off = 0; off < tail; off += 8u) {
+                    uint64_t zero = 0;
+                    std::memcpy(dst + off, &zero, sizeof(zero));
+                }
+            } else {
+                std::memset(dst, 0, tail);
+            }
+        } else {
+            std::memset(dst, 0, tail);
+        }
     }
     obj->gc_bits |= (MCJ_GC_MANAGED | MCJ_GC_UNSIZED_ALLOC);
-    constexpr bool kNeedsDtor = !std::is_same_v<Base, McjObj>;
-    if (sz <= kMcjGcMaxSmall) {
-        mcj_gc_publish_small(obj, sz, kNeedsDtor);
+    bool needs_dtor = !McjGcTrivialPayload<Base>::value;
+    if constexpr (McjGcDynamicDtor<Base>::value) {
+        needs_dtor = obj->gc_needs_dtor();
+    }
+    if (is_small) [[likely]] {
+        mcj_gc_publish_small_sc(obj, sc, needs_dtor);
     } else {
-        mcj_gc_publish_large(obj, sz, kNeedsDtor);
+        mcj_gc_publish_large(obj, sz, needs_dtor);
     }
     return obj;
 #endif
@@ -118,6 +146,7 @@ const void* mcjc_mcjobj_ptr_typeinfo() { return &typeid(McjObj*); }
 
 // Alloc / Clone
 McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_size) {
+    if (base_kind == MCJ_BASE_OBJ) [[likely]] return alloc_subobj_impl<McjObj>(ci, total_size);
     switch (base_kind) {
         case MCJ_BASE_OBJ:                  return alloc_subobj_impl<McjObj>(ci, total_size);
         case MCJ_BASE_THROWABLE:            return alloc_subobj_impl<McjThrowable>(ci, total_size);
