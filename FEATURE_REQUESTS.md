@@ -56,18 +56,6 @@
 
 ---
 
-## FR-27 (P1): `mcj-nos restore --cwd <dir>` Override & Atomic `.mcjidx` Cache Writes
-
-**Current status:**
-- **`mcj-nos` hardcodes checkpoint `cwd`:** `src/nos/blob.cpp:198` (`ok(raw(SYS_chdir, Word(h.cwd)), "chdir");`) always restores the working directory recorded at checkpoint time. Multi-`out/` build trees (e.g. Chromium `out/Debug`, `out/Release`, `out/AndroidBench`) must therefore maintain duplicate ~165–286 MiB zygote images per output directory instead of sharing one warmed image across build dirs.
-- **Non-atomic `.mcjidx` writes:** `Classpath::save_index_cache()` (`src/classpath/classpath.cpp:159`) calls `write_file_bytes()` (`src/common/util.cpp:88`), which opens the final `.mcjidx` path directly with `std::fopen(path, "wb")`. Under parallel Ninja/Siso builds launching dozens of concurrent `mcj` invocations sharing `$MCJ_CACHE_DIR`, concurrent writers/readers can observe truncated/corrupt `.mcjidx` files.
-
-**Acceptance criteria:**
-- Add `mcj-nos restore <img_dir> --cwd <dir>` (or `--inherit-cwd`) so `blob.cpp` `chdir`s to the requested/caller working directory instead of `h.cwd` (verifying relative `@argfiles` and output paths work from any `out/<dir>` using a single shared zygote image).
-- Update `Classpath::save_index_cache()` (or `write_file_bytes()` via an atomic helper) to write to `<cache_file>.tmp.<pid>.<tid>` in the same directory and publish via `rename()`, verified under a concurrent 16-process cold-cache stress test.
-
----
-
 ## FR-28 (P2): `libmcj_rt.a` JDK Stdlib Gaps Hit by Chromium `turbine.jar` & `trace_event_adder`
 
 **Current status:**
