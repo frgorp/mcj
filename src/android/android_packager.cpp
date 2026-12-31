@@ -1592,175 +1592,274 @@ bool package_standalone_apk(
 
     // 1. Produce DEX files (Release R8 shrinking OR Debug cached library pre-dex + native mcj app dex)
     if (is_release && cfg.minify && fs::is_regular_file(d8_jar, ec)) {
-        if (!quiet) {
-            std::cout << "==> Running R8 release shrinking (" << dep_jars.size() << " dependency JARs + app)..." << std::endl;
-        }
-        // Pack app compiled .class files into app-classes.jar for R8
-        fs::path app_jar = out_base / "app-classes.jar";
-        fs::path merged_cls = out_base / "app-classes-merged";
-        fs::remove_all(merged_cls, ec);
-        fs::create_directories(merged_cls, ec);
-        if (fs::is_directory(classes_dir, ec)) {
-            fs::copy(classes_dir, merged_cls, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-        }
-        if (fs::is_directory(java_classes_dir, ec)) {
-            fs::copy(java_classes_dir, merged_cls, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-        }
-        fs::remove(app_jar, ec);
-        std::string jlog;
-        if (run_cmd_capture("cd \"" + merged_cls.string() + "\" && zip -q -0 -r \"" + app_jar.string() + "\" .", jlog) != 0) {
-            err_out = "Failed to archive app classes for R8:\n" + jlog;
-            return false;
-        }
+        // FR-22: Cache R8 DEX + shrunk-resource outputs under out_base/r8-cache/ keyed strictly on
+        // ABI- and signing-independent inputs (excluding abi_filters, release_excludes, keystore,
+        // and apk_out) so ABI switches and repacks skip R8 completely.
+        fs::path r8_cache_dir = out_base / "r8-cache";
+        fs::path r8_dex_dir = r8_cache_dir / "dex";
+        fs::path r8_res_shrunk = r8_cache_dir / "resources-shrunk.ap_";
+        fs::path r8_sig_path = r8_cache_dir / "r8-output.sig";
 
-        // Extract JAR-embedded consumer R8/ProGuard rules (e.g. kotlinx-coroutines volatile field
-        // rules, kotlinx-serialization, okhttp3) and collect META-INF/services/* providers so R8
-        // cannot strip runtime-loaded ServiceLoader implementations or AFU-accessed fields!
-        fs::path jar_pg_dir = out_base / "jar-proguard";
-        fs::remove_all(jar_pg_dir, ec);
-        fs::create_directories(jar_pg_dir, ec);
-        std::vector<std::string> jar_pg_files;
-        std::set<std::string> service_impls;
-        int pg_idx = 0;
-        for (const auto& dj : dep_jars) {
-            ZipArchive za;
-            if (!za.open_file(dj)) continue;
-            bool has_r8_rules = false;
-            std::vector<const ZipEntry*> r8_entries;
-            std::vector<const ZipEntry*> pg_entries;
-            for (const auto& e : za.entries()) {
-                if (ends_with(e.name, "/")) continue;
-                if (starts_with(e.name, "META-INF/services/")) {
-                    std::vector<uint8_t> d;
-                    if (za.extract_entry(e, d)) {
-                        std::istringstream iss(std::string(reinterpret_cast<const char*>(d.data()), d.size()));
-                        std::string line;
-                        while (std::getline(iss, line)) {
-                            auto hash = line.find('#');
-                            if (hash != std::string::npos) line = line.substr(0, hash);
-                            line = trim(line);
-                            if (!line.empty()) service_impls.insert(line);
-                        }
-                    }
-                } else if (starts_with(e.name, "META-INF/com.android.tools/r8")) {
-                    has_r8_rules = true;
-                    // Skip r8-upto-* rules meant only for legacy R8 (Android build-tools ships R8 8.x+)
-                    if (starts_with(e.name, "META-INF/com.android.tools/r8/") ||
-                        starts_with(e.name, "META-INF/com.android.tools/r8-from-")) {
-                        if (ends_with(e.name, ".pro")) r8_entries.push_back(&e);
-                    }
-                } else if (starts_with(e.name, "META-INF/proguard/") && ends_with(e.name, ".pro")) {
-                    pg_entries.push_back(&e);
-                }
-            }
-            const auto& chosen = has_r8_rules ? r8_entries : pg_entries;
-            for (const ZipEntry* ze : chosen) {
-                std::vector<uint8_t> d;
-                if (za.extract_entry(*ze, d) && !d.empty()) {
-                    fs::path out_p = jar_pg_dir / (std::to_string(pg_idx++) + "_" + fs::path(ze->name).filename().string());
-                    if (write_file_bytes(out_p.string(), d)) jar_pg_files.push_back(out_p.string());
-                }
+        bool has_proto_res = cfg.shrink_resources && fs::is_regular_file(aapt2, ec) &&
+                             jar_has_entry(d8_jar, "com/android/tools/r8/ArchiveProtoAndroidResourceProvider.class");
+
+        auto canon_str = [&](const std::string& p) {
+            std::error_code cec;
+            fs::path c = fs::weakly_canonical(p, cec);
+            return cec ? p : c.string();
+        };
+
+        std::vector<std::string> sorted_deps = dep_jars;
+        std::sort(sorted_deps.begin(), sorted_deps.end());
+
+        std::vector<std::string> sorted_aar_pg;
+        for (const auto& aar : aars) {
+            if (!aar.proguard_file.empty() && fs::is_regular_file(aar.proguard_file, ec)) {
+                sorted_aar_pg.push_back(aar.proguard_file);
             }
         }
+        std::sort(sorted_aar_pg.begin(), sorted_aar_pg.end());
 
-        // FR-14: Prepare proto-format resources for R8 --android-resources shrinking when supported.
-        bool use_r8_res_shrink = is_release && cfg.shrink_resources && fs::is_regular_file(aapt2, ec) &&
-                                 jar_has_entry(d8_jar, "com/android/tools/r8/ArchiveProtoAndroidResourceProvider.class");
-        fs::path res_proto_in = out_base / "resources-proto-in.ap_";
-        fs::path res_proto_out = out_base / "resources-proto-out.ap_";
-        if (use_r8_res_shrink) {
-            std::string clog;
-            fs::remove(res_proto_in, ec);
-            fs::remove(res_proto_out, ec);
-            if (run_cmd_capture("\"" + aapt2 + "\" convert --output-format proto -o \"" + res_proto_in.string() +
-                                "\" \"" + res_out.resources_ap_path + "\"", clog) != 0 ||
-                !fs::is_regular_file(res_proto_in, ec)) {
-                if (!quiet) {
-                    std::cout << "    [mcj] aapt2 convert --output-format proto failed; skipping R8 resource shrinking"
-                              << std::endl;
-                }
-                use_r8_res_shrink = false;
+        std::vector<std::string> sorted_proj_pg = cfg.proguard_files;
+        std::sort(sorted_proj_pg.begin(), sorted_proj_pg.end());
+
+        std::ostringstream r8sig_ss;
+        r8sig_ss << "r8-cache-v1|min=" << cfg.min_sdk << "|compile=" << cfg.compile_sdk
+                 << "|ns=" << cfg.namespace_pkg << "|minify=" << (cfg.minify ? 1 : 0)
+                 << "|shrink=" << (cfg.shrink_resources ? 1 : 0)
+                 << "|proto=" << (has_proto_res ? 1 : 0)
+                 << "|android=" << canon_str(android_jar) << ":" << file_stat_sig(android_jar)
+                 << "|d8=" << canon_str(d8_jar) << ":" << file_stat_sig(d8_jar)
+                 << "|aapt2=" << (has_proto_res ? file_stat_sig(aapt2) : std::string("none"))
+                 << "|cls=" << hex64(hash_dir_contents(classes_dir))
+                 << "|jcls=" << hex64(hash_dir_contents(java_classes_dir))
+                 << "|R=" << ((!res_out.r_jar_path.empty() && fs::is_regular_file(res_out.r_jar_path, ec))
+                                  ? hex64(hash_single_file(res_out.r_jar_path))
+                                  : std::string("none"))
+                 << "|aaptpg=" << ((!res_out.aapt_proguard_path.empty() && fs::is_regular_file(res_out.aapt_proguard_path, ec))
+                                       ? hex64(hash_single_file(res_out.aapt_proguard_path))
+                                       : std::string("none"))
+                 << "|res=" << ((has_proto_res && !res_out.resources_ap_path.empty() &&
+                                 fs::is_regular_file(res_out.resources_ap_path, ec))
+                                    ? hex64(hash_single_file(res_out.resources_ap_path))
+                                    : std::string("none"))
+                 << "|ppg:";
+        for (const auto& pf : sorted_proj_pg) {
+            fs::path p = project_dir / pf;
+            r8sig_ss << pf << ":" << (fs::is_regular_file(p, ec) ? hex64(hash_single_file(p.string())) : std::string("missing")) << ";";
+        }
+        r8sig_ss << "|apg:";
+        for (const auto& ap : sorted_aar_pg) {
+            r8sig_ss << canon_str(ap) << ":" << hex64(hash_single_file(ap)) << ";";
+        }
+        r8sig_ss << "|deps:";
+        for (const auto& dj : sorted_deps) {
+            if (fs::is_regular_file(dj, ec)) {
+                r8sig_ss << canon_str(dj) << ":" << file_stat_sig(dj) << ";";
             }
         }
+        std::string want_r8_sig = hex64(fnv1a_64(r8sig_ss.str()));
 
-        // Default Android R8 keep rules to ensure clean shrink with zero missing-class/reflection aborts
-        fs::path default_pg = out_base / "mcj-default-proguard.pro";
-        {
-            std::ofstream po(default_pg);
-            po << "-dontwarn **\n"
-               << "-ignorewarnings\n"
-               << "-keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod,AnnotationDefault\n"
-               << "-keep public class * extends android.app.Application\n"
-               << "-keep public class * extends android.app.Activity\n"
-               << "-keep public class * extends android.app.Service\n"
-               << "-keep public class * extends android.content.BroadcastReceiver\n"
-               << "-keep public class * extends android.content.ContentProvider\n"
-               << "-keep public class * extends android.app.AppComponentFactory { *; }\n"
-               << "-keep class * implements android.os.Parcelable { public static final ** CREATOR; }\n"
-               << "-keepclasseswithmembers,includedescriptorclasses class * { native <methods>; }\n"
-               << "-keepclassmembers enum * { public static **[] values(); public static ** valueOf(java.lang.String); }\n";
-            if (!use_r8_res_shrink) {
-                po << "-keep class " << cfg.namespace_pkg << ".R$* { *; }\n";
+        std::string prev_r8_sig;
+        bool r8_cache_hit = read_file_string(r8_sig_path.string(), prev_r8_sig) &&
+                            prev_r8_sig == want_r8_sig &&
+                            fs::is_regular_file(r8_dex_dir / "classes.dex", ec) &&
+                            (!has_proto_res || fs::is_regular_file(r8_res_shrunk, ec));
+        if (r8_cache_hit && link_or_copy_dex_shards(r8_dex_dir, stage_dex) > 0) {
+            if (has_proto_res) effective_res_ap = r8_res_shrunk;
+            if (!quiet) {
+                std::cout << "==> [mcj/r8] cached (r8-output.sig match)" << std::endl;
             }
-            for (const auto& impl : service_impls) {
-                po << "-keep class " << impl << " { *; }\n";
-            }
-        }
+        } else {
+            fs::remove(r8_sig_path, ec);
+            fs::remove_all(r8_dex_dir, ec);
+            fs::create_directories(r8_dex_dir, ec);
+            fs::remove(r8_res_shrunk, ec);
+            fs::remove(out_base / "resources-shrunk.ap_", ec);
 
-        fs::path r8_args = out_base / "r8.args";
-        {
-            std::ofstream ro(r8_args);
-            ro << "--release\n";
-            ro << "--min-api\n" << cfg.min_sdk << "\n";
-            ro << "--lib\n" << android_jar << "\n";
-            ro << "--output\n" << stage_dex.string() << "\n";
-            if (use_r8_res_shrink) {
-                ro << "--android-resources\n" << res_proto_in.string() << "\n" << res_proto_out.string() << "\n";
+            if (!quiet) {
+                std::cout << "==> Running R8 release shrinking (" << dep_jars.size() << " dependency JARs + app)..." << std::endl;
             }
-            ro << "--pg-conf\n" << default_pg.string() << "\n";
-            if (!res_out.aapt_proguard_path.empty() && fs::is_regular_file(res_out.aapt_proguard_path, ec)) {
-                ro << "--pg-conf\n" << res_out.aapt_proguard_path << "\n";
+            // Pack app compiled .class files into app-classes.jar for R8
+            fs::path app_jar = out_base / "app-classes.jar";
+            fs::path merged_cls = out_base / "app-classes-merged";
+            fs::remove_all(merged_cls, ec);
+            fs::create_directories(merged_cls, ec);
+            if (fs::is_directory(classes_dir, ec)) {
+                fs::copy(classes_dir, merged_cls, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
             }
-            for (const auto& pf : cfg.proguard_files) {
-                fs::path p = project_dir / pf;
-                if (fs::is_regular_file(p, ec)) ro << "--pg-conf\n" << p.string() << "\n";
+            if (fs::is_directory(java_classes_dir, ec)) {
+                fs::copy(java_classes_dir, merged_cls, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
             }
-            for (const auto& aar : aars) {
-                if (!aar.proguard_file.empty() && fs::is_regular_file(aar.proguard_file, ec)) {
-                    ro << "--pg-conf\n" << aar.proguard_file << "\n";
-                }
+            fs::remove(app_jar, ec);
+            std::string jlog;
+            if (run_cmd_capture("cd \"" + merged_cls.string() + "\" && zip -q -0 -r \"" + app_jar.string() + "\" .", jlog) != 0) {
+                err_out = "Failed to archive app classes for R8:\n" + jlog;
+                return false;
             }
-            for (const auto& jpf : jar_pg_files) {
-                ro << "--pg-conf\n" << jpf << "\n";
-            }
-            ro << app_jar.string() << "\n";
-            if (!res_out.r_jar_path.empty() && fs::is_regular_file(res_out.r_jar_path, ec)) {
-                ro << res_out.r_jar_path << "\n";
-            }
+
+            // Extract JAR-embedded consumer R8/ProGuard rules (e.g. kotlinx-coroutines volatile field
+            // rules, kotlinx-serialization, okhttp3) and collect META-INF/services/* providers so R8
+            // cannot strip runtime-loaded ServiceLoader implementations or AFU-accessed fields!
+            fs::path jar_pg_dir = out_base / "jar-proguard";
+            fs::remove_all(jar_pg_dir, ec);
+            fs::create_directories(jar_pg_dir, ec);
+            std::vector<std::string> jar_pg_files;
+            std::set<std::string> service_impls;
+            int pg_idx = 0;
             for (const auto& dj : dep_jars) {
-                if (fs::is_regular_file(dj, ec)) ro << dj << "\n";
+                ZipArchive za;
+                if (!za.open_file(dj)) continue;
+                bool has_r8_rules = false;
+                std::vector<const ZipEntry*> r8_entries;
+                std::vector<const ZipEntry*> pg_entries;
+                for (const auto& e : za.entries()) {
+                    if (ends_with(e.name, "/")) continue;
+                    if (starts_with(e.name, "META-INF/services/")) {
+                        std::vector<uint8_t> d;
+                        if (za.extract_entry(e, d)) {
+                            std::istringstream iss(std::string(reinterpret_cast<const char*>(d.data()), d.size()));
+                            std::string line;
+                            while (std::getline(iss, line)) {
+                                auto hash = line.find('#');
+                                if (hash != std::string::npos) line = line.substr(0, hash);
+                                line = trim(line);
+                                if (!line.empty()) service_impls.insert(line);
+                            }
+                        }
+                    } else if (starts_with(e.name, "META-INF/com.android.tools/r8")) {
+                        has_r8_rules = true;
+                        // Skip r8-upto-* rules meant only for legacy R8 (Android build-tools ships R8 8.x+)
+                        if (starts_with(e.name, "META-INF/com.android.tools/r8/") ||
+                            starts_with(e.name, "META-INF/com.android.tools/r8-from-")) {
+                            if (ends_with(e.name, ".pro")) r8_entries.push_back(&e);
+                        }
+                    } else if (starts_with(e.name, "META-INF/proguard/") && ends_with(e.name, ".pro")) {
+                        pg_entries.push_back(&e);
+                    }
+                }
+                const auto& chosen = has_r8_rules ? r8_entries : pg_entries;
+                for (const ZipEntry* ze : chosen) {
+                    std::vector<uint8_t> d;
+                    if (za.extract_entry(*ze, d) && !d.empty()) {
+                        fs::path out_p = jar_pg_dir / (std::to_string(pg_idx++) + "_" + fs::path(ze->name).filename().string());
+                        if (write_file_bytes(out_p.string(), d)) jar_pg_files.push_back(out_p.string());
+                    }
+                }
             }
-        }
 
-        std::string r8_log, r8_err;
-        std::string r8_tool_args = "@\"" + r8_args.string() + "\"";
-        std::string r8_cmd = java_env_prefix + "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.R8 " + r8_tool_args;
-        if (!run_sdk_tool_aot_or_jvm("r8", d8_jar, "com.android.tools.r8.R8", "stw",
-                                     r8_tool_args, r8_cmd, 180, /*auto_compile=*/true, quiet, r8_log, r8_err)) {
-            err_out = "R8 release shrinking failed:\n" + r8_err;
-            return false;
-        }
-        if (use_r8_res_shrink && fs::is_regular_file(res_proto_out, ec)) {
-            fs::path res_shrunk_bin = out_base / "resources-shrunk.ap_";
-            fs::remove(res_shrunk_bin, ec);
-            std::string clog;
-            if (run_cmd_capture("\"" + aapt2 + "\" convert --output-format binary -o \"" + res_shrunk_bin.string() +
-                                "\" \"" + res_proto_out.string() + "\"", clog) == 0 &&
-                fs::is_regular_file(res_shrunk_bin, ec)) {
-                effective_res_ap = res_shrunk_bin;
-            } else if (!quiet) {
-                std::cout << "    [mcj] aapt2 convert --output-format binary failed; keeping unshrunk resources"
-                          << std::endl;
+            // FR-14: Prepare proto-format resources for R8 --android-resources shrinking when supported.
+            bool use_r8_res_shrink = has_proto_res;
+            fs::path res_proto_in = out_base / "resources-proto-in.ap_";
+            fs::path res_proto_out = out_base / "resources-proto-out.ap_";
+            if (use_r8_res_shrink) {
+                std::string clog;
+                fs::remove(res_proto_in, ec);
+                fs::remove(res_proto_out, ec);
+                if (run_cmd_capture("\"" + aapt2 + "\" convert --output-format proto -o \"" + res_proto_in.string() +
+                                    "\" \"" + res_out.resources_ap_path + "\"", clog) != 0 ||
+                    !fs::is_regular_file(res_proto_in, ec)) {
+                    if (!quiet) {
+                        std::cout << "    [mcj] aapt2 convert --output-format proto failed; skipping R8 resource shrinking"
+                                  << std::endl;
+                    }
+                    use_r8_res_shrink = false;
+                }
+            }
+
+            // Default Android R8 keep rules to ensure clean shrink with zero missing-class/reflection aborts
+            fs::path default_pg = out_base / "mcj-default-proguard.pro";
+            {
+                std::ofstream po(default_pg);
+                po << "-dontwarn **\n"
+                   << "-ignorewarnings\n"
+                   << "-keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod,AnnotationDefault\n"
+                   << "-keep public class * extends android.app.Application\n"
+                   << "-keep public class * extends android.app.Activity\n"
+                   << "-keep public class * extends android.app.Service\n"
+                   << "-keep public class * extends android.content.BroadcastReceiver\n"
+                   << "-keep public class * extends android.content.ContentProvider\n"
+                   << "-keep public class * extends android.app.AppComponentFactory { *; }\n"
+                   << "-keep class * implements android.os.Parcelable { public static final ** CREATOR; }\n"
+                   << "-keepclasseswithmembers,includedescriptorclasses class * { native <methods>; }\n"
+                   << "-keepclassmembers enum * { public static **[] values(); public static ** valueOf(java.lang.String); }\n";
+                if (!use_r8_res_shrink) {
+                    po << "-keep class " << cfg.namespace_pkg << ".R$* { *; }\n";
+                }
+                for (const auto& impl : service_impls) {
+                    po << "-keep class " << impl << " { *; }\n";
+                }
+            }
+
+            fs::path r8_args = out_base / "r8.args";
+            {
+                std::ofstream ro(r8_args);
+                ro << "--release\n";
+                ro << "--min-api\n" << cfg.min_sdk << "\n";
+                ro << "--lib\n" << android_jar << "\n";
+                ro << "--output\n" << stage_dex.string() << "\n";
+                if (use_r8_res_shrink) {
+                    ro << "--android-resources\n" << res_proto_in.string() << "\n" << res_proto_out.string() << "\n";
+                }
+                ro << "--pg-conf\n" << default_pg.string() << "\n";
+                if (!res_out.aapt_proguard_path.empty() && fs::is_regular_file(res_out.aapt_proguard_path, ec)) {
+                    ro << "--pg-conf\n" << res_out.aapt_proguard_path << "\n";
+                }
+                for (const auto& pf : cfg.proguard_files) {
+                    fs::path p = project_dir / pf;
+                    if (fs::is_regular_file(p, ec)) ro << "--pg-conf\n" << p.string() << "\n";
+                }
+                for (const auto& aar : aars) {
+                    if (!aar.proguard_file.empty() && fs::is_regular_file(aar.proguard_file, ec)) {
+                        ro << "--pg-conf\n" << aar.proguard_file << "\n";
+                    }
+                }
+                for (const auto& jpf : jar_pg_files) {
+                    ro << "--pg-conf\n" << jpf << "\n";
+                }
+                ro << app_jar.string() << "\n";
+                if (!res_out.r_jar_path.empty() && fs::is_regular_file(res_out.r_jar_path, ec)) {
+                    ro << res_out.r_jar_path << "\n";
+                }
+                for (const auto& dj : dep_jars) {
+                    if (fs::is_regular_file(dj, ec)) ro << dj << "\n";
+                }
+            }
+
+            std::string r8_log, r8_err;
+            std::string r8_tool_args = "@\"" + r8_args.string() + "\"";
+            std::string r8_cmd = java_env_prefix + "\"" + java_bin + "\" -Xmx3g -cp \"" + d8_jar + "\" com.android.tools.r8.R8 " + r8_tool_args;
+            if (!run_sdk_tool_aot_or_jvm("r8", d8_jar, "com.android.tools.r8.R8", "stw",
+                                         r8_tool_args, r8_cmd, 180, /*auto_compile=*/true, quiet, r8_log, r8_err)) {
+                err_out = "R8 release shrinking failed:\n" + r8_err;
+                return false;
+            }
+            bool res_shrunk_ok = true;
+            if (use_r8_res_shrink && fs::is_regular_file(res_proto_out, ec)) {
+                std::string clog;
+                if (run_cmd_capture("\"" + aapt2 + "\" convert --output-format binary -o \"" + r8_res_shrunk.string() +
+                                    "\" \"" + res_proto_out.string() + "\"", clog) == 0 &&
+                    fs::is_regular_file(r8_res_shrunk, ec)) {
+                    effective_res_ap = r8_res_shrunk;
+                } else {
+                    res_shrunk_ok = false;
+                    if (!quiet) {
+                        std::cout << "    [mcj] aapt2 convert --output-format binary failed; keeping unshrunk resources"
+                                  << std::endl;
+                    }
+                }
+            } else if (has_proto_res) {
+                res_shrunk_ok = false;
+            }
+
+            if (res_shrunk_ok && link_or_copy_dex_shards(stage_dex, r8_dex_dir) > 0 &&
+                fs::is_regular_file(r8_dex_dir / "classes.dex", ec)) {
+                fs::path sig_tmp = r8_cache_dir / ("r8-output.sig.tmp." + std::to_string(::getpid()));
+                if (write_file_bytes(sig_tmp.string(),
+                                     reinterpret_cast<const uint8_t*>(want_r8_sig.data()), want_r8_sig.size())) {
+                    fs::rename(sig_tmp, r8_sig_path, ec);
+                    if (ec) fs::remove(sig_tmp, ec);
+                }
             }
         }
     } else {
