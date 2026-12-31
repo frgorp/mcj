@@ -84,3 +84,31 @@
 **Acceptance criteria:**
 - Profile AOT `apksigner sign` (v2 + v4) on a 300 MB APK against OpenJDK 23 to pinpoint whether time goes to `MessageDigest` hashing, `FileChannel`/`ByteBuffer` I/O copies, or AOT dispatch/allocation in `apksig` loops.
 - Close the throughput gap so AOT `apksigner` matches or beats JDK 23 on ~300 MB APKs (while preserving bit-for-bit identical APK and `.idsig` output).
+
+---
+
+## FR-35 (P1): Native `r8` Fails with `UnsupportedOperationException: List.get`
+
+**Context / repro:**
+- Running a release build (`mcj build ... --release --apk ...`, e.g. `memories`) hits a native AOT `r8` runtime failure and falls back to JVM:
+  ```text
+  [mcj] native r8 failed (Error: java.lang.UnsupportedOperationException: List.get); falling back to JVM
+  ```
+- Originates in `rt_List_get` (`src/native/runtime/mcj_rt_util.cpp:2368-2377`):
+  ```cpp
+  auto* l = as_concrete_list(self);
+  if (!l) {
+      if (auto fn = find_user_method_rec(self->klass, "get", "(I)Ljava/lang/Object;")) {
+          McjSlot a[1]; a[0].i = idx; return fn(self, a, 1).r;
+      }
+      mcj_throw_uoe("List.get");
+  }
+  ```
+- Likely causes:
+  1. A user/Guava/R8 `List` / `AbstractList` subclass (or `subList` / wrapper) is not recognized by `as_concrete_list(self)` AND either its `get(I)Ljava/lang/Object;` bridge/override was pruned by RTA (not kept in `kRuntimeHooks` / `McjMethodInfo` metadata) or has a covariant return descriptor (`(I)L...;`) that fails exact `"(I)Ljava/lang/Object;"` lookup.
+  2. Similarly check sibling `rt_List_*` (`set`, `add`, `remove`, `size`, `listIterator`, `subList`) for the same RTA / covariant-bridge / custom-`List` fallback gap.
+
+**Acceptance criteria:**
+- Identify the exact concrete `List` class in `r8` that reaches `rt_List_get` and hits `mcj_throw_uoe("List.get")` (also include the concrete class name in the UOE diagnostic message if `rt_List_*` falls through).
+- Retain `List` interface/abstract overrides in RTA / `McjMethodInfo` (and handle covariant return descriptors or missing built-in wrapper types in `as_concrete_list`) so `rt_List_get` and sibling `rt_List_*` dispatch cleanly.
+- Native `r8` no longer fails with `UnsupportedOperationException: List.get` on `memories` / release builds (`make apk-release`).
