@@ -1,7 +1,6 @@
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
@@ -12,27 +11,27 @@ import org.jetbrains.kotlin.buildtools.api.*;
 import org.jetbrains.kotlin.buildtools.api.jvm.*;
 
 /**
- * McjKotlinRunner — One-shot (and mcj-nos zygote-restored) Kotlin K2 + Compose + Serialization
- * incremental compiler runner.
+ * McjKotlinRunner — One-shot and mcj-nos piggyback/zygote-restored Kotlin K2 + Compose +
+ * Serialization incremental compiler runner.
  *
  * Uses disk-backed global (for immutable external JARs) and project-local (for mutable dirs/JARs)
  * classpath snapshots plus incremental compilation caches under `build_dir`, and exits immediately
- * upon completion (no persistent background daemon or sockets).
+ * upon completion unless `checkpoint_ready` is requested for an mcj-nos piggyback checkpoint
+ * (no persistent background daemon or sockets).
  */
 public final class McjKotlinRunner {
     public static void main(String[] args) {
         try {
-            if (args.length == 3 && "--nos-warmup".equals(args[0])) {
-                runNosWarmup(Paths.get(args[1]), Paths.get(args[2]));
-                runFromStream(System.in);
+            if (args.length == 1 && "--nos-loop".equals(args[0])) {
+                runLoop(System.in, true);
                 return;
             }
             if (args.length >= 1) {
                 try (InputStream fis = new FileInputStream(args[0])) {
-                    runFromStream(fis);
+                    runOnce(fis);
                 }
             } else {
-                runFromStream(System.in);
+                runLoop(System.in, true);
             }
         } catch (Throwable t) {
             t.printStackTrace(System.err);
@@ -57,21 +56,10 @@ public final class McjKotlinRunner {
         return req;
     }
 
-    private static void runFromStream(InputStream reqStream) throws IOException {
-        Map<String, List<String>> req = readRequest(reqStream);
-        if (req.isEmpty()) {
-            System.exit(2);
-        }
-
-        long t0 = System.nanoTime();
-        StringBuilder logBuf = new StringBuilder();
-        int exitCode = runCompile(req, logBuf);
-        double ms = (System.nanoTime() - t0) / 1_000_000.0;
-
+    private static void emitResponse(int exitCode, double ms, String logs) {
         PrintWriter out = new PrintWriter(new OutputStreamWriter(System.out, StandardCharsets.UTF_8), true);
         out.println("EXIT=" + exitCode);
         out.printf(Locale.US, "MS=%.2f%n", ms);
-        String logs = logBuf.toString();
         if (!logs.isEmpty()) {
             for (String l : logs.split("\n")) {
                 out.println("LOG=" + l);
@@ -79,211 +67,154 @@ public final class McjKotlinRunner {
         }
         out.println("END");
         out.flush();
+        System.out.flush();
+        System.err.flush();
+    }
+
+    private static void runOnce(InputStream reqStream) throws IOException {
+        Map<String, List<String>> req = readRequest(reqStream);
+        if (req.isEmpty()) {
+            System.exit(2);
+        }
+        long t0 = System.nanoTime();
+        StringBuilder logBuf = new StringBuilder();
+        int exitCode = runCompile(req, logBuf, false);
+        double ms = (System.nanoTime() - t0) / 1_000_000.0;
+        emitResponse(exitCode, ms, logBuf.toString());
         System.exit(exitCode);
     }
 
     /**
-     * Warm up Kotlin K2 + plugins in an isolated temporary scratch directory without touching
-     * System.in or ProcessHandle.current(), delete the scratch dir, GC/settle, then atomically
-     * create readyFile before the caller blocks in runFromStream(System.in) for mcj-nos checkpoint.
+     * Request loop for mcj-nos piggyback checkpointing and restored runs.
      *
-     * Supports two modes:
-     *   - default ("synthetic"): adaptive 3..12 runs (stops after 2 consecutive runs within 5%)
-     *     on a tiny 4-line NosWarmup.kt (project-agnostic, shareable across projects).
-     *   - "project" (FR-19, MCJ_NOS_PROJECT=1): copies `warmup_src` into the scratch dir and runs
-     *     1 full incremental build + 2 single-file incremental edits (never touching real project
-     *     outputs or ic-work).
+     * Normal restored builds omit `checkpoint_ready`, so the runner compiles once, writes the
+     * protocol response, and exits immediately. Piggyback and restore-then-checkpoint builds
+     * supply `checkpoint_ready=<path>`: on compilation success the runner writes the response,
+     * releases Kotlin VFS/ZIP/mmap caches, runs GC/Cleaner settling, verifies no forbidden
+     * mutable project paths remain open, atomically creates `checkpoint_ready`, and loops back
+     * to block in SYS_read(0) for mcj-nos capture. On compilation failure (exitCode != 0), the
+     * runner emits diagnostics and exits without creating `checkpoint_ready`.
      */
-    private static void runNosWarmup(Path readyFile, Path warmupReqFile) throws Exception {
-        Map<String, List<String>> tpl;
-        try (InputStream fis = Files.newInputStream(warmupReqFile)) {
-            tpl = readRequest(fis);
+    private static void runLoop(InputStream reqStream, boolean allowCheckpoint) throws Exception {
+        while (true) {
+            Map<String, List<String>> req = readRequest(reqStream);
+            if (req.isEmpty()) {
+                System.exit(2);
+            }
+            String checkpointReady = allowCheckpoint ? first(req, "checkpoint_ready", "") : "";
+            boolean willCheckpoint = !checkpointReady.isEmpty();
+
+            long t0 = System.nanoTime();
+            StringBuilder logBuf = new StringBuilder();
+            int exitCode = runCompile(req, logBuf, willCheckpoint);
+            double ms = (System.nanoTime() - t0) / 1_000_000.0;
+
+            emitResponse(exitCode, ms, logBuf.toString());
+
+            if (exitCode != 0 || !willCheckpoint) {
+                System.exit(exitCode);
+            }
+
+            List<Path> forbidRoots = new ArrayList<>();
+            for (String fr : all(req, "forbid_root")) {
+                if (!fr.isEmpty()) forbidRoots.add(toCanonicalPath(new File(fr)));
+            }
+            // Drop request and log references before GC so transient heap is reclaimed cleanly.
+            req = null;
+            logBuf = null;
+
+            settleBeforeCheckpoint(forbidRoots);
+
+            Path readyFile = Paths.get(checkpointReady);
+            Path parent = readyFile.getParent();
+            if (parent != null) Files.createDirectories(parent);
+            Path readyTmp = readyFile.resolveSibling(readyFile.getFileName().toString() + ".tmp");
+            Files.writeString(readyTmp, "READY\n", StandardCharsets.UTF_8);
+            Files.move(readyTmp, readyFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         }
+    }
 
-        String mode = first(tpl, "warmup_mode", "synthetic");
-        Path scratchDir = Files.createTempDirectory("mcj-nos-warm-");
-        try {
-            Path srcDir = scratchDir.resolve("src");
-            Path buildDir = scratchDir.resolve("build");
-            Path outDir = scratchDir.resolve("out");
-            Files.createDirectories(srcDir);
-            Files.createDirectories(buildDir);
-            Files.createDirectories(outDir);
-
-            Map<String, List<String>> wreq = new HashMap<>(tpl);
-            wreq.put("project_id", Collections.singletonList("mcj-nos-warmup"));
-            wreq.put("project_root", Collections.singletonList(scratchDir.toString()));
-            wreq.put("build_dir", Collections.singletonList(buildDir.toString()));
-            wreq.put("output_dir", Collections.singletonList(outDir.toString()));
-            if (first(wreq, "module_name", "").isEmpty()) {
-                wreq.put("module_name", Collections.singletonList("mcj_nos_warmup"));
+    private static void settleBeforeCheckpoint(List<Path> forbidRoots) throws InterruptedException {
+        // Compact transient compile heap (ParallelGC shrinks committed generations incrementally
+        // across full GCs) and allow Cleaners/Finalizers to close ZipFile FDs/mmaps.
+        Runtime rt = Runtime.getRuntime();
+        long prevTotal = rt.totalMemory();
+        for (int i = 0; i < 6; i++) {
+            System.gc();
+            if (i == 0) System.runFinalization();
+            Thread.sleep(30);
+            long curTotal = rt.totalMemory();
+            if (i >= 1 && prevTotal - curTotal < (16L << 20)) {
+                break;
             }
-            wreq.put("incremental", Collections.singletonList("1"));
-            wreq.put("clean_cache", Collections.singletonList("0"));
-            wreq.remove("mod");
-            wreq.remove("rem");
-            wreq.remove("warmup_src");
-            wreq.remove("warmup_mode");
-            wreq.remove("warmup_orig_root");
-            wreq.remove("warmup_mutable_cp");
-
-            // FR-20: stage mutable classpath & friend entries (e.g. R.jar, java-classes/,
-            // main classes) inside scratchDir/warm-cp/ so the checkpointed JVM holds zero
-            // open FDs or mmaps into the project build dir and never pollutes global cp-snaps/.
-            Set<String> mutableCp = new HashSet<>(all(tpl, "warmup_mutable_cp"));
-            if (!mutableCp.isEmpty()) {
-                Path warmCpDir = scratchDir.resolve("warm-cp");
-                Files.createDirectories(warmCpDir);
-                Map<String, String> stagedMap = new HashMap<>();
-                int[] stageIdx = {0};
-                List<String> origCp = all(tpl, "cp");
-                if (!origCp.isEmpty()) {
-                    List<String> rewritten = new ArrayList<>(origCp.size());
-                    for (String c : origCp) {
-                        rewritten.add(mutableCp.contains(c)
-                            ? stageWarmupEntry(c, warmCpDir, stagedMap, stageIdx) : c);
-                    }
-                    wreq.put("cp", rewritten);
-                }
-                List<String> origFriends = all(tpl, "friend");
-                if (!origFriends.isEmpty()) {
-                    List<String> rewritten = new ArrayList<>(origFriends.size());
-                    for (String f : origFriends) {
-                        rewritten.add(mutableCp.contains(f)
-                            ? stageWarmupEntry(f, warmCpDir, stagedMap, stageIdx) : f);
-                    }
-                    wreq.put("friend", rewritten);
-                }
-            }
-
-            int runs = 0;
-            double lastMs = 0.0;
-
-            if ("project".equals(mode) && !all(tpl, "warmup_src").isEmpty()) {
-                String origRootStr = first(tpl, "warmup_orig_root", "");
-                Path origRoot = origRootStr.isEmpty() ? null : toCanonicalPath(new File(origRootStr));
-                List<String> origSources = all(tpl, "warmup_src");
-                List<String> copiedSources = new ArrayList<>(origSources.size());
-                Path editTarget = null;
-                long editTargetScore = -1L;
-
-                int extIdx = 0;
-                for (String s : origSources) {
-                    Path sp = Paths.get(s);
-                    if (!Files.isRegularFile(sp)) continue;
-                    Path cpCanon = toCanonicalPath(sp.toFile());
-                    Path dst;
-                    if (origRoot != null && cpCanon.startsWith(origRoot)) {
-                        dst = srcDir.resolve(origRoot.relativize(cpCanon));
-                    } else {
-                        dst = srcDir.resolve("_ext").resolve(Integer.toString(extIdx++)).resolve(sp.getFileName());
-                    }
-                    Path dp = dst.getParent();
-                    if (dp != null) Files.createDirectories(dp);
-                    byte[] bytes = Files.readAllBytes(sp);
-                    Files.write(dst, bytes);
-                    copiedSources.add(dst.toString());
-
-                    if (dst.getFileName().toString().endsWith(".kt")) {
-                        // Prefer a mid/large .kt file (boosting @Composable files so Compose IC is JIT-warmed)
-                        String text = new String(bytes, StandardCharsets.UTF_8);
-                        long score = bytes.length + (text.contains("@Composable") ? 1_000_000L : 0L);
-                        if (score > editTargetScore) {
-                            editTargetScore = score;
-                            editTarget = dst;
-                        }
-                    }
-                }
-
-                if (copiedSources.isEmpty() || editTarget == null) {
-                    throw new IllegalStateException("No readable .kt sources for project warmup");
-                }
-                wreq.put("src", copiedSources);
-
-                // 1 full build + 2 single-file incremental edits on the scratch copy
-                final int totalRuns = 3;
-                for (int iter = 1; iter <= totalRuns; iter++) {
-                    if (iter == 1) {
-                        wreq.put("clean_cache", Collections.singletonList("1"));
-                        wreq.put("cp_unchanged", Collections.singletonList("0"));
-                        wreq.remove("mod");
-                    } else {
-                        wreq.put("clean_cache", Collections.singletonList("0"));
-                        wreq.put("cp_unchanged", Collections.singletonList("1"));
-                        Files.writeString(editTarget, "\n// mcj-nos-warmup-iter-" + iter + "\n",
-                                          StandardCharsets.UTF_8, StandardOpenOption.APPEND);
-                        wreq.put("mod", Collections.singletonList(editTarget.toString()));
-                    }
-                    long t0 = System.nanoTime();
-                    StringBuilder wlog = new StringBuilder();
-                    int rc = runCompile(wreq, wlog);
-                    lastMs = (System.nanoTime() - t0) / 1_000_000.0;
-                    runs = iter;
-                    if (rc != 0) {
-                        System.err.println("NOS_WARMUP_ERR exit=" + rc);
-                        if (wlog.length() > 0) System.err.print(wlog);
-                        System.err.flush();
-                        System.exit(rc);
-                    }
-                }
-            } else {
-                wreq.remove("friend");
-                Path srcFile = srcDir.resolve("NosWarmup.kt");
-                wreq.put("src", Collections.singletonList(srcFile.toString()));
-
-                final int minRuns = 3;
-                final int maxRuns = 12;
-                int stableCount = 0;
-                double prevMs = -1.0;
-                for (int iter = 1; iter <= maxRuns; iter++) {
-                    String ktSrc = "package mcj.nos.warmup\n"
-                        + "class NosWarmup {\n"
-                        + "    fun value(): Int = " + iter + "\n"
-                        + "}\n";
-                    Files.writeString(srcFile, ktSrc, StandardCharsets.UTF_8);
-                    wreq.put("cp_unchanged", Collections.singletonList(iter == 1 ? "0" : "1"));
-                    if (iter > 1) {
-                        wreq.put("mod", Collections.singletonList(srcFile.toString()));
-                    }
-                    long t0 = System.nanoTime();
-                    StringBuilder wlog = new StringBuilder();
-                    int rc = runCompile(wreq, wlog);
-                    lastMs = (System.nanoTime() - t0) / 1_000_000.0;
-                    runs = iter;
-                    if (rc != 0) {
-                        System.err.println("NOS_WARMUP_ERR exit=" + rc);
-                        if (wlog.length() > 0) System.err.print(wlog);
-                        System.err.flush();
-                        System.exit(rc);
-                    }
-                    if (prevMs > 0.0 && Math.abs(lastMs - prevMs) <= prevMs * 0.05) {
-                        stableCount++;
-                    } else {
-                        stableCount = 0;
-                    }
-                    prevMs = lastMs;
-                    if (iter >= minRuns && stableCount >= 2) break;
-                }
-            }
-            System.err.printf(Locale.US, "NOS_WARMUP=%d %.2f%n", runs, lastMs);
-        } finally {
-            deleteRecursive(scratchDir.toFile());
+            prevTotal = curTotal;
         }
+        Thread.sleep(20);
 
-        // Compact/reclaim transient warm-up heap and give Cleaners a chance to close any
-        // ZipFile FDs/mmaps before mcj-nos checkpoints the process.
-        System.gc();
-        Thread.sleep(50);
-        System.gc();
-        Thread.sleep(50);
+        List<String> leaks = findForbiddenOpenPaths(forbidRoots);
+        for (int attempt = 0; attempt < 6 && !leaks.isEmpty(); attempt++) {
+            System.gc();
+            System.runFinalization();
+            Thread.sleep(50);
+            leaks = findForbiddenOpenPaths(forbidRoots);
+        }
+        if (!leaks.isEmpty()) {
+            for (String leak : leaks) {
+                System.err.println("NOS_MUTABLE_LEAK=" + leak);
+            }
+        }
         System.out.flush();
         System.err.flush();
+    }
 
-        Path parent = readyFile.getParent();
-        if (parent != null) Files.createDirectories(parent);
-        Path readyTmp = readyFile.resolveSibling(readyFile.getFileName().toString() + ".tmp");
-        Files.writeString(readyTmp, "READY\n", StandardCharsets.UTF_8);
-        Files.move(readyTmp, readyFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    private static boolean isForbiddenPath(String target, List<Path> forbidRoots) {
+        if (target == null || !target.startsWith("/")) return false;
+        try {
+            Path tp = Paths.get(target).normalize();
+            for (Path root : forbidRoots) {
+                if (tp.startsWith(root)) return true;
+            }
+        } catch (InvalidPathException ignored) {}
+        return false;
+    }
+
+    private static List<String> findForbiddenOpenPaths(List<Path> forbidRoots) {
+        if (forbidRoots.isEmpty()) return Collections.emptyList();
+        Set<String> found = new LinkedHashSet<>();
+
+        Path fdDir = Paths.get("/proc/self/fd");
+        if (Files.isDirectory(fdDir)) {
+            try (DirectoryStream<Path> ds = Files.newDirectoryStream(fdDir)) {
+                for (Path entry : ds) {
+                    try {
+                        String target = Files.readSymbolicLink(entry).toString();
+                        if (isForbiddenPath(target, forbidRoots)) {
+                            found.add("fd:" + target);
+                        }
+                    } catch (IOException ignored) {}
+                }
+            } catch (IOException ignored) {}
+        }
+
+        Path mapsFile = Paths.get("/proc/self/maps");
+        if (Files.isRegularFile(mapsFile)) {
+            try (BufferedReader br = Files.newBufferedReader(mapsFile, StandardCharsets.UTF_8)) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    int slash = line.indexOf('/');
+                    if (slash < 0) continue;
+                    String target = line.substring(slash).trim();
+                    if (target.endsWith(" (deleted)")) {
+                        target = target.substring(0, target.length() - " (deleted)".length());
+                    }
+                    if (isForbiddenPath(target, forbidRoots)) {
+                        found.add("map:" + target);
+                    }
+                }
+            } catch (IOException ignored) {}
+        }
+
+        return new ArrayList<>(found);
     }
 
     private static String first(Map<String, List<String>> req, String key, String def) {
@@ -383,9 +314,12 @@ public final class McjKotlinRunner {
         return true;
     }
 
-    private static int runCompile(Map<String, List<String>> req, StringBuilder logBuf) {
+    private static int runCompile(Map<String, List<String>> req, StringBuilder logBuf, boolean releaseCaches) {
+        CompilationService service = null;
+        ProjectId.ProjectUUID pid = null;
+        int rc = 2;
         try {
-            CompilationService service = CompilationService.loadImplementation(McjKotlinRunner.class.getClassLoader());
+            service = CompilationService.loadImplementation(McjKotlinRunner.class.getClassLoader());
 
             String projectIdStr = first(req, "project_id", "default");
             String projectRoot = first(req, "project_root", ".");
@@ -430,7 +364,7 @@ public final class McjKotlinRunner {
                 if (!ex.isEmpty()) mutableRoots.add(toCanonicalPath(new File(ex)));
             }
 
-            ProjectId.ProjectUUID pid = new ProjectId.ProjectUUID(
+            pid = new ProjectId.ProjectUUID(
                 UUID.nameUUIDFromBytes(projectIdStr.getBytes(StandardCharsets.UTF_8)));
 
             CompilerExecutionStrategyConfiguration strategy =
@@ -458,6 +392,7 @@ public final class McjKotlinRunner {
                     File f = new File(c);
                     if (f.exists()) validCp.add(f);
                 }
+                final CompilationService svc = service;
                 final File gSnap = globalSnapDir;
                 final AtomicInteger snapHits = new AtomicInteger(0);
                 final AtomicInteger snapMisses = new AtomicInteger(0);
@@ -466,7 +401,7 @@ public final class McjKotlinRunner {
                 IntStream.range(0, validCp.size()).parallel().forEach(idx -> {
                     try {
                         snapArr[idx] = getOrCreateClasspathSnapshot(
-                            service, validCp.get(idx), localSnapDir, gSnap, mutableRoots, snapHits, snapMisses);
+                            svc, validCp.get(idx), localSnapDir, gSnap, mutableRoots, snapHits, snapMisses);
                     } catch (Throwable ignored) {}
                 });
                 double snapMs = (System.nanoTime() - snapT0) / 1_000_000.0;
@@ -544,49 +479,23 @@ public final class McjKotlinRunner {
             }
 
             CompilationResult result = service.compileJvm(pid, strategy, jvmCfg, sources, kargs);
-            return result == CompilationResult.COMPILATION_SUCCESS ? 0 : 1;
+            rc = result == CompilationResult.COMPILATION_SUCCESS ? 0 : 1;
+            return rc;
         } catch (Throwable t) {
             StringWriter sw = new StringWriter();
             t.printStackTrace(new PrintWriter(sw));
             logBuf.append(sw.toString());
-            return 2;
-        }
-    }
-
-    private static String stageWarmupEntry(String origPath, Path warmCpDir,
-                                           Map<String, String> stagedMap, int[] stageIdx) throws IOException {
-        String existing = stagedMap.get(origPath);
-        if (existing != null) return existing;
-        Path src = Paths.get(origPath);
-        if (!Files.exists(src)) return origPath;
-        String base = src.getFileName() != null ? src.getFileName().toString() : "entry";
-        Path dst = warmCpDir.resolve((stageIdx[0]++) + "-" + base);
-        copyEntry(src, dst);
-        String dstStr = dst.toString();
-        stagedMap.put(origPath, dstStr);
-        return dstStr;
-    }
-
-    private static void copyEntry(Path src, Path dst) throws IOException {
-        if (!Files.isDirectory(src)) {
-            Path parent = dst.getParent();
-            if (parent != null) Files.createDirectories(parent);
-            Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
-            return;
-        }
-        Files.createDirectories(dst);
-        Files.walkFileTree(src, new SimpleFileVisitor<Path>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                Files.createDirectories(dst.resolve(src.relativize(dir)));
-                return FileVisitResult.CONTINUE;
+            rc = 2;
+            return rc;
+        } finally {
+            if (releaseCaches && rc == 0 && service != null && pid != null) {
+                // Close ZipHandler, CoreJarFileSystem, CoreJrtFileSystem, and FastJarFileSystem
+                // open RandomAccessFile/MappedByteBuffer handles before mcj-nos checkpoints.
+                try {
+                    service.finishProjectCompilation(pid);
+                } catch (Throwable ignored) {}
             }
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.copy(file, dst.resolve(src.relativize(file)), StandardCopyOption.REPLACE_EXISTING);
-                return FileVisitResult.CONTINUE;
-            }
-        });
+        }
     }
 
     private static void deleteRecursive(File f) {

@@ -8,6 +8,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -45,7 +46,8 @@ inline void put(int fd, const void* buf, size_t len) {
 }
 inline string proc(int pid) { return "/proc/" + to_string(pid) + "/"; }
 struct Options {
-    string dir, key, marker, cwd;
+    string dir, key, marker, cwd, stdin_file;
+    std::vector<string> forbid_prefixes;
     bool has_cwd = false, inherit_cwd = false;
     int timeout = 120000;
     char** cmd = nullptr;

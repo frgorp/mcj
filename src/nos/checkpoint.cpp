@@ -111,8 +111,9 @@ void descriptors(int pid, Image& im) {
         f.offset = stoul(line(info, "pos:").substr(4));
         f.flags = stoi(line(info, "flags:").substr(6), nullptr, 8);
         f.target = num;
-        // Linux reports O_LARGEFILE even though glibc defines it as 0 on LP64.
-        constexpr int allowed = O_ACCMODE | O_CLOEXEC | O_APPEND | O_NONBLOCK | 0100000;
+        // Linux reports O_LARGEFILE even though glibc defines it as 0 on LP64, and
+        // mcj-nos restore reopens descriptors with O_NOFOLLOW (reported in fdinfo).
+        constexpr int allowed = O_ACCMODE | O_CLOEXEC | O_APPEND | O_NONBLOCK | O_NOFOLLOW | 0100000;
         require(!(f.flags & ~allowed), "unsupported open flags: " + path);
     }
 }
@@ -337,6 +338,43 @@ struct Child {
 
 void capture(const Options& opt, Image& im, int pages) {
     using namespace std::chrono;
+    string stdin_data;
+    if (!opt.stdin_file.empty()) {
+        int fd = check(open(opt.stdin_file.c_str(), O_RDONLY | O_CLOEXEC), opt.stdin_file);
+        char buf[16384];
+        for (;;) {
+            ssize_t n = read(fd, buf, sizeof buf);
+            if (n > 0) stdin_data.append(buf, static_cast<size_t>(n));
+            else if (n == 0) break;
+            else if (errno != EINTR) {
+                int err = errno;
+                close(fd);
+                errno = err;
+                check(-1, opt.stdin_file);
+            }
+        }
+        close(fd);
+    }
+    std::vector<string> forbid;
+    for (const auto& raw_p : opt.forbid_prefixes) {
+        std::error_code ec;
+        fs::path cp = fs::weakly_canonical(raw_p, ec);
+        string s = ec ? fs::path(raw_p).lexically_normal().string() : cp.string();
+        while (s.size() > 1 && s.back() == '/') s.pop_back();
+        if (!s.empty()) forbid.push_back(std::move(s));
+    }
+    auto is_forbidden = [&](const string& path) -> bool {
+        for (const auto& pre : forbid) {
+            if (pre == "/") return true;
+            if (path == pre || (path.size() > pre.size() &&
+                                path.compare(0, pre.size(), pre) == 0 &&
+                                path[pre.size()] == '/')) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     int input[2];
     check(pipe2(input, O_CLOEXEC), "checkpoint stdin pipe");
     Child child{int(check(fork(), "fork"))};
@@ -349,9 +387,36 @@ void capture(const Options& opt, Image& im, int pages) {
         _exit(127);
     }
     close(input[0]);
+    struct FdGuard {
+        int fd;
+        void reset() { if (fd >= 0) { close(fd); fd = -1; } }
+        ~FdGuard() { reset(); }
+    } stdin_writer{input[1]};
+
+    size_t stdin_off = 0;
+    bool stdin_broken = false;
+    if (!stdin_data.empty()) {
+        check(fcntl(stdin_writer.fd, F_SETFL, O_NONBLOCK), "nonblock stdin pipe");
+        signal(SIGPIPE, SIG_IGN);
+    }
+
     auto deadline = steady_clock::now() + milliseconds(opt.timeout);
     auto settle = steady_clock::time_point::max();
     for (;;) {
+        while (!stdin_broken && stdin_off < stdin_data.size()) {
+            ssize_t w = write(stdin_writer.fd, stdin_data.data() + stdin_off,
+                              stdin_data.size() - stdin_off);
+            if (w > 0) {
+                stdin_off += static_cast<size_t>(w);
+            } else if (w < 0 && errno == EINTR) {
+                continue;
+            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                stdin_broken = true;
+                break;
+            }
+        }
         int st;
         if (check(waitpid(p, &st, WNOHANG), "wait for checkpoint")) {
             child.pid = 0;
@@ -359,13 +424,20 @@ void capture(const Options& opt, Image& im, int pages) {
         }
         auto now = steady_clock::now();
         require(now < deadline, "checkpoint timed out");
-        if (settle == steady_clock::time_point::max() && fs::is_regular_file(opt.marker))
+        if (settle == steady_clock::time_point::max() && fs::is_regular_file(opt.marker)) {
+            require(stdin_off == stdin_data.size(), "ready marker appeared before stdin payload was consumed");
             settle = now + milliseconds(50);
+        }
         if (now >= settle) {
             if (parked(p)) break;
             require(now - settle < seconds(2), "expected one blocked read(0) and idle threads");
         }
-        usleep(10000);
+        if (!stdin_broken && stdin_off < stdin_data.size()) {
+            pollfd pfd{stdin_writer.fd, POLLOUT, 0};
+            poll(&pfd, 1, 10);
+        } else {
+            usleep(10000);
+        }
     }
     auto ids = tasks(p);
     require(!ids.empty() && ids.size() <= MaxThreads, "unsupported thread count");
@@ -382,9 +454,17 @@ void capture(const Options& opt, Image& im, int pages) {
     int readers = 0;
     for (int t : ids) thread(p, t, im.threads[im.h.threads++], im.h, readers);
     require(readers == 1, "missing stdin wait");
-    close(input[1]);
+    stdin_writer.reset();
     descriptors(p, im);
     im.h.maps = maps(p, im.maps, &im);
+    if (!forbid.empty()) {
+        require(!is_forbidden(im.h.cwd), string("forbidden mutable cwd in checkpoint: ") + im.h.cwd);
+        for (int i = 0; i < im.h.files; ++i) {
+            if (im.files[i].path[0] && is_forbidden(im.files[i].path)) {
+                throw std::runtime_error(string("forbidden mutable file in checkpoint: ") + im.files[i].path);
+            }
+        }
+    }
     dump_pages(p, im, pages);
 }
 } // namespace nos

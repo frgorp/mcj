@@ -89,6 +89,7 @@ void metadata(int fd, Image& im, bool save) {
                 "corrupt image metadata");
     }
 }
+void validate_runs(const Image& im, int pages);
 void checkpoint(const Options& opt) {
     static Image image;
     auto& h = image.h;
@@ -103,6 +104,7 @@ void checkpoint(const Options& opt) {
         int pages = check(open((temp+"/pages.bin").c_str(), flags, 0600), "pages.bin");
         check(fchmod(pages, 0600), "pages mode");
         capture(opt, image, pages);
+        validate_runs(image, pages);
         check(close(pages), "close pages");
         int meta = check(open((temp+"/meta.bin").c_str(), flags, 0600), "meta.bin");
         check(fchmod(meta, 0600), "metadata mode");
@@ -211,6 +213,7 @@ void validate_runs(const Image& im, int pages) {
         while (run < im.h.runs && im.runs[run].addr < end) {
             const Run& r = im.runs[run++];
             require(r.addr >= start && r.size && r.size <= end - r.addr, "invalid image run");
+            require(r.offset == Guard || (m.prot & PROT_READ), "unreadable image run");
             if (r.offset < Guard)
                 require(r.offset <= im.h.bytes && r.size <= im.h.bytes - r.offset,
                         "image run outside pages.bin");
@@ -321,7 +324,7 @@ int main(int argc, char** argv) {
     bool save = argc > 1 && !strcmp(argv[1], "checkpoint");
     bool load = argc > 1 && !strcmp(argv[1], "restore");
     if (argc < 3 || (!save && !load)) {
-        fprintf(stderr, "usage: mcj-nos checkpoint DIR --wait-stdin READY_FILE [--key-file FILE] [--timeout-ms N] -- CMD ...\n"
+        fprintf(stderr, "usage: mcj-nos checkpoint DIR --wait-stdin READY_FILE [--stdin-file FILE] [--forbid-prefix DIR]... [--key-file FILE] [--timeout-ms N] -- CMD ...\n"
                         "       mcj-nos restore DIR [--key-file FILE] [--cwd DIR | --inherit-cwd]\n");
         return 2;
     }
@@ -346,6 +349,12 @@ int main(int argc, char** argv) {
             }
             else if (save && arg == "--timeout-ms" && i+1 < argc) opt.timeout = std::stoi(argv[++i]);
             else if (save && arg == "--wait-stdin" && i+1 < argc) opt.marker = argv[++i];
+            else if (save && arg == "--stdin-file" && i+1 < argc) opt.stdin_file = argv[++i];
+            else if (save && arg == "--forbid-prefix" && i+1 < argc) {
+                string p = argv[++i];
+                require(!p.empty() && p[0] == '/', "--forbid-prefix must be an absolute path");
+                opt.forbid_prefixes.push_back(std::move(p));
+            }
             else if (save && arg == "--" && i+1 < argc) { opt.cmd = argv+i+1; break; }
             else throw std::runtime_error("unknown or incomplete option: " + arg);
         }

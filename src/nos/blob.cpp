@@ -75,7 +75,7 @@ void layout(State* s) {
         int fd = -1;
         if (m.file < 0) flags |= MAP_ANONYMOUS;
         else fd = im.files[m.file].fd;
-        int prot = m.shared ? m.prot : PROT_READ | PROT_WRITE;
+        int prot = (m.shared || m.prot == PROT_NONE) ? m.prot : PROT_READ | PROT_WRITE;
         ok(raw(SYS_mmap, m.start, m.size, prot, flags, fd, m.offset), "mmap");
     }
 }
@@ -145,7 +145,7 @@ void pages(State* s) {
     const auto& im = s->image;
     for (int i = 0; i < im.h.maps; ++i) {
         const auto& m = im.maps[i];
-        if (m.kind < Vvar && !m.shared && m.prot != (PROT_READ | PROT_WRITE))
+        if (m.kind < Vvar && !m.shared && m.prot != PROT_NONE && m.prot != (PROT_READ | PROT_WRITE))
             ok(raw(SYS_mprotect, m.start, m.size, m.prot), "mprotect");
     }
     for (int i = 0; i < im.h.runs; ++i) {

@@ -192,4 +192,81 @@ printf 'rescued\n' | restore "$t/cwd_gone_im" --cwd "$t/dirB" > cwd_rescued.out
 grep -qx "cwd before=$t/dirGone after=$t/dirB read=from-dirB input=rescued" cwd_rescued.out
 [[ -f "$t/dirB/out-rescued.txt" ]]
 
+# FR-36: Piggyback checkpoint (--stdin-file >128 KiB), restore-then-checkpoint chaining on JDK 17,
+# and --forbid-prefix rejection of mutable FDs.
+mkdir -p "$t/chain-cls" "$t/mutable-dir"
+printf 'mutable-content\n' > "$t/mutable-dir/R.jar"
+run "$jdk/bin/javac" -J-XX:-UsePerfData -d "$t/chain-cls" "$here/ChainJvm.java"
+echo chain-k1 > "$t/chain.k1"
+echo chain-k2 > "$t/chain.k2"
+{
+    printf 'TAG=hop1\n'
+    printf 'READY=%s\n' "$t/chain1.ready"
+    # >128 KiB padding to exercise non-blocking pipe feeding beyond 64 KiB pipe buffer.
+    for _ in $(seq 1 160); do printf 'PAD=%01020d\n' 0; done
+    printf 'END\n'
+} > "$t/chain1.req"
+
+# Hop 1: cold JVM piggyback checkpoint
+run "$nos" checkpoint "$t/chain_im1" \
+    --wait-stdin "$t/chain1.ready" \
+    --stdin-file "$t/chain1.req" \
+    --key-file "$t/chain.k1" \
+    --forbid-prefix "$t/mutable-dir" \
+    -- "$jdk/bin/java" -Xmx256m -XX:+UseParallelGC -XX:ActiveProcessorCount=4 \
+    -XX:-UsePerfData -XX:+DisableAttachMechanism -cp "$t/chain-cls" ChainJvm \
+    > "$t/chain1.out"
+cat "$t/chain1.out"
+grep -q "CHAIN step=1 .* history=hop1 pad=163840" "$t/chain1.out"
+[[ -d "$t/chain_im1" ]]
+
+# Hop 2: restore-then-checkpoint chaining (restore chain_im1 -> run hop2 -> checkpoint chain_im2)
+{
+    printf 'TAG=hop2\n'
+    printf 'READY=%s\n' "$t/chain2.ready"
+    printf 'END\n'
+} > "$t/chain2.req"
+run "$nos" checkpoint "$t/chain_im2" \
+    --wait-stdin "$t/chain2.ready" \
+    --stdin-file "$t/chain2.req" \
+    --key-file "$t/chain.k2" \
+    --forbid-prefix "$t/mutable-dir" \
+    -- "$nos" restore "$t/chain_im1" --key-file "$t/chain.k1" \
+    > "$t/chain2.out"
+cat "$t/chain2.out"
+grep -q "CHAIN step=2 .* history=hop1->hop2 pad=0" "$t/chain2.out"
+[[ -d "$t/chain_im2" ]]
+
+# Hop 3: parallel normal restores from chain_im2
+printf 'TAG=finalA\nEND\n' | restore "$t/chain_im2" --key-file "$t/chain.k2" > "$t/chain3a.out" & p1=$!
+printf 'TAG=finalB\nEND\n' | restore "$t/chain_im2" --key-file "$t/chain.k2" > "$t/chain3b.out" & p2=$!
+wait "$p1" "$p2"
+cat "$t/chain3a.out" "$t/chain3b.out"
+grep -q "CHAIN step=3 .* history=hop1->hop2->finalA pad=0" "$t/chain3a.out"
+grep -q "CHAIN step=3 .* history=hop1->hop2->finalB pad=0" "$t/chain3b.out"
+pid1=$(awk '{print $3}' "$t/chain1.out")
+pid2=$(awk '{print $3}' "$t/chain2.out")
+pid3a=$(awk '{print $3}' "$t/chain3a.out")
+pid3b=$(awk '{print $3}' "$t/chain3b.out")
+[[ "$pid1" != "$pid2" && "$pid2" != "$pid3a" && "$pid3a" != "$pid3b" ]]
+
+# --forbid-prefix must reject a checkpoint holding an open FD under mutable-dir
+{
+    printf 'TAG=leak\n'
+    printf 'READY=%s\n' "$t/chain_leak.ready"
+    printf 'LEAK=%s\n' "$t/mutable-dir/R.jar"
+    printf 'END\n'
+} > "$t/chain_leak.req"
+leak_rc=0
+run "$nos" checkpoint "$t/chain_im_leak" \
+    --wait-stdin "$t/chain_leak.ready" \
+    --stdin-file "$t/chain_leak.req" \
+    --key-file "$t/chain.k2" \
+    --forbid-prefix "$t/mutable-dir" \
+    -- "$nos" restore "$t/chain_im1" --key-file "$t/chain.k1" \
+    > "$t/chain_leak.out" 2> "$t/chain_leak.err" || leak_rc=$?
+[[ "$leak_rc" == 1 && ! -e "$t/chain_im_leak" ]]
+grep -q "CHAIN step=2 .* history=hop1->leak" "$t/chain_leak.out"
+grep -q "forbidden mutable file in checkpoint: $t/mutable-dir/R.jar" "$t/chain_leak.err"
+
 echo 'mcj-nos PASS'
