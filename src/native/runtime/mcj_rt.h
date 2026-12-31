@@ -599,7 +599,9 @@ enum McjBaseKind : int32_t {
     MCJ_BASE_THREAD = 16,
     MCJ_BASE_URL_LOADER = 17,
     MCJ_BASE_REF = 18,
-    MCJ_BASE_COUNT = 19,
+    MCJ_BASE_BYTEARRAY_INPUT_STREAM = 19,
+    MCJ_BASE_BYTEARRAY_OUTPUT_STREAM = 20,
+    MCJ_BASE_COUNT = 21,
 };
 
 struct McjObjHooks {
@@ -2323,6 +2325,47 @@ struct McjWriter : McjObj {
         wr_close();
     }
 };
+
+struct McjByteArrayIS : McjInputStream {
+    McjByteArray* buf = nullptr;
+    int32_t pos = 0;
+    int32_t mark_pos = 0;
+    int32_t count = 0;
+    explicit McjByteArrayIS(const McjClassInfo* k = &MCJ_CLS_java_io_ByteArrayInputStream)
+        : McjInputStream(k) {}
+    int32_t bais_read();
+    int32_t bais_read_buf(McjByteArray* b, int32_t off, int32_t len);
+    int64_t bais_skip(int64_t n);
+    int32_t bais_available() const;
+    void bais_mark(int32_t readlimit);
+    void bais_reset();
+    int32_t is_read() override;
+    int32_t is_read_buf(McjByteArray* b, int32_t off, int32_t len) override;
+    int64_t is_skip(int64_t n) override;
+    int32_t is_available() override;
+    void is_mark(int32_t readlimit) override;
+    void is_reset() override;
+    bool is_mark_supported() override;
+    void mcj_trace(McjGcVisitor& v) override;
+};
+
+struct McjByteArrayOS : McjOutputStream {
+    McjByteArray* buf = nullptr;
+    int32_t count = 0;
+    explicit McjByteArrayOS(const McjClassInfo* k = &MCJ_CLS_java_io_ByteArrayOutputStream)
+        : McjOutputStream(k) {}
+    void baos_ensure_capacity(int32_t min_cap);
+    void baos_write(int32_t b);
+    void baos_write_buf(McjByteArray* b, int32_t off, int32_t len);
+    void os_write(int32_t b) override;
+    void os_write_buf(McjByteArray* b, int32_t off, int32_t len) override;
+    McjString* j_toString() override;
+    void mcj_trace(McjGcVisitor& v) override;
+};
+#if MCJ_GC_MODE != 0
+template <> struct McjGcTrivialPayload<McjByteArrayIS> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjByteArrayOS> : std::true_type {};
+#endif
 
 struct McjFilterInputStream : McjInputStream {
     McjInputStream* in = nullptr;

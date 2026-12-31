@@ -168,8 +168,10 @@ McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_
         case MCJ_BASE_SET:                  return alloc_subobj_impl<McjSetBase>(ci, total_size);
         case MCJ_BASE_MAP:                  return alloc_subobj_impl<McjMapBase>(ci, total_size);
         case MCJ_BASE_THREAD:               return alloc_subobj_impl<McjThread>(ci, total_size);
-        case MCJ_BASE_REF:                  return alloc_subobj_impl<McjRefObj>(ci, total_size);
-        default:                            return alloc_subobj_impl<McjObj>(ci, total_size);
+        case MCJ_BASE_REF:                     return alloc_subobj_impl<McjRefObj>(ci, total_size);
+        case MCJ_BASE_BYTEARRAY_INPUT_STREAM:  return alloc_subobj_impl<McjByteArrayIS>(ci, total_size);
+        case MCJ_BASE_BYTEARRAY_OUTPUT_STREAM: return alloc_subobj_impl<McjByteArrayOS>(ci, total_size);
+        default:                               return alloc_subobj_impl<McjObj>(ci, total_size);
     }
 }
 
@@ -182,9 +184,11 @@ McjObj* mcjc_clone_subobj(const McjObj* src) {
         case MCJ_BASE_THROWABLE:            return clone_subobj_copyable<McjThrowable>(src);
         case MCJ_BASE_ENUM:                 return clone_subobj_copyable<McjEnumBase>(src);
         case MCJ_BASE_NUMBER:               return clone_subobj_copyable<McjNumber>(src);
-        case MCJ_BASE_INPUT_STREAM:         return clone_subobj_copyable<McjInputStream>(src);
-        case MCJ_BASE_FILTER_INPUT_STREAM:  return clone_subobj_copyable<McjFilterInputStream>(src);
-        case MCJ_BASE_OUTPUT_STREAM:        return clone_subobj_copyable<McjOutputStream>(src);
+        case MCJ_BASE_INPUT_STREAM:            return clone_subobj_copyable<McjInputStream>(src);
+        case MCJ_BASE_BYTEARRAY_INPUT_STREAM:  return clone_subobj_copyable<McjByteArrayIS>(src);
+        case MCJ_BASE_FILTER_INPUT_STREAM:     return clone_subobj_copyable<McjFilterInputStream>(src);
+        case MCJ_BASE_OUTPUT_STREAM:           return clone_subobj_copyable<McjOutputStream>(src);
+        case MCJ_BASE_BYTEARRAY_OUTPUT_STREAM: return clone_subobj_copyable<McjByteArrayOS>(src);
         case MCJ_BASE_FILTER_OUTPUT_STREAM: return clone_subobj_copyable<McjFilterOutputStream>(src);
         case MCJ_BASE_DATA_OUTPUT_STREAM:   return clone_subobj_copyable<McjDataOutputStream>(src);
         case MCJ_BASE_PRINT_STREAM:         return clone_subobj_copyable<McjPrintStream>(src);

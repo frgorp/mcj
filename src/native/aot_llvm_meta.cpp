@@ -105,10 +105,14 @@ struct BaseHookMapping {
 
 bool base_kind_matches_family(int32_t bk, const char* java_base) {
     std::string_view jb(java_base);
-    if (jb == "java/io/InputStream") return bk == MCJ_BK_INPUT_STREAM || bk == MCJ_BK_FILTER_INPUT_STREAM;
+    if (jb == "java/io/InputStream") {
+        return bk == MCJ_BK_INPUT_STREAM || bk == MCJ_BK_FILTER_INPUT_STREAM ||
+               bk == MCJ_BK_BYTEARRAY_INPUT_STREAM;
+    }
     if (jb == "java/io/OutputStream") {
         return bk == MCJ_BK_OUTPUT_STREAM || bk == MCJ_BK_FILTER_OUTPUT_STREAM ||
-               bk == MCJ_BK_DATA_OUTPUT_STREAM || bk == MCJ_BK_PRINT_STREAM;
+               bk == MCJ_BK_DATA_OUTPUT_STREAM || bk == MCJ_BK_PRINT_STREAM ||
+               bk == MCJ_BK_BYTEARRAY_OUTPUT_STREAM;
     }
     if (jb == "java/io/Reader") return bk == MCJ_BK_READER;
     if (jb == "java/io/Writer") return bk == MCJ_BK_WRITER;

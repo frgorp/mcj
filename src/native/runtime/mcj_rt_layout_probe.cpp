@@ -32,6 +32,16 @@ static_assert(alignof(McjSetBase) <= 16);
 static_assert(alignof(McjMapBase) <= 16);
 static_assert(alignof(McjThread) <= 16);
 static_assert(alignof(McjRefObj) <= 16);
+static_assert(alignof(McjByteArrayIS) <= 16);
+static_assert(alignof(McjByteArrayOS) <= 16);
+static_assert(offsetof(McjByteArrayIS, buf) == sizeof(McjInputStream));
+static_assert(offsetof(McjByteArrayIS, pos) == offsetof(McjByteArrayIS, buf) + sizeof(McjByteArray*));
+static_assert(offsetof(McjByteArrayIS, mark_pos) == offsetof(McjByteArrayIS, pos) + sizeof(int32_t));
+static_assert(offsetof(McjByteArrayIS, count) == offsetof(McjByteArrayIS, mark_pos) + sizeof(int32_t));
+static_assert(sizeof(McjByteArrayIS) == sizeof(McjInputStream) + 24);
+static_assert(offsetof(McjByteArrayOS, buf) == sizeof(McjOutputStream));
+static_assert(offsetof(McjByteArrayOS, count) == offsetof(McjByteArrayOS, buf) + sizeof(McjByteArray*));
+static_assert(sizeof(McjByteArrayOS) == sizeof(McjOutputStream) + 16);
 
 static_assert(sizeof(McjSlot) == 8);
 static_assert(sizeof(void*) == 8);
@@ -44,7 +54,7 @@ static_assert(offsetof(McjClassInfo, hooks) + sizeof(const McjObjHooks*) == size
 static_assert(offsetof(McjFieldInfo, offset) == 24);
 static_assert(offsetof(McjMethodInfo, invoke) == 24);
 
-extern "C" const uint32_t mcj_rt_layout_info[32] = {
+extern "C" const uint32_t mcj_rt_layout_info[34] = {
     ru8(sizeof(McjObj)),                  // [0]  MCJ_BASE_OBJ
     ru8(sizeof(McjThrowable)),            // [1]  MCJ_BASE_THROWABLE
     ru8(sizeof(McjEnumBase)),             // [2]  MCJ_BASE_ENUM
@@ -81,6 +91,8 @@ extern "C" const uint32_t mcj_rt_layout_info[32] = {
     0,
 #endif
     ru8(sizeof(McjRefObj)),                                   // [31] MCJ_BASE_REF
+    ru8(sizeof(McjByteArrayIS)),                              // [32] MCJ_BASE_BYTEARRAY_INPUT_STREAM
+    ru8(sizeof(McjByteArrayOS)),                              // [33] MCJ_BASE_BYTEARRAY_OUTPUT_STREAM
 };
 
 #pragma GCC diagnostic pop

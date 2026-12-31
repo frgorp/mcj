@@ -88,39 +88,6 @@ struct McjStdInStream : McjInputStream {
     }
 };
 
-struct McjByteArrayIS : McjInputStream {
-    McjByteArray* buf = nullptr;
-    int32_t pos = 0;
-    int32_t mark_pos = 0;
-    int32_t count = 0;
-    McjByteArrayIS() : McjInputStream(&MCJ_CLS_java_io_ByteArrayInputStream) {}
-    int32_t is_read() override {
-        if (!buf || pos >= count) return -1;
-        return static_cast<uint8_t>(buf->elems[static_cast<size_t>(pos++)]);
-    }
-    int32_t is_read_buf(McjByteArray* b, int32_t off, int32_t len) override {
-        if (!buf || pos >= count) return -1;
-        int32_t avail = count - pos;
-        int32_t n = std::min(len, avail);
-        if (n <= 0) return 0;
-        std::memcpy(b->elems.data() + off, buf->elems.data() + pos, static_cast<size_t>(n));
-        pos += n;
-        return n;
-    }
-    int64_t is_skip(int64_t n) override {
-        if (n <= 0) return 0;
-        int64_t avail = count - pos;
-        int64_t k = std::min(n, avail);
-        pos += static_cast<int32_t>(k);
-        return k;
-    }
-    int32_t is_available() override { return std::max(0, count - pos); }
-    void is_mark(int32_t) override { mark_pos = pos; }
-    void is_reset() override { pos = mark_pos; }
-    bool is_mark_supported() override { return true; }
-    void mcj_trace(McjGcVisitor& v) override { v.visit(buf); }
-};
-
 struct McjFileIS : McjInputStream {
     FILE* fp = nullptr;
     McjFileIS() : McjInputStream(&MCJ_CLS_java_io_FileInputStream) {}
@@ -204,18 +171,6 @@ struct McjDataIS : McjFilterInputStream {
 };
 
 // Concrete OutputStreams
-struct McjByteArrayOS : McjOutputStream {
-    std::vector<int8_t> buf;
-    McjByteArrayOS() : McjOutputStream(&MCJ_CLS_java_io_ByteArrayOutputStream) {}
-    void os_write(int32_t b) override { buf.push_back(static_cast<int8_t>(b)); }
-    void os_write_buf(McjByteArray* b, int32_t off, int32_t len) override {
-        buf.insert(buf.end(), b->elems.begin() + off, b->elems.begin() + off + len);
-    }
-    McjString* j_toString() override {
-        return mcj_str_from_utf8(reinterpret_cast<const char*>(buf.data()), buf.size());
-    }
-};
-
 struct McjFileOS : McjOutputStream {
     FILE* fp = nullptr;
     McjFileOS() : McjOutputStream(&MCJ_CLS_java_io_FileOutputStream) {}
@@ -692,6 +647,114 @@ void McjWriter::wr_close() {
     if (klass && klass->hooks && klass->hooks->wr_close) { klass->hooks->wr_close(this); return; }
 }
 
+int32_t McjByteArrayIS::bais_read() {
+    if (pos >= count) return -1;
+    mcj_check_null(buf);
+    if (pos < 0 || pos >= buf->length) mcj_throw_aioobe(pos, buf->length);
+    return static_cast<uint8_t>(buf->elems[static_cast<size_t>(pos++)]);
+}
+int32_t McjByteArrayIS::bais_read_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (pos >= count) return -1;
+    int64_t avail = static_cast<int64_t>(count) - static_cast<int64_t>(pos);
+    int32_t n = static_cast<int32_t>(std::min<int64_t>(len, avail));
+    if (n <= 0) return 0;
+    mcj_check_null(buf);
+    if (pos < 0 || pos > buf->length - n) mcj_throw_aioobe(pos < 0 ? pos : pos + n - 1, buf->length);
+    std::memmove(b->elems.data() + off, buf->elems.data() + pos, static_cast<size_t>(n));
+    pos += n;
+    return n;
+}
+int64_t McjByteArrayIS::bais_skip(int64_t n) {
+    int64_t k = std::max<int64_t>(0, static_cast<int64_t>(count) - static_cast<int64_t>(pos));
+    if (n < k) k = (n < 0) ? 0 : n;
+    pos += static_cast<int32_t>(k);
+    return k;
+}
+int32_t McjByteArrayIS::bais_available() const {
+    int64_t d = static_cast<int64_t>(count) - static_cast<int64_t>(pos);
+    return d > 0 ? static_cast<int32_t>(std::min<int64_t>(d, INT32_MAX)) : 0;
+}
+void McjByteArrayIS::bais_mark(int32_t) { mark_pos = pos; }
+void McjByteArrayIS::bais_reset() { pos = mark_pos; }
+int32_t McjByteArrayIS::is_read() {
+    if (klass && klass->hooks && klass->hooks->is_read) return klass->hooks->is_read(this);
+    return bais_read();
+}
+int32_t McjByteArrayIS::is_read_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->is_read_buf) return klass->hooks->is_read_buf(this, b, off, len);
+    return bais_read_buf(b, off, len);
+}
+int64_t McjByteArrayIS::is_skip(int64_t n) {
+    if (klass && klass->hooks && klass->hooks->is_skip) return klass->hooks->is_skip(this, n);
+    return bais_skip(n);
+}
+int32_t McjByteArrayIS::is_available() {
+    if (klass && klass->hooks && klass->hooks->is_available) return klass->hooks->is_available(this);
+    return bais_available();
+}
+void McjByteArrayIS::is_mark(int32_t rl) {
+    if (klass && klass->hooks && klass->hooks->is_mark) { klass->hooks->is_mark(this, rl); return; }
+    bais_mark(rl);
+}
+void McjByteArrayIS::is_reset() {
+    if (klass && klass->hooks && klass->hooks->is_reset) { klass->hooks->is_reset(this); return; }
+    bais_reset();
+}
+bool McjByteArrayIS::is_mark_supported() {
+    if (klass && klass->hooks && klass->hooks->is_mark_supported) return klass->hooks->is_mark_supported(this) != 0;
+    return true;
+}
+void McjByteArrayIS::mcj_trace(McjGcVisitor& v) { v.visit(buf); }
+
+void McjByteArrayOS::baos_ensure_capacity(int32_t min_cap) {
+    McjGcKeep _ks(this);
+    int32_t old_cap = buf ? buf->length : 0;
+    if (buf && min_cap <= old_cap) return;
+    constexpr int32_t kMaxArr = INT32_MAX - 8;
+    if (min_cap < 0) mcj_throw_oom("Requested array size exceeds VM limit");
+    int64_t grown = static_cast<int64_t>(old_cap) * 2;
+    if (grown < 32 && old_cap == 0) grown = 32;
+    if (grown < min_cap) grown = min_cap;
+    if (grown > kMaxArr) grown = (min_cap > kMaxArr) ? INT32_MAX : kMaxArr;
+    int32_t new_cap = static_cast<int32_t>(grown);
+    auto* nb = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, new_cap);
+    if (buf && count > 0) {
+        int32_t n = std::min(count, buf->length);
+        std::memcpy(nb->elems.data(), buf->elems.data(), static_cast<size_t>(n));
+    }
+    buf = nb;
+}
+void McjByteArrayOS::baos_write(int32_t b) {
+    if (count < 0) mcj_throw_aioobe(count, buf ? buf->length : 0);
+    if (count == INT32_MAX) mcj_throw_oom("Requested array size exceeds VM limit");
+    baos_ensure_capacity(count + 1);
+    buf->elems[static_cast<size_t>(count++)] = static_cast<int8_t>(b);
+}
+void McjByteArrayOS::baos_write_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (len == 0) return;
+    if (count < 0) mcj_throw_aioobe(count, buf ? buf->length : 0);
+    int64_t need = static_cast<int64_t>(count) + static_cast<int64_t>(len);
+    if (need > INT32_MAX) mcj_throw_oom("Requested array size exceeds VM limit");
+    McjGcKeep _ks(this), _kb(b);
+    baos_ensure_capacity(static_cast<int32_t>(need));
+    std::memmove(buf->elems.data() + count, b->elems.data() + off, static_cast<size_t>(len));
+    count = static_cast<int32_t>(need);
+}
+void McjByteArrayOS::os_write(int32_t b) {
+    if (klass && klass->hooks && klass->hooks->os_write) { klass->hooks->os_write(this, b); return; }
+    baos_write(b);
+}
+void McjByteArrayOS::os_write_buf(McjByteArray* b, int32_t off, int32_t len) {
+    if (klass && klass->hooks && klass->hooks->os_write_buf) { klass->hooks->os_write_buf(this, b, off, len); return; }
+    baos_write_buf(b, off, len);
+}
+McjString* McjByteArrayOS::j_toString() {
+    if (!buf || count <= 0) return mcj_str_literal("", 0);
+    size_t n = static_cast<size_t>(std::min(count, buf->length));
+    return mcj_str_from_utf8(reinterpret_cast<const char*>(buf->elems.data()), n);
+}
+void McjByteArrayOS::mcj_trace(McjGcVisitor& v) { v.visit(buf); }
+
 int32_t McjFilterInputStream::is_read() {
     if (klass && klass->hooks && klass->hooks->is_read) return klass->hooks->is_read(this);
     return in ? in->is_read() : -1;
@@ -930,7 +993,8 @@ void rt_BAIS_init_BII(McjObj* self, McjObj* buf, int32_t off, int32_t len) {
     is->buf = arr;
     is->pos = off;
     is->mark_pos = off;
-    is->count = std::min(off + len, arr->length);
+    int64_t end = static_cast<int64_t>(off) + static_cast<int64_t>(len);
+    is->count = static_cast<int32_t>(std::min<int64_t>(end, arr->length));
 }
 void rt_FIS_init_S(McjObj* self, McjObj* path) {
     auto* is = static_cast<McjFileIS*>(mcj_check_null(self));
@@ -1085,34 +1149,55 @@ void rt_OutputStream_close(McjObj* self) { static_cast<McjOutputStream*>(mcj_che
 void rt_BAOS_init(McjObj* self) { rt_BAOS_init_I(self, 32); }
 void rt_BAOS_init_I(McjObj* self, int32_t cap) {
     if (cap < 0) mcj_throw_iae("Negative initial size");
-    static_cast<McjByteArrayOS*>(mcj_check_null(self))->buf.reserve(static_cast<size_t>(cap));
+    auto* b = static_cast<McjByteArrayOS*>(mcj_check_null(self));
+    McjGcKeep _kb(b);
+    b->buf = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, cap);
+    b->count = 0;
 }
 McjObj* rt_BAOS_toByteArray(McjObj* self) {
     auto* b = static_cast<McjByteArrayOS*>(mcj_check_null(self));
     McjGcKeep _kb(b);
-    auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, static_cast<int32_t>(b->buf.size()));
-    arr->elems = b->buf;
+    int32_t n = (b->buf && b->count > 0) ? std::min(b->count, b->buf->length) : 0;
+    auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, n);
+    if (n > 0) std::memcpy(arr->elems.data(), b->buf->elems.data(), static_cast<size_t>(n));
     return arr;
 }
-int32_t rt_BAOS_size(McjObj* self) { return static_cast<int32_t>(static_cast<McjByteArrayOS*>(mcj_check_null(self))->buf.size()); }
-void rt_BAOS_reset(McjObj* self) { static_cast<McjByteArrayOS*>(mcj_check_null(self))->buf.clear(); }
+int32_t rt_BAOS_size(McjObj* self) { return static_cast<McjByteArrayOS*>(mcj_check_null(self))->count; }
+void rt_BAOS_reset(McjObj* self) { static_cast<McjByteArrayOS*>(mcj_check_null(self))->count = 0; }
 McjObj* rt_BAOS_toString(McjObj* self) { return static_cast<McjByteArrayOS*>(mcj_check_null(self))->j_toString(); }
 McjObj* rt_BAOS_toString_Cs(McjObj* self, McjObj* cs) {
+    McjObj* bytes = rt_BAOS_toByteArray(self);
+    McjGcKeep _kb(bytes), _kc(cs);
     McjObj* s = mcj_new_String();
-    rt_String_init_BCs(s, rt_BAOS_toByteArray(self), cs);
+    McjGcKeep _ks(s);
+    rt_String_init_BCs(s, bytes, cs);
     return s;
 }
 McjObj* rt_BAOS_toString_S(McjObj* self, McjObj* cs_name) {
+    McjObj* bytes = rt_BAOS_toByteArray(self);
+    McjGcKeep _kb(bytes), _kc(cs_name);
     McjObj* s = mcj_new_String();
-    rt_String_init_BS(s, rt_BAOS_toByteArray(self), cs_name);
+    McjGcKeep _ks(s);
+    rt_String_init_BS(s, bytes, cs_name);
     return s;
 }
 McjObj* rt_BAOS_toString_I(McjObj* self, int32_t hibyte) {
+    McjObj* bytes = rt_BAOS_toByteArray(self);
+    McjGcKeep _kb(bytes);
     McjObj* s = mcj_new_String();
-    rt_String_init_BI(s, rt_BAOS_toByteArray(self), hibyte);
+    McjGcKeep _ks(s);
+    rt_String_init_BI(s, bytes, hibyte);
     return s;
 }
-void rt_BAOS_writeTo(McjObj* self, McjObj* out) { rt_OutputStream_write_B(out, rt_BAOS_toByteArray(self)); }
+void rt_BAOS_writeTo(McjObj* self, McjObj* out) {
+    auto* b = static_cast<McjByteArrayOS*>(mcj_check_null(self));
+    mcj_check_null(out);
+    McjGcKeep _kb(b), _ko(out);
+    if (b->buf && b->count > 0) {
+        int32_t n = std::min(b->count, b->buf->length);
+        rt_OutputStream_write_BII(out, b->buf, 0, n);
+    }
+}
 
 void rt_FOS_init_S(McjObj* self, McjObj* path) { rt_FOS_init_SZ(self, path, 0); }
 void rt_FOS_init_SZ(McjObj* self, McjObj* path, int32_t append) {
@@ -1207,6 +1292,37 @@ McjObj* rt_FilterIS_get_in(McjObj* self) { return static_cast<McjFilterInputStre
 void rt_FilterIS_set_in(McjObj* self, McjObj* v) { static_cast<McjFilterInputStream*>(mcj_check_null(self))->in = static_cast<McjInputStream*>(v); }
 McjObj* rt_FilterOS_get_out(McjObj* self) { return static_cast<McjFilterOutputStream*>(mcj_check_null(self))->out; }
 void rt_FilterOS_set_out(McjObj* self, McjObj* v) { static_cast<McjFilterOutputStream*>(mcj_check_null(self))->out = static_cast<McjOutputStream*>(v); }
+int32_t rt_BAIS_read(McjObj* self) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_read(); }
+int32_t rt_BAIS_read_BII(McjObj* self, McjObj* b, int32_t off, int32_t len) {
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
+    check_buf_range(arr->length, off, len);
+    return static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_read_buf(arr, off, len);
+}
+int64_t rt_BAIS_skip(McjObj* self, int64_t n) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_skip(n); }
+int32_t rt_BAIS_available(McjObj* self) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_available(); }
+void rt_BAIS_close(McjObj* self) { mcj_check_null(self); }
+void rt_BAIS_mark(McjObj* self, int32_t rl) { static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_mark(rl); }
+void rt_BAIS_reset(McjObj* self) { static_cast<McjByteArrayIS*>(mcj_check_null(self))->bais_reset(); }
+int32_t rt_BAIS_markSupported(McjObj* self) { mcj_check_null(self); return 1; }
+void rt_BAOS_write_I(McjObj* self, int32_t b) { static_cast<McjByteArrayOS*>(mcj_check_null(self))->baos_write(b); }
+void rt_BAOS_write_BII(McjObj* self, McjObj* b, int32_t off, int32_t len) {
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
+    check_buf_range(arr->length, off, len);
+    static_cast<McjByteArrayOS*>(mcj_check_null(self))->baos_write_buf(arr, off, len);
+}
+void rt_BAOS_close(McjObj* self) { mcj_check_null(self); }
+McjObj* rt_BAIS_get_buf(McjObj* self) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->buf; }
+void rt_BAIS_set_buf(McjObj* self, McjObj* v) { static_cast<McjByteArrayIS*>(mcj_check_null(self))->buf = static_cast<McjByteArray*>(v); }
+int32_t rt_BAIS_get_pos(McjObj* self) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->pos; }
+void rt_BAIS_set_pos(McjObj* self, int32_t v) { static_cast<McjByteArrayIS*>(mcj_check_null(self))->pos = v; }
+int32_t rt_BAIS_get_mark(McjObj* self) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->mark_pos; }
+void rt_BAIS_set_mark(McjObj* self, int32_t v) { static_cast<McjByteArrayIS*>(mcj_check_null(self))->mark_pos = v; }
+int32_t rt_BAIS_get_count(McjObj* self) { return static_cast<McjByteArrayIS*>(mcj_check_null(self))->count; }
+void rt_BAIS_set_count(McjObj* self, int32_t v) { static_cast<McjByteArrayIS*>(mcj_check_null(self))->count = v; }
+McjObj* rt_BAOS_get_buf(McjObj* self) { return static_cast<McjByteArrayOS*>(mcj_check_null(self))->buf; }
+void rt_BAOS_set_buf(McjObj* self, McjObj* v) { static_cast<McjByteArrayOS*>(mcj_check_null(self))->buf = static_cast<McjByteArray*>(v); }
+int32_t rt_BAOS_get_count(McjObj* self) { return static_cast<McjByteArrayOS*>(mcj_check_null(self))->count; }
+void rt_BAOS_set_count(McjObj* self, int32_t v) { static_cast<McjByteArrayOS*>(mcj_check_null(self))->count = v; }
 
 // PrintStream
 void rt_PrintStream_init_OS(McjObj* self, McjObj* out) { rt_PrintStream_init_OSZ(self, out, 0); }
