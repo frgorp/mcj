@@ -717,6 +717,12 @@ struct LoaderState {
             }
         }
 
+        bool jni_reachable = false;
+        auto keep_jni_callbacks = [&]() {
+            if (jni_reachable) return;
+            jni_reachable = true;
+            for (const auto& e : loaded_classes) if (e.is_primary) mark(e.cls.name);
+        };
         while (!worklist.empty()) {
             std::string cur_name = std::move(worklist.front());
             worklist.pop();
@@ -741,6 +747,9 @@ struct LoaderState {
                     if (cn == "java/lang/Class" || cn == "java/lang/ClassLoader") {
                         uses_reflection_lookup = true;
                     }
+                } else if (!jni_reachable && e.tag == CP_METHODREF) {
+                    auto ref = c.cp_member_ref(static_cast<uint16_t>(i));
+                    if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
                 } else if (e.tag == CP_NAME_AND_TYPE) {
                     for_each_desc_class(c.cp_utf8(e.idx2), mark);
                 } else if (e.tag == CP_METHOD_TYPE) {
@@ -767,6 +776,7 @@ struct LoaderState {
                 for (const auto& a : rc.annotations) for_each_anno_class(a, mark);
             }
             for (const auto& m : c.methods) {
+                if (m.access_flags & ACC_NATIVE) keep_jni_callbacks();
                 for_each_desc_class(m.descriptor, mark);
                 for (const auto& ex : m.thrown_exceptions) mark(ex);
                 for (const auto& eh : m.code.exceptions) mark(eh.catch_type);
@@ -1622,8 +1632,21 @@ struct LoaderState {
             }
         };
 
+        // JNI_OnLoad and native methods can look up arbitrary application classes
+        // by name. Seed primary inputs only once JNI is actually reachable, then
+        // let normal RTA trace callback bodies. Use --keep for C-only -cp types.
+        bool jni_reachable = false;
+        auto keep_jni_callbacks = [&]() {
+            if (jni_reachable) return;
+            jni_reachable = true;
+            for (const auto& e : loaded_classes) {
+                if (e.is_primary) mark_all_methods_of_id(find_node(e.cls.name));
+            }
+        };
+
         auto trace_method_handle = [&](const CpMethodHandle& mh) {
             if (!mh.valid()) return;
+            if (aot_jni_loader(mh.owner, mh.name, mh.desc)) keep_jni_callbacks();
             uint32_t owner_id = find_node(mh.owner);
             if (owner_id != kInvalidId) mark_class_id(owner_id);
             for_each_desc_class(mh.desc, mark_class);
@@ -1769,6 +1792,10 @@ struct LoaderState {
             }
             if (pm->has_annotation_default) for_each_anno_value_class(pm->annotation_default, mark_class);
 
+            if (pm->access_flags & ACC_NATIVE) {
+                keep_jni_callbacks();
+                mark_all_methods_of_id(owner_id);
+            }
             if (!pm->has_code) continue;
             for (const auto& eh : pm->code.exceptions) mark_class(eh.catch_type);
 
@@ -1835,6 +1862,7 @@ struct LoaderState {
                             uint32_t rid = find_node(ref.owner);
                             if (rid != kInvalidId) mark_class_id(rid);
                             for_each_desc_class(ref.desc, mark_class);
+                            if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
                             if ((ref.owner == "java/lang/Class" && ref.name == "forName") ||
                                 (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass")) {
                                 trigger_class_for_name();
@@ -1849,6 +1877,7 @@ struct LoaderState {
                         auto ref = pc->cp_member_ref(bc_u2(bc, pc_off + 1));
                         if (ref.valid()) {
                             for_each_desc_class(ref.desc, mark_class);
+                            if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
                             if (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass") {
                                 trigger_class_for_name();
                             }

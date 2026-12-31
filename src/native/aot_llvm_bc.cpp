@@ -937,6 +937,13 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
     bool is_static = (ref_kind == 6);
     bool is_ctor = (ref_kind == 8);
 
+    if (const char* loader = aot_jni_loader(owner, name, desc);
+        loader && is_static == (owner == "java/lang/System") && arg_regs.size() == (is_static ? 1u : 2u)) {
+        if (!is_static) emit_null_check(em, arg_regs.front(), "Null Runtime", unwind_lpad);
+        em.decl_fn(loader, "void", "ptr");
+        return llvm_emit_call(em, "void", loader, "ptr " + arg_regs.back(), unwind_lpad);
+    }
+
     auto build_args = [&](const std::string& first_recv, size_t start_idx) {
         std::string s;
         bool first = true;
@@ -1113,6 +1120,16 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const ParsedC
     auto store_ret = [&](const std::string& r) {
         if (ret != "V") store_slot(em, "%S_" + std::to_string(base), ret, r);
     };
+
+    if (const char* loader = aot_jni_loader(o, n, dc); loader && is_static == (o == "java/lang/System")) {
+        if (!is_static) {
+            auto recv = load_slot(em, "%S_" + std::to_string(base), "Ljava/lang/Runtime;");
+            emit_null_check(em, recv, "Null Runtime", unwind_lpad);
+        }
+        em.decl_fn(loader, "void", "ptr");
+        llvm_emit_call(em, "void", loader, load_args_ir(false, false), unwind_lpad);
+        return false;
+    }
 
     // Array .clone() and Object methods on array types
     if (!is_static && !o.empty() && o[0] == '[') {
@@ -1758,6 +1775,89 @@ bool emit_llvm_condy_ldc(LlvmTuEmitter& em, const AotContext& ctx, const ParsedC
     return true;
 }
 
+// Java uses i32 for all narrow primitives. JNI uses the C ABI, including
+// narrow integer extension attributes on x86-64 (but not AAPCS64).
+struct JniType {
+    std::string ty;
+    const char* ext = "";
+    const char* attr = "";
+};
+
+JniType jni_type(const LlvmTuEmitter& em, const std::string& desc) {
+    if (desc == "Z" || desc == "C" || desc == "B" || desc == "S") {
+        bool sign = desc == "B" || desc == "S";
+        return {desc == "Z" || desc == "B" ? "i8" : "i16", sign ? "sext" : "zext",
+                em.is_x86_64() ? (sign ? "signext " : "zeroext ") : ""};
+    }
+    return {llvm_type_for_desc(desc)};
+}
+
+// Use the ordinary method prologue/epilogue, including synchronized monitor
+// cleanup on Java exceptions. Resolution precedes entry into the JNI frame.
+std::string emit_jni_call(LlvmTuEmitter& em, const AotContext& ctx, const ParsedClass& cls,
+                          const ParsedMethod& m, const std::string& fn_sym,
+                          const std::vector<std::string>& params, const std::string& ret_desc,
+                          const std::string& lp) {
+    const bool is_static = m.access_flags & ACC_STATIC;
+    std::string slot = "@.jni_fn." + fn_sym;
+    em.add_module_global(slot + " = internal global ptr null, align 8");
+    em.decl_fn("mcjc_jni_resolve", "ptr", "ptr, ptr, ptr, i32, ptr");
+    em.body() << "  br label %jni_lookup\n"
+              << "jni_lookup:\n"
+              << "  %cached = load atomic ptr, ptr " << slot << " acquire, align 8\n"
+              << "  %missing = icmp eq ptr %cached, null\n"
+              << "  br i1 %missing, label %jni_slow, label %jni_call\n"
+              << "jni_slow:\n";
+    std::string resolve_args = "ptr " + em.intern_cstr(cls.name) + ", ptr " + em.intern_cstr(m.name) +
+                               ", ptr " + em.intern_cstr(m.descriptor) + ", i32 " + (is_static ? "1" : "0") +
+                               ", ptr " + slot;
+    auto fn = llvm_emit_call(em, "ptr", "mcjc_jni_resolve", resolve_args, lp);
+    em.body() << "  br label %jni_found\n"
+              << "jni_found:\n"
+              << "  br label %jni_call\n"
+              << "jni_call:\n"
+              << "  %native = phi ptr [ %cached, %jni_lookup ], [ " << fn << ", %jni_found ]\n";
+
+    std::string receiver = "%p_this";
+    if (is_static) {
+        auto ci = llvm_emit_ci_ptr(em, ctx, cls.name, lp);
+        em.decl_fn("mcjc_get_class_obj", "ptr", "ptr");
+        receiver = llvm_emit_call(em, "ptr", "mcjc_get_class_obj", "ptr " + ci, lp);
+    }
+    em.decl_fn("mcjc_jni_env", "ptr", "");
+    auto env = llvm_emit_call(em, "ptr", "mcjc_jni_env", "", lp);
+    auto local = [&](const std::string& arg) {
+        em.decl_fn("mcjc_jni_local", "void", "ptr");
+        llvm_emit_call(em, "void", "mcjc_jni_local", "ptr " + arg, lp);
+    };
+    if (!is_static) local(receiver); // Class mirrors are already pinned.
+    std::string args = "ptr " + env + ", ptr " + receiver;
+    for (size_t i = 0; i < params.size(); ++i) {
+        auto type = jni_type(em, params[i]);
+        std::string arg = "%p_" + std::to_string(i);
+        if (is_ref_desc(params[i])) local(arg);
+        if (*type.ext) {
+            auto narrow = em.next_reg();
+            em.body() << "  " << narrow << " = trunc i32 " << arg << " to " << type.ty << "\n";
+            arg = narrow;
+        }
+        args += ", " + type.ty + " " + type.attr + arg;
+    }
+    auto ret = jni_type(em, ret_desc);
+    em.body() << "  " << (ret_desc == "V" ? "" : "%result = ") << "call " << ret.attr << ret.ty
+              << " %native(" << args << ")\n";
+    // The reference path also unwraps global/weak handles before frame pop.
+    if (is_ref_desc(ret_desc)) {
+        em.decl_fn("mcjc_jni_return", "ptr", "ptr");
+        return llvm_emit_call(em, "ptr", "mcjc_jni_return", "ptr %result", lp);
+    }
+    em.decl_fn("mcjc_jni_check_exception", "void", "");
+    llvm_emit_call(em, "void", "mcjc_jni_check_exception", "", lp);
+    if (!*ret.ext) return "%result";
+    em.body() << "  %extended = " << ret.ext << " " << ret.ty << " %result to i32\n";
+    return "%extended";
+}
+
 } // namespace
 
 void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
@@ -1770,6 +1870,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     std::string ret_ty = llvm_type_for_desc(ret_desc);
     bool is_static = (m.access_flags & ACC_STATIC) != 0;
     bool is_sync = (m.access_flags & ACC_SYNCHRONIZED) != 0;
+    bool is_native = (m.access_flags & ACC_NATIVE) != 0;
     bool has_ex = !m.code.exceptions.empty();
 
     std::string fn_sym = aot_fn_name(cls.name, m.name, m.descriptor);
@@ -2032,9 +2133,9 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     fn_hdr << " {\nentry:\n";
 
     // Entry fixed allocas
-    int nloc = std::max<int>(m.code.max_locals, 1);
-    int nstack = max_d + 4;
-    for (int i = 0; i < nloc + 2; ++i) {
+    int nloc = is_native ? 0 : std::max<int>(m.code.max_locals, 1) + 2;
+    int nstack = is_native ? 0 : max_d + 4;
+    for (int i = 0; i < nloc; ++i) {
         entry_allocas << "  %L_" << i << " = alloca i64, align 8\n";
     }
     for (int i = 0; i < nstack; ++i) {
@@ -2053,7 +2154,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     em.body() = std::ostringstream();
 
     // Zero-init locals & stack slots (safe for conservative STW stack scanning; DSE'd by LLVM at -O1+)
-    for (int i = 0; i < nloc + 2; ++i) {
+    for (int i = 0; i < nloc; ++i) {
         em.body() << "  store i64 0, ptr %L_" << i << ", align 8\n";
     }
     for (int i = 0; i < nstack; ++i) {
@@ -2081,15 +2182,17 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         em.body() << "  store ptr " << sobj << ", ptr %__sync_obj, align 8\n";
     }
 
-    // Bind incoming arguments to %L_0..
-    int slot = 0;
-    if (!is_static) {
-        store_slot(em, "%L_0", "Ljava/lang/Object;", "%p_this");
-        slot = 1;
-    }
-    for (size_t i = 0; i < params.size(); ++i) {
-        store_slot(em, "%L_" + std::to_string(slot), params[i], "%p_" + std::to_string(i));
-        slot += is_wide_desc(params[i]) ? 2 : 1;
+    // Native methods have no Java locals; pass the incoming SSA arguments directly.
+    if (!is_native) {
+        int slot = 0;
+        if (!is_static) {
+            store_slot(em, "%L_0", "Ljava/lang/Object;", "%p_this");
+            slot = 1;
+        }
+        for (size_t i = 0; i < params.size(); ++i) {
+            store_slot(em, "%L_" + std::to_string(slot), params[i], "%p_" + std::to_string(i));
+            slot += is_wide_desc(params[i]) ? 2 : 1;
+        }
     }
 
     bool block_terminated = false;
@@ -2147,6 +2250,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         llvm_emit_call(em, "void", "mcjc_throw_icce", "ptr " + ms, lp, true, false);
         block_terminated = true;
     };
+
+    if (is_native) {
+        emit_epilogue_and_ret(emit_jni_call(em, ctx, cls, m, fn_sym, params, ret_desc, lpad_for_pc(0)));
+    }
 
     // Pass B: Emit LLVM IR for every reachable bytecode instruction
     for (size_t pc = 0; pc < bc.size(); ) {

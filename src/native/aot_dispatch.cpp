@@ -561,8 +561,17 @@ int32_t AotContext::user_cid(const std::string& internal_name) const {
     return it != user_cid_.end() ? it->second : 0;
 }
 
+// User native methods have a generated body despite having no Code attribute.
+// Only an exact builtin can replace it, not e.g. an inherited Object.hashCode.
+static bool has_aot_body(const AotContext& ctx, const ParsedClass& c, const ParsedMethod& m) {
+    if (m.has_code) return true;
+    if (!(m.access_flags & ACC_NATIVE)) return false;
+    const auto* bm = ctx.find_builtin_method(c.name, m.name, m.descriptor, m.access_flags & ACC_STATIC, false);
+    return !bm || bm->owner != c.name;
+}
+
 bool AotContext::is_method_compiled(const ParsedClass& c, const ParsedMethod& m) const {
-    if (!m.has_code) return false;
+    if (!has_aot_body(*this, c, m)) return false;
     if (program_.reachable_methods.empty()) return true;
     if (m.name == "<clinit>" && m.descriptor == "()V" && (m.access_flags & ACC_STATIC)) return true;
     std::string key = c.name + "#" + m.name + "#" + m.descriptor;
@@ -895,7 +904,7 @@ const ParsedClass* AotContext::resolve_class_method_in_chain(const std::string& 
         for (const auto& m : c->methods) {
             if (m.name == name && m.descriptor == desc && !(m.access_flags & ACC_STATIC)) {
                 if (!allow_private && (m.access_flags & ACC_PRIVATE)) continue;
-                if (m.has_code) return c;
+                if (has_aot_body(*this, *c, m)) return c;
                 // Abstract declaration in class stops? Keep looking or return nullptr (AbstractMethodError)
                 if (m.access_flags & ACC_ABSTRACT) return nullptr;
             }
@@ -941,7 +950,7 @@ const ParsedClass* AotContext::resolve_virtual_impl(const std::string& concrete_
                 if (decl_cls && decl_m && !(decl_m->access_flags & (ACC_PUBLIC | ACC_PROTECTED))) {
                     if (!method_overrides(*c, m, *decl_cls, *decl_m)) continue;
                 }
-                if (m.has_code) return c;
+                if (has_aot_body(*this, *c, m)) return c;
                 if (m.access_flags & ACC_ABSTRACT) return nullptr;
             }
         }
@@ -1013,7 +1022,7 @@ const ParsedClass* AotContext::resolve_static_impl(const std::string& target_own
         const ParsedClass* c = find_class(cur);
         if (!c) break;
         for (const auto& m : c->methods) {
-            if (m.name == name && m.descriptor == desc && (m.access_flags & ACC_STATIC) && m.has_code) {
+            if (m.name == name && m.descriptor == desc && (m.access_flags & ACC_STATIC) && has_aot_body(*this, *c, m)) {
                 return c;
             }
         }
@@ -1029,7 +1038,7 @@ const ParsedClass* AotContext::find_private_method_owner(const std::string& owne
     if (!c) return nullptr;
     for (const auto& m : c->methods) {
         if (m.name == name && m.descriptor == desc && (m.access_flags & ACC_PRIVATE) &&
-            !(m.access_flags & ACC_STATIC) && m.has_code) {
+            !(m.access_flags & ACC_STATIC) && has_aot_body(*this, *c, m)) {
             return c;
         }
     }

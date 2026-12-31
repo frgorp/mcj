@@ -3,11 +3,19 @@
 #include "classpath/class_reader.h"
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace mcj {
+
+// Shared by reachability and IR lowering, including MethodHandle targets.
+inline const char* aot_jni_loader(std::string_view owner, std::string_view name, std::string_view desc) {
+    if ((name != "load" && name != "loadLibrary") || desc != "(Ljava/lang/String;)V" ||
+        (owner != "java/lang/System" && owner != "java/lang/Runtime")) return nullptr;
+    return name == "load" ? "mcjc_jni_load" : "mcjc_jni_load_library";
+}
 
 struct AotResource {
     std::string path;               // normalized resource path (no leading '/'), e.g. "META-INF/services/foo"

@@ -121,6 +121,12 @@ public:
     // Allocate a unique TU-wide ID for internal globals/helpers.
     uint32_t next_tu_id() { return tu_counter_++; }
 
+    bool has_jni() const {
+        return fn_decls_.count("mcjc_jni_env") || fn_decls_.count("mcjc_jni_load") ||
+               fn_decls_.count("mcjc_jni_load_library");
+    }
+    bool is_x86_64() const { return triple_.starts_with("x86_64"); }
+
     // Request emission of internal JVMS div/rem helpers in this TU (only emitted if used).
     void need_idiv() { need_idiv_ = true; }
     void need_irem() { need_irem_ = true; }

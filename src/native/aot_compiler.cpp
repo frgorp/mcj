@@ -610,6 +610,7 @@ struct GeneratedTu {
     std::string obj_path;
     std::string tmp_obj_path;
     bool cache_hit = false;
+    bool has_jni = false;
     double cc_ms = 0.0;
 };
 
@@ -829,6 +830,7 @@ bool compile_program_to_native(
         llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib, opts.embed_resources, true);
         GeneratedTu tu;
         tu.name = "aot_all.ll";
+        tu.has_jni = em.has_jni();
         tu.content = em.finish();
         tus.push_back(std::move(tu));
     } else {
@@ -960,6 +962,7 @@ bool compile_program_to_native(
                     }
                 }
             }
+            tus[idx].has_jni = em.has_jni();
             tus[idx].content = em.finish();
         }, eff_jobs);
     }
@@ -1094,6 +1097,12 @@ bool compile_program_to_native(
         }
     }
     double ms_cc = t_cc.elapsed_ms();
+
+    // mcj_rt_jni.cpp is a separate archive member. Only TUs with JNI calls pull
+    // it in; export executable symbols for native resolution via RTLD_DEFAULT.
+    if (std::any_of(tus.begin(), tus.end(), [](const GeneratedTu& tu) { return tu.has_jni; })) {
+        ld_extra += opts.shared_lib ? " -ldl" : " -ldl -rdynamic";
+    }
 
     // Link all .o files + libmcj_rt.a via clang++
     fs::path out_p(opts.output_path);
