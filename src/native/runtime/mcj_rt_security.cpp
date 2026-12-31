@@ -28,6 +28,7 @@
 #  include <openssl/bio.h>
 #  include <openssl/bn.h>
 #  include <openssl/core_names.h>
+#  include <openssl/crypto.h>
 #  include <openssl/err.h>
 #  include <openssl/evp.h>
 #  include <openssl/objects.h>
@@ -36,6 +37,18 @@
 #  include <openssl/rsa.h>
 #  include <openssl/x509.h>
 #  include <openssl/x509v3.h>
+namespace {
+// Prevent OpenSSL 3's atexit() OPENSSL_cleanup() from tearing down global
+// libcrypto state while detached ExecutorService / daemon worker threads are
+// still running OPENSSL_thread_stop() at process exit (which races into glibc
+// heap corruption / double-free / SIGSEGV). Defined in mcj_rt_security.o so
+// binaries that do not reference security APIs never link libcrypto.
+__attribute__((constructor)) void mcj_openssl_disable_atexit() {
+#ifdef OPENSSL_INIT_NO_ATEXIT
+    OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr);
+#endif
+}
+} // namespace
 #endif
 
 namespace mcj_rt_internal {
