@@ -87,21 +87,6 @@
 
 ---
 
-## FR-37 (P1): Built-in Elastic `mcj-nos` Worker Pool & Ergonomic HotSpot GC/JIT Thread Clamping
-
-**Current status:**
-- `mcj-nos` currently supports single-shot stateless `restore` (with FR-27 `--cwd`/`--inherit-cwd` and FR-36 `--stdin-file`/`--forbid-prefix` global snapshot piggybacking), which gives **1.49–1.86×** end-to-end speedups on Chromium Android builds with zero daemon.
-- However, Chromium Phase 6 tuning across `W = 4..64` workers (`71,605` live calls, `0` errors) proved two large wins that currently require an external Python pool harness:
-  1. **HotSpot default thread storm on many-core hosts:** On a many-core Linux workstation, an unclamped OpenJDK 23 process spawns **many ParallelGC + C2 threads** and consumes **`472 MiB` RSS/worker** (hitting `1,643` OS threads / `52.9 GiB` RSS at `W = 64`). Clamping to **`-XX:ParallelGCThreads=2 -XX:CICompilerCount=2`** cuts per-worker RSS **`1.92×` (`472 -> 246 MiB`)** and eliminates L3/futex contention.
-  2. **Small elastic `mcj-nos`-booted worker pool (`W = 8, gc = 2`) crushes both stateless `mcj-nos` and `W = 64`:** Concentrating `662–827` `javac`/`turbine` jobs onto `8` warm workers (`83–103` jobs/worker) with an `(dev/ino, mtime_ns, size)`-validated classpath JAR cache beats stateless 1-shot `mcj-nos` by **`1.33–2.57×` wall** and **`1.54–4.55×` CPU** — hitting **`111.59 s` (`3.10×` vs `346.14 s` stock, `4.59×` less CPU)** on clean 2,669-step Chromium Java+Kotlin+DEX+APK and **`38.37 s` (`4.64×` vs `177.92 s` stock)** on 1,117-step `base_sig` ABI fan-out at only **`13.0–17.6 GiB` peak RSS** (`255–597` threads).
-
-**Acceptance criteria:**
-- Apply ergonomic thread clamping (`-XX:ParallelGCThreads=2 -XX:CICompilerCount=2`, configurable) by default in `mcj-nos` JVM snapshot/runner launches so multi-process Ninja/Siso builds do not suffer `61`-thread/JVM storms.
-- Add a first-class elastic `mcj-nos` worker-pool mode (e.g., `mcj-nos pool` over `AF_UNIX` sockets) that boots workers via `mcj-nos restore` on demand up to configurable `W` (default small, e.g. `min(8, nproc/2)`), supports per-worker `max_jobs` auto-recycling, idle auto-shutdown, clean `--status`/`--shutdown` controls, and optional `(dev/ino, mtime_ns, size)`-validated read-only classpath JAR caching.
-- Demonstrate parity (exit codes, stdout/stderr, outputs) and `>= 1.5×` wall speedup over stateless 1-shot `mcj-nos` on a multi-hundred-step `javac`/`turbine` fan-out workload with bounded RSS and zero leaked processes after idle timeout.
-
----
-
 ## FR-38 (P1): On-Demand Pure-Java JDK Module Bytecode Compilation (`jmods/*.jmod`) & `URLClassLoader` Polish for Open-World AOT
 
 **Current status:**
