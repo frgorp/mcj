@@ -46,7 +46,7 @@ else
     echo 'SKIP Android ARM64 (set ANDROID_NDK_HOME for NDK r27d)' >&2
 fi
 
-"$jdk/bin/javac" --release 8 -d "$work/classes" -h "$work" "$here/Probe.java" "$here/Bench.java"
+"$jdk/bin/javac" -encoding UTF-8 --release 8 -d "$work/classes" -h "$work" "$here/Probe.java" "$here/Bench.java"
 "${CC:-cc}" -std=c11 -O3 -Wall -Wextra -Werror -fPIC -shared -pthread -I"$work" "${includes[@]}" \
     "$here/probe.c" -o "$work/libprobe.so"
 java=("$jdk/bin/java" -Djava.library.path="$work" -cp "$work/classes")
@@ -60,8 +60,8 @@ probe "${java[@]}" -Xcheck:jni jni.Probe jvm "$work/libprobe.so"
 if $bench; then "${java[@]}" jni.Bench; fi
 if $jvm_only; then exit 0; fi
 
-# Same classes and .so, disabling method shaking for callbacks visible only to C.
-aot=("$mcj" aot -O3 --no-shake-methods "$work/classes")
+# Native callbacks in primary input classes must survive method shaking.
+aot=("$mcj" aot -O3 --shake-methods "$work/classes")
 for gc in stw none; do
     echo "mcj aot -O3 --gc=$gc"
     "${aot[@]}" --gc="$gc" --main jni.Probe -o "$work/probe-$gc"

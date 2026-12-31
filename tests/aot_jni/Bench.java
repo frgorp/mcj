@@ -8,6 +8,11 @@ public class Bench {
         for (int i = 0; i < block.length; i++) block[i] = (byte)(i & 63);
         run(100_000, 32, 100_000, block, false);
         run(10_000_000, 10_000, 1_000_000, block, true);
+        long start = System.nanoTime();
+        Probe.registerAgain(1_000_000);
+        long end = System.nanoTime();
+        Probe.check(Probe.registered(8) == 10, "replaced binding");
+        System.out.println("RegisterNatives_1M_ns=" + (end - start));
     }
 
     static void run(int adds, int sums, int regs, byte[] block, boolean report) {

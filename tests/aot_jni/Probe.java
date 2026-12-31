@@ -17,12 +17,15 @@ public class Probe {
         @Override int plus(int i) { return super.plus(i) + 1; }
     }
 
-    // Only called by C; run.sh disables method shaking to preserve these callbacks.
+    // Called only by C: --shake-methods must retain these callbacks.
     static double mix(long x, float y, double z) { return x + y * z; }
     static void fail() { throw new IllegalStateException("from java"); }
 
     static native int add(int a, int b);
     static native int registered(int x);
+    static native void registerAgain(int count);
+    static native void unbind();
+    static native int café(int x);
     native int instance(int x);
     static native int over_load(int x);
     static native int over_load(String[] x);
@@ -50,9 +53,9 @@ public class Probe {
 
     public static void main(String[] args) {
         boolean aot = args[0].equals("aot");
-        if (args.length == 2) System.load(args[1]);
+        if (args.length == 2) Runtime.getRuntime().load(args[1]);
         else System.loadLibrary("probe");
-        check(add(20, 22) == 42, "short name");
+        check(add(20, 22) == 42 && café(41) == 42, "short and Unicode names");
         check(registered(8) == 9 && new Probe(7).instance(5) == 12, "JNI_OnLoad/RegisterNatives");
         check(over_load(4) == 8 && over_load(new String[3]) == 3, "escaped overloads");
         check(narrow((byte)-101) == -101 && narrow((short)-27001) == -27001 &&
@@ -84,6 +87,9 @@ public class Probe {
         check(alias.capacity() == 8 && alias.get(1) == 43 && buf.get(3) == 43, "direct read");
         alias.put(1, (byte)-2);
         check(buf.get(3) == -2, "direct alias");
+        check(alias.duplicate().get(1) == -2 && !alias.hasArray(), "direct duplicate");
+        alias.position(1);
+        check(alias.slice().get(0) == -2, "direct slice");
         try {
             missing();
             throw new AssertionError("missing native resolved");
@@ -91,6 +97,13 @@ public class Probe {
         try {
             System.load("/mcj-no-such-library/libmissing.so");
             throw new AssertionError("missing library loaded");
+        } catch (UnsatisfiedLinkError expected) { }
+        registerAgain(1);
+        check(registered(8) == 10, "replace cached function");
+        unbind();
+        try {
+            registered(0);
+            throw new AssertionError("binding survived UnregisterNatives");
         } catch (UnsatisfiedLinkError expected) { }
         System.out.println("JNI_OK");
     }

@@ -21,6 +21,18 @@ static jint JNICALL registered(JNIEnv *e, jclass cls, jint x) {
     return x + 1;
 }
 
+static jint JNICALL replacement(JNIEnv *e, jclass cls, jint x) {
+    (void)e; (void)cls;
+    return x + 2;
+}
+JNIEXPORT void JNICALL Java_jni_Probe_registerAgain(JNIEnv *e, jclass cls, jint count) {
+    JNINativeMethod method = {"registered", "(I)I", (void *)replacement};
+    for (jint i = 0; i < count; ++i) CHECK(!(*e)->RegisterNatives(e, cls, &method, 1));
+}
+JNIEXPORT void JNICALL Java_jni_Probe_unbind(JNIEnv *e, jclass cls) {
+    CHECK(!(*e)->UnregisterNatives(e, cls));
+}
+
 static jint JNICALL instance(JNIEnv *e, jobject self, jint x) {
     jclass cls = (*e)->GetObjectClass(e, self);
     jfieldID id = (*e)->GetFieldID(e, cls, "value", "I");
@@ -48,6 +60,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved) {
 // Short names, long signatures with escaped _ [ / ;, and narrow return values.
 #define SIMPLE(ret, name, args, result) \
     JNIEXPORT ret JNICALL Java_jni_Probe_##name args { (void)e; (void)cls; return (result); }
+SIMPLE(jint, caf_000e9, (JNIEnv *e, jclass cls, jint x), x + 1)
 SIMPLE(jint, add, (JNIEnv *e, jclass cls, jint x, jint y), x + y)
 SIMPLE(jint, over_1load__I, (JNIEnv *e, jclass cls, jint x), x * 2)
 SIMPLE(jint, over_1load___3Ljava_lang_String_2, (JNIEnv *e, jclass cls, jobjectArray a),
@@ -171,6 +184,12 @@ JNIEXPORT jobject JNICALL Java_jni_Probe_objects(JNIEnv *e, jclass cls, jobject 
     jfieldID stamp = (*e)->GetStaticFieldID(e, cls, "stamp", "J");
     jfieldID number = (*e)->GetStaticFieldID(e, cls, "number", "D");
     CHECK(value && frac && ref && stamp && number && (*e)->GetIntField(e, obj, value) == 99);
+    jobject reflected = (*e)->ToReflectedMethod(e, cls, plus, JNI_FALSE);
+    CHECK(reflected && (*e)->FromReflectedMethod(e, reflected) == plus);
+    reflected = (*e)->ToReflectedMethod(e, cls, ctor, JNI_FALSE);
+    CHECK(reflected && (*e)->FromReflectedMethod(e, reflected) == ctor);
+    reflected = (*e)->ToReflectedField(e, cls, value, JNI_FALSE);
+    CHECK(reflected && (*e)->FromReflectedField(e, reflected) == value);
     CHECK((*e)->MonitorEnter(e, obj) == JNI_OK);
     (*e)->SetIntField(e, obj, value, -17);
     (*e)->SetFloatField(e, obj, frac, 2.5f);
@@ -241,6 +260,8 @@ static void *worker(void *arg) {
     CHECK(mix && call_v(e, cls, mix, (jlong)10, 0.5f, 4.0) == 12 && !(*e)->ExceptionCheck(e));
     CHECK((*vm)->DetachCurrentThread(vm) == JNI_OK);
     CHECK((*vm)->GetEnv(vm, (void **)&other, JNI_VERSION_1_8) == JNI_EDETACHED);
+    CHECK((*vm)->AttachCurrentThreadAsDaemon(vm, (void **)&other, NULL) == JNI_OK && other);
+    CHECK((*vm)->DetachCurrentThread(vm) == JNI_OK);
     return NULL;
 }
 
