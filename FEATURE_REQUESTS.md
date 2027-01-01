@@ -85,18 +85,3 @@
 **Acceptance criteria:**
 - Profile AOT `CustomD8` (`--gc=stw --aot-opt=all`) on a ~1,000-JAR multi-DEX merge (repro: Chromium `chrome_public_apk__final_dex` or a synthetic 1,000-JAR `.dex.jar` merge) vs. OpenJDK 23 `-XX:TieredStopAtLevel=1` (`wall`, `usr`, `sys`, `vol_cs`, `MCJ_GC_STATS=1`, `perf`/`strace` breakdown).
 - Eliminate the ~1,000-JAR merge regression so AOT `CustomD8` matches or beats Stock JDK 23 (`<= 17.8 s` on `chrome_public_apk__final_dex`, target `<= 12 s`), enabling 100% AOT `CustomD8` across all `1,036` Chromium DEX targets without needing an `aot_d8_max_inputs` fallback threshold.
-
----
-
-## FR-42 (P1): Persistent/Pooled AOT `turbine` (Warm `ct.sym` + JAR Cache) & `mcj-nos pool` `pkgToRoots` / `XDG_RUNTIME_DIR` Polish
-
-**Current status:**
-- **AOT `turbine` warm-cache gap:** Stateless AOT `turbine_stw` (`cd7f6c2`, FR-28 closed) achieves 100% SHA-256 parity on all `824/830` non-AP Chromium targets and cuts Tier 1 Zero-Daemon `base_sig` **`115.5 -> 97.2 s`** (`−18.4 s`) and `10file_mixed_sig` **`68.8 -> 61.8 s`** at `14–33×` less CPU than cold JDK 23. However, because each invocation re-parses `$JAVA_HOME/lib/ct.sym` (`19,377` entries) and `50–150` classpath JARs from scratch (`150–410 ms`/target), it loses to warm pooled JVM `turbine` with an in-RAM JAR cache (`55–130 ms`/target) on Tier 2 builds (clean W1 `124.1 vs 111.6 s`; `base_sig` `46.5 vs 38.4 s`). A lightweight persistent AOT `turbine` worker/pool mode (or FR-29 AOT zygote with `(dev/ino, mtime_ns, size)`-validated JAR + `ct.sym` cache) would beat **both** stateless AOT and JVM pools at tiny RSS.
-- **Two small FR-40 polish items in `McjNosToolWorker.java` & `src/nos/pool.cpp`:**
-  1. `McjNosToolWorker.java`'s `ClassPath.list()` / `getJavaFileForInput()` linearly scans all `roots` (up to `963` JARs on Chromium `chrome_java`), leaving warm steady-state `IntentHandler.java` at **`173.0 ms`** vs. **`123.2 ms`** with an inverted `pkgToRoots` package-to-JAR index (`~50 ms` gap; `warmup()` also only compiles 6× 1-line `Warm.java`).
-  2. `src/nos/pool.cpp`'s `default_socket()` hashes into `$XDG_RUNTIME_DIR/mcj-nos/` when set vs. `/tmp/mcj-nos-<uid>/` when unset (e.g., scrubbed build environments). Running `mcj-nos pool --shutdown` from a normal shell (with `XDG_RUNTIME_DIR` set) silently misses a daemon autostarted under a scrubbed env and returns `rc=0`.
-
-**Acceptance criteria:**
-- Provide a persistent/pooled AOT `turbine` mode (either a built-in stdin/AF_UNIX worker loop compatible with `mcj-nos pool` or FR-29 preloaded `ct.sym` zygote + `(dev/ino, mtime_ns, size)`-validated JAR cache) that reuses parsed `ct.sym` and classpath JAR metadata across invocations and beats warm JVM `turbine` pools (`< 100 ms` on medium 40-file targets, `< 200 MiB` RSS) with 100% SHA-256 parity.
-- Add an inverted `pkgToRoots` package index in `runner/McjNosToolWorker.java` (eliminating linear scans across 900+ classpath JARs and closing the `173 -> ~123 ms` gap on 963-JAR `javac` calls).
-- Make `src/nos/pool.cpp`'s default hashed socket directory deterministic across scrubbed vs. interactive environments (e.g., always use `/tmp/mcj-nos-<uid>/` or record the resolved socket path inside `IMAGE/.pool/socket.path` so `--status`/`--shutdown` never silently miss a live daemon).
