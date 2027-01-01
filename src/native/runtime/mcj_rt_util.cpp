@@ -11004,6 +11004,27 @@ const McjClassInfo MCJ_CLS_java_util_PrimitiveIterator_OfLong = {
     kIfPrimIter, 1, nullptr, nullptr, 0, MCJ_PRIM_REF,
     0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
 };
+// DoubleStream / PrimitiveIterator$OfDouble / Spliterator$OfDouble (cls_ids 647..649; OptionalDouble is in mcj_rt_core.cpp)
+static const McjClassInfo* const kIfDoubleBaseStream[] = { &MCJ_CLS_java_util_stream_BaseStream };
+static const McjClassInfo* const kIfSplBase[] = { &MCJ_CLS_java_util_Spliterator };
+const McjClassInfo MCJ_CLS_java_util_stream_DoubleStream = {
+    647, "java/util/stream/DoubleStream", "java.util.stream.DoubleStream",
+    MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object,
+    kIfDoubleBaseStream, 1, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_java_util_PrimitiveIterator_OfDouble = {
+    648, "java/util/PrimitiveIterator$OfDouble", "java.util.PrimitiveIterator$OfDouble",
+    MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object,
+    kIfPrimIter, 1, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_java_util_Spliterator_OfDouble = {
+    649, "java/util/Spliterator$OfDouble", "java.util.Spliterator$OfDouble",
+    MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object,
+    kIfSplBase, 1, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
 
 namespace {
 struct PrimIterClassRegistrar {
@@ -11011,29 +11032,39 @@ struct PrimIterClassRegistrar {
         mcj_register_class(&MCJ_CLS_java_util_PrimitiveIterator);
         mcj_register_class(&MCJ_CLS_java_util_PrimitiveIterator_OfInt);
         mcj_register_class(&MCJ_CLS_java_util_PrimitiveIterator_OfLong);
+        mcj_register_class(&MCJ_CLS_java_util_stream_DoubleStream);
+        mcj_register_class(&MCJ_CLS_java_util_PrimitiveIterator_OfDouble);
+        mcj_register_class(&MCJ_CLS_java_util_Spliterator_OfDouble);
     }
 };
 const PrimIterClassRegistrar g_prim_iter_class_registrar{};
+
+bool stream_pull_lazy_obj(McjObj* s, McjObj*& out);
 
 template <typename T>
 struct McjPrimStreamBase : McjObj {
     enum class Kind : uint8_t {
         DATA,
         ITERATE,
+        GENERATE,
         FILTER,
         MAP,
+        PEEK,
+        MAP_FROM_OBJ,
         LIMIT,
         SKIP,
         TAKE_WHILE,
         DROP_WHILE,
     };
     std::vector<T> data;
+    GcObjBuf close_handlers;
     size_t data_pos = 0;
     T cur{};
     int64_t count_arg = 0;
     McjPrimStreamBase* parent = nullptr;
-    McjObj* pred = nullptr; // hasNext (ITERATE) or predicate (FILTER/TAKE_WHILE/DROP_WHILE)
-    McjObj* fn = nullptr;   // next_fn (ITERATE) or unary op (MAP)
+    McjObj* obj_parent = nullptr; // lazy McjStreamObj when kind == MAP_FROM_OBJ
+    McjObj* pred = nullptr;       // hasNext (ITERATE) or predicate (FILTER/TAKE_WHILE/DROP_WHILE)
+    McjObj* fn = nullptr;         // next_fn (ITERATE), supplier (GENERATE), unary op (MAP/MAP_FROM_OBJ), consumer (PEEK)
     Kind kind = Kind::DATA;
     bool started = false;
     bool done = false;
@@ -11045,18 +11076,33 @@ struct McjPrimStreamBase : McjObj {
 
     static McjObj* box(T v) {
         if constexpr (std::is_same_v<T, int32_t>) return rt_Integer_valueOf_I(v);
-        else return rt_Long_valueOf_J(v);
+        else if constexpr (std::is_same_v<T, int64_t>) return rt_Long_valueOf_J(v);
+        else return rt_Double_valueOf_D(v);
     }
     static T unbox(McjObj* o) {
         if constexpr (std::is_same_v<T, int32_t>) return rt_Number_intValue(mcj_check_null(o));
-        else return rt_Number_longValue(mcj_check_null(o));
+        else if constexpr (std::is_same_v<T, int64_t>) return rt_Number_longValue(mcj_check_null(o));
+        else return rt_Number_doubleValue(mcj_check_null(o));
     }
     bool is_eager_data() const noexcept { return kind == Kind::DATA && data_pos == 0; }
     void mark_consumed() {
         if (consumed) mcj_throw_ise("stream has already been operated upon or closed");
         consumed = true;
     }
-    void j_close() override { consumed = true; }
+    void j_close() override {
+        consumed = true;
+        McjGcKeep _ks(this);
+        if (!close_handlers.empty()) {
+            GcObjBuf tmp = close_handlers;
+            close_handlers = {};
+            McjGcKeep _ktmp(tmp.array());
+            for (McjObj* h : tmp) {
+                if (h) h->j_run();
+            }
+        }
+        if (parent) parent->j_close();
+        if (obj_parent) obj_parent->j_close();
+    }
 
     bool pull(T& out) {
         if (done) return false;
@@ -11086,6 +11132,12 @@ struct McjPrimStreamBase : McjObj {
                 out = cur;
                 return true;
             }
+            case Kind::GENERATE: {
+                McjObj* f = fn;
+                McjGcKeep _kf(f);
+                out = unbox(f->j_get());
+                return true;
+            }
             case Kind::FILTER: {
                 McjObj* p = pred;
                 McjGcKeep _kp(p);
@@ -11106,6 +11158,26 @@ struct McjPrimStreamBase : McjObj {
                 McjObj* b = box(v);
                 McjGcKeep _kb(b);
                 out = unbox(f->j_apply(b));
+                return true;
+            }
+            case Kind::PEEK: {
+                McjObj* f = fn;
+                McjGcKeep _kf(f);
+                T v{};
+                if (!parent->pull(v)) { done = true; return false; }
+                McjObj* b = box(v);
+                McjGcKeep _kb(b);
+                f->j_accept(b);
+                out = v;
+                return true;
+            }
+            case Kind::MAP_FROM_OBJ: {
+                McjObj* f = fn;
+                McjGcKeep _kf(f);
+                McjObj* e = nullptr;
+                if (!stream_pull_lazy_obj(obj_parent, e)) { done = true; return false; }
+                McjGcKeep _ke(e);
+                out = unbox(f->j_apply(e));
                 return true;
             }
             case Kind::LIMIT: {
@@ -11158,7 +11230,9 @@ struct McjPrimStreamBase : McjObj {
         return false;
     }
     void mcj_trace(McjGcVisitor& v) override {
+        close_handlers.trace(v);
         if (parent) v.visit(parent);
+        if (obj_parent) v.visit(obj_parent);
         if (pred) v.visit(pred);
         if (fn) v.visit(fn);
     }
@@ -11175,6 +11249,12 @@ struct McjLongStreamObj : McjPrimStreamBase<int64_t> {
     explicit McjLongStreamObj(std::vector<int64_t> d) noexcept
         : McjPrimStreamBase<int64_t>(&MCJ_CLS_java_util_stream_LongStream, std::move(d)) {}
     McjObj* j_iterator() override { return rt_LongStream_iterator(this); }
+};
+struct McjDoubleStreamObj : McjPrimStreamBase<double> {
+    McjDoubleStreamObj() noexcept : McjPrimStreamBase<double>(&MCJ_CLS_java_util_stream_DoubleStream) {}
+    explicit McjDoubleStreamObj(std::vector<double> d) noexcept
+        : McjPrimStreamBase<double>(&MCJ_CLS_java_util_stream_DoubleStream, std::move(d)) {}
+    McjObj* j_iterator() override { return rt_DoubleStream_iterator(this); }
 };
 
 template <typename T>
@@ -11212,11 +11292,15 @@ struct McjLongIterObj : McjPrimIterObj<int64_t> {
     explicit McjLongIterObj(McjLongStreamObj* s) noexcept
         : McjPrimIterObj<int64_t>(&MCJ_CLS_java_util_PrimitiveIterator_OfLong, s) {}
 };
+struct McjDoubleIterObj : McjPrimIterObj<double> {
+    explicit McjDoubleIterObj(McjDoubleStreamObj* s) noexcept
+        : McjPrimIterObj<double>(&MCJ_CLS_java_util_PrimitiveIterator_OfDouble, s) {}
+};
 
 struct McjStreamObj : McjObj {
     GcObjBuf data;
     GcObjBuf close_handlers;
-    // Optional lazy infinite/derived source (Stream.iterate / generate / IntStream.boxed / mapToObj).
+    // Optional lazy infinite/derived source (Stream.iterate / generate / *Stream.boxed / mapToObj).
     bool lazy = false;
     bool lazy_started = false;
     bool lazy_done = false;
@@ -11226,6 +11310,7 @@ struct McjStreamObj : McjObj {
     McjStreamObj* lazy_parent = nullptr;
     McjIntStreamObj* lazy_int_parent = nullptr;
     McjLongStreamObj* lazy_long_parent = nullptr;
+    McjDoubleStreamObj* lazy_double_parent = nullptr;
     McjObj* lazy_pred = nullptr; // filter predicate when lazy_parent != nullptr
     McjObj* lazy_map = nullptr;  // map function when lazy_parent / lazy_*_parent != nullptr
     int64_t lazy_skip = 0;       // remaining elements to skip when lazy_parent != nullptr
@@ -11276,6 +11361,18 @@ struct McjStreamObj : McjObj {
             out = e;
             return true;
         }
+        if (lazy_double_parent) {
+            double dv = 0.0;
+            if (!lazy_double_parent->pull(dv)) { lazy_done = true; return false; }
+            McjObj* e = rt_Double_valueOf_D(dv);
+            if (lazy_map) {
+                McjObj* m = lazy_map;
+                McjGcKeep _ke(e); McjGcKeep _km(m);
+                e = m->j_apply(e);
+            }
+            out = e;
+            return true;
+        }
         if (lazy_gen_fn) {
             out = lazy_gen_fn->j_get();
             return true;
@@ -11305,6 +11402,7 @@ struct McjStreamObj : McjObj {
         lazy_parent = nullptr;
         lazy_int_parent = nullptr;
         lazy_long_parent = nullptr;
+        lazy_double_parent = nullptr;
         lazy_pred = nullptr;
         lazy_map = nullptr;
     }
@@ -11327,10 +11425,14 @@ struct McjStreamObj : McjObj {
         if (lazy_parent) v.visit(lazy_parent);
         if (lazy_int_parent) v.visit(lazy_int_parent);
         if (lazy_long_parent) v.visit(lazy_long_parent);
+        if (lazy_double_parent) v.visit(lazy_double_parent);
         if (lazy_pred) v.visit(lazy_pred);
         if (lazy_map) v.visit(lazy_map);
     }
 };
+bool stream_pull_lazy_obj(McjObj* s, McjObj*& out) {
+    return static_cast<McjStreamObj*>(s)->next_lazy(out);
+}
 struct McjLazyStreamIterator : McjObj {
     McjStreamObj* stream = nullptr;
     McjObj* next_val = nullptr;
@@ -11380,8 +11482,10 @@ struct McjCollectorObj : McjObj {
 const void* const kVptrStream = mcj_init_vptr<McjStreamObj>();
 const void* const kVptrIntStream = mcj_init_vptr<McjIntStreamObj>();
 const void* const kVptrLongStream = mcj_init_vptr<McjLongStreamObj>();
+const void* const kVptrDoubleStream = mcj_init_vptr<McjDoubleStreamObj>();
 const void* const kVptrIntIter = mcj_init_vptr<McjIntIterObj>(nullptr);
 const void* const kVptrLongIter = mcj_init_vptr<McjLongIterObj>(nullptr);
+const void* const kVptrDoubleIter = mcj_init_vptr<McjDoubleIterObj>(nullptr);
 const void* const kVptrCollector = mcj_init_vptr<McjCollectorObj>(0);
 inline McjStreamObj* as_stream(McjObj* o) noexcept {
     return obj_vptr(o) == kVptrStream ? static_cast<McjStreamObj*>(o) : nullptr;
@@ -11392,11 +11496,17 @@ inline McjIntStreamObj* as_int_stream(McjObj* o) noexcept {
 inline McjLongStreamObj* as_long_stream(McjObj* o) noexcept {
     return obj_vptr(o) == kVptrLongStream ? static_cast<McjLongStreamObj*>(o) : nullptr;
 }
+inline McjDoubleStreamObj* as_double_stream(McjObj* o) noexcept {
+    return obj_vptr(o) == kVptrDoubleStream ? static_cast<McjDoubleStreamObj*>(o) : nullptr;
+}
 inline McjIntIterObj* as_int_iter(McjObj* o) noexcept {
     return obj_vptr(o) == kVptrIntIter ? static_cast<McjIntIterObj*>(o) : nullptr;
 }
 inline McjLongIterObj* as_long_iter(McjObj* o) noexcept {
     return obj_vptr(o) == kVptrLongIter ? static_cast<McjLongIterObj*>(o) : nullptr;
+}
+inline McjDoubleIterObj* as_double_iter(McjObj* o) noexcept {
+    return obj_vptr(o) == kVptrDoubleIter ? static_cast<McjDoubleIterObj*>(o) : nullptr;
 }
 inline McjCollectorObj* as_collector(McjObj* o) noexcept {
     return obj_vptr(o) == kVptrCollector ? static_cast<McjCollectorObj*>(o) : nullptr;
@@ -12225,6 +12335,26 @@ struct McjOptionalLongObj : McjObj {
     }
 };
 
+struct McjOptionalDoubleObj : McjObj {
+    bool present = false;
+    double value = 0.0;
+    McjOptionalDoubleObj() : McjObj(&MCJ_CLS_java_util_OptionalDouble) {}
+    McjOptionalDoubleObj(bool p, double v) : McjObj(&MCJ_CLS_java_util_OptionalDouble), present(p), value(v) {}
+    bool j_equals(McjObj* o) override {
+        if (this == o) return true;
+        auto* other = (o && obj_vptr(o) == obj_vptr(this)) ? static_cast<McjOptionalDoubleObj*>(o) : nullptr;
+        if (!other) return false;
+        return present == other->present && (!present || rt_Double_compare(value, other->value) == 0);
+    }
+    int32_t j_hashCode() override { return present ? rt_Double_hashCode_D(value) : 0; }
+    McjString* j_toString() override {
+        if (!present) return mcj_str_from_utf8("OptionalDouble.empty");
+        McjObj* ds = rt_Double_toString_D(value);
+        McjGcKeep _kd(ds);
+        return mcj_str_from_utf8("OptionalDouble[" + static_cast<McjString*>(ds)->to_utf8() + "]");
+    }
+};
+
 struct McjLogLevelObj : McjObj {
     std::string name;
     int32_t value = 0;
@@ -12749,6 +12879,21 @@ McjObj* rt_Stream_mapToLong(McjObj* self, McjObj* fn) {
     for (McjObj* e : s->data) out.push_back(rt_Number_longValue(fn->j_apply(e)));
     return mcj_alloc<McjLongStreamObj>(std::move(out));
 }
+McjObj* rt_Stream_mapToDouble(McjObj* self, McjObj* fn) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
+    mcj_check_null(fn); McjGcKeep _kf(fn);
+    if (s->lazy) {
+        auto* ns = mcj_alloc<McjDoubleStreamObj>();
+        ns->kind = McjDoubleStreamObj::Kind::MAP_FROM_OBJ;
+        ns->obj_parent = s;
+        ns->fn = fn;
+        return ns;
+    }
+    std::vector<double> out;
+    out.reserve(s->data.size());
+    for (McjObj* e : s->data) out.push_back(rt_Number_doubleValue(mcj_check_null(fn->j_apply(e))));
+    return mcj_alloc<McjDoubleStreamObj>(std::move(out));
+}
 int32_t rt_IntStream_anyMatch(McjObj* self, McjObj* pred) {
     return prim_stream_any_match<McjIntStreamObj, int32_t>(self, pred);
 }
@@ -12942,6 +13087,388 @@ void rt_PrimitiveIteratorOfLong_forEachRemaining(McjObj* self, McjObj* action) {
         action->j_accept(b);
     }
 }
+// OptionalDouble / DoubleStream / PrimitiveIterator$OfDouble
+McjObj* rt_OptionalDouble_empty() {
+    static std::once_flag once;
+    static McjOptionalDoubleObj* inst = nullptr;
+    std::call_once(once, []() {
+        inst = new McjOptionalDoubleObj(false, 0.0);
+        mcj_gc_pin_object(inst);
+    });
+    return inst;
+}
+McjObj* rt_OptionalDouble_of(double v) { return mcj_alloc<McjOptionalDoubleObj>(true, v); }
+int32_t rt_OptionalDouble_isPresent(McjObj* self) {
+    return static_cast<McjOptionalDoubleObj*>(mcj_check_null(self))->present ? 1 : 0;
+}
+int32_t rt_OptionalDouble_isEmpty(McjObj* self) {
+    return static_cast<McjOptionalDoubleObj*>(mcj_check_null(self))->present ? 0 : 1;
+}
+double rt_OptionalDouble_getAsDouble(McjObj* self) {
+    auto* o = static_cast<McjOptionalDoubleObj*>(mcj_check_null(self));
+    if (!o->present) mcj_throw_nsee("No value present");
+    return o->value;
+}
+double rt_OptionalDouble_orElse(McjObj* self, double other) {
+    auto* o = static_cast<McjOptionalDoubleObj*>(mcj_check_null(self));
+    return o->present ? o->value : other;
+}
+double rt_OptionalDouble_orElseGet(McjObj* self, McjObj* sup) {
+    auto* o = static_cast<McjOptionalDoubleObj*>(mcj_check_null(self));
+    if (o->present) return o->value;
+    McjGcKeep _ks(sup);
+    return rt_Number_doubleValue(mcj_check_null(mcj_check_null(sup)->j_get()));
+}
+double rt_OptionalDouble_orElseThrow(McjObj* self) { return rt_OptionalDouble_getAsDouble(self); }
+double rt_OptionalDouble_orElseThrow_Sup(McjObj* self, McjObj* sup) {
+    auto* o = static_cast<McjOptionalDoubleObj*>(mcj_check_null(self));
+    if (o->present) return o->value;
+    McjGcKeep _ks(sup);
+    mcj_throw(mcj_check_null(mcj_check_null(sup)->j_get()));
+}
+void rt_OptionalDouble_ifPresent(McjObj* self, McjObj* action) {
+    auto* o = static_cast<McjOptionalDoubleObj*>(mcj_check_null(self));
+    if (o->present) {
+        McjGcKeep _ka(action);
+        McjObj* b = rt_Double_valueOf_D(o->value);
+        McjGcKeep _kb(b);
+        mcj_check_null(action)->j_accept(b);
+    }
+}
+void rt_OptionalDouble_ifPresentOrElse(McjObj* self, McjObj* action, McjObj* empty_action) {
+    auto* o = static_cast<McjOptionalDoubleObj*>(mcj_check_null(self));
+    if (o->present) {
+        McjGcKeep _ka(action);
+        McjObj* b = rt_Double_valueOf_D(o->value);
+        McjGcKeep _kb(b);
+        mcj_check_null(action)->j_accept(b);
+    } else {
+        mcj_check_null(empty_action)->j_run();
+    }
+}
+McjObj* rt_OptionalDouble_stream(McjObj* self) {
+    auto* o = static_cast<McjOptionalDoubleObj*>(mcj_check_null(self));
+    return o->present ? rt_DoubleStream_of_1(o->value) : rt_DoubleStream_empty();
+}
+
+namespace {
+// OpenJDK-compatible compensated sum (returns +0.0 on empty or all-(-0.0),
+// and preserves signed infinity when compensated tmp is NaN).
+double double_stream_sum_impl(McjDoubleStreamObj* s, int64_t* out_count) {
+    McjGcKeep _ks(s);
+    double sum = 0.0, comp = 0.0, simple = 0.0;
+    int64_t cnt = 0;
+    double v = 0.0;
+    while (s->pull(v)) {
+        ++cnt;
+        simple += v;
+        double y = v - comp;
+        double velvel = sum + y;
+        comp = (velvel - sum) - y;
+        sum = velvel;
+    }
+    if (out_count) *out_count = cnt;
+    double tmp = sum - comp;
+    return (std::isnan(tmp) && std::isinf(simple)) ? simple : tmp;
+}
+} // namespace
+
+McjObj* rt_DoubleStream_empty() { return mcj_alloc<McjDoubleStreamObj>(); }
+McjObj* rt_DoubleStream_of_1(double v) { return mcj_alloc<McjDoubleStreamObj>(std::vector<double>{v}); }
+McjObj* rt_DoubleStream_of_arr(McjObj* arr_obj) {
+    auto* arr = static_cast<McjDoubleArray*>(mcj_check_null(arr_obj));
+    McjGcKeep _ka(arr);
+    return mcj_alloc<McjDoubleStreamObj>(arr->elems);
+}
+McjObj* rt_Arrays_stream_D(McjObj* arr_obj) { return rt_DoubleStream_of_arr(arr_obj); }
+McjObj* rt_Arrays_stream_D_II(McjObj* arr_obj, int32_t start, int32_t end) {
+    auto* arr = static_cast<McjDoubleArray*>(mcj_check_null(arr_obj));
+    int32_t len = static_cast<int32_t>(arr->elems.size());
+    if (start < 0 || start > end || end > len) mcj_throw_aioobe(start < 0 ? start : end, len);
+    McjGcKeep _ka(arr);
+    std::vector<double> out(arr->elems.begin() + start, arr->elems.begin() + end);
+    return mcj_alloc<McjDoubleStreamObj>(std::move(out));
+}
+McjObj* rt_DoubleStream_iterate_2(double seed, McjObj* fn) { return prim_stream_iterate_2<McjDoubleStreamObj>(seed, fn); }
+McjObj* rt_DoubleStream_iterate_3(double seed, McjObj* has_next, McjObj* fn) { return prim_stream_iterate_3<McjDoubleStreamObj>(seed, has_next, fn); }
+McjObj* rt_DoubleStream_generate(McjObj* sup) {
+    mcj_check_null(sup);
+    McjGcKeep _ks(sup);
+    auto* ns = mcj_alloc<McjDoubleStreamObj>();
+    ns->kind = McjDoubleStreamObj::Kind::GENERATE;
+    ns->fn = sup;
+    return ns;
+}
+McjObj* rt_DoubleStream_filter(McjObj* self, McjObj* pred) { return prim_stream_filter_like<McjDoubleStreamObj>(self, pred, McjDoubleStreamObj::Kind::FILTER); }
+McjObj* rt_DoubleStream_map(McjObj* self, McjObj* fn) { return prim_stream_map<McjDoubleStreamObj>(self, fn); }
+McjObj* rt_DoubleStream_peek(McjObj* self, McjObj* consumer) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    mcj_check_null(consumer);
+    s->mark_consumed();
+    McjGcKeep _ks(s), _kc(consumer);
+    auto* ns = mcj_alloc<McjDoubleStreamObj>();
+    ns->kind = McjDoubleStreamObj::Kind::PEEK;
+    ns->parent = s;
+    ns->fn = consumer;
+    return ns;
+}
+McjObj* rt_DoubleStream_limit(McjObj* self, int64_t max_size) { return prim_stream_count_stage<McjDoubleStreamObj>(self, max_size, McjDoubleStreamObj::Kind::LIMIT, "maxSize < 0"); }
+McjObj* rt_DoubleStream_skip(McjObj* self, int64_t n) { return prim_stream_count_stage<McjDoubleStreamObj>(self, n, McjDoubleStreamObj::Kind::SKIP, "n < 0"); }
+McjObj* rt_DoubleStream_takeWhile(McjObj* self, McjObj* pred) { return prim_stream_filter_like<McjDoubleStreamObj>(self, pred, McjDoubleStreamObj::Kind::TAKE_WHILE); }
+McjObj* rt_DoubleStream_dropWhile(McjObj* self, McjObj* pred) { return prim_stream_filter_like<McjDoubleStreamObj>(self, pred, McjDoubleStreamObj::Kind::DROP_WHILE); }
+McjObj* rt_DoubleStream_iterator(McjObj* self) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    McjGcKeep _ks(s);
+    return mcj_alloc<McjDoubleIterObj>(s);
+}
+McjObj* rt_DoubleStream_boxed(McjObj* self) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    McjGcKeep _ks(s);
+    auto* ns = mcj_alloc<McjStreamObj>();
+    if (!s->is_eager_data()) {
+        ns->lazy = true; ns->lazy_double_parent = s;
+        return ns;
+    }
+    McjGcKeep _kns(ns);
+    ns->data.reserve_exact(s->data.size());
+    for (double v : s->data) ns->data.push_back_unchecked(rt_Double_valueOf_D(v));
+    return ns;
+}
+McjObj* rt_DoubleStream_mapToObj(McjObj* self, McjObj* fn) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    mcj_check_null(fn);
+    s->mark_consumed();
+    McjGcKeep _ks(s), _kf(fn);
+    auto* ns = mcj_alloc<McjStreamObj>();
+    if (!s->is_eager_data()) {
+        ns->lazy = true; ns->lazy_double_parent = s; ns->lazy_map = fn;
+        return ns;
+    }
+    McjGcKeep _kns(ns);
+    ns->data.reserve_exact(s->data.size());
+    for (double v : s->data) {
+        McjObj* b = rt_Double_valueOf_D(v);
+        McjGcKeep _kb(b);
+        ns->data.push_back_unchecked(fn->j_apply(b));
+    }
+    return ns;
+}
+McjObj* rt_DoubleStream_mapToInt(McjObj* self, McjObj* fn) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    mcj_check_null(fn);
+    s->mark_consumed();
+    McjGcKeep _ks(s), _kf(fn);
+    std::vector<int32_t> out;
+    if (s->is_eager_data()) out.reserve(s->data.size());
+    double v = 0.0;
+    while (s->pull(v)) {
+        McjObj* b = rt_Double_valueOf_D(v);
+        McjGcKeep _kb(b);
+        out.push_back(rt_Number_intValue(mcj_check_null(fn->j_apply(b))));
+    }
+    return mcj_alloc<McjIntStreamObj>(std::move(out));
+}
+McjObj* rt_DoubleStream_mapToLong(McjObj* self, McjObj* fn) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    mcj_check_null(fn);
+    s->mark_consumed();
+    McjGcKeep _ks(s), _kf(fn);
+    std::vector<int64_t> out;
+    if (s->is_eager_data()) out.reserve(s->data.size());
+    double v = 0.0;
+    while (s->pull(v)) {
+        McjObj* b = rt_Double_valueOf_D(v);
+        McjGcKeep _kb(b);
+        out.push_back(rt_Number_longValue(mcj_check_null(fn->j_apply(b))));
+    }
+    return mcj_alloc<McjLongStreamObj>(std::move(out));
+}
+McjObj* rt_IntStream_asDoubleStream(McjObj* self) {
+    auto* s = static_cast<McjIntStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    McjGcKeep _ks(s);
+    std::vector<double> out;
+    if (s->is_eager_data()) out.reserve(s->data.size());
+    int32_t v = 0;
+    while (s->pull(v)) out.push_back(static_cast<double>(v));
+    return mcj_alloc<McjDoubleStreamObj>(std::move(out));
+}
+McjObj* rt_IntStream_mapToDouble(McjObj* self, McjObj* fn) {
+    auto* s = static_cast<McjIntStreamObj*>(mcj_check_null(self));
+    mcj_check_null(fn);
+    s->mark_consumed();
+    McjGcKeep _ks(s), _kf(fn);
+    std::vector<double> out;
+    if (s->is_eager_data()) out.reserve(s->data.size());
+    int32_t v = 0;
+    while (s->pull(v)) {
+        McjObj* b = rt_Integer_valueOf_I(v);
+        McjGcKeep _kb(b);
+        out.push_back(rt_Number_doubleValue(mcj_check_null(fn->j_apply(b))));
+    }
+    return mcj_alloc<McjDoubleStreamObj>(std::move(out));
+}
+McjObj* rt_LongStream_asDoubleStream(McjObj* self) {
+    auto* s = static_cast<McjLongStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    McjGcKeep _ks(s);
+    std::vector<double> out;
+    if (s->is_eager_data()) out.reserve(s->data.size());
+    int64_t v = 0;
+    while (s->pull(v)) out.push_back(static_cast<double>(v));
+    return mcj_alloc<McjDoubleStreamObj>(std::move(out));
+}
+McjObj* rt_LongStream_mapToDouble(McjObj* self, McjObj* fn) {
+    auto* s = static_cast<McjLongStreamObj*>(mcj_check_null(self));
+    mcj_check_null(fn);
+    s->mark_consumed();
+    McjGcKeep _ks(s), _kf(fn);
+    std::vector<double> out;
+    if (s->is_eager_data()) out.reserve(s->data.size());
+    int64_t v = 0;
+    while (s->pull(v)) {
+        McjObj* b = rt_Long_valueOf_J(v);
+        McjGcKeep _kb(b);
+        out.push_back(rt_Number_doubleValue(mcj_check_null(fn->j_apply(b))));
+    }
+    return mcj_alloc<McjDoubleStreamObj>(std::move(out));
+}
+void rt_DoubleStream_forEach(McjObj* self, McjObj* consumer) { prim_stream_for_each<McjDoubleStreamObj, double>(self, consumer); }
+int64_t rt_DoubleStream_count(McjObj* self) { return prim_stream_count<McjDoubleStreamObj, double>(self); }
+double rt_DoubleStream_sum(McjObj* self) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    return double_stream_sum_impl(s, nullptr);
+}
+McjObj* rt_DoubleStream_average(McjObj* self) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    int64_t cnt = 0;
+    double total = double_stream_sum_impl(s, &cnt);
+    return cnt > 0 ? rt_OptionalDouble_of(total / static_cast<double>(cnt)) : rt_OptionalDouble_empty();
+}
+McjObj* rt_DoubleStream_min(McjObj* self) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    McjGcKeep _ks(s);
+    double best = 0.0;
+    if (!s->pull(best)) return rt_OptionalDouble_empty();
+    double v = 0.0;
+    while (s->pull(v)) {
+        if (std::isnan(best) || std::isnan(v)) best = std::numeric_limits<double>::quiet_NaN();
+        else if (rt_Double_compare(v, best) < 0) best = v;
+    }
+    return rt_OptionalDouble_of(best);
+}
+McjObj* rt_DoubleStream_max(McjObj* self) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    McjGcKeep _ks(s);
+    double best = 0.0;
+    if (!s->pull(best)) return rt_OptionalDouble_empty();
+    double v = 0.0;
+    while (s->pull(v)) {
+        if (std::isnan(best) || std::isnan(v)) best = std::numeric_limits<double>::quiet_NaN();
+        else if (rt_Double_compare(v, best) > 0) best = v;
+    }
+    return rt_OptionalDouble_of(best);
+}
+McjObj* rt_DoubleStream_findFirst(McjObj* self) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    McjGcKeep _ks(s);
+    double v = 0.0;
+    return s->pull(v) ? rt_OptionalDouble_of(v) : rt_OptionalDouble_empty();
+}
+int32_t rt_DoubleStream_anyMatch(McjObj* self, McjObj* pred) { return prim_stream_any_match<McjDoubleStreamObj, double>(self, pred); }
+int32_t rt_DoubleStream_allMatch(McjObj* self, McjObj* pred) { return prim_stream_all_match<McjDoubleStreamObj, double>(self, pred); }
+int32_t rt_DoubleStream_noneMatch(McjObj* self, McjObj* pred) { return rt_DoubleStream_anyMatch(self, pred) ? 0 : 1; }
+double rt_DoubleStream_reduce_2(McjObj* self, double identity, McjObj* op) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    mcj_check_null(op);
+    s->mark_consumed();
+    McjGcKeep _ks(s), _ko(op);
+    double acc = identity;
+    double v = 0.0;
+    while (s->pull(v)) {
+        McjObj* ba = rt_Double_valueOf_D(acc);
+        McjGcKeep _kba(ba);
+        McjObj* bv = rt_Double_valueOf_D(v);
+        McjGcKeep _kbv(bv);
+        acc = rt_Number_doubleValue(mcj_check_null(op->j_biApply(ba, bv)));
+    }
+    return acc;
+}
+McjObj* rt_DoubleStream_reduce_1(McjObj* self, McjObj* op) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    mcj_check_null(op);
+    s->mark_consumed();
+    McjGcKeep _ks(s), _ko(op);
+    double acc = 0.0;
+    if (!s->pull(acc)) return rt_OptionalDouble_empty();
+    double v = 0.0;
+    while (s->pull(v)) {
+        McjObj* ba = rt_Double_valueOf_D(acc);
+        McjGcKeep _kba(ba);
+        McjObj* bv = rt_Double_valueOf_D(v);
+        McjGcKeep _kbv(bv);
+        acc = rt_Number_doubleValue(mcj_check_null(op->j_biApply(ba, bv)));
+    }
+    return rt_OptionalDouble_of(acc);
+}
+McjObj* rt_DoubleStream_collect(McjObj* self, McjObj* sup, McjObj* acc_fn, McjObj* comb) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    mcj_check_null(sup);
+    mcj_check_null(acc_fn);
+    mcj_check_null(comb);
+    s->mark_consumed();
+    McjGcKeep _ks(s), _ksup(sup), _kaf(acc_fn);
+    McjObj* acc = sup->j_get();
+    McjGcKeep _ka(acc);
+    double v = 0.0;
+    while (s->pull(v)) {
+        McjObj* bv = rt_Double_valueOf_D(v);
+        McjGcKeep _kbv(bv);
+        acc_fn->j_biAccept(acc, bv);
+    }
+    return acc;
+}
+McjObj* rt_DoubleStream_toArray(McjObj* self) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    McjGcKeep _ks(s);
+    if (s->is_eager_data()) {
+        auto* arr = static_cast<McjDoubleArray*>(mcj_new_prim_array(7, static_cast<int32_t>(s->data.size())));
+        arr->elems = s->data;
+        return arr;
+    }
+    std::vector<double> out;
+    double v = 0.0;
+    while (s->pull(v)) out.push_back(v);
+    auto* arr = static_cast<McjDoubleArray*>(mcj_new_prim_array(7, static_cast<int32_t>(out.size())));
+    arr->elems = std::move(out);
+    return arr;
+}
+double rt_PrimitiveIteratorOfDouble_nextDouble(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* it = as_double_iter(self)) return it->next_prim();
+    if (auto fn = find_user_method_rec(self->klass, "nextDouble", "()D")) {
+        return fn(self, nullptr, 0).d;
+    }
+    return rt_Number_doubleValue(mcj_check_null(self->j_next()));
+}
+void rt_PrimitiveIteratorOfDouble_forEachRemaining(McjObj* self, McjObj* action) {
+    mcj_check_null(self);
+    mcj_check_null(action);
+    McjGcKeep _ks(self), _ka(action);
+    while (self->j_hasNext()) {
+        McjObj* b = rt_Double_valueOf_D(rt_PrimitiveIteratorOfDouble_nextDouble(self));
+        McjGcKeep _kb(b);
+        action->j_accept(b);
+    }
+}
 McjObj* rt_LongStream_range(int64_t start, int64_t end) {
     std::vector<int64_t> d;
     if (end > start) {
@@ -13120,7 +13647,8 @@ struct McjSpliteratorIteratorObj : McjObj {
     McjTrampolineFn try_adv = nullptr;
     bool has_buffered = false;
     bool exhausted = false;
-    explicit McjSpliteratorIteratorObj(McjObj* s) : McjObj(&MCJ_CLS_java_util_Iterator), spl(s) {
+    explicit McjSpliteratorIteratorObj(McjObj* s, const McjClassInfo* cls = &MCJ_CLS_java_util_Iterator)
+        : McjObj(cls), spl(s) {
         if (!as_spliterator(s)) {
             holder = mcj_alloc<McjSlotConsumerObj>();
             try_adv = find_method_trampoline(s, "tryAdvance", "(Ljava/util/function/Consumer;)Z");
@@ -13219,10 +13747,14 @@ McjObj* rt_BiFunction_apply(McjObj* self, McjObj* a, McjObj* b) { return mcj_che
 // Stream / Collectors / List.toArray(IntFunction) / IntStream.spliterator
 int32_t rt_Stream_isParallel(McjObj* self) { mcj_check_null(self); return 0; }
 McjObj* rt_Stream_onClose(McjObj* self, McjObj* handler) {
-    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
-    mcj_check_null(handler); McjGcKeep _kh(handler);
-    s->close_handlers.push_back(handler);
-    return s;
+    mcj_check_null(self);
+    mcj_check_null(handler);
+    McjGcKeep _mcj_ks(self); McjGcKeep _kh(handler);
+    if (auto* s = as_stream(self)) { s->close_handlers.push_back(handler); return s; }
+    if (auto* is = as_int_stream(self)) { is->close_handlers.push_back(handler); return is; }
+    if (auto* ls = as_long_stream(self)) { ls->close_handlers.push_back(handler); return ls; }
+    if (auto* ds = as_double_stream(self)) { ds->close_handlers.push_back(handler); return ds; }
+    return self;
 }
 void rt_Stream_close(McjObj* self) { mcj_check_null(self)->j_close(); }
 McjObj* rt_Stream_iterator(McjObj* self) {
@@ -13230,6 +13762,7 @@ McjObj* rt_Stream_iterator(McjObj* self) {
     if (auto* s = as_stream(self)) return s->j_iterator();
     if (as_int_stream(self)) return rt_IntStream_iterator(self);
     if (as_long_stream(self)) return rt_LongStream_iterator(self);
+    if (as_double_stream(self)) return rt_DoubleStream_iterator(self);
     return self->j_iterator();
 }
 McjObj* rt_Stream_spliterator(McjObj* self) {
@@ -13243,6 +13776,7 @@ McjObj* rt_Stream_spliterator(McjObj* self) {
         return spl;
     }
     if (as_int_stream(self)) return rt_IntStream_spliterator(self);
+    if (as_double_stream(self)) return rt_DoubleStream_spliterator(self);
     return rt_Spliterators_spliteratorUnknownSize(rt_Stream_iterator(self), 0);
 }
 McjObj* rt_Stream_self(McjObj* self) { return mcj_check_null(self); }
@@ -13316,6 +13850,23 @@ McjObj* rt_IntStream_spliterator(McjObj* self) {
     }
     spl->est_size = static_cast<int64_t>(spl->items.size());
     spl->chars = 0x00000010 | 0x00000040 | 0x00004000 | 0x00000100 | 0x00000400; // ORDERED|SIZED|SUBSIZED|NONNULL|IMMUTABLE
+    return spl;
+}
+McjObj* rt_DoubleStream_spliterator(McjObj* self) {
+    auto* s = static_cast<McjDoubleStreamObj*>(mcj_check_null(self));
+    s->mark_consumed();
+    McjGcKeep _ks(s);
+    auto* spl = mcj_alloc<McjSpliteratorObj>(&MCJ_CLS_java_util_Spliterator_OfDouble);
+    McjGcKeep _kspl(spl);
+    if (s->is_eager_data()) {
+        { McjGcDeferGuard _gd; spl->items.reserve(s->data.size()); }
+        for (double v : s->data) { McjObj* b = rt_Double_valueOf_D(v); McjGcDeferGuard _gd; spl->items.push_back(b); }
+    } else {
+        double v = 0.0;
+        while (s->pull(v)) { McjObj* b = rt_Double_valueOf_D(v); McjGcDeferGuard _gd; spl->items.push_back(b); }
+    }
+    spl->est_size = static_cast<int64_t>(spl->items.size());
+    spl->chars = 0x00000010 | 0x00000040 | 0x00004000 | 0x00000100 | 0x00000400;
     return spl;
 }
 McjObj* rt_Collectors_counting() { return mcj_alloc<McjCollectorObj>(4); }
@@ -13444,6 +13995,49 @@ McjObj* rt_Spliterators_iterator(McjObj* spl) {
     mcj_check_null(spl);
     return mcj_alloc<McjSpliteratorIteratorObj>(spl);
 }
+McjObj* rt_Spliterators_iterator_D(McjObj* spl) {
+    mcj_check_null(spl);
+    McjGcKeep _ks(spl);
+    return mcj_alloc<McjSpliteratorIteratorObj>(spl, &MCJ_CLS_java_util_PrimitiveIterator_OfDouble);
+}
+int32_t rt_SpliteratorOfDouble_tryAdvance(McjObj* self, McjObj* action) {
+    mcj_check_null(self);
+    mcj_check_null(action);
+    if (as_spliterator(self)) return rt_Spliterator_tryAdvance(self, action);
+    if (auto fn = find_method_trampoline(self, "tryAdvance", "(Ljava/util/function/DoubleConsumer;)Z")) {
+        McjSlot arg{};
+        arg.r = action;
+        return fn(self, &arg, 1).i != 0 ? 1 : 0;
+    }
+    return rt_Spliterator_tryAdvance(self, action);
+}
+void rt_SpliteratorOfDouble_forEachRemaining(McjObj* self, McjObj* action) {
+    mcj_check_null(self);
+    mcj_check_null(action);
+    McjGcKeep _ks(self), _ka(action);
+    while (rt_SpliteratorOfDouble_tryAdvance(self, action) != 0) {}
+}
+McjObj* rt_Spliterators_spliterator_D_III(McjObj* arr_obj, int32_t origin, int32_t fence, int32_t chars) {
+    auto* arr = static_cast<McjDoubleArray*>(mcj_check_null(arr_obj));
+    int32_t len = static_cast<int32_t>(arr->elems.size());
+    if (origin < 0 || origin > fence || fence > len) mcj_throw_aioobe(origin < 0 ? origin : fence, len);
+    McjGcKeep _ka(arr);
+    auto* spl = mcj_alloc<McjSpliteratorObj>(&MCJ_CLS_java_util_Spliterator_OfDouble);
+    McjGcKeep _kspl(spl);
+    { McjGcDeferGuard _gd; spl->items.reserve(static_cast<size_t>(fence - origin)); }
+    for (int32_t i = origin; i < fence; ++i) {
+        McjObj* b = rt_Double_valueOf_D(arr->elems[static_cast<size_t>(i)]);
+        McjGcDeferGuard _gd;
+        spl->items.push_back(b);
+    }
+    spl->est_size = static_cast<int64_t>(fence - origin);
+    spl->chars = chars | 0x00000040 | 0x00004000; // SIZED | SUBSIZED
+    return spl;
+}
+McjObj* rt_Spliterators_spliterator_D_I(McjObj* arr_obj, int32_t chars) {
+    auto* arr = static_cast<McjDoubleArray*>(mcj_check_null(arr_obj));
+    return rt_Spliterators_spliterator_D_III(arr_obj, 0, static_cast<int32_t>(arr->elems.size()), chars);
+}
 McjObj* rt_Spliterators_spliterator_ColI(McjObj* col, int32_t chars) {
     mcj_check_null(col);
     auto* spl = mcj_alloc<McjSpliteratorObj>();
@@ -13505,6 +14099,20 @@ McjObj* rt_StreamSupport_stream(McjObj* spl, int32_t /*parallel*/) {
         while (it->j_hasNext()) ns->data.push_back(it->j_next());
     }
     return ns;
+}
+McjObj* rt_StreamSupport_doubleStream(McjObj* spl, int32_t /*parallel*/) {
+    mcj_check_null(spl);
+    McjGcKeep _kspl(spl);
+    std::vector<double> out;
+    if (auto* ms = as_spliterator(spl)) {
+        McjObj* v = nullptr;
+        while (ms->advance_one(v)) out.push_back(rt_Number_doubleValue(mcj_check_null(v)));
+    } else {
+        McjObj* it = rt_Spliterators_iterator_D(spl);
+        McjGcKeep _kit(it);
+        while (it->j_hasNext()) out.push_back(rt_Number_doubleValue(mcj_check_null(it->j_next())));
+    }
+    return mcj_alloc<McjDoubleStreamObj>(std::move(out));
 }
 #if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
 McjObj* rt_ServiceLoader_load_1(McjObj* service) {
