@@ -749,37 +749,41 @@ struct [[maybe_unused]] McjGcKeep {
 };
 #else
 // Arena-backed, segregated-size-class, lock-free thread-local allocator for --gc=stw.
-constexpr size_t kMcjGcNumClasses = 21;
+constexpr size_t kMcjGcNumClasses = 24;
 constexpr size_t kMcjGcMaxSmall = 8192;
 constexpr size_t kMcjGcSlabSize = 65536;
-constexpr size_t kMcjGcSlabDataOff = 1280;
+constexpr size_t kMcjGcSlabDataOff = 1536;
 constexpr size_t kMcjGcAllocBitsOff = 64;
-constexpr size_t kMcjGcMarkBitsOff = 320;
-constexpr size_t kMcjGcDtorBitsOff = 576;
-constexpr size_t kMcjGcDrainBitsOff = 832;
+constexpr size_t kMcjGcMarkBitsOff = 416;
+constexpr size_t kMcjGcDtorBitsOff = 768;
+constexpr size_t kMcjGcDrainBitsOff = 1120;
+static_assert((kMcjGcSlabDataOff & 15u) == 0u, "kMcjGcSlabDataOff must be 16-byte aligned");
 
 inline constexpr uint16_t kMcjGcClassSizes[kMcjGcNumClasses] = {
-    32, 48, 64, 80, 96, 112, 128, 160, 192, 256, 320,
-    384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192
+    24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192,
+    256, 320, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192
 };
 inline constexpr uint32_t kMcjGcClassRecips[kMcjGcNumClasses] = {
-    0x08000000u, 0x05555556u, 0x04000000u, 0x03333334u, 0x02aaaaabu, 0x02492493u,
-    0x02000000u, 0x0199999au, 0x01555556u, 0x01000000u, 0x00cccccdu, 0x00aaaaabu,
-    0x00800000u, 0x00555556u, 0x00400000u, 0x002aaaabu, 0x00200000u, 0x00155556u,
-    0x00100000u, 0x000aaaabu, 0x00080000u
+    0x0aaaaaabu, 0x08000000u, 0x06666667u, 0x05555556u, 0x04924925u, 0x04000000u,
+    0x03333334u, 0x02aaaaabu, 0x02492493u, 0x02000000u, 0x0199999au, 0x01555556u,
+    0x01000000u, 0x00cccccdu, 0x00aaaaabu, 0x00800000u, 0x00555556u, 0x00400000u,
+    0x002aaaabu, 0x00200000u, 0x00155556u, 0x00100000u, 0x000aaaabu, 0x00080000u
 };
 
 constexpr uint32_t mcj_gc_size_class(size_t sz) noexcept {
-    if (sz <= 128u) {
-        if (sz <= 32u) return 0u;
-        return static_cast<uint32_t>(((sz - 1u) >> 4) - 1u);
+    if (sz <= 64u) {
+        if (sz <= 24u) return 0u;
+        return static_cast<uint32_t>(((sz - 1u) >> 3) - 2u);
     }
-    if (sz <= 256u) return (sz <= 160u) ? 7u : (sz <= 192u ? 8u : 9u);
-    if (sz <= 512u) return (sz <= 320u) ? 10u : (sz <= 384u ? 11u : 12u);
-    if (sz <= 1024u) return (sz <= 768u) ? 13u : 14u;
-    if (sz <= 2048u) return (sz <= 1536u) ? 15u : 16u;
-    if (sz <= 4096u) return (sz <= 3072u) ? 17u : 18u;
-    return (sz <= 6144u) ? 19u : 20u;
+    if (sz <= 128u) {
+        return static_cast<uint32_t>(((sz - 1u) >> 4) + 2u);
+    }
+    if (sz <= 256u) return (sz <= 160u) ? 10u : (sz <= 192u ? 11u : 12u);
+    if (sz <= 512u) return (sz <= 320u) ? 13u : (sz <= 384u ? 14u : 15u);
+    if (sz <= 1024u) return (sz <= 768u) ? 16u : 17u;
+    if (sz <= 2048u) return (sz <= 1536u) ? 18u : 19u;
+    if (sz <= 4096u) return (sz <= 3072u) ? 20u : 21u;
+    return (sz <= 6144u) ? 22u : 23u;
 }
 
 constexpr uint32_t mcj_gc_div_class(uint32_t rel, uint32_t sc) noexcept {
@@ -894,20 +898,64 @@ template <> struct McjGcTrivialPayload<McjClass> : std::true_type {};
 // 4. Base Java Object (McjObj) & Monitor RAII
 // ---------------------------------------------------------------------------
 struct McjObj {
+    static constexpr uintptr_t kGcBitsMask = 0xFu;
+
     const McjClassInfo* klass;
-    std::atomic<McjMonitor*> monitor{nullptr};
-    uint32_t identity_hash = 0;
-    uint32_t gc_bits = 0;
+    // Low 4 bits store McjGcBits; upper bits store an alignas(16) McjMonitor* (or 0).
+    std::atomic<uintptr_t> monitor_bits{0};
 
     explicit McjObj(const McjClassInfo* k) noexcept : klass(k) {}
 
-    // Copy constructor for shallow Object.clone(): resets monitor, identity_hash, gc_bits
-    McjObj(const McjObj& other)
-        : klass(other.klass), monitor(nullptr), identity_hash(0), gc_bits(0) {}
+    // Copy constructor for shallow Object.clone(): resets monitor and gc_bits
+    McjObj(const McjObj& other) noexcept
+        : klass(other.klass), monitor_bits(0) {}
 
-    McjObj& operator=(const McjObj& other) {
+    McjObj& operator=(const McjObj& other) noexcept {
         klass = other.klass;
         return *this;
+    }
+
+    uint32_t gc_bits_load(std::memory_order mo = std::memory_order_relaxed) const noexcept {
+        return static_cast<uint32_t>(monitor_bits.load(mo) & kGcBitsMask);
+    }
+    // Single-threaded initialization for freshly constructed, unpublished objects.
+    void gc_bits_set_init(uint32_t bits) noexcept {
+        monitor_bits.store(static_cast<uintptr_t>(bits) & kGcBitsMask, std::memory_order_relaxed);
+    }
+    // Single-threaded STW mark/clear helpers that preserve any installed monitor pointer.
+    void gc_bits_or_stw(uint32_t bits) noexcept {
+        uintptr_t w = monitor_bits.load(std::memory_order_relaxed);
+        monitor_bits.store(w | (static_cast<uintptr_t>(bits) & kGcBitsMask), std::memory_order_relaxed);
+    }
+    void gc_bits_clear_stw(uint32_t bits) noexcept {
+        uintptr_t w = monitor_bits.load(std::memory_order_relaxed);
+        monitor_bits.store(w & ~(static_cast<uintptr_t>(bits) & kGcBitsMask), std::memory_order_relaxed);
+    }
+    uint32_t gc_bits_fetch_or(uint32_t bits, std::memory_order mo = std::memory_order_relaxed) noexcept {
+        return static_cast<uint32_t>(
+            monitor_bits.fetch_or(static_cast<uintptr_t>(bits) & kGcBitsMask, mo) & kGcBitsMask);
+    }
+    McjMonitor* monitor_load(std::memory_order mo = std::memory_order_acquire) const noexcept {
+        return reinterpret_cast<McjMonitor*>(monitor_bits.load(mo) & ~kGcBitsMask);
+    }
+    McjMonitor* monitor_try_install(McjMonitor* fresh) noexcept {
+        uintptr_t cur = monitor_bits.load(std::memory_order_acquire);
+        const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(fresh) & ~kGcBitsMask;
+        while ((cur & ~kGcBitsMask) == 0u) {
+            uintptr_t next = ptr_bits | (cur & kGcBitsMask);
+            if (monitor_bits.compare_exchange_weak(cur, next,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+                return fresh;
+            }
+        }
+        return reinterpret_cast<McjMonitor*>(cur & ~kGcBitsMask);
+    }
+    McjMonitor* monitor_take_dtor() noexcept {
+        uintptr_t cur = monitor_bits.load(std::memory_order_relaxed);
+        if ((cur & ~kGcBitsMask) == 0u) return nullptr;
+        uintptr_t prev = monitor_bits.fetch_and(kGcBitsMask, std::memory_order_acq_rel);
+        return reinterpret_cast<McjMonitor*>(prev & ~kGcBitsMask);
     }
 
     virtual ~McjObj();
@@ -934,6 +982,11 @@ struct McjObj {
     virtual McjObj* j_get();
     virtual void mcj_trace(McjGcVisitor& v);
 };
+static_assert(sizeof(McjObj) == 24, "McjObj header must be 24 bytes");
+static_assert(alignof(McjObj) == 8, "McjObj alignment must be 8 bytes");
+static_assert(((MCJ_GC_MANAGED | MCJ_GC_MARKED | MCJ_GC_PINNED | MCJ_GC_UNSIZED_ALLOC) &
+               ~McjObj::kGcBitsMask) == 0u,
+              "McjGcBits must fit in McjObj::kGcBitsMask");
 
 // Pure pointer-address mix for System.identityHashCode / IdentityHashMap.
 // Both --gc=stw (slab mark-sweep) and --gc=none (TLAB) are strictly non-moving,
@@ -958,7 +1011,10 @@ template <typename T>
 inline T* mcj_alloc_array_stw(const McjClassInfo* cls, int32_t len_i) {
     using E = typename McjArrayElemTrait<T>::elem_type;
     constexpr size_t kArrTailOff = 64u;
+    static_assert((kArrTailOff & 15u) == 0u, "array inline tail offset must be 16-byte aligned");
     static_assert(sizeof(T) <= kArrTailOff, "array header exceeds 64-byte inline tail offset");
+    static_assert(kMcjGcClassSizes[mcj_gc_size_class(sizeof(T))] % alignof(T) == 0u,
+                  "array header size class must preserve alignment");
     size_t n = len_i > 0 ? static_cast<size_t>(len_i) : 0u;
     if (n > (SIZE_MAX - kArrTailOff) / sizeof(E)) [[unlikely]] {
         mcj_throw_oom("array size overflow");
@@ -975,7 +1031,7 @@ inline T* mcj_alloc_array_stw(const McjClassInfo* cls, int32_t len_i) {
             std::memset(tail, 0, elem_bytes);
         }
         T* obj = ::new (mem) T(cls, len_i, tail);
-        obj->gc_bits |= MCJ_GC_MANAGED;
+        obj->gc_bits_set_init(MCJ_GC_MANAGED);
         mcj_gc_publish_small_sc(obj, sc, false);
         return obj;
     }
@@ -991,7 +1047,7 @@ inline T* mcj_alloc_array_stw(const McjClassInfo* cls, int32_t len_i) {
             mcj_gc_abort_raw(mem, sizeof(T));
             throw;
         }
-        obj->gc_bits |= MCJ_GC_MANAGED;
+        obj->gc_bits_set_init(MCJ_GC_MANAGED);
         mcj_gc_publish_small_sc(obj, kHdrSc, true);
         return obj;
     }
@@ -1000,7 +1056,7 @@ inline T* mcj_alloc_array_stw(const McjClassInfo* cls, int32_t len_i) {
     void* mem = mcj_gc_alloc_slow(sz);
     E* tail = reinterpret_cast<E*>(static_cast<uint8_t*>(mem) + kArrTailOff);
     T* obj = ::new (mem) T(cls, len_i, tail);
-    obj->gc_bits |= MCJ_GC_MANAGED;
+    obj->gc_bits_set_init(MCJ_GC_MANAGED);
     mcj_gc_publish_large(obj, sz, false);
     return obj;
 }
@@ -1024,6 +1080,8 @@ inline T* mcj_alloc(Args&&... args) {
     void* mem = nullptr;
     if constexpr (kIsSmall) {
         constexpr uint32_t kSc = mcj_gc_size_class(sizeof(T));
+        static_assert(kMcjGcClassSizes[kSc] % alignof(T) == 0u,
+                      "size class must preserve T alignment");
         mem = mcj_gc_alloc_fast_sc(kSc, sizeof(T));
     } else {
         mem = mcj_gc_alloc_slow(sizeof(T));
@@ -1039,7 +1097,7 @@ inline T* mcj_alloc(Args&&... args) {
             throw;
         }
     }
-    obj->gc_bits |= MCJ_GC_MANAGED;
+    obj->gc_bits_fetch_or(MCJ_GC_MANAGED, std::memory_order_relaxed);
     bool needs_dtor = !McjGcTrivialPayload<T>::value;
     if constexpr (McjGcDynamicDtor<T>::value) {
         needs_dtor = obj->gc_needs_dtor();
@@ -2078,10 +2136,10 @@ struct McjObjArray : McjArrayBase {
 };
 
 #if MCJ_GC_MODE != 0
-static_assert(sizeof(McjByteArray) == 64 && sizeof(McjIntArray) == 64 &&
-              sizeof(McjLongArray) == 64 && sizeof(McjDoubleArray) == 64 &&
-              sizeof(McjObjArray) == 64,
-              "STW array headers must fit cleanly in 64 bytes");
+static_assert(sizeof(McjByteArray) == 56 && sizeof(McjIntArray) == 56 &&
+              sizeof(McjLongArray) == 56 && sizeof(McjDoubleArray) == 56 &&
+              sizeof(McjObjArray) == 56,
+              "STW array headers must fit cleanly in 56 bytes (inline tail stays 64-byte aligned)");
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
 static_assert(offsetof(McjByteArray, elems) == sizeof(McjArrayBase) &&
@@ -2939,8 +2997,11 @@ void mcjc_register_inherited_annotation(const McjClassInfo* ann_type);
 const void* mcjc_mcjobj_ptr_typeinfo();
 
 McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_size);
+McjObj* mcjc_new_obj_24(const McjClassInfo* ci);
 McjObj* mcjc_new_obj_32(const McjClassInfo* ci);
+McjObj* mcjc_new_obj_40(const McjClassInfo* ci);
 McjObj* mcjc_new_obj_48(const McjClassInfo* ci);
+McjObj* mcjc_new_obj_56(const McjClassInfo* ci);
 McjObj* mcjc_new_obj_64(const McjClassInfo* ci);
 McjObj* mcjc_new_obj_80(const McjClassInfo* ci);
 McjObj* mcjc_new_obj_96(const McjClassInfo* ci);

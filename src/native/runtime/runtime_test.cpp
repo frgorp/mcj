@@ -886,7 +886,7 @@ void test_milestone3_fixes() {
 
     // 9. List.of/String.intern literal vs dynamic pinning
     McjString* lit = mcj_str_literal("m3_pinned_lit", 13);
-    CHECK((lit->gc_bits & MCJ_GC_PINNED) != 0);
+    CHECK((lit->gc_bits_load() & MCJ_GC_PINNED) != 0);
 
     // 10. Runtime annotation registry (direct, @Inherited, @Repeatable, Method/Field/Ctor)
     static const McjClassInfo ci_ann_a{19001, "AnnA", "AnnA", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_ANNOTATION, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr};
@@ -977,7 +977,7 @@ void test_milestone3_fixes() {
     // Alignment, zero-init of mcj_alloc_bytes, and TLAB-backed arrays
     for (int i = 0; i < 64; ++i) {
         McjObj* o = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
-        CHECK((reinterpret_cast<uintptr_t>(o) & 15u) == 0u);
+        CHECK((reinterpret_cast<uintptr_t>(o) & (alignof(McjObj) - 1u)) == 0u);
     }
     void* zbuf = mcj_alloc_bytes(137);
     CHECK(zbuf != nullptr);
@@ -1029,6 +1029,10 @@ void test_milestone3_fixes() {
     CHECK(ao->payload[3] == 4);
 
     // Multi-threaded TLAB isolation: 8 threads allocate disjoint objects concurrently
+    struct TlabTaggedObj : McjObj {
+        uint32_t tag = 0;
+        TlabTaggedObj() : McjObj(&MCJ_CLS_java_lang_Object) {}
+    };
     constexpr int kThreads = 8;
     constexpr int kPerThread = 2000;
     std::vector<std::vector<uintptr_t>> addrs(kThreads);
@@ -1037,8 +1041,8 @@ void test_milestone3_fixes() {
         workers.emplace_back([&, t]() {
             addrs[t].reserve(kPerThread);
             for (int i = 0; i < kPerThread; ++i) {
-                auto* o = mcj_alloc<McjObj>(&MCJ_CLS_java_lang_Object);
-                o->identity_hash = static_cast<uint32_t>((t << 20) | i);
+                auto* o = mcj_alloc<TlabTaggedObj>();
+                o->tag = static_cast<uint32_t>((t << 20) | i);
                 addrs[t].push_back(reinterpret_cast<uintptr_t>(o));
             }
         });
@@ -1049,14 +1053,74 @@ void test_milestone3_fixes() {
     bool hashes_ok = true;
     for (int t = 0; t < kThreads; ++t) {
         for (int i = 0; i < kPerThread; ++i) {
-            auto* o = reinterpret_cast<McjObj*>(addrs[t][static_cast<size_t>(i)]);
-            if (o->identity_hash != static_cast<uint32_t>((t << 20) | i)) hashes_ok = false;
+            auto* o = reinterpret_cast<TlabTaggedObj*>(addrs[t][static_cast<size_t>(i)]);
+            if (o->tag != static_cast<uint32_t>((t << 20) | i)) hashes_ok = false;
             all_addrs.push_back(addrs[t][static_cast<size_t>(i)]);
         }
     }
     std::sort(all_addrs.begin(), all_addrs.end());
     CHECK(hashes_ok);
     CHECK(std::unique(all_addrs.begin(), all_addrs.end()) == all_addrs.end());
+#else
+    // 24-byte McjObj header, 24/40/56 B slab classes, alignment, and concurrent monitor_bits safety.
+    static_assert(sizeof(McjObj) == 24 && alignof(McjObj) == 8);
+    struct Obj24 : McjObj { Obj24() : McjObj(&MCJ_CLS_java_lang_Object) {} };
+    struct Obj32 : McjObj { uint64_t a = 1; Obj32() : McjObj(&MCJ_CLS_java_lang_Object) {} };
+    struct Obj40 : McjObj { uint64_t a = 1, b = 2; Obj40() : McjObj(&MCJ_CLS_java_lang_Object) {} };
+    struct Obj56 : McjObj { uint64_t a[4]{1, 2, 3, 4}; Obj56() : McjObj(&MCJ_CLS_java_lang_Object) {} };
+    struct alignas(16) Obj48A16 : McjObj { uint64_t a = 1, b = 2, c = 3; Obj48A16() : McjObj(&MCJ_CLS_java_lang_Object) {} };
+    static_assert(sizeof(Obj24) == 24 && sizeof(Obj32) == 32 && sizeof(Obj40) == 40 &&
+                  sizeof(Obj56) == 56 && sizeof(Obj48A16) == 48);
+    McjObj* p24 = mcj_alloc<Obj24>();
+    McjObj* p40 = mcj_alloc<Obj40>();
+    McjObj* p56 = mcj_alloc<Obj56>();
+    Obj48A16* pa16 = mcj_alloc<Obj48A16>();
+    CHECK((reinterpret_cast<uintptr_t>(p24) & 7u) == 0u);
+    CHECK((reinterpret_cast<uintptr_t>(p40) & 7u) == 0u);
+    CHECK((reinterpret_cast<uintptr_t>(p56) & 7u) == 0u);
+    CHECK((reinterpret_cast<uintptr_t>(pa16) & 15u) == 0u);
+    CHECK(pa16->a == 1 && pa16->c == 3);
+    McjObj* c24 = mcjc_new_obj_24(&MCJ_CLS_java_lang_Object);
+    McjObj* c40 = mcjc_new_obj_40(&MCJ_CLS_java_lang_Object);
+    McjObj* c56 = mcjc_new_obj_56(&MCJ_CLS_java_lang_Object);
+    CHECK(c24->klass == &MCJ_CLS_java_lang_Object && c40->klass == &MCJ_CLS_java_lang_Object &&
+          c56->klass == &MCJ_CLS_java_lang_Object);
+    auto* empty_ba = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, 0);
+    auto* small_ba = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, 8);
+    CHECK(empty_ba->length == 0 && small_ba->length == 8);
+    CHECK((reinterpret_cast<uintptr_t>(small_ba->elems.data()) & 15u) == 0u);
+
+    // Concurrent monitor installation, gc_bits pinning, mark_needs_dtor, and GC on the same object.
+    McjObj* shared = mcj_alloc<Obj32>();
+    McjGcKeep _ks(shared);
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int64_t> counter{0};
+    std::vector<std::thread> mworkers;
+    for (int t = 0; t < 4; ++t) {
+        mworkers.emplace_back([&, t]() {
+            mcj_gc_register_current_thread();
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {}
+            for (int i = 0; i < 200; ++i) {
+                mcj_monitorenter(shared);
+                counter.fetch_add(1, std::memory_order_relaxed);
+                if (i == 50) mcj_gc_mark_needs_dtor(shared);
+                if (t == 0 && i == 100) mcj_gc_pin_object(shared);
+                mcj_monitorexit(shared);
+                if (t == 1 && (i & 63) == 0) mcj_gc_collect();
+            }
+            mcj_gc_unregister_current_thread();
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < 4) {}
+    go.store(true, std::memory_order_release);
+    for (auto& w : mworkers) w.join();
+    CHECK(counter.load() == 800);
+    CHECK(shared->monitor_load() != nullptr);
+    CHECK((reinterpret_cast<uintptr_t>(shared->monitor_load()) & McjObj::kGcBitsMask) == 0u);
+    CHECK((shared->gc_bits_load() & (MCJ_GC_MANAGED | MCJ_GC_PINNED)) ==
+          (MCJ_GC_MANAGED | MCJ_GC_PINNED));
 #endif
 }
 

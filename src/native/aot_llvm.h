@@ -59,7 +59,7 @@ struct TargetLayout {
 
 struct ClassLayout {
     int32_t base_kind = MCJ_BK_OBJ;
-    uint32_t total_size = 32;
+    uint32_t total_size = 24;
     // Keyed by "owner_internal#field_name#field_desc" -> exact byte offset in object
     std::unordered_map<std::string, uint32_t> field_offsets;
     // Sorted byte offsets of all McjObj* instance fields across superclasses + self
@@ -67,13 +67,13 @@ struct ClassLayout {
 };
 
 struct LambdaLayout {
-    uint32_t total_size = 32;
+    uint32_t total_size = 24;
     std::vector<uint32_t> cap_offsets;
     std::vector<uint32_t> ref_offsets;
 };
 
 struct AnnoLayout {
-    uint32_t total_size = 32;
+    uint32_t total_size = 24;
     std::vector<uint32_t> attr_offsets;
     std::vector<uint32_t> ref_offsets;
 };

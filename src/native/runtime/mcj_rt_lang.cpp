@@ -593,7 +593,7 @@ void gc_sweep_intern_pool_mark_dead_locked() {
     auto& ip = intern_pool();
     for (auto& kv : ip.pool) {
         McjString* s = kv.second;
-        if (s && (s->gc_bits & MCJ_GC_MANAGED) && !gc_is_live(s)) {
+        if (s && (s->gc_bits_load() & MCJ_GC_MANAGED) && !gc_is_live(s)) {
             kv.second = nullptr;
         }
     }

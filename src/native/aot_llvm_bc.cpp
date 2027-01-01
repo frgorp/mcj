@@ -244,8 +244,11 @@ std::string emit_new_subobj_call(LlvmTuEmitter& em, const std::string& ci,
                                  const std::string& unwind_lpad) {
     if (base_kind == MCJ_BK_OBJ && total_size <= 128u) {
         const char* fn =
+            (total_size <= 24u) ? "mcjc_new_obj_24" :
             (total_size <= 32u) ? "mcjc_new_obj_32" :
+            (total_size <= 40u) ? "mcjc_new_obj_40" :
             (total_size <= 48u) ? "mcjc_new_obj_48" :
+            (total_size <= 56u) ? "mcjc_new_obj_56" :
             (total_size <= 64u) ? "mcjc_new_obj_64" :
             (total_size <= 80u) ? "mcjc_new_obj_80" :
             (total_size <= 96u) ? "mcjc_new_obj_96" :

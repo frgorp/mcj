@@ -345,7 +345,7 @@ size_t mcj_arena_block_count() {
 
 void mcj_gc_register_object(McjObj* /*obj*/, size_t /*approx_bytes*/) {}
 void mcj_gc_pin_object(McjObj* obj) {
-    if (obj) obj->gc_bits |= MCJ_GC_PINNED;
+    if (obj) obj->gc_bits_fetch_or(MCJ_GC_PINNED, std::memory_order_acq_rel);
 }
 void mcj_register_static_root(McjObj** /*root_ptr*/) {}
 void mcj_gc_collect() {}
@@ -385,7 +385,25 @@ constexpr size_t kMaxThreads = 1024;
 constexpr size_t kMaxArenas = 1024;
 constexpr size_t kRadixL1Size = 65536;    // bits 47..32 (48-bit VA)
 constexpr size_t kRadixL2Words = 1024;    // 65536 bits = 4 GiB per leaf (1 bit per 64 KiB slab)
-constexpr size_t kSlabBitmapWords = 32;   // 2048 bits (max 2008 slots at 32 B)
+constexpr size_t kSlabBitmapWords = 44;   // 2816 bits (max 2666 slots at 24 B)
+static_assert((kMcjGcSlabSize - kMcjGcSlabDataOff) / kMcjGcClassSizes[0] <= kSlabBitmapWords * 64u,
+              "smallest slab capacity exceeds bitmap");
+static_assert(kMcjGcClassSizes[mcj_gc_size_class(24)] == 24 &&
+              kMcjGcClassSizes[mcj_gc_size_class(25)] == 32 &&
+              kMcjGcClassSizes[mcj_gc_size_class(32)] == 32 &&
+              kMcjGcClassSizes[mcj_gc_size_class(33)] == 40 &&
+              kMcjGcClassSizes[mcj_gc_size_class(40)] == 40 &&
+              kMcjGcClassSizes[mcj_gc_size_class(41)] == 48 &&
+              kMcjGcClassSizes[mcj_gc_size_class(48)] == 48 &&
+              kMcjGcClassSizes[mcj_gc_size_class(49)] == 56 &&
+              kMcjGcClassSizes[mcj_gc_size_class(56)] == 56 &&
+              kMcjGcClassSizes[mcj_gc_size_class(57)] == 64 &&
+              kMcjGcClassSizes[mcj_gc_size_class(64)] == 64 &&
+              kMcjGcClassSizes[mcj_gc_size_class(65)] == 80 &&
+              kMcjGcClassSizes[mcj_gc_size_class(128)] == 128 &&
+              kMcjGcClassSizes[mcj_gc_size_class(129)] == 160 &&
+              kMcjGcClassSizes[mcj_gc_size_class(8192)] == 8192,
+              "mcj_gc_size_class boundary mismatch");
 
 #if defined(__has_feature)
 #define MCJ_GC_ASAN __has_feature(address_sanitizer)
@@ -822,28 +840,19 @@ struct GcThreadAutoUnreg {
     }
 };
 
-constexpr size_t kMaxCachedLargeObjBytes = 16ULL * 1024ULL * 1024ULL;
-
 inline size_t gc_large_cache_cap(const GcGlobal& g) noexcept {
-    constexpr size_t kHardCap = 64ULL * 1024ULL * 1024ULL;
+    constexpr size_t kHardCap = 256ULL * 1024ULL * 1024ULL;
     size_t q = g.arena_size / 4u;
     return q < kHardCap ? q : kHardCap;
 }
 
-void gc_flush_large_cache(GcGlobal& g) noexcept {
-    GcLargeObj* list = nullptr;
-    {
-        std::lock_guard<std::mutex> hlk(g.heap_mu);
-        list = g.large_cache_head;
-        g.large_cache_head = nullptr;
-        g.large_cache_bytes = 0;
-    }
-    while (list) {
-        GcLargeObj* nxt = list->next;
-        ::munmap(list, list->map_size);
-        list = nxt;
-    }
+inline size_t gc_large_cache_max_obj(const GcGlobal& g) noexcept {
+    constexpr size_t kHardObj = 64ULL * 1024ULL * 1024ULL;
+    size_t q = g.arena_size / 8u;
+    return q < kHardObj ? q : kHardObj;
 }
+
+size_t gc_flush_large_cache(GcGlobal& g) noexcept;
 
 // Pre-zero [sizeof(GcLargeObj), msz) without faulting untouched demand-paged tail
 // pages (e.g. sparse 256 KiB per-class scratch buffers). Resident pages are zeroed
@@ -857,26 +866,32 @@ bool gc_scrub_large_for_cache(GcLargeObj* lo, size_t msz) noexcept {
     }();
     if (kPage < sizeof(GcLargeObj) || (msz % kPage) != 0u) return false;
     const size_t npages = msz / kPage;
-    if (npages == 0u || npages > 4096u) return false;
-    unsigned char vec[4096];
+    if (npages == 0u) return false;
+    constexpr size_t kChunkPages = 4096u;
+    unsigned char vec[kChunkPages];
     auto* base = reinterpret_cast<uint8_t*>(lo);
-    if (::mincore(base, msz, vec) != 0) return false;
-    size_t i = 0;
-    while (i < npages) {
-        const bool res = (vec[i] & 1u) != 0u;
-        size_t j = i + 1u;
-        while (j < npages && ((vec[j] & 1u) != 0u) == res) ++j;
-        if (res || i == 0u) {
-            size_t off = (i == 0u) ? sizeof(GcLargeObj) : (i * kPage);
-            size_t end = res ? (j * kPage) : kPage;
-            std::memset(base + off, 0, end - off);
-            if (!res && j > 1u) {
-                if (::madvise(base + kPage, (j - 1u) * kPage, MADV_DONTNEED) != 0) return false;
+    for (size_t base_p = 0; base_p < npages; base_p += kChunkPages) {
+        size_t chunk = (npages - base_p < kChunkPages) ? (npages - base_p) : kChunkPages;
+        uint8_t* cbase = base + base_p * kPage;
+        if (::mincore(cbase, chunk * kPage, vec) != 0) return false;
+        size_t i = 0;
+        while (i < chunk) {
+            const bool res = (vec[i] & 1u) != 0u;
+            size_t j = i + 1u;
+            while (j < chunk && ((vec[j] & 1u) != 0u) == res) ++j;
+            const bool is_page0 = (base_p == 0u && i == 0u);
+            if (res || is_page0) {
+                size_t off = is_page0 ? sizeof(GcLargeObj) : (i * kPage);
+                size_t end = res ? (j * kPage) : kPage;
+                std::memset(cbase + off, 0, end - off);
+                if (!res && j > 1u) {
+                    if (::madvise(cbase + kPage, (j - 1u) * kPage, MADV_DONTNEED) != 0) return false;
+                }
+            } else {
+                if (::madvise(cbase + i * kPage, (j - i) * kPage, MADV_DONTNEED) != 0) return false;
             }
-        } else {
-            if (::madvise(base + i * kPage, (j - i) * kPage, MADV_DONTNEED) != 0) return false;
+            i = j;
         }
-        i = j;
     }
     return true;
 #else
@@ -925,6 +940,17 @@ GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
     const size_t align = (sz >= kHugePageSize) ? kHugePageSize : kMcjGcSlabSize;
     size_t req = sz + align;
     void* raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED && g.large_cache_head) {
+        GcLargeObj* list = g.large_cache_head;
+        g.large_cache_head = nullptr;
+        g.large_cache_bytes = 0;
+        while (list) {
+            GcLargeObj* nxt = list->next;
+            ::munmap(list, list->map_size);
+            list = nxt;
+        }
+        raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
     if (raw == MAP_FAILED) gc_throw_oom();
     uintptr_t r = reinterpret_cast<uintptr_t>(raw);
     uintptr_t aligned = (r + align - 1u) & ~uintptr_t(align - 1u);
@@ -1089,8 +1115,8 @@ struct MarkVisitor : McjGcVisitor {
             return;
         }
         // Unmanaged static / new-allocated singleton object (e.g. ForkJoinPool.commonPool, emptySet)
-        if ((obj->gc_bits & MCJ_GC_MARKED) == 0) {
-            obj->gc_bits |= MCJ_GC_MARKED;
+        if ((obj->gc_bits_load() & MCJ_GC_MARKED) == 0) {
+            obj->gc_bits_or_stw(MCJ_GC_MARKED);
             g.marked_unmanaged.push(obj);
             g.mark_stack.push(obj);
         }
@@ -1260,8 +1286,8 @@ struct ParMarkVisitor : McjGcVisitor {
                 return;
             }
         }
-        if ((__atomic_load_n(&obj->gc_bits, __ATOMIC_RELAXED) & MCJ_GC_MARKED) == 0 &&
-            (__atomic_fetch_or(&obj->gc_bits, uint32_t(MCJ_GC_MARKED), __ATOMIC_RELAXED) & MCJ_GC_MARKED) == 0) {
+        if ((obj->gc_bits_load(std::memory_order_relaxed) & MCJ_GC_MARKED) == 0 &&
+            (obj->gc_bits_fetch_or(MCJ_GC_MARKED, std::memory_order_relaxed) & MCJ_GC_MARKED) == 0) {
             unmanaged.push(obj);
             stack.push(obj);
         }
@@ -1449,6 +1475,24 @@ struct GcLockDeferSafe {
     }
     ~GcLockDeferSafe() { mu.unlock(); }
 };
+
+size_t gc_flush_large_cache(GcGlobal& g) noexcept {
+    GcLargeObj* list = nullptr;
+    {
+        GcLockDeferSafe hlk(g.heap_mu);
+        list = g.large_cache_head;
+        g.large_cache_head = nullptr;
+        g.large_cache_bytes = 0;
+    }
+    size_t freed = 0;
+    while (list) {
+        GcLargeObj* nxt = list->next;
+        freed += list->map_size;
+        ::munmap(list, list->map_size);
+        list = nxt;
+    }
+    return freed;
+}
 
 __attribute__((noinline))
 void gc_scrub_below_frame() {
@@ -1682,6 +1726,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
     }
 
     if (!stopped_all) {
+        if (forced) gc_flush_large_cache(g);
         return;
     }
 
@@ -1784,7 +1829,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
                 auto* r = static_cast<McjRefObj*>(g.marked_weaks.data[i]);
                 if (r->kind != McjRefObj::KIND_SOFT) continue;
                 McjObj* target = r->referent.load(std::memory_order_relaxed);
-                if (target && (target->gc_bits & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
+                if (target && (target->gc_bits_load() & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
                     has_unmarked_soft = true;
                     break;
                 }
@@ -1823,7 +1868,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
                     auto* r = static_cast<McjRefObj*>(g.marked_weaks.data[scan_idx++]);
                     if (r->kind != McjRefObj::KIND_SOFT) continue;
                     McjObj* target = r->referent.load(std::memory_order_relaxed);
-                    if (target && (target->gc_bits & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
+                    if (target && (target->gc_bits_load() & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
                         visitor.visit_nonnull(target);
                     }
                 }
@@ -1836,7 +1881,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         for (size_t i = 0; i < g.marked_weaks.len; ++i) {
             auto* r = static_cast<McjRefObj*>(g.marked_weaks.data[i]);
             McjObj* target = r->referent.load(std::memory_order_relaxed);
-            if (target && (target->gc_bits & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
+            if (target && (target->gc_bits_load() & MCJ_GC_MANAGED) && !mcj_rt_internal::gc_is_live(target)) {
                 r->referent.store(nullptr, std::memory_order_relaxed);
                 // Defer ReferenceQueue insertion until after STW resume (never lock queue mutex in STW).
                 if (r->queue && r->state.load(std::memory_order_relaxed) == McjRefObj::STATE_ACTIVE) {
@@ -1852,7 +1897,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
 
     // 8. Clear temporary MCJ_GC_MARKED on unmanaged objects
     for (size_t i = 0; i < g.marked_unmanaged.len; ++i) {
-        g.marked_unmanaged.data[i]->gc_bits &= ~MCJ_GC_MARKED;
+        g.marked_unmanaged.data[i]->gc_bits_clear_stw(MCJ_GC_MARKED);
     }
 
     // 9. Sweep slabs: rebuild partial/full/draining lists in one pass
@@ -2052,6 +2097,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
     }
     flush_ready_slabs();
     const size_t large_cache_cap = forced ? 0u : gc_large_cache_cap(g);
+    const size_t large_cache_max_obj = forced ? 0u : gc_large_cache_max_obj(g);
     for (size_t i = 0; i < g.pending_large_dtors.len; ++i) {
         GcLargeObj* dead_lo = g.pending_large_dtors.data[i];
         if (dead_lo->needs_dtor) {
@@ -2059,7 +2105,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         }
         size_t msz = dead_lo->map_size;
         bool cached = false;
-        if (msz <= kMaxCachedLargeObjBytes && msz <= large_cache_cap) {
+        if (msz <= large_cache_max_obj && msz <= large_cache_cap) {
             bool room = false;
             {
                 std::lock_guard<std::mutex> hlk(g.heap_mu);
@@ -2217,7 +2263,7 @@ void gc_print_stats_if_enabled() {
 namespace mcj_rt_internal {
 bool gc_is_live(McjObj* obj) {
     if (!obj) return false;
-    if ((obj->gc_bits & MCJ_GC_PINNED) != 0) return true;
+    if ((obj->gc_bits_load() & MCJ_GC_PINNED) != 0) return true;
     GcGlobal& g = gc_global();
     uintptr_t w = reinterpret_cast<uintptr_t>(obj);
     if (g.radix.test(w)) {
@@ -2325,7 +2371,8 @@ void* mcj_gc_alloc_slow(size_t size) {
         if (size > SIZE_MAX - sizeof(GcLargeObj) - 4096u) gc_throw_oom();
         size_t map_sz = (sizeof(GcLargeObj) + size + 4095u) & ~size_t(4095u);
         void* p = MAP_FAILED;
-        if (map_sz <= kMaxCachedLargeObjBytes) {
+        const size_t large_cache_max_obj = gc_large_cache_max_obj(g);
+        if (map_sz <= large_cache_max_obj) {
             size_t max_ok = map_sz + (map_sz >> 2);
             if (max_ok < map_sz) max_ok = SIZE_MAX;
             GcLockDeferSafe hlk(g.heap_mu);
@@ -2351,6 +2398,9 @@ void* mcj_gc_alloc_slow(size_t size) {
         if (p == MAP_FAILED) {
             p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         }
+        if (p == MAP_FAILED && gc_flush_large_cache(g) > 0u) {
+            p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        }
         if (p == MAP_FAILED && cur_d <= 1u && g.enabled && std::uncaught_exceptions() == 0) {
             if (cur_d == 1u) {
                 std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -2361,6 +2411,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                 __atomic_store_n(&g_mcj_gc_tls.defer_depth, 1u, __ATOMIC_RELAXED);
                 std::atomic_signal_fence(std::memory_order_seq_cst);
             }
+            gc_flush_large_cache(g);
             p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         }
         if (p == MAP_FAILED) gc_throw_oom();
@@ -2560,7 +2611,7 @@ void mcj_gc_abort_raw(void* mem, size_t size) {
 }
 
 void mcj_gc_mark_needs_dtor(McjObj* obj) {
-    if (!obj || (obj->gc_bits & MCJ_GC_MANAGED) == 0u) return;
+    if (!obj || (obj->gc_bits_load() & MCJ_GC_MANAGED) == 0u) return;
     GcGlobal& g = gc_global();
     uintptr_t w = reinterpret_cast<uintptr_t>(obj);
     if (g.radix.test(w)) {
@@ -2593,13 +2644,13 @@ void mcj_gc_record_external_bytes(size_t bytes) {
 }
 
 void mcj_gc_register_object(McjObj* obj, size_t /*approx_bytes*/) {
-    if (obj) obj->gc_bits |= MCJ_GC_MANAGED;
+    if (obj) obj->gc_bits_fetch_or(MCJ_GC_MANAGED, std::memory_order_relaxed);
 }
 
 void mcj_gc_pin_object(McjObj* obj) {
     if (!obj) return;
     McjObj* volatile keep = obj;
-    uint32_t prev = __atomic_fetch_or(&obj->gc_bits, MCJ_GC_PINNED, __ATOMIC_ACQ_REL);
+    uint32_t prev = obj->gc_bits_fetch_or(MCJ_GC_PINNED, std::memory_order_acq_rel);
     if ((prev & MCJ_GC_PINNED) == 0) {
         GcGlobal& g = gc_global();
         std::lock_guard<std::mutex> hlk(g.heap_mu);
@@ -2678,7 +2729,7 @@ double mcj_drem(double a, double b) { return std::fmod(a, b); }
 // Thin-lock monitor: fast uncontended CAS on owner (non-zero monotonic tid,
 // never recycled), brief adaptive spin on contention, and waiter-gated
 // mutex/condvar sleep so uncontended exits avoid mutex and futex_wake.
-struct McjMonitor {
+struct alignas(16) McjMonitor {
 #if defined(__linux__) || defined(__ANDROID__)
     // Single-word futex mutex + private counting semaphore (Go sync.Mutex style):
     // bit 0 = locked, bit 1 = woken/active spinner holds wakeup token, bits 2..31 = waiters.
@@ -2732,11 +2783,14 @@ static inline bool mon_gc_stw_active() noexcept {
 }
 
 static McjMonitor* get_or_create_monitor(McjObj* obj) {
-    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    static_assert(alignof(McjMonitor) >= 16 &&
+                  alignof(McjMonitor) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+                  "McjMonitor must be 16-byte aligned without over-aligned new");
+    McjMonitor* m = obj->monitor_load(std::memory_order_acquire);
     if (m) return m;
     auto* fresh = new McjMonitor();
-    McjMonitor* expected = nullptr;
-    if (obj->monitor.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+    McjMonitor* installed = obj->monitor_try_install(fresh);
+    if (installed == fresh) {
 #if MCJ_GC_MODE == 0
         arena_record_monitor(fresh);
 #else
@@ -2745,7 +2799,7 @@ static McjMonitor* get_or_create_monitor(McjObj* obj) {
         return fresh;
     }
     delete fresh;
-    return expected;
+    return installed;
 }
 
 #if defined(__linux__) || defined(__ANDROID__)
@@ -2924,7 +2978,7 @@ void mcj_monitorenter(McjObj* obj) {
 void mcj_monitorexit(McjObj* obj) {
     mcj_check_null(obj);
     McjGcKeep _ko(obj);
-    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    McjMonitor* m = obj->monitor_load(std::memory_order_acquire);
     const uint64_t self = current_mon_tid();
     if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) [[unlikely]] {
         mcj_throw_illegal_monitor_state("current thread is not owner");
@@ -2945,7 +2999,7 @@ void mcj_monitorexit(McjObj* obj) {
 bool mcj_monitor_is_held_by_current_thread(McjObj* obj) {
     if (!obj) return false;
     McjGcKeep _ko(obj);
-    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    McjMonitor* m = obj->monitor_load(std::memory_order_acquire);
     return m && m->owner.load(std::memory_order_relaxed) == current_mon_tid();
 }
 
@@ -2981,7 +3035,7 @@ void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
     if (timeout_ms < 0) mcj_throw_iae("timeout value is negative");
     if (nanos < 0 || nanos > 999999) mcj_throw_iae("nanosecond timeout value out of range");
 
-    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    McjMonitor* m = obj->monitor_load(std::memory_order_acquire);
     const uint64_t self = current_mon_tid();
     if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) {
         mcj_throw_illegal_monitor_state("current thread is not owner");
@@ -3060,7 +3114,7 @@ void mcj_object_wait(McjObj* obj, int64_t timeout_ms, int32_t nanos) {
 void mcj_object_notify(McjObj* obj) {
     mcj_check_null(obj);
     McjGcKeep _ko(obj);
-    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    McjMonitor* m = obj->monitor_load(std::memory_order_acquire);
     const uint64_t self = current_mon_tid();
     if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) {
         mcj_throw_illegal_monitor_state("current thread is not owner");
@@ -3076,7 +3130,7 @@ void mcj_object_notify(McjObj* obj) {
 void mcj_object_notify_all(McjObj* obj) {
     mcj_check_null(obj);
     McjGcKeep _ko(obj);
-    McjMonitor* m = obj->monitor.load(std::memory_order_acquire);
+    McjMonitor* m = obj->monitor_load(std::memory_order_acquire);
     const uint64_t self = current_mon_tid();
     if (!m || m->owner.load(std::memory_order_relaxed) != self || m->recursion_count == 0) {
         mcj_throw_illegal_monitor_state("current thread is not owner");
@@ -3195,7 +3249,7 @@ static int32_t resolve_line_for_pc(const McjMethodMeta* meta, int32_t pc) {
 // 5. McjObj Default Methods
 // ===========================================================================
 McjObj::~McjObj() {
-    McjMonitor* m = monitor.exchange(nullptr, std::memory_order_acq_rel);
+    McjMonitor* m = monitor_take_dtor();
     if (m) {
         wait_queue().erase(m);
         delete m;
