@@ -2412,6 +2412,7 @@ void AotContext::analyze_unwind_frames() {
     // ensures every cycle crossing the hub executes a guard with a real frame
     // regardless of inlining. Both guarded and split hubs are removed from G'.
     constexpr size_t kMaxSplitOut = 128;
+    constexpr size_t kMaxObjSplitOut = 512;
     constexpr size_t kMaxSplitLambdas = 32;
     split_vdisp_.assign(n_vdisp, 0);
     if (!uses_proxy_) {
@@ -2436,6 +2437,10 @@ void AotContext::analyze_unwind_frames() {
             }
             const size_t n_lams = lams ? lams->size() : 0;
             if (n_lams > kMaxSplitLambdas) continue;
+            const bool is_obj_hash_eq = vk.scope_pkg.empty() &&
+                ((vk.name == "hashCode" && vk.desc == "()I") ||
+                 (vk.name == "equals" && vk.desc == "(Ljava/lang/Object;)Z"));
+            const size_t max_out = is_obj_hash_eq ? kMaxObjSplitOut : kMaxSplitOut;
             const uint32_t vn = n_methods + vi;
             const uint32_t sid1 = scc1[vn];
             intra_m.clear();
@@ -2445,7 +2450,7 @@ void AotContext::analyze_unwind_frames() {
                 uint32_t v = find_method_id(def, sig.name, sig.desc);
                 if (v == UINT32_MAX || scc1[v] != sid1) return;
                 if (std::find(intra_m.begin(), intra_m.end(), v) != intra_m.end()) return;
-                if (intra_m.size() + n_lams >= kMaxSplitOut) {
+                if (intra_m.size() + n_lams >= max_out) {
                     ok = false;
                     return;
                 }

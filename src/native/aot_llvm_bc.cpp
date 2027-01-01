@@ -673,6 +673,8 @@ std::string llvm_direct_ci_sym(const AotContext& ctx, const std::string& name) {
         std::string_view("ZBCSIJFD").find(name[1]) != std::string_view::npos) {
         return std::string("MCJ_CLS_ARR_") + name[1];
     }
+    if (name == "[Ljava/lang/Object;") return "MCJ_CLS_ARR_OBJECT";
+    if (name == "[Ljava/lang/String;") return "MCJ_CLS_ARR_STRING";
     if (const auto* bc = ctx.find_builtin_class(name)) {
         if (!bc->ci_sym.empty()) return bc->ci_sym;
     }
@@ -1105,23 +1107,188 @@ bool emit_class_test_at(LlvmTuEmitter& em, const AotContext& ctx,
     return true;
 }
 
-// Inline null / exact-class checkcast fast path; mcjc_checkcast returns obj unchanged on success.
-void emit_direct_checkcast(LlvmTuEmitter& em, uint32_t off_obj_klass,
-                           const std::string& obj, const std::string& ci,
-                           const std::string& lp) {
+// Verified positive-only MCJ_CID_* bitsets for common builtin interfaces
+// (matching McjBuiltinCid in src/native/runtime/mcj_rt.h). Misses still fall
+// back to mcjc_checkcast / mcjc_instanceof for user subclasses or mismatches.
+bool builtin_iface_cid_set(std::string_view cn, int32_t& base_out, uint64_t& mask_out,
+                           int32_t& extra1_out, int32_t& extra2_out) {
+    constexpr auto b = [](int32_t cid, int32_t base) -> uint64_t {
+        return uint64_t{1} << static_cast<unsigned>(cid - base);
+    };
+    extra1_out = -1;
+    extra2_out = -1;
+    if (cn == "java/util/Set") {
+        base_out = 222;
+        mask_out = b(222, 222) | b(223, 222) | b(224, 222) |
+                   b(253, 222) | b(254, 222) | b(255, 222);
+        extra1_out = 421; // MCJ_CID_ENUM_SET
+        extra2_out = 557; // MCJ_CID_CHM_KEY_SET_VIEW
+        return true;
+    }
+    if (cn == "java/util/List") {
+        base_out = 221;
+        mask_out = b(221, 221) | b(240, 221) | b(241, 221) | b(243, 221) | b(244, 221);
+        return true;
+    }
+    if (cn == "java/util/Map") {
+        base_out = 227;
+        mask_out = b(227, 227) | b(228, 227) | b(229, 227) |
+                   b(246, 227) | b(247, 227) | b(248, 227) | b(249, 227) |
+                   b(250, 227) | b(251, 227) | b(252, 227);
+        extra1_out = 367; // MCJ_CID_CONCURRENT_HASHMAP
+        extra2_out = 453; // MCJ_CID_ENUM_MAP
+        return true;
+    }
+    if (cn == "java/util/Collection") {
+        base_out = 220;
+        mask_out = b(220, 220) | b(221, 220) | b(222, 220) | b(223, 220) |
+                   b(224, 220) | b(225, 220) | b(226, 220) |
+                   b(240, 220) | b(241, 220) | b(242, 220) | b(243, 220) |
+                   b(244, 220) | b(245, 220) | b(253, 220) | b(254, 220) | b(255, 220);
+        extra1_out = 421; // MCJ_CID_ENUM_SET
+        extra2_out = 557; // MCJ_CID_CHM_KEY_SET_VIEW
+        return true;
+    }
+    if (cn == "java/util/Map$Entry") {
+        base_out = 230;
+        mask_out = b(230, 230) | b(256, 230);
+        extra1_out = 550; // MCJ_CID_SIMPLE_IMMUTABLE_ENTRY
+        return true;
+    }
+    return false;
+}
+
+std::string emit_cid_set_match(LlvmTuEmitter& em, const std::string& cid,
+                               int32_t base, uint64_t mask, int32_t extra1, int32_t extra2) {
+    std::string off = em.next_reg(), in_r = em.next_reg(), sh32 = em.next_reg();
+    std::string sh64 = em.next_reg(), shifted = em.next_reg(), bit = em.next_reg(), hit = em.next_reg();
+    em.body() << "  " << off << " = sub i32 " << cid << ", " << base << "\n"
+              << "  " << in_r << " = icmp ult i32 " << off << ", 64\n"
+              << "  " << sh32 << " = and i32 " << off << ", 63\n"
+              << "  " << sh64 << " = zext i32 " << sh32 << " to i64\n"
+              << "  " << shifted << " = lshr i64 " << mask << ", " << sh64 << "\n"
+              << "  " << bit << " = trunc i64 " << shifted << " to i1\n"
+              << "  " << hit << " = select i1 " << in_r << ", i1 " << bit << ", i1 false\n";
+    if (extra1 >= 0) {
+        std::string e1 = em.next_reg(), h1 = em.next_reg();
+        em.body() << "  " << e1 << " = icmp eq i32 " << cid << ", " << extra1 << "\n"
+                  << "  " << h1 << " = or i1 " << hit << ", " << e1 << "\n";
+        hit = h1;
+    }
+    if (extra2 >= 0) {
+        std::string e2 = em.next_reg(), h2 = em.next_reg();
+        em.body() << "  " << e2 << " = icmp eq i32 " << cid << ", " << extra2 << "\n"
+                  << "  " << h2 << " = or i1 " << hit << ", " << e2 << "\n";
+        hit = h2;
+    }
+    return hit;
+}
+
+// Inline 1-D object-array checkcast/instanceof using obj->klass->component_type
+// so mcjc_array_class stays off the hot path (and Object[] matches all ref arrays).
+bool emit_array_class_test_at(LlvmTuEmitter& em, const AotContext& ctx,
+                              uint32_t off_obj_klass, const std::string& cn,
+                              const std::string& obj, const std::string& slot,
+                              bool cast, const std::string& lp) {
+    if (ctx.is_plugin() || cn.size() < 4 || cn[0] != '[' || cn[1] != 'L' || cn.back() != ';') return false;
+    if (cn == "[Ljava/lang/String;") return false; // handled via single-load MCJ_CLS_ARR_STRING
+    std::string elem = cn.substr(2, cn.size() - 3);
+    std::string elem_sym = llvm_direct_ci_sym(ctx, elem);
+    if (elem_sym.empty()) return false;
     std::string id = std::to_string(em.next_tu_id());
-    std::string bb_chk = "cc_chk_" + id, bb_miss = "cc_miss_" + id, bb_done = "cc_done_" + id;
-    std::string is_null = em.next_reg(), kp = em.next_reg();
-    std::string klass = em.next_reg(), eq = em.next_reg();
+    std::string bb_chk = "act_chk_" + id, bb_miss = "act_miss_" + id, bb_done = "act_done_" + id;
+    if (!cast) store_slot(em, slot, "I", "0");
+    std::string is_null = em.next_reg();
     em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
               << "  br i1 " << is_null << ", label %" << bb_done << ", label %" << bb_chk << "\n"
-              << bb_chk << ":\n"
-              << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
+              << bb_chk << ":\n";
+    std::string kp = em.next_reg(), klass = em.next_reg(), cp = em.next_reg(), comp = em.next_reg();
+    em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
               << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
-              << "  " << eq << " = icmp eq ptr " << klass << ", " << ci << "\n"
-              << "  br i1 " << eq << ", label %" << bb_done << ", label %" << bb_miss
-              << em.cold_edge(false) << "\n"
-              << bb_miss << ":\n";
+              << "  " << cp << " = getelementptr inbounds %McjClassInfo, ptr " << klass << ", i32 0, i32 7\n"
+              << "  " << comp << " = load ptr, ptr " << cp << ", align 8" << em.immutable_load() << "\n";
+    if (elem == "java/lang/Object") {
+        std::string bb_pk = "act_pk_" + id;
+        std::string has_comp = em.next_reg(), pkp = em.next_reg(), pk = em.next_reg(), is_ref = em.next_reg();
+        em.body() << "  " << has_comp << " = icmp ne ptr " << comp << ", null\n"
+                  << "  br i1 " << has_comp << ", label %" << bb_pk << ", label %" << (cast ? bb_miss : bb_done) << "\n"
+                  << bb_pk << ":\n"
+                  << "  " << pkp << " = getelementptr inbounds %McjClassInfo, ptr " << comp << ", i32 0, i32 10\n"
+                  << "  " << pk << " = load i8, ptr " << pkp << ", align 1" << em.immutable_load() << "\n"
+                  << "  " << is_ref << " = icmp eq i8 " << pk << ", 0\n";
+        if (cast) {
+            em.body() << "  br i1 " << is_ref << ", label %" << bb_done << ", label %" << bb_miss
+                      << em.cold_edge(false) << "\n" << bb_miss << ":\n";
+            std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
+            em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
+            llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
+            em.body() << "  br label %" << bb_done << "\n" << bb_done << ":\n";
+        } else {
+            std::string r = em.next_reg();
+            em.body() << "  " << r << " = zext i1 " << is_ref << " to i32\n";
+            store_slot(em, slot, "I", r);
+            em.body() << "  br label %" << bb_done << "\n" << bb_done << ":\n";
+        }
+        return true;
+    }
+    em.decl_global(elem_sym, "%McjClassInfo", !ctx.find_class(elem));
+    std::string eq = em.next_reg();
+    em.body() << "  " << eq << " = icmp eq ptr " << comp << ", @" << elem_sym << "\n";
+    if (cast) {
+        em.body() << "  br i1 " << eq << ", label %" << bb_done << ", label %" << bb_miss
+                  << em.cold_edge(false) << "\n" << bb_miss << ":\n";
+        std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
+        em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
+        llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
+    } else {
+        const bool exact = (!ctx.open_world && ctx.class_range(elem).count == 1) ||
+                           ctx.is_final_builtin_class(elem);
+        if (exact) {
+            std::string r = em.next_reg();
+            em.body() << "  " << r << " = zext i1 " << eq << " to i32\n";
+            store_slot(em, slot, "I", r);
+        } else {
+            store_slot(em, slot, "I", "1");
+            em.body() << "  br i1 " << eq << ", label %" << bb_done << ", label %" << bb_miss << "\n"
+                      << bb_miss << ":\n";
+            std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
+            em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr", false, false, true);
+            store_slot(em, slot, "I",
+                       llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp, false, true));
+        }
+    }
+    em.body() << "  br label %" << bb_done << "\n" << bb_done << ":\n";
+    return true;
+}
+
+// Inline null / exact-class (or builtin-interface CID-bitset) checkcast fast path;
+// mcjc_checkcast returns obj unchanged on success.
+void emit_direct_checkcast(LlvmTuEmitter& em, const AotContext& ctx,
+                           uint32_t off_obj_klass, uint32_t off_ci_cls_id,
+                           const std::string& cn, const std::string& obj,
+                           const std::string& ci, const std::string& lp) {
+    std::string id = std::to_string(em.next_tu_id());
+    std::string bb_chk = "cc_chk_" + id, bb_miss = "cc_miss_" + id, bb_done = "cc_done_" + id;
+    std::string is_null = em.next_reg();
+    em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
+              << "  br i1 " << is_null << ", label %" << bb_done << ", label %" << bb_chk << "\n"
+              << bb_chk << ":\n";
+    int32_t base = 0, extra1 = -1, extra2 = -1;
+    uint64_t mask = 0;
+    if (!ctx.is_plugin() && builtin_iface_cid_set(cn, base, mask, extra1, extra2)) {
+        std::string cid = emit_class_id_at(em, off_obj_klass, off_ci_cls_id, obj);
+        std::string hit = emit_cid_set_match(em, cid, base, mask, extra1, extra2);
+        em.body() << "  br i1 " << hit << ", label %" << bb_done << ", label %" << bb_miss << "\n"
+                  << bb_miss << ":\n";
+    } else {
+        std::string kp = em.next_reg(), klass = em.next_reg(), eq = em.next_reg();
+        em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
+                  << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
+                  << "  " << eq << " = icmp eq ptr " << klass << ", " << ci << "\n"
+                  << "  br i1 " << eq << ", label %" << bb_done << ", label %" << bb_miss
+                  << em.cold_edge(false) << "\n"
+                  << bb_miss << ":\n";
+    }
     em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
     llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
     em.body() << "  br label %" << bb_done << "\n"
@@ -1129,9 +1296,10 @@ void emit_direct_checkcast(LlvmTuEmitter& em, uint32_t off_obj_klass,
 }
 
 void emit_direct_instanceof(LlvmTuEmitter& em, const AotContext& ctx,
-                            uint32_t off_obj_klass, const std::string& cn,
-                            const std::string& obj, const std::string& ci,
-                            const std::string& slot, const std::string& lp) {
+                            uint32_t off_obj_klass, uint32_t off_ci_cls_id,
+                            const std::string& cn, const std::string& obj,
+                            const std::string& ci, const std::string& slot,
+                            const std::string& lp) {
     if (cn == "java/lang/Object") {
         std::string nn = em.next_reg(), r = em.next_reg();
         em.body() << "  " << nn << " = icmp ne ptr " << obj << ", null\n"
@@ -1139,7 +1307,8 @@ void emit_direct_instanceof(LlvmTuEmitter& em, const AotContext& ctx,
         store_slot(em, slot, "I", r);
         return;
     }
-    const bool is_final = ctx.is_final_builtin_class(cn) || (cn.size() == 2 && cn[0] == '[');
+    const bool is_final = ctx.is_final_builtin_class(cn) || (cn.size() == 2 && cn[0] == '[') ||
+                          cn == "[Ljava/lang/String;";
     std::string id = std::to_string(em.next_tu_id());
     std::string bb_chk = "iof_chk_" + id, bb_done = "iof_done_" + id;
     store_slot(em, slot, "I", "0");
@@ -1147,6 +1316,22 @@ void emit_direct_instanceof(LlvmTuEmitter& em, const AotContext& ctx,
     em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
               << "  br i1 " << is_null << ", label %" << bb_done << ", label %" << bb_chk << "\n"
               << bb_chk << ":\n";
+    int32_t base = 0, extra1 = -1, extra2 = -1;
+    uint64_t mask = 0;
+    if (!is_final && !ctx.is_plugin() && builtin_iface_cid_set(cn, base, mask, extra1, extra2)) {
+        std::string cid = emit_class_id_at(em, off_obj_klass, off_ci_cls_id, obj);
+        std::string hit = emit_cid_set_match(em, cid, base, mask, extra1, extra2);
+        std::string bb_miss = "iof_miss_" + id;
+        store_slot(em, slot, "I", "1");
+        em.body() << "  br i1 " << hit << ", label %" << bb_done << ", label %" << bb_miss << "\n"
+                  << bb_miss << ":\n";
+        em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr", false, false, true);
+        store_slot(em, slot, "I",
+                   llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp, false, true));
+        em.body() << "  br label %" << bb_done << "\n"
+                  << bb_done << ":\n";
+        return;
+    }
     std::string kp = em.next_reg(), klass = em.next_reg(), eq = em.next_reg();
     em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
               << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
@@ -1268,6 +1453,11 @@ std::string llvm_emit_type_adapt(LlvmTuEmitter& em, const AotContext& ctx,
     // Reference -> Reference
     if (to_desc == "Ljava/lang/Object;") return val_reg;
     std::string target = desc_to_internal_type(to_desc);
+    if (ctx.opts.inline_fast_ops && !ctx.open_world &&
+        emit_array_class_test_at(em, ctx, kDefaultOffObjKlass, target, val_reg, "", true, unwind_lpad)) {
+        ctx.stats.inline_casts.fetch_add(1, std::memory_order_relaxed);
+        return val_reg;
+    }
     if (ctx.opts.inline_fast_ops && !ctx.open_world && !llvm_direct_ci_sym(ctx, target).empty()) {
         std::string from_cls = desc_to_internal_type(from_desc);
         if (!from_cls.empty() && from_cls[0] != '[' &&
@@ -1280,7 +1470,8 @@ std::string llvm_emit_type_adapt(LlvmTuEmitter& em, const AotContext& ctx,
         ctx.stats.inline_casts.fetch_add(1, std::memory_order_relaxed);
         if (!emit_class_test_at(em, ctx, kDefaultOffObjKlass, kDefaultOffCiClsId,
                                 target, val_reg, ci, "", true, unwind_lpad)) {
-            emit_direct_checkcast(em, kDefaultOffObjKlass, val_reg, ci, unwind_lpad);
+            emit_direct_checkcast(em, ctx, kDefaultOffObjKlass, kDefaultOffCiClsId,
+                                  target, val_reg, ci, unwind_lpad);
         }
         return val_reg;
     }
@@ -2382,22 +2573,472 @@ std::string emit_jni_call(LlvmTuEmitter& em, const AotContext& ctx, const Parsed
 // methods so null, bounds, divide-by-zero, and slow array-store paths stay cold.
 constexpr int32_t kMcjCidArrZ = 40; // MCJ_CID_ARR_Z in src/native/runtime/mcj_rt.h
 
+enum class PrimArrKind : uint8_t { Uninit = 0, Null = 1, Byte = 2, Bool = 3, Conflict = 4 };
+
+PrimArrKind join_prim_arr(PrimArrKind a, PrimArrKind b) {
+    if (a == b) return a;
+    if (a == PrimArrKind::Uninit) return b;
+    if (b == PrimArrKind::Uninit) return a;
+    if (a == PrimArrKind::Null) return b;
+    if (b == PrimArrKind::Null) return a;
+    return PrimArrKind::Conflict;
+}
+
+PrimArrKind desc_prim_arr(std::string_view d) {
+    if (d == "[B") return PrimArrKind::Byte;
+    if (d == "[Z") return PrimArrKind::Bool;
+    return PrimArrKind::Conflict;
+}
+
+// Intra-method forward dataflow distinguishing statically known byte[] vs boolean[]
+// for shared baload (0x33) and bastore (0x54) opcodes. Returns empty on bailout or
+// when no baload/bastore exists; callers treat missing/Uninit/Null/Conflict as unknown.
+std::vector<PrimArrKind> analyze_prim_array_kinds(const ParsedClass& cls,
+                                                  const ParsedMethod& m,
+                                                  const std::vector<std::string>& params,
+                                                  const std::vector<int>& depth,
+                                                  const std::set<size_t>& label_pcs,
+                                                  int nloc, int nstack) {
+    const auto& bc = m.code.bytecode;
+    bool has_ba = false;
+    for (size_t pc = 0; pc < bc.size();) {
+        size_t len = aot_jvm_insn_len(bc, pc);
+        if (!len || pc + len > bc.size()) return {};
+        if (depth[pc] >= 0) {
+            uint8_t op = bc[pc];
+            if (op == 0x33 || op == 0x54) has_ba = true;
+            if (op == 0xA8 || op == 0xA9 || op == 0xC9 ||
+                (op == 0xC4 && pc + 1 < bc.size() && bc[pc + 1] == 0xA9)) {
+                return {};
+            }
+        }
+        pc += len;
+    }
+    if (!has_ba || nloc <= 0 || nstack <= 0) return {};
+    const size_t stride = static_cast<size_t>(nloc + nstack);
+    if (stride * label_pcs.size() > 4000000u) return {};
+
+    struct BlockState {
+        std::vector<PrimArrKind> locals;
+        std::vector<PrimArrKind> stack;
+        int sp = 0;
+        bool in_q = false;
+    };
+    std::unordered_map<size_t, BlockState> states;
+    states.reserve(label_pcs.size());
+    std::queue<size_t> work;
+    std::vector<PrimArrKind> arr_kind(bc.size(), PrimArrKind::Uninit);
+
+    auto merge_into = [&](size_t target, int sp, const std::vector<PrimArrKind>& loc,
+                          const std::vector<PrimArrKind>& stk, bool is_ex) -> bool {
+        if (target >= bc.size() || depth[target] != sp || sp < 0 || sp > nstack) return false;
+        auto [it, inserted] = states.try_emplace(target);
+        BlockState& st = it->second;
+        bool changed = inserted;
+        if (inserted) {
+            st.sp = sp;
+            st.locals = loc;
+            st.stack.assign(static_cast<size_t>(sp), PrimArrKind::Conflict);
+            if (!is_ex) {
+                for (int i = 0; i < sp; ++i) st.stack[static_cast<size_t>(i)] = stk[static_cast<size_t>(i)];
+            }
+        } else {
+            for (int i = 0; i < nloc; ++i) {
+                PrimArrKind j = join_prim_arr(st.locals[static_cast<size_t>(i)], loc[static_cast<size_t>(i)]);
+                if (j != st.locals[static_cast<size_t>(i)]) {
+                    st.locals[static_cast<size_t>(i)] = j;
+                    changed = true;
+                }
+            }
+            if (!is_ex) {
+                for (int i = 0; i < sp; ++i) {
+                    PrimArrKind j = join_prim_arr(st.stack[static_cast<size_t>(i)], stk[static_cast<size_t>(i)]);
+                    if (j != st.stack[static_cast<size_t>(i)]) {
+                        st.stack[static_cast<size_t>(i)] = j;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (changed && !st.in_q) {
+            st.in_q = true;
+            work.push(target);
+        }
+        return true;
+    };
+
+    std::vector<PrimArrKind> init_loc(static_cast<size_t>(nloc), PrimArrKind::Uninit);
+    int li = 0;
+    if (!(m.access_flags & ACC_STATIC)) {
+        if (li < nloc) init_loc[static_cast<size_t>(li)] = PrimArrKind::Conflict;
+        ++li;
+    }
+    for (const auto& pd : params) {
+        bool wide = is_wide_desc(pd);
+        if (li < nloc) init_loc[static_cast<size_t>(li)] = wide ? PrimArrKind::Conflict : desc_prim_arr(pd);
+        if (wide && li + 1 < nloc) init_loc[static_cast<size_t>(li + 1)] = PrimArrKind::Conflict;
+        li += wide ? 2 : 1;
+    }
+    std::vector<PrimArrKind> empty_stk;
+    if (!merge_into(0, 0, init_loc, empty_stk, false)) return {};
+
+    std::vector<PrimArrKind> loc(static_cast<size_t>(nloc));
+    std::vector<PrimArrKind> stk(static_cast<size_t>(nstack));
+    const bool has_ex = !m.code.exceptions.empty();
+    size_t steps = 0;
+    const size_t max_steps = std::max<size_t>(bc.size() * 64u, 65536u);
+
+    auto set_loc = [&](int idx, PrimArrKind k) -> bool {
+        if (idx < 0 || idx >= nloc) return false;
+        loc[static_cast<size_t>(idx)] = k;
+        return true;
+    };
+    auto get_loc = [&](int idx, PrimArrKind& out) -> bool {
+        if (idx < 0 || idx >= nloc) return false;
+        out = loc[static_cast<size_t>(idx)];
+        return true;
+    };
+
+    while (!work.empty()) {
+        size_t bpc = work.front();
+        work.pop();
+        auto& st = states[bpc];
+        st.in_q = false;
+        int sp = st.sp;
+        std::copy(st.locals.begin(), st.locals.end(), loc.begin());
+        for (int i = 0; i < sp; ++i) stk[static_cast<size_t>(i)] = st.stack[static_cast<size_t>(i)];
+
+        size_t pc = bpc;
+        while (pc < bc.size()) {
+            if (++steps > max_steps) return {};
+            if (pc != bpc && label_pcs.contains(pc)) {
+                if (!merge_into(pc, sp, loc, stk, false)) return {};
+                break;
+            }
+            if (depth[pc] != sp) return {};
+            size_t len = aot_jvm_insn_len(bc, pc);
+            if (!len || pc + len > bc.size()) return {};
+            if (has_ex) {
+                for (const auto& ex : m.code.exceptions) {
+                    if (pc >= ex.start_pc && pc < ex.end_pc) {
+                        if (!merge_into(ex.handler_pc, 1, loc, empty_stk, true)) return {};
+                    }
+                }
+            }
+            uint8_t op = bc[pc];
+            auto push1 = [&](PrimArrKind k) -> bool {
+                if (sp >= nstack) return false;
+                stk[static_cast<size_t>(sp++)] = k;
+                return true;
+            };
+            auto push2_c = [&]() -> bool {
+                if (sp + 1 >= nstack) return false;
+                stk[static_cast<size_t>(sp++)] = PrimArrKind::Conflict;
+                stk[static_cast<size_t>(sp++)] = PrimArrKind::Conflict;
+                return true;
+            };
+            auto pop_n = [&](int n) -> bool {
+                if (sp < n) return false;
+                sp -= n;
+                return true;
+            };
+            bool ft = true;
+            switch (op) {
+                case 0x00: break;
+                case 0x01: if (!push1(PrimArrKind::Null)) return {}; break;
+                case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+                case 0x0B: case 0x0C: case 0x0D: case 0x10: case 0x11: case 0x12: case 0x13:
+                case 0x15: case 0x17:
+                case 0x1A: case 0x1B: case 0x1C: case 0x1D:
+                case 0x22: case 0x23: case 0x24: case 0x25: case 0xBB:
+                    if (!push1(PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x09: case 0x0A: case 0x0E: case 0x0F: case 0x14:
+                case 0x16: case 0x18:
+                case 0x1E: case 0x1F: case 0x20: case 0x21:
+                case 0x26: case 0x27: case 0x28: case 0x29:
+                    if (!push2_c()) return {};
+                    break;
+                case 0x19: {
+                    PrimArrKind k;
+                    if (!get_loc(bc[pc + 1], k) || !push1(k)) return {};
+                    break;
+                }
+                case 0x2A: case 0x2B: case 0x2C: case 0x2D: {
+                    PrimArrKind k;
+                    if (!get_loc(op - 0x2A, k) || !push1(k)) return {};
+                    break;
+                }
+                case 0x33:
+                    if (sp < 2) return {};
+                    arr_kind[pc] = join_prim_arr(arr_kind[pc], stk[static_cast<size_t>(sp - 2)]);
+                    [[fallthrough]];
+                case 0x2E: case 0x30: case 0x32: case 0x34: case 0x35:
+                    if (!pop_n(2) || !push1(PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x2F: case 0x31:
+                    if (!pop_n(2) || !push2_c()) return {};
+                    break;
+                case 0x36: case 0x38:
+                    if (!pop_n(1) || !set_loc(bc[pc + 1], PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x37: case 0x39:
+                    if (!pop_n(2) || !set_loc(bc[pc + 1], PrimArrKind::Conflict) ||
+                        !set_loc(bc[pc + 1] + 1, PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x3A:
+                    if (sp < 1 || !set_loc(bc[pc + 1], stk[static_cast<size_t>(sp - 1)])) return {};
+                    --sp; break;
+                case 0x3B: case 0x3C: case 0x3D: case 0x3E:
+                    if (!pop_n(1) || !set_loc(op - 0x3B, PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x3F: case 0x40: case 0x41: case 0x42:
+                    if (!pop_n(2) || !set_loc(op - 0x3F, PrimArrKind::Conflict) ||
+                        !set_loc(op - 0x3F + 1, PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x43: case 0x44: case 0x45: case 0x46:
+                    if (!pop_n(1) || !set_loc(op - 0x43, PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x47: case 0x48: case 0x49: case 0x4A:
+                    if (!pop_n(2) || !set_loc(op - 0x47, PrimArrKind::Conflict) ||
+                        !set_loc(op - 0x47 + 1, PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x4B: case 0x4C: case 0x4D: case 0x4E:
+                    if (sp < 1 || !set_loc(op - 0x4B, stk[static_cast<size_t>(sp - 1)])) return {};
+                    --sp; break;
+                case 0x54:
+                    if (sp < 3) return {};
+                    arr_kind[pc] = join_prim_arr(arr_kind[pc], stk[static_cast<size_t>(sp - 3)]);
+                    [[fallthrough]];
+                case 0x4F: case 0x51: case 0x53: case 0x55: case 0x56:
+                    if (!pop_n(3)) return {};
+                    break;
+                case 0x50: case 0x52:
+                    if (!pop_n(4)) return {};
+                    break;
+                case 0x57: if (!pop_n(1)) return {}; break;
+                case 0x58: if (!pop_n(2)) return {}; break;
+                case 0x59:
+                    if (sp < 1 || !push1(stk[static_cast<size_t>(sp - 1)])) return {};
+                    break;
+                case 0x5A: {
+                    if (sp < 2 || sp >= nstack) return {};
+                    PrimArrKind a = stk[sp - 2], b = stk[sp - 1];
+                    stk[sp - 2] = b; stk[sp - 1] = a; stk[sp] = b; ++sp; break;
+                }
+                case 0x5B: {
+                    if (sp < 3 || sp >= nstack) return {};
+                    PrimArrKind a = stk[sp - 3], b = stk[sp - 2], c = stk[sp - 1];
+                    stk[sp - 3] = c; stk[sp - 2] = a; stk[sp - 1] = b; stk[sp] = c; ++sp; break;
+                }
+                case 0x5C: {
+                    if (sp < 2 || sp + 1 >= nstack) return {};
+                    PrimArrKind a = stk[sp - 2], b = stk[sp - 1];
+                    stk[sp] = a; stk[sp + 1] = b; sp += 2; break;
+                }
+                case 0x5D: {
+                    if (sp < 3 || sp + 1 >= nstack) return {};
+                    PrimArrKind a = stk[sp - 3], b = stk[sp - 2], c = stk[sp - 1];
+                    stk[sp - 3] = b; stk[sp - 2] = c; stk[sp - 1] = a; stk[sp] = b; stk[sp + 1] = c; sp += 2; break;
+                }
+                case 0x5E: {
+                    if (sp < 4 || sp + 1 >= nstack) return {};
+                    PrimArrKind a = stk[sp - 4], b = stk[sp - 3], c = stk[sp - 2], d = stk[sp - 1];
+                    stk[sp - 4] = c; stk[sp - 3] = d; stk[sp - 2] = a; stk[sp - 1] = b; stk[sp] = c; stk[sp + 1] = d;
+                    sp += 2; break;
+                }
+                case 0x5F:
+                    if (sp < 2) return {};
+                    std::swap(stk[sp - 2], stk[sp - 1]); break;
+                case 0x60: case 0x62: case 0x64: case 0x66: case 0x68: case 0x6A:
+                case 0x6C: case 0x6E: case 0x70: case 0x72: case 0x78: case 0x7A:
+                case 0x7C: case 0x7E: case 0x80: case 0x82:
+                case 0x88: case 0x89: case 0x8E: case 0x90: case 0x95: case 0x96:
+                    if (!pop_n(2) || !push1(PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x79: case 0x7B: case 0x7D:
+                    if (!pop_n(3) || !push2_c()) return {};
+                    break;
+                case 0x61: case 0x63: case 0x65: case 0x67: case 0x69: case 0x6B:
+                case 0x6D: case 0x6F: case 0x71: case 0x73: case 0x7F: case 0x81: case 0x83:
+                    if (!pop_n(4) || !push2_c()) return {};
+                    break;
+                case 0x74: case 0x76: case 0x86: case 0x8B: case 0x91: case 0x92: case 0x93:
+                case 0xBD: case 0xBE: case 0xC1:
+                    if (!pop_n(1) || !push1(PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x75: case 0x77: case 0x8A: case 0x8F:
+                    if (!pop_n(2) || !push2_c()) return {};
+                    break;
+                case 0x84:
+                    if (!set_loc(bc[pc + 1], PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x85: case 0x87: case 0x8C: case 0x8D:
+                    if (!pop_n(1) || !push2_c()) return {};
+                    break;
+                case 0x94: case 0x97: case 0x98:
+                    if (!pop_n(4) || !push1(PrimArrKind::Conflict)) return {};
+                    break;
+                case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E:
+                case 0xC6: case 0xC7: {
+                    if (!pop_n(1)) return {};
+                    size_t t = size_t(int32_t(pc) + rd_i2(bc, pc + 1));
+                    if (!merge_into(t, sp, loc, stk, false)) return {};
+                    break;
+                }
+                case 0x9F: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4:
+                case 0xA5: case 0xA6: {
+                    if (!pop_n(2)) return {};
+                    size_t t = size_t(int32_t(pc) + rd_i2(bc, pc + 1));
+                    if (!merge_into(t, sp, loc, stk, false)) return {};
+                    break;
+                }
+                case 0xA7: {
+                    size_t t = size_t(int32_t(pc) + rd_i2(bc, pc + 1));
+                    if (!merge_into(t, sp, loc, stk, false)) return {};
+                    ft = false; break;
+                }
+                case 0xC8: {
+                    size_t t = size_t(int32_t(pc) + rd_i4(bc, pc + 1));
+                    if (!merge_into(t, sp, loc, stk, false)) return {};
+                    ft = false; break;
+                }
+                case 0xAA: {
+                    if (!pop_n(1)) return {};
+                    size_t p = (pc + 4) & ~size_t(3);
+                    if (!merge_into(size_t(int32_t(pc) + rd_i4(bc, p)), sp, loc, stk, false)) return {};
+                    int32_t lo = rd_i4(bc, p + 4), hi = rd_i4(bc, p + 8);
+                    for (int64_t k = 0; k <= int64_t(hi) - int64_t(lo); ++k) {
+                        if (!merge_into(size_t(int32_t(pc) + rd_i4(bc, p + 12 + size_t(k) * 4)),
+                                        sp, loc, stk, false)) return {};
+                    }
+                    ft = false; break;
+                }
+                case 0xAB: {
+                    if (!pop_n(1)) return {};
+                    size_t p = (pc + 4) & ~size_t(3);
+                    if (!merge_into(size_t(int32_t(pc) + rd_i4(bc, p)), sp, loc, stk, false)) return {};
+                    int32_t np = rd_i4(bc, p + 4);
+                    for (int32_t k = 0; k < np; ++k) {
+                        if (!merge_into(size_t(int32_t(pc) + rd_i4(bc, p + 8 + size_t(k) * 8 + 4)),
+                                        sp, loc, stk, false)) return {};
+                    }
+                    ft = false; break;
+                }
+                case 0xAC: case 0xAD: case 0xAE: case 0xAF: case 0xB0: case 0xB1: case 0xBF:
+                    ft = false; break;
+                case 0xB2: {
+                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
+                    if (is_wide_desc(dc)) { if (!push2_c()) return {}; }
+                    else { if (!push1(desc_prim_arr(dc))) return {}; }
+                    break;
+                }
+                case 0xB3: {
+                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
+                    if (!pop_n(is_wide_desc(dc) ? 2 : 1)) return {};
+                    break;
+                }
+                case 0xB4: {
+                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
+                    if (!pop_n(1)) return {};
+                    if (is_wide_desc(dc)) { if (!push2_c()) return {}; }
+                    else { if (!push1(desc_prim_arr(dc))) return {}; }
+                    break;
+                }
+                case 0xB5: {
+                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
+                    if (!pop_n(is_wide_desc(dc) ? 3 : 2)) return {};
+                    break;
+                }
+                case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
+                    std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
+                    int pops = (op != 0xB8) ? 1 : 0;
+                    for (const auto& pd : parse_method_param_descs(dc)) pops += is_wide_desc(pd) ? 2 : 1;
+                    if (!pop_n(pops)) return {};
+                    std::string rt = parse_method_return_desc(dc);
+                    if (rt != "V") {
+                        if (is_wide_desc(rt)) { if (!push2_c()) return {}; }
+                        else { if (!push1(desc_prim_arr(rt))) return {}; }
+                    }
+                    break;
+                }
+                case 0xBA: {
+                    std::string dc = cp_indy_desc(cls, rd_u2(bc, pc + 1));
+                    int pops = 0;
+                    for (const auto& pd : parse_method_param_descs(dc)) pops += is_wide_desc(pd) ? 2 : 1;
+                    if (!pop_n(pops)) return {};
+                    std::string rt = parse_method_return_desc(dc);
+                    if (rt != "V") {
+                        if (is_wide_desc(rt)) { if (!push2_c()) return {}; }
+                        else { if (!push1(PrimArrKind::Conflict)) return {}; }
+                    }
+                    break;
+                }
+                case 0xBC: {
+                    uint8_t at = bc[pc + 1];
+                    PrimArrKind k = (at == 4) ? PrimArrKind::Bool
+                                  : (at == 8) ? PrimArrKind::Byte : PrimArrKind::Conflict;
+                    if (!pop_n(1) || !push1(k)) return {};
+                    break;
+                }
+                case 0xC0: {
+                    std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
+                    if (!pop_n(1) || !push1(desc_prim_arr(cn))) return {};
+                    break;
+                }
+                case 0xC2: case 0xC3:
+                    if (!pop_n(1)) return {};
+                    break;
+                case 0xC4: {
+                    uint8_t sub = bc[pc + 1];
+                    int idx = rd_u2(bc, pc + 2);
+                    if (sub == 0x15 || sub == 0x17) { if (!push1(PrimArrKind::Conflict)) return {}; }
+                    else if (sub == 0x16 || sub == 0x18) { if (!push2_c()) return {}; }
+                    else if (sub == 0x19) { PrimArrKind k; if (!get_loc(idx, k) || !push1(k)) return {}; }
+                    else if (sub == 0x36 || sub == 0x38) {
+                        if (!pop_n(1) || !set_loc(idx, PrimArrKind::Conflict)) return {};
+                    } else if (sub == 0x37 || sub == 0x39) {
+                        if (!pop_n(2) || !set_loc(idx, PrimArrKind::Conflict) ||
+                            !set_loc(idx + 1, PrimArrKind::Conflict)) return {};
+                    } else if (sub == 0x3A) {
+                        if (sp < 1 || !set_loc(idx, stk[static_cast<size_t>(sp - 1)])) return {};
+                        --sp;
+                    } else if (sub == 0x84) {
+                        if (!set_loc(idx, PrimArrKind::Conflict)) return {};
+                    } else {
+                        return {};
+                    }
+                    break;
+                }
+                case 0xC5:
+                    if (!pop_n(bc[pc + 3]) || !push1(PrimArrKind::Conflict)) return {};
+                    break;
+                default:
+                    return {};
+            }
+            if (!ft) break;
+            pc += len;
+        }
+    }
+    return arr_kind;
+}
+
 // Keep the owning array object pointer live in a register past the element access so
 // LLVM cannot drop it while iterating a calloc-backed elems.ptr under STW GC.
-// Using memory(inaccessiblemem: readwrite) lets LLVM hoist unrelated field loads
-// (such as this.data) out of loops; threading the loaded value (or argmem: read on
-// the element pointer for stores) prevents sinking the access past the keep barrier.
+// Using memory(inaccessiblemem: readwrite) + willreturn lets LLVM hoist invariant loads
+// (such as length/data/fields) out of loops; threading the loaded value (or argmem: read
+// on the element pointer for stores) prevents sinking the access past the keep barrier.
 void emit_gc_keep_load(LlvmTuEmitter& em, const std::string& arr,
                        const char* val_ty, const std::string& val) {
     const bool is_fp = (std::string_view(val_ty) == "float" || std::string_view(val_ty) == "double");
     const char* vc = is_fp ? (em.is_x86_64() ? "x" : "w") : "r";
     em.body() << "  call void asm sideeffect \"\", \"r," << vc << "\"(ptr " << arr
-              << ", " << val_ty << " " << val << ") nounwind memory(inaccessiblemem: readwrite)\n";
+              << ", " << val_ty << " " << val << ") nounwind willreturn memory(inaccessiblemem: readwrite)\n";
 }
 
 void emit_gc_keep_store(LlvmTuEmitter& em, const std::string& arr, const std::string& elem_ptr) {
     em.body() << "  call void asm sideeffect \"\", \"r,r\"(ptr " << arr
-              << ", ptr " << elem_ptr << ") nounwind memory(inaccessiblemem: readwrite, argmem: read)\n";
+              << ", ptr " << elem_ptr << ") nounwind willreturn memory(inaccessiblemem: readwrite, argmem: read)\n";
 }
 
 void emit_inline_array_bounds(LlvmTuEmitter& em, const LlvmLayoutTable& lay,
@@ -2408,22 +3049,24 @@ void emit_inline_array_bounds(LlvmTuEmitter& em, const LlvmLayoutTable& lay,
     const uint32_t data_off = (len_off + 4u + 7u) & ~7u;                // offsetof(Mcj*Array, elems.ptr)
     emit_null_check(em, arr, "Null array", lp);
     std::string id = std::to_string(em.next_tu_id());
-    std::string len_p = em.next_reg(), len = em.next_reg(), oob = em.next_reg();
+    std::string len_p = em.next_reg(), len = em.next_reg(), dp = em.next_reg(), oob = em.next_reg();
+    data_out = em.next_reg();
     std::string bb_oob = "oob_" + id, bb_ok = "ab_ok_" + id;
+    // Load elems.ptr alongside length before the bounds branch so LICM can hoist
+    // both out of loops (Mcj*Array always contains elems.ptr even when length == 0;
+    // it is never dereferenced on the OOB path).
     em.body() << "  " << len_p << " = getelementptr inbounds i8, ptr " << arr << ", i64 " << len_off << "\n"
               << "  " << len << " = load i32, ptr " << len_p << ", align 4" << em.immutable_load() << "\n"
+              << "  " << dp << " = getelementptr inbounds i8, ptr " << arr << ", i64 " << data_off << "\n"
+              << "  " << data_out << " = load ptr, ptr " << dp << ", align 8" << em.immutable_load() << "\n"
               << "  " << oob << " = icmp uge i32 " << idx << ", " << len << "\n"
               << "  br i1 " << oob << ", label %" << bb_oob << ", label %" << bb_ok << em.cold_edge(true) << "\n"
               << bb_oob << ":\n";
     em.decl_fn("mcjc_throw_aioobe", "void", "i32, i32", false, true, false);
     llvm_emit_call(em, "void", "mcjc_throw_aioobe", "i32 " + idx + ", i32 " + len, lp, /*is_noreturn=*/true, false);
     em.body() << bb_ok << ":\n";
-    std::string dp = em.next_reg();
-    data_out = em.next_reg();
     idx64_out = em.next_reg();
-    em.body() << "  " << dp << " = getelementptr inbounds i8, ptr " << arr << ", i64 " << data_off << "\n"
-              << "  " << data_out << " = load ptr, ptr " << dp << ", align 8" << em.immutable_load() << "\n"
-              << "  " << idx64_out << " = zext i32 " << idx << " to i64\n";
+    em.body() << "  " << idx64_out << " = zext i32 " << idx << " to i64\n";
 }
 
 std::string emit_inline_class_id(LlvmTuEmitter& em, const LlvmLayoutTable& lay, const std::string& obj) {
@@ -2432,12 +3075,30 @@ std::string emit_inline_class_id(LlvmTuEmitter& em, const LlvmLayoutTable& lay, 
 
 std::string emit_inline_array_load(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint8_t op,
                                    const std::string& arr, const std::string& idx,
-                                   const std::string& lp) {
+                                   const std::string& lp,
+                                   PrimArrKind ba_kind = PrimArrKind::Conflict) {
     std::string data, idx64;
     emit_inline_array_bounds(em, lay, arr, idx, lp, data, idx64);
     if (op == 0x33) { // baload: shared between boolean[] (0/1) and byte[] (sign-extended)
-        std::string cid = emit_inline_class_id(em, lay, arr);
         std::string ep = em.next_reg(), raw = em.next_reg();
+        if (ba_kind == PrimArrKind::Byte) {
+            em.body() << "  " << ep << " = getelementptr inbounds i8, ptr " << data << ", i64 " << idx64 << "\n"
+                      << "  " << raw << " = load i8, ptr " << ep << ", align 1\n";
+            emit_gc_keep_load(em, arr, "i8", raw);
+            std::string sv = em.next_reg();
+            em.body() << "  " << sv << " = sext i8 " << raw << " to i32\n";
+            return sv;
+        }
+        if (ba_kind == PrimArrKind::Bool) {
+            em.body() << "  " << ep << " = getelementptr inbounds i8, ptr " << data << ", i64 " << idx64 << "\n"
+                      << "  " << raw << " = load i8, ptr " << ep << ", align 1\n";
+            emit_gc_keep_load(em, arr, "i8", raw);
+            std::string nz = em.next_reg(), zv = em.next_reg();
+            em.body() << "  " << nz << " = icmp ne i8 " << raw << ", 0\n"
+                      << "  " << zv << " = zext i1 " << nz << " to i32\n";
+            return zv;
+        }
+        std::string cid = emit_inline_class_id(em, lay, arr);
         em.body() << "  " << ep << " = getelementptr inbounds i8, ptr " << data << ", i64 " << idx64 << "\n"
                   << "  " << raw << " = load i8, ptr " << ep << ", align 1\n";
         emit_gc_keep_load(em, arr, "i8", raw);
@@ -2475,7 +3136,8 @@ std::string emit_inline_array_load(LlvmTuEmitter& em, const LlvmLayoutTable& lay
 
 void emit_inline_array_store(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint8_t op,
                              const std::string& arr, const std::string& idx,
-                             const std::string& val, const std::string& lp) {
+                             const std::string& val, const std::string& lp,
+                             PrimArrKind ba_kind = PrimArrKind::Conflict) {
     std::string data, idx64;
     emit_inline_array_bounds(em, lay, arr, idx, lp, data, idx64);
     if (op == 0x53) { // aastore: null / Object[] / exact component fast path
@@ -2516,14 +3178,22 @@ void emit_inline_array_store(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint
         return;
     }
     if (op == 0x54) { // bastore: boolean[] masks low bit, byte[] truncates
-        std::string cid = emit_inline_class_id(em, lay, arr);
-        std::string is_bool = em.next_reg(), masked = em.next_reg();
-        std::string chosen = em.next_reg(), bv = em.next_reg(), ep = em.next_reg();
-        em.body() << "  " << is_bool << " = icmp eq i32 " << cid << ", " << kMcjCidArrZ << "\n"
-                  << "  " << masked << " = and i32 " << val << ", 1\n"
-                  << "  " << chosen << " = select i1 " << is_bool << ", i32 " << masked << ", i32 " << val << "\n"
-                  << "  " << bv << " = trunc i32 " << chosen << " to i8\n"
-                  << "  " << ep << " = getelementptr inbounds i8, ptr " << data << ", i64 " << idx64 << "\n"
+        std::string bv = em.next_reg(), ep = em.next_reg();
+        if (ba_kind == PrimArrKind::Byte) {
+            em.body() << "  " << bv << " = trunc i32 " << val << " to i8\n";
+        } else if (ba_kind == PrimArrKind::Bool) {
+            std::string masked = em.next_reg();
+            em.body() << "  " << masked << " = and i32 " << val << ", 1\n"
+                      << "  " << bv << " = trunc i32 " << masked << " to i8\n";
+        } else {
+            std::string cid = emit_inline_class_id(em, lay, arr);
+            std::string is_bool = em.next_reg(), masked = em.next_reg(), chosen = em.next_reg();
+            em.body() << "  " << is_bool << " = icmp eq i32 " << cid << ", " << kMcjCidArrZ << "\n"
+                      << "  " << masked << " = and i32 " << val << ", 1\n"
+                      << "  " << chosen << " = select i1 " << is_bool << ", i32 " << masked << ", i32 " << val << "\n"
+                      << "  " << bv << " = trunc i32 " << chosen << " to i8\n";
+        }
+        em.body() << "  " << ep << " = getelementptr inbounds i8, ptr " << data << ", i64 " << idx64 << "\n"
                   << "  store i8 " << bv << ", ptr " << ep << ", align 1\n";
         emit_gc_keep_store(em, arr, ep);
         return;
@@ -2890,6 +3560,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     // Entry fixed allocas
     int nloc = is_native ? 0 : std::max<int>(m.code.max_locals, 1) + 2;
     int nstack = is_native ? 0 : max_d + 4;
+    std::vector<PrimArrKind> prim_arr_kinds =
+        (inline_ops && !is_native)
+            ? analyze_prim_array_kinds(cls, m, params, depth, label_pcs, nloc, nstack)
+            : std::vector<PrimArrKind>{};
     for (int i = 0; i < nloc; ++i) {
         entry_allocas << "  %L_" << i << " = alloca i64, align 8\n";
     }
@@ -3161,7 +3835,8 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string r;
                 if (inline_ops) {
                     if (!lazy) ctx.stats.inline_arrays.fetch_add(1, std::memory_order_relaxed);
-                    r = emit_inline_array_load(em, lay, op, arr, idx, lp);
+                    PrimArrKind bk = (op == 0x33 && pc < prim_arr_kinds.size()) ? prim_arr_kinds[pc] : PrimArrKind::Conflict;
+                    r = emit_inline_array_load(em, lay, op, arr, idx, lp, bk);
                 } else {
                     std::string rty = llvm_type_for_desc(al.desc);
                     em.decl_fn(al.fn, rty, "ptr, i32");
@@ -3198,7 +3873,8 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string val = load_slot(em, S(vsp), as.desc);
                 if (inline_ops) {
                     if (!lazy) ctx.stats.inline_arrays.fetch_add(1, std::memory_order_relaxed);
-                    emit_inline_array_store(em, lay, op, arr, idx, val, lp);
+                    PrimArrKind bk = (op == 0x54 && pc < prim_arr_kinds.size()) ? prim_arr_kinds[pc] : PrimArrKind::Conflict;
+                    emit_inline_array_store(em, lay, op, arr, idx, val, lp, bk);
                 } else {
                     std::string vty = llvm_type_for_desc(as.desc);
                     em.decl_fn(as.fn, "void", "ptr, i32, " + vty);
@@ -3738,11 +4414,17 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     if (!lazy) ctx.stats.inline_casts.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
+                if (inline_ops &&
+                    emit_array_class_test_at(em, ctx, lay.target().off_obj_klass, cn, obj, S(sp - 1), true, lp)) {
+                    if (!lazy) ctx.stats.inline_casts.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
                 std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
                 if (emit_class_test(em, ctx, lay, cn, obj, ci, S(sp - 1), true, lp)) break;
                 if (inline_ops && !llvm_direct_ci_sym(ctx, cn).empty()) {
                     if (!lazy) ctx.stats.inline_casts.fetch_add(1, std::memory_order_relaxed);
-                    emit_direct_checkcast(em, lay.target().off_obj_klass, obj, ci, lp);
+                    emit_direct_checkcast(em, ctx, lay.target().off_obj_klass, lay.target().off_ci_cls_id,
+                                          cn, obj, ci, lp);
                     break;
                 }
                 em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
@@ -3753,11 +4435,17 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             case 0xC1: { // instanceof
                 std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
                 std::string obj = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
+                if (inline_ops &&
+                    emit_array_class_test_at(em, ctx, lay.target().off_obj_klass, cn, obj, S(sp - 1), false, lp)) {
+                    ctx.stats.inline_instanceofs.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
                 std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
                 if (emit_class_test(em, ctx, lay, cn, obj, ci, S(sp - 1), false, lp)) break;
                 if (inline_ops && !llvm_direct_ci_sym(ctx, cn).empty()) {
                     ctx.stats.inline_instanceofs.fetch_add(1, std::memory_order_relaxed);
-                    emit_direct_instanceof(em, ctx, lay.target().off_obj_klass, cn, obj, ci, S(sp - 1), lp);
+                    emit_direct_instanceof(em, ctx, lay.target().off_obj_klass, lay.target().off_ci_cls_id,
+                                           cn, obj, ci, S(sp - 1), lp);
                     break;
                 }
                 em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr", false, false, true);

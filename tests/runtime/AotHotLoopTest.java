@@ -1,12 +1,29 @@
+import java.util.AbstractMap;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Hashtable;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Properties;
+import java.util.Set;
+import java.util.Stack;
 import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.Vector;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -89,6 +106,21 @@ public class AotHotLoopTest {
         @Override public int size() { return 1; }
     }
 
+    // 3d. Split-vdisp hashCode/equals tail recursion (with multiple user impls).
+    static final class CyclicEq {
+        Object peer;
+        @Override public int hashCode() { return peer.hashCode(); }
+        @Override public boolean equals(Object o) { return peer.equals(o); }
+    }
+    static final class LeafEqA {
+        @Override public int hashCode() { return 17; }
+        @Override public boolean equals(Object o) { return o instanceof LeafEqA; }
+    }
+    static final class LeafEqB {
+        @Override public int hashCode() { return 31; }
+        @Override public boolean equals(Object o) { return o instanceof LeafEqB; }
+    }
+
     static void runSoeSuite(String tag) {
         boolean caught = false;
         try {
@@ -167,6 +199,28 @@ public class AotHotLoopTest {
             caught = true;
         }
         check(caught, tag + "/split-vdisp-iter-lambda did not throw SOE");
+
+        // 3d. Split-vdisp hashCode/equals SOE + leaf checks.
+        Object la = new LeafEqA(), lb = new LeafEqB();
+        check(la.hashCode() == 17 && lb.hashCode() == 31, tag + "/leaf-hash");
+        check(la.equals(new LeafEqA()) && !la.equals(lb), tag + "/leaf-eq");
+        CyclicEq ce = new CyclicEq();
+        ce.peer = ce;
+        Object ceo = ce;
+        caught = false;
+        try {
+            sink = ceo.hashCode();
+        } catch (StackOverflowError e) {
+            caught = true;
+        }
+        check(caught, tag + "/split-vdisp-hashCode did not throw SOE");
+        caught = false;
+        try {
+            if (ceo.equals(la)) sink += 1L;
+        } catch (StackOverflowError e) {
+            caught = true;
+        }
+        check(caught, tag + "/split-vdisp-equals did not throw SOE");
 
         // 4. Builtin callback recursion without any user List.forEach override
         // (exercises synthetic extra_cb signature node).
@@ -264,6 +318,162 @@ public class AotHotLoopTest {
         assert ok : "assert-failed";
     }
 
+    // 8. Static byte[] vs boolean[] baload/bastore specialization + mixed fallback.
+    static final class ByteHolder {
+        final byte[] data;
+        final boolean[] flags;
+        ByteHolder(byte[] d, boolean[] f) { this.data = d; this.flags = f; }
+    }
+
+    static int readByteParam(byte[] a, int i) { return a[i]; }
+    static boolean readBoolParam(boolean[] a, int i) { return a[i]; }
+    static void writeByteAndBool(byte[] b, boolean[] z, int v) {
+        b[0] = (byte) v;
+        z[0] = (v & 1) != 0;
+    }
+    static int compareBytes(ByteHolder a, ByteHolder b) {
+        int n = Math.min(a.data.length, b.data.length);
+        for (int i = 0; i < n; ++i) {
+            int d = (a.data[i] & 0xFF) - (b.data[i] & 0xFF);
+            if (d != 0) return d;
+        }
+        return a.data.length - b.data.length;
+    }
+    static int readByteAcrossTryCatch(boolean useNull, byte[] fallback) {
+        byte[] a = null;
+        try {
+            if (!useNull) a = new byte[] { (byte) 0xFE, 127 };
+            if (useNull) throw new RuntimeException();
+        } catch (RuntimeException e) {
+            a = fallback;
+        }
+        return a[0] + a[1];
+    }
+    static int readAfterCast(Object o, boolean isBool) {
+        if (isBool) return ((boolean[]) o)[0] ? 1 : 0;
+        return ((byte[]) o)[0];
+    }
+    static void testPrimArrays() {
+        byte[] b = new byte[] { -1, (byte) 0x80, 0, 127 };
+        boolean[] z = new boolean[] { true, false, true };
+        check(readByteParam(b, 0) == -1 && readByteParam(b, 1) == -128 && readByteParam(b, 3) == 127,
+                "byte[] sign-extension");
+        check(readBoolParam(z, 0) && !readBoolParam(z, 1), "boolean[] load");
+        writeByteAndBool(b, z, -3);
+        check(b[0] == -3 && z[0], "bastore byte/bool -3");
+        writeByteAndBool(b, z, -2);
+        check(b[0] == -2 && !z[0], "bastore byte/bool -2");
+        ByteHolder h1 = new ByteHolder(new byte[] { 1, (byte) 0x80, 0 }, z);
+        ByteHolder h2 = new ByteHolder(new byte[] { 1, 0x7F, 0 }, z);
+        check(compareBytes(h1, h2) > 0 && compareBytes(h2, h1) < 0 && compareBytes(h1, h1) == 0,
+                "compareBytes unsigned");
+        check(readByteAcrossTryCatch(false, new byte[] { 1, 2 }) == 125, "byte[] try");
+        check(readByteAcrossTryCatch(true, new byte[] { -10, 3 }) == -7, "byte[] catch");
+        check(readAfterCast(new byte[] { -1 }, false) == -1, "cast byte[]");
+        check(readAfterCast(new boolean[] { true }, true) == 1, "cast boolean[]");
+        // Empty array OOB (elems.ptr load before bounds branch must not fault).
+        boolean oob = false;
+        try { sink = readByteParam(new byte[0], 0); } catch (ArrayIndexOutOfBoundsException e) { oob = true; }
+        check(oob, "empty byte[] OOB");
+    }
+
+    // 9. Builtin-interface CID-bitset checkcast/instanceof fast paths + negative/subclass/null.
+    enum TinyEnum { A, B }
+    static final class TinySet extends HashSet<String> {}
+    static Object hide(Object o) { return (sink == -999999L) ? null : o; }
+    static void expectCCE(Runnable r, String msg) {
+        try { r.run(); } catch (ClassCastException e) { return; }
+        throw new AssertionError("expected CCE: " + msg);
+    }
+    static void testBuiltinIfaceCasts() {
+        Object[] sets = {
+            new HashSet<>(), new LinkedHashSet<>(), new TreeSet<>(),
+            EnumSet.of(TinyEnum.A), Collections.newSetFromMap(new IdentityHashMap<>()),
+            ConcurrentHashMap.newKeySet(), new TinySet(),
+            Collections.unmodifiableSet(new HashSet<>()), Collections.synchronizedSet(new HashSet<>()),
+        };
+        for (Object s : sets) {
+            Object h = hide(s);
+            check(h instanceof Set && h instanceof Collection && !(h instanceof List) && !(h instanceof Map),
+                    "set instanceof: " + s.getClass());
+            check(((Set<?>) h) == s && ((Collection<?>) h) == s, "set checkcast: " + s.getClass());
+        }
+        Object[] lists = {
+            new ArrayList<>(), new LinkedList<>(), new Vector<>(), new Stack<>(),
+            Arrays.asList("a"), Collections.unmodifiableList(new ArrayList<>()),
+            Collections.synchronizedList(new ArrayList<>()),
+        };
+        for (Object l : lists) {
+            Object h = hide(l);
+            check(h instanceof List && h instanceof Collection && !(h instanceof Set) && !(h instanceof Map),
+                    "list instanceof: " + l.getClass());
+            check(((List<?>) h) == l && ((Collection<?>) h) == l, "list checkcast: " + l.getClass());
+        }
+        Object[] queues = { new ArrayDeque<>(), new PriorityQueue<>() };
+        for (Object q : queues) {
+            Object h = hide(q);
+            check(h instanceof Collection && !(h instanceof List) && !(h instanceof Set),
+                    "queue instanceof: " + q.getClass());
+            check(((Collection<?>) h) == q, "queue checkcast: " + q.getClass());
+        }
+        Object[] maps = {
+            new HashMap<>(), new LinkedHashMap<>(), new TreeMap<>(), new Hashtable<>(),
+            new Properties(), new IdentityHashMap<>(), new WeakHashMap<>(),
+            new ConcurrentHashMap<>(), new EnumMap<>(TinyEnum.class), new TinyMap(),
+        };
+        for (Object m : maps) {
+            Object h = hide(m);
+            check(h instanceof Map && !(h instanceof Collection) && !(h instanceof Set),
+                    "map instanceof: " + m.getClass());
+            check(((Map<?, ?>) h) == m, "map checkcast: " + m.getClass());
+        }
+        Map<String, String> sm = new HashMap<>();
+        sm.put("k", "v");
+        Object[] entries = {
+            sm.entrySet().iterator().next(),
+            new AbstractMap.SimpleEntry<>("k", "v"),
+            new AbstractMap.SimpleImmutableEntry<>("k", "v"),
+        };
+        for (Object e : entries) {
+            Object h = hide(e);
+            check(h instanceof Map.Entry && !(h instanceof Map), "entry instanceof: " + e.getClass());
+            check(((Map.Entry<?, ?>) h) == e, "entry checkcast: " + e.getClass());
+        }
+        Object nil = hide(null);
+        check(!(nil instanceof Set) && !(nil instanceof List) && !(nil instanceof Map) && !(nil instanceof Map.Entry),
+                "null instanceof");
+        check(((Set<?>) nil) == null && ((List<?>) nil) == null && ((Map<?, ?>) nil) == null, "null checkcast");
+        expectCCE(() -> { Set<?> x = (Set<?>) hide(new ArrayList<>()); sink = x.size(); }, "List->Set");
+        expectCCE(() -> { Collection<?> x = (Collection<?>) hide(new HashMap<>()); sink = x.size(); }, "Map->Col");
+        expectCCE(() -> { Map.Entry<?, ?> x = (Map.Entry<?, ?>) hide("s"); sink = x.hashCode(); }, "Str->Entry");
+    }
+
+    // 10. 1-D object-array checkcast/instanceof fast paths (incl. covariance & primitive arrays).
+    static void testArrayCasts() {
+        Object oa = hide(new Object[1]);
+        Object sa = hide(new String[1]);
+        Object ia = hide(new int[1]);
+        Object iaa = hide(new int[1][1]);
+        Object ba = hide(new Base[1]);
+        Object psa = hide(new PlainSub[1]);
+        Object nil = hide(null);
+        check(oa instanceof Object[] && sa instanceof Object[] && iaa instanceof Object[] && ba instanceof Object[],
+                "ref arrays instanceof Object[]");
+        check(!(ia instanceof Object[]) && !(hide("x") instanceof Object[]) && !(nil instanceof Object[]),
+                "non-ref-arrays instanceof Object[]");
+        check(((Object[]) sa).length == 1 && ((Object[]) iaa).length == 1 && ((Object[]) nil) == null,
+                "checkcast Object[]");
+        check(sa instanceof String[] && !(oa instanceof String[]) && !(ia instanceof String[]),
+                "instanceof String[]");
+        check(((String[]) sa).length == 1 && ((String[]) nil) == null, "checkcast String[]");
+        check(psa instanceof Base[] && ba instanceof Base[] && !(oa instanceof Base[]) && !(ba instanceof PlainSub[]),
+                "covariant user array instanceof");
+        check(((Base[]) psa).length == 1 && ((PlainSub[]) psa).length == 1, "covariant user array checkcast");
+        expectCCE(() -> { Object[] x = (Object[]) ia; sink = x.length; }, "int[]->Object[]");
+        expectCCE(() -> { String[] x = (String[]) oa; sink = x.length; }, "Object[]->String[]");
+        expectCCE(() -> { PlainSub[] x = (PlainSub[]) ba; sink = x.length; }, "Base[]->PlainSub[]");
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length > 0 && "--expect-assert".equals(args[0])) {
             boolean threw = false;
@@ -292,6 +502,9 @@ public class AotHotLoopTest {
         if (err.get() != null) throw new AssertionError("worker failed", err.get());
         testClinitOrder();
         testMapVdispCache();
+        testPrimArrays();
+        testBuiltinIfaceCasts();
+        testArrayCasts();
         System.out.println("AOT_HOT_LOOP_OK");
     }
 }
