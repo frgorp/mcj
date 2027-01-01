@@ -2231,16 +2231,26 @@ struct McjMapImpl {
     }
 
     template <typename Fn>
-    void tree_for_each_range(bool has_from, McjObj* from, bool has_to, McjObj* to, Fn&& fn) const {
+    void tree_for_each_range(bool has_from, McjObj* from, bool has_to, McjObj* to, Fn&& fn,
+                             bool from_inc = true, bool to_inc = false) const {
         if (has_from && !comparator && !from) mcj_throw_npe();
         if (has_to && !comparator && !to) mcj_throw_npe();
         McjGcKeep _ko(owner_obj()), _kf(from), _kto(to);
+        if (has_from && has_to) {
+            int32_t c = cmp_objs(from, to, comparator);
+            if (c > 0) mcj_throw_iae("fromKey > toKey");
+            if (c == 0 && !(from_inc && to_inc)) return;
+        }
         while (true) {
             if (tree) {
                 const uint32_t mc = mod_count;
-                auto* it = has_from ? tree->entries.lower_bound(from, mod_count) : tree->entries.begin();
+                auto* it = has_from ? (from_inc ? tree->entries.lower_bound(from, mod_count)
+                                                : tree->entries.upper_bound(from, mod_count))
+                                    : tree->entries.begin();
                 if (mod_count != mc) mcj_throw_cme();
-                auto* end = has_to ? tree->entries.lower_bound(to, mod_count) : nullptr;
+                auto* end = has_to ? (to_inc ? tree->entries.upper_bound(to, mod_count)
+                                             : tree->entries.lower_bound(to, mod_count))
+                                   : nullptr;
                 if (mod_count != mc) mcj_throw_cme();
                 for (; it != end; ) {
                     auto* nxt = RbTreeMap::successor(it);
@@ -2254,9 +2264,9 @@ struct McjMapImpl {
             McjByteArray* tb = flat_table;
             McjGcKeep _kt(tb);
             const uint32_t mc = mod_count;
-            uint32_t lo = has_from ? tree_bound_small(from, false) : 0u;
+            uint32_t lo = has_from ? tree_bound_small(from, !from_inc) : 0u;
             if (lo == kFlatEnd || tree || flat_table != tb || mod_count != mc) continue;
-            uint32_t hi = has_to ? tree_bound_small(to, false) : flat_len;
+            uint32_t hi = has_to ? tree_bound_small(to, to_inc) : flat_len;
             if (hi == kFlatEnd || tree || flat_table != tb || mod_count != mc) continue;
             if (lo >= hi) return;
             const TreeSlot* ts = tree_slots();
@@ -7323,25 +7333,39 @@ McjObj* rt_Map_pollLastEntry(McjObj* self) {
     m->impl->flat_remove_slot(i);
     return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
 }
-McjObj* rt_Map_floorEntry(McjObj* self, McjObj* k) {
+static McjObj* map_nav_entry(McjObj* self, McjObj* k, int tree_op) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    McjGcKeep _km(m), _kk(k);
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
         McjObj* fk = nullptr;
         McjObj* fv = nullptr;
-        return m->impl->tree_nav(k, 2, &fk, &fv) ? mcj_alloc<McjMapEntryObj>(fk, fv, m) : nullptr;
+        if (!m->impl->tree_nav(k, tree_op, &fk, &fv)) return nullptr;
+        McjGcKeep _kfk(fk), _kfv(fv);
+        return mcj_alloc<McjMapEntryObj>(fk, fv, m);
     }
     bool found = false;
     McjObj* bk = nullptr;
     McjObj* bv = nullptr;
     m->impl->any_kv([&](McjObj* kk, McjObj* vv) {
-        if (cmp_objs(kk, k, m->impl->comparator) <= 0) { found = true; bk = kk; bv = vv; return false; }
+        int32_t c = cmp_objs(kk, k, m->impl->comparator);
+        if (tree_op == 0) { if (c >= 0) { found = true; bk = kk; bv = vv; return true; } return false; }
+        if (tree_op == 1) { if (c > 0) { found = true; bk = kk; bv = vv; return true; } return false; }
+        if (tree_op == 2) { if (c <= 0) { found = true; bk = kk; bv = vv; return false; } return true; }
+        if (c < 0) { found = true; bk = kk; bv = vv; return false; }
         return true;
     });
-    return found ? mcj_alloc<McjMapEntryObj>(bk, bv, m) : nullptr;
+    if (!found) return nullptr;
+    McjGcKeep _kbk(bk), _kbv(bv);
+    return mcj_alloc<McjMapEntryObj>(bk, bv, m);
 }
+McjObj* rt_Map_ceilingEntry(McjObj* self, McjObj* k) { return map_nav_entry(self, k, 0); }
+McjObj* rt_Map_higherEntry(McjObj* self, McjObj* k) { return map_nav_entry(self, k, 1); }
+McjObj* rt_Map_floorEntry(McjObj* self, McjObj* k) { return map_nav_entry(self, k, 2); }
+McjObj* rt_Map_lowerEntry(McjObj* self, McjObj* k) { return map_nav_entry(self, k, 3); }
 McjObj* rt_Map_descendingMap(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    McjGcKeep _km(m);
     MCJ_MAP_LOCK(m);
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
     McjGcKeep _kout(out);
@@ -7353,7 +7377,13 @@ McjObj* rt_Map_descendingMap(McjObj* self) {
 }
 McjObj* rt_Map_navigableKeySet(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    McjGcKeep _km(m);
     return mcj_alloc<McjMapKeySetObj>(m, &MCJ_CLS_java_util_TreeSet);
+}
+McjObj* rt_Map_descendingKeySet(McjObj* self) {
+    McjObj* dm = rt_Map_descendingMap(self);
+    McjGcKeep _kdm(dm);
+    return rt_Map_navigableKeySet(dm);
 }
 #undef MCJ_MAP_LOCK
 
@@ -9534,7 +9564,8 @@ struct JavaRegex {
                         case 'A': ok = (pos == 0); break;
                         case 'z': ok = (pos == len); break;
                         case 'Z':
-                            ok = (pos == len) || (pos + 1 == len && in[pos] == '\n') ||
+                            ok = (pos == len) ||
+                                 (pos + 1 == len && (in[pos] == '\n' || in[pos] == '\r')) ||
                                  (pos + 2 == len && in[pos] == '\r' && in[pos + 1] == '\n');
                             break;
                         case 'b': case 'B': {
@@ -10032,6 +10063,7 @@ McjObj* rt_Pattern_split(McjObj* self, McjObj* input) { return rt_Pattern_split_
 McjObj* rt_Pattern_split_I(McjObj* self, McjObj* input, int32_t limit) {
     auto* p = static_cast<McjPatternObj*>(mcj_check_null(self));
     mcj_check_null(input);
+    McjGcKeep _kp(p);
     std::string in = mcj_obj_to_utf8(input);
     std::vector<std::string> parts;
     size_t idx = 0;
@@ -10466,54 +10498,53 @@ void rt_Map_replaceAll(McjObj* self, McjObj* fn) {
 McjObj* rt_Map_comparator(McjObj* self) {
     return static_cast<McjMapBase*>(mcj_check_null(self))->impl->comparator;
 }
-McjObj* rt_Map_subMap(McjObj* self, McjObj* from, McjObj* to) {
+static McjObj* map_range_copy(McjObj* self, bool has_from, McjObj* from, bool from_inc,
+                              bool has_to, McjObj* to, bool to_inc) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     McjGcKeep _km(m), _kf(from), _kt(to);
-    if (cmp_objs(from, to, m->impl->comparator) > 0) mcj_throw_iae("fromKey > toKey");
+    McjObj* cmp = m->impl->comparator;
+    if (has_from && !cmp && !from) mcj_throw_npe();
+    if (has_to && !cmp && !to) mcj_throw_npe();
+    bool empty_range = false;
+    if (has_from && has_to) {
+        int32_t c = cmp_objs(from, to, cmp);
+        if (c > 0) mcj_throw_iae("fromKey > toKey");
+        if (c == 0 && !(from_inc && to_inc)) empty_range = true;
+    }
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
     McjGcKeep _kout(out);
-    out->impl->comparator = m->impl->comparator;
+    out->impl->comparator = cmp;
+    if (empty_range) return out;
     if (m->impl->mode == MapMode::TREE) {
-        m->impl->tree_for_each_range(true, from, true, to, [&](McjObj* k, McjObj* v) { out->impl->put(k, v); });
+        m->impl->tree_for_each_range(has_from, from, has_to, to,
+                                     [&](McjObj* k, McjObj* v) { out->impl->put(k, v); },
+                                     from_inc, to_inc);
         return out;
     }
     m->impl->for_each_kv([&](McjObj* k, McjObj* v) {
-        if (cmp_objs(k, from, m->impl->comparator) >= 0 &&
-            cmp_objs(k, to, m->impl->comparator) < 0) {
-            out->impl->put(k, v);
+        if (has_from) {
+            int32_t c = cmp_objs(k, from, cmp);
+            if (from_inc ? (c < 0) : (c <= 0)) return;
         }
+        if (has_to) {
+            int32_t c = cmp_objs(k, to, cmp);
+            if (to_inc ? (c > 0) : (c >= 0)) return;
+        }
+        out->impl->put(k, v);
     });
     return out;
 }
-McjObj* rt_Map_headMap(McjObj* self, McjObj* to) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
-    McjGcKeep _km(m), _kt(to);
-    auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
-    McjGcKeep _kout(out);
-    out->impl->comparator = m->impl->comparator;
-    if (m->impl->mode == MapMode::TREE) {
-        m->impl->tree_for_each_range(false, nullptr, true, to, [&](McjObj* k, McjObj* v) { out->impl->put(k, v); });
-        return out;
-    }
-    m->impl->for_each_kv([&](McjObj* k, McjObj* v) {
-        if (cmp_objs(k, to, m->impl->comparator) < 0) out->impl->put(k, v);
-    });
-    return out;
+McjObj* rt_Map_subMap(McjObj* self, McjObj* from, McjObj* to) { return map_range_copy(self, true, from, true, true, to, false); }
+McjObj* rt_Map_headMap(McjObj* self, McjObj* to) { return map_range_copy(self, false, nullptr, false, true, to, false); }
+McjObj* rt_Map_tailMap(McjObj* self, McjObj* from) { return map_range_copy(self, true, from, true, false, nullptr, false); }
+McjObj* rt_Map_subMap_4(McjObj* self, McjObj* from, int32_t from_inc, McjObj* to, int32_t to_inc) {
+    return map_range_copy(self, true, from, from_inc != 0, true, to, to_inc != 0);
 }
-McjObj* rt_Map_tailMap(McjObj* self, McjObj* from) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
-    McjGcKeep _km(m), _kf(from);
-    auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
-    McjGcKeep _kout(out);
-    out->impl->comparator = m->impl->comparator;
-    if (m->impl->mode == MapMode::TREE) {
-        m->impl->tree_for_each_range(true, from, false, nullptr, [&](McjObj* k, McjObj* v) { out->impl->put(k, v); });
-        return out;
-    }
-    m->impl->for_each_kv([&](McjObj* k, McjObj* v) {
-        if (cmp_objs(k, from, m->impl->comparator) >= 0) out->impl->put(k, v);
-    });
-    return out;
+McjObj* rt_Map_headMap_2(McjObj* self, McjObj* to, int32_t to_inc) {
+    return map_range_copy(self, false, nullptr, false, true, to, to_inc != 0);
+}
+McjObj* rt_Map_tailMap_2(McjObj* self, McjObj* from, int32_t from_inc) {
+    return map_range_copy(self, true, from, from_inc != 0, false, nullptr, false);
 }
 McjObj* rt_PQ_comparator(McjObj* self) {
     return static_cast<McjPriorityQueueObj*>(mcj_check_null(self))->comparator;
@@ -11963,26 +11994,50 @@ McjObj* rt_Optional_stream(McjObj* self) {
 void rt_Vector_ensureCapacity(McjObj* self, int32_t min_cap) {
     if (min_cap > 0) static_cast<McjListBase*>(mcj_check_null(self))->items.reserve(static_cast<size_t>(min_cap));
 }
-McjObj* rt_SortedSet_subSet(McjObj* self, McjObj* from, McjObj* to) {
-    auto* s = static_cast<McjSetBase*>(mcj_check_null(self));
-    McjObj* sub_map = rt_Map_subMap(s->backing, from, to);
+static McjObj* wrap_tree_set_view(McjSetBase* src, McjObj* sub_map) {
+    McjGcKeep _ks(src), _km(sub_map);
     auto* out = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_TreeSet);
     out->backing = static_cast<McjMapBase*>(sub_map);
+    out->unmodifiable = src->unmodifiable;
     return out;
+}
+McjObj* rt_SortedSet_comparator(McjObj* self) {
+    return rt_Map_comparator(static_cast<McjSetBase*>(mcj_check_null(self))->backing);
+}
+McjObj* rt_SortedSet_subSet(McjObj* self, McjObj* from, McjObj* to) {
+    auto* s = static_cast<McjSetBase*>(mcj_check_null(self));
+    McjGcKeep _ks(s);
+    return wrap_tree_set_view(s, rt_Map_subMap(s->backing, from, to));
 }
 McjObj* rt_SortedSet_headSet(McjObj* self, McjObj* to) {
     auto* s = static_cast<McjSetBase*>(mcj_check_null(self));
-    McjObj* sub_map = rt_Map_headMap(s->backing, to);
-    auto* out = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_TreeSet);
-    out->backing = static_cast<McjMapBase*>(sub_map);
-    return out;
+    McjGcKeep _ks(s);
+    return wrap_tree_set_view(s, rt_Map_headMap(s->backing, to));
 }
 McjObj* rt_SortedSet_tailSet(McjObj* self, McjObj* from) {
     auto* s = static_cast<McjSetBase*>(mcj_check_null(self));
-    McjObj* sub_map = rt_Map_tailMap(s->backing, from);
-    auto* out = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_TreeSet);
-    out->backing = static_cast<McjMapBase*>(sub_map);
-    return out;
+    McjGcKeep _ks(s);
+    return wrap_tree_set_view(s, rt_Map_tailMap(s->backing, from));
+}
+McjObj* rt_NavSet_subSet_4(McjObj* self, McjObj* from, int32_t from_inc, McjObj* to, int32_t to_inc) {
+    auto* s = static_cast<McjSetBase*>(mcj_check_null(self));
+    McjGcKeep _ks(s);
+    return wrap_tree_set_view(s, rt_Map_subMap_4(s->backing, from, from_inc, to, to_inc));
+}
+McjObj* rt_NavSet_headSet_2(McjObj* self, McjObj* to, int32_t to_inc) {
+    auto* s = static_cast<McjSetBase*>(mcj_check_null(self));
+    McjGcKeep _ks(s);
+    return wrap_tree_set_view(s, rt_Map_headMap_2(s->backing, to, to_inc));
+}
+McjObj* rt_NavSet_tailSet_2(McjObj* self, McjObj* from, int32_t from_inc) {
+    auto* s = static_cast<McjSetBase*>(mcj_check_null(self));
+    McjGcKeep _ks(s);
+    return wrap_tree_set_view(s, rt_Map_tailMap_2(s->backing, from, from_inc));
+}
+McjObj* rt_NavSet_descendingSet(McjObj* self) {
+    auto* s = static_cast<McjSetBase*>(mcj_check_null(self));
+    McjGcKeep _ks(s);
+    return wrap_tree_set_view(s, rt_Map_descendingMap(s->backing));
 }
 
 // ===========================================================================

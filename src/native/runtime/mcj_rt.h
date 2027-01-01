@@ -3362,6 +3362,39 @@ int32_t rt_PrimitiveIteratorOfInt_nextInt(McjObj* self);
 void rt_PrimitiveIteratorOfInt_forEachRemaining(McjObj* self, McjObj* action);
 int64_t rt_PrimitiveIteratorOfLong_nextLong(McjObj* self);
 void rt_PrimitiveIteratorOfLong_forEachRemaining(McjObj* self, McjObj* action);
+// Format exceptions (cls_ids 641..646) & NavigableMap/NavigableSet range/entry ops
+extern const McjClassInfo MCJ_CLS_java_util_IllegalFormatException;
+extern const McjClassInfo MCJ_CLS_java_util_MissingFormatArgumentException;
+extern const McjClassInfo MCJ_CLS_java_util_UnknownFormatConversionException;
+extern const McjClassInfo MCJ_CLS_java_util_IllegalFormatConversionException;
+extern const McjClassInfo MCJ_CLS_java_util_MissingFormatWidthException;
+extern const McjClassInfo MCJ_CLS_java_util_IllegalFormatArgumentIndexException;
+McjObj* mcj_new_IllegalFormatException();
+McjObj* mcj_new_MissingFormatArgumentException();
+McjObj* mcj_new_UnknownFormatConversionException();
+McjObj* mcj_new_IllegalFormatConversionException();
+McjObj* mcj_new_MissingFormatWidthException();
+McjObj* mcj_new_IllegalFormatArgumentIndexException();
+void rt_MissingFormatArgumentException_init_S(McjObj* self, McjObj* s);
+void rt_UnknownFormatConversionException_init_S(McjObj* self, McjObj* s);
+void rt_IllegalFormatConversionException_init_CCls(McjObj* self, int32_t c, McjObj* cls_obj);
+void rt_MissingFormatWidthException_init_S(McjObj* self, McjObj* s);
+void rt_IllegalFormatArgumentIndexException_init_I(McjObj* self, int32_t idx);
+McjObj* rt_FormatEx_getExtraStr(McjObj* self);
+int32_t rt_FormatEx_getExtraInt(McjObj* self);
+McjObj* rt_FormatEx_getExtraObj(McjObj* self);
+McjObj* rt_Map_ceilingEntry(McjObj* self, McjObj* k);
+McjObj* rt_Map_higherEntry(McjObj* self, McjObj* k);
+McjObj* rt_Map_lowerEntry(McjObj* self, McjObj* k);
+McjObj* rt_Map_descendingKeySet(McjObj* self);
+McjObj* rt_Map_subMap_4(McjObj* self, McjObj* from, int32_t from_inc, McjObj* to, int32_t to_inc);
+McjObj* rt_Map_headMap_2(McjObj* self, McjObj* to, int32_t to_inc);
+McjObj* rt_Map_tailMap_2(McjObj* self, McjObj* from, int32_t from_inc);
+McjObj* rt_SortedSet_comparator(McjObj* self);
+McjObj* rt_NavSet_subSet_4(McjObj* self, McjObj* from, int32_t from_inc, McjObj* to, int32_t to_inc);
+McjObj* rt_NavSet_headSet_2(McjObj* self, McjObj* to, int32_t to_inc);
+McjObj* rt_NavSet_tailSet_2(McjObj* self, McjObj* from, int32_t from_inc);
+McjObj* rt_NavSet_descendingSet(McjObj* self);
 } // extern "C"
 
 // Runtime factory & method API declarations

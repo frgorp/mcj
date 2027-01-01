@@ -1696,11 +1696,174 @@ McjObj* rt_String_join_iter(McjObj* delim, McjObj* iter) {
     return mcj_str_from_u16_copy(out.data(), out.size());
 }
 
+// java.util.IllegalFormatException & subclasses (cls_ids 641..646)
+namespace {
+struct McjFormatExObj : McjThrowable {
+    McjString* extra_str = nullptr;
+    McjObj* extra_obj = nullptr;
+    int32_t extra_int = 0;
+    explicit McjFormatExObj(const McjClassInfo* k) : McjThrowable(k) {}
+    void mcj_trace(McjGcVisitor& v) override {
+        McjThrowable::mcj_trace(v);
+        if (extra_str) v.visit(extra_str);
+        if (extra_obj) v.visit(extra_obj);
+    }
+};
+} // namespace
+
+const McjClassInfo MCJ_CLS_java_util_IllegalFormatException = {
+    641, "java/util/IllegalFormatException", "java.util.IllegalFormatException",
+    MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_IllegalArgumentException,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjThrowable), nullptr, mcj_new_IllegalFormatException, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_java_util_MissingFormatArgumentException = {
+    642, "java/util/MissingFormatArgumentException", "java.util.MissingFormatArgumentException",
+    MCJ_ACC_PUBLIC, &MCJ_CLS_java_util_IllegalFormatException,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjFormatExObj), nullptr, mcj_new_MissingFormatArgumentException, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_java_util_UnknownFormatConversionException = {
+    643, "java/util/UnknownFormatConversionException", "java.util.UnknownFormatConversionException",
+    MCJ_ACC_PUBLIC, &MCJ_CLS_java_util_IllegalFormatException,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjFormatExObj), nullptr, mcj_new_UnknownFormatConversionException, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_java_util_IllegalFormatConversionException = {
+    644, "java/util/IllegalFormatConversionException", "java.util.IllegalFormatConversionException",
+    MCJ_ACC_PUBLIC, &MCJ_CLS_java_util_IllegalFormatException,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjFormatExObj), nullptr, mcj_new_IllegalFormatConversionException, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_java_util_MissingFormatWidthException = {
+    645, "java/util/MissingFormatWidthException", "java.util.MissingFormatWidthException",
+    MCJ_ACC_PUBLIC, &MCJ_CLS_java_util_IllegalFormatException,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjFormatExObj), nullptr, mcj_new_MissingFormatWidthException, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_java_util_IllegalFormatArgumentIndexException = {
+    646, "java/util/IllegalFormatArgumentIndexException", "java.util.IllegalFormatArgumentIndexException",
+    MCJ_ACC_PUBLIC, &MCJ_CLS_java_util_IllegalFormatException,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjFormatExObj), nullptr, mcj_new_IllegalFormatArgumentIndexException, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+
+namespace {
+struct FormatExClassRegistrar {
+    FormatExClassRegistrar() {
+        mcj_register_class(&MCJ_CLS_java_util_IllegalFormatException);
+        mcj_register_class(&MCJ_CLS_java_util_MissingFormatArgumentException);
+        mcj_register_class(&MCJ_CLS_java_util_UnknownFormatConversionException);
+        mcj_register_class(&MCJ_CLS_java_util_IllegalFormatConversionException);
+        mcj_register_class(&MCJ_CLS_java_util_MissingFormatWidthException);
+        mcj_register_class(&MCJ_CLS_java_util_IllegalFormatArgumentIndexException);
+    }
+};
+const FormatExClassRegistrar g_format_ex_class_registrar{};
+} // namespace
+
+McjObj* mcj_new_IllegalFormatException() { return mcj_alloc<McjThrowable>(&MCJ_CLS_java_util_IllegalFormatException); }
+McjObj* mcj_new_MissingFormatArgumentException() { return mcj_alloc<McjFormatExObj>(&MCJ_CLS_java_util_MissingFormatArgumentException); }
+McjObj* mcj_new_UnknownFormatConversionException() { return mcj_alloc<McjFormatExObj>(&MCJ_CLS_java_util_UnknownFormatConversionException); }
+McjObj* mcj_new_IllegalFormatConversionException() { return mcj_alloc<McjFormatExObj>(&MCJ_CLS_java_util_IllegalFormatConversionException); }
+McjObj* mcj_new_MissingFormatWidthException() { return mcj_alloc<McjFormatExObj>(&MCJ_CLS_java_util_MissingFormatWidthException); }
+McjObj* mcj_new_IllegalFormatArgumentIndexException() { return mcj_alloc<McjFormatExObj>(&MCJ_CLS_java_util_IllegalFormatArgumentIndexException); }
+
+void rt_MissingFormatArgumentException_init_S(McjObj* self, McjObj* s) {
+    auto* ex = static_cast<McjFormatExObj*>(mcj_check_null(self));
+    auto* ms = static_cast<McjString*>(mcj_check_null(s));
+    McjGcKeep _ke(ex), _ks(ms);
+    ex->extra_str = ms;
+    ex->detail_message = mcj_str_from_utf8("Format specifier '" + ms->to_utf8() + "'");
+}
+void rt_UnknownFormatConversionException_init_S(McjObj* self, McjObj* s) {
+    auto* ex = static_cast<McjFormatExObj*>(mcj_check_null(self));
+    auto* ms = static_cast<McjString*>(mcj_check_null(s));
+    McjGcKeep _ke(ex), _ks(ms);
+    ex->extra_str = ms;
+    ex->detail_message = mcj_str_from_utf8("Conversion = '" + ms->to_utf8() + "'");
+}
+void rt_IllegalFormatConversionException_init_CCls(McjObj* self, int32_t c, McjObj* cls_obj) {
+    auto* ex = static_cast<McjFormatExObj*>(mcj_check_null(self));
+    mcj_check_null(cls_obj);
+    McjGcKeep _ke(ex), _kc(cls_obj);
+    ex->extra_int = c;
+    ex->extra_obj = cls_obj;
+    McjObj* cname = rt_Class_getName(cls_obj);
+    McjGcKeep _kn(cname);
+    std::string msg;
+    msg.push_back(static_cast<char>(c));
+    msg += " != ";
+    msg += cname ? static_cast<McjString*>(cname)->to_utf8() : "null";
+    ex->detail_message = mcj_str_from_utf8(msg);
+}
+void rt_MissingFormatWidthException_init_S(McjObj* self, McjObj* s) {
+    auto* ex = static_cast<McjFormatExObj*>(mcj_check_null(self));
+    auto* ms = static_cast<McjString*>(mcj_check_null(s));
+    ex->extra_str = ms;
+    ex->detail_message = ms;
+}
+void rt_IllegalFormatArgumentIndexException_init_I(McjObj* self, int32_t idx) {
+    auto* ex = static_cast<McjFormatExObj*>(mcj_check_null(self));
+    McjGcKeep _ke(ex);
+    ex->extra_int = idx;
+    ex->detail_message = mcj_str_from_utf8("Illegal format argument index = " + std::to_string(idx));
+}
+McjObj* rt_FormatEx_getExtraStr(McjObj* self) {
+    return static_cast<McjFormatExObj*>(mcj_check_null(self))->extra_str;
+}
+int32_t rt_FormatEx_getExtraInt(McjObj* self) {
+    return static_cast<McjFormatExObj*>(mcj_check_null(self))->extra_int;
+}
+McjObj* rt_FormatEx_getExtraObj(McjObj* self) {
+    return static_cast<McjFormatExObj*>(mcj_check_null(self))->extra_obj;
+}
+
+[[noreturn]] static void throw_missing_format_arg(const std::string& spec) {
+    McjString* ms = mcj_str_from_utf8(spec);
+    McjGcKeep _ks(ms);
+    McjObj* ex = mcj_new_MissingFormatArgumentException();
+    McjGcKeep _ke(ex);
+    rt_MissingFormatArgumentException_init_S(ex, ms);
+    mcj_throw(ex);
+}
+[[noreturn]] static void throw_unknown_format_conv(const std::string& conv) {
+    McjString* ms = mcj_str_from_utf8(conv);
+    McjGcKeep _ks(ms);
+    McjObj* ex = mcj_new_UnknownFormatConversionException();
+    McjGcKeep _ke(ex);
+    rt_UnknownFormatConversionException_init_S(ex, ms);
+    mcj_throw(ex);
+}
+[[noreturn]] static void throw_illegal_format_conv(char conv, const McjClassInfo* ci) {
+    McjObj* co = mcj_get_class_obj(ci);
+    McjGcKeep _kc(co);
+    McjObj* ex = mcj_new_IllegalFormatConversionException();
+    McjGcKeep _ke(ex);
+    rt_IllegalFormatConversionException_init_CCls(ex, static_cast<unsigned char>(conv), co);
+    mcj_throw(ex);
+}
+[[noreturn]] static void throw_missing_format_width(const std::string& spec) {
+    McjString* ms = mcj_str_from_utf8(spec);
+    McjGcKeep _ks(ms);
+    McjObj* ex = mcj_new_MissingFormatWidthException();
+    McjGcKeep _ke(ex);
+    rt_MissingFormatWidthException_init_S(ex, ms);
+    mcj_throw(ex);
+}
+[[noreturn]] static void throw_illegal_format_arg_index(int32_t idx) {
+    McjObj* ex = mcj_new_IllegalFormatArgumentIndexException();
+    McjGcKeep _ke(ex);
+    rt_IllegalFormatArgumentIndexException_init_I(ex, idx);
+    mcj_throw(ex);
+}
+
 // Java String.format implementation
 McjObj* rt_String_format(McjObj* fmt_obj, McjObj* args_obj) {
     mcj_check_null(fmt_obj);
-    std::string fmt = static_cast<McjString*>(fmt_obj)->to_utf8();
     auto* args = args_obj ? static_cast<McjObjArray*>(args_obj) : nullptr;
+    McjGcKeep _kf(fmt_obj), _ka(args);
+    std::string fmt = static_cast<McjString*>(fmt_obj)->to_utf8();
     int32_t nargs = args ? args->length : 0;
 
     std::string out;
@@ -1712,18 +1875,25 @@ McjObj* rt_String_format(McjObj* fmt_obj, McjObj* args_obj) {
             out.push_back(fmt[i++]);
             continue;
         }
-        ++i;
-        if (i >= fmt.size()) mcj_throw_iae("UnknownFormatConversionException");
+        const size_t spec_start = i++;
+        if (i >= fmt.size()) throw_unknown_format_conv("%");
         if (fmt[i] == '%') { out.push_back('%'); ++i; continue; }
         if (fmt[i] == 'n') { out.push_back('\n'); ++i; continue; }
 
         // Parse optional argument index N$
-        int32_t arg_idx = -1;
+        bool has_explicit_idx = false;
+        int32_t explicit_idx = 0;
         bool use_prev = false;
         size_t save = i;
         while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') ++i;
         if (i > save && i < fmt.size() && fmt[i] == '$') {
-            arg_idx = std::atoi(fmt.c_str() + save) - 1;
+            has_explicit_idx = true;
+            int64_t val = 0;
+            for (size_t k = save; k < i; ++k) {
+                val = val * 10 + (fmt[k] - '0');
+                if (val > INT32_MAX) { val = INT32_MAX; break; }
+            }
+            explicit_idx = static_cast<int32_t>(val);
             ++i;
         } else {
             i = save;
@@ -1763,16 +1933,35 @@ McjObj* rt_String_format(McjObj* fmt_obj, McjObj* args_obj) {
                 prec = prec * 10 + (fmt[i++] - '0');
             }
         }
-        if (i >= fmt.size()) mcj_throw_iae("Format specifier incomplete");
+        if (i >= fmt.size()) throw_unknown_format_conv(fmt.substr(spec_start + 1, 1));
         char conv = fmt[i++];
+        if (conv == '%') { out.push_back('%'); continue; }
+        if (conv == 'n') { out.push_back('\n'); continue; }
+        if (conv == 't' || conv == 'T') {
+            if (i >= fmt.size()) throw_unknown_format_conv(std::string(1, conv));
+            ++i; // consume date/time conversion suffix
+        } else if (!std::strchr("sSbBhHcCdoxXeEfgGaA", conv)) {
+            throw_unknown_format_conv(std::string(1, conv));
+        }
 
+        const std::string spec = fmt.substr(spec_start, i - spec_start);
+        if ((fl_left || fl_zero) && width < 0) throw_missing_format_width(spec);
+
+        int32_t arg_idx = -1;
         if (use_prev) {
+            if (last_idx < 0) throw_missing_format_arg(spec);
             arg_idx = last_idx;
-        } else if (arg_idx < 0) {
+        } else if (!has_explicit_idx) {
             arg_idx = auto_idx++;
+        } else {
+            if (explicit_idx <= 0) throw_illegal_format_arg_index(explicit_idx);
+            arg_idx = explicit_idx - 1;
         }
         last_idx = arg_idx;
-        McjObj* arg = (args && arg_idx >= 0 && arg_idx < nargs) ? args->elems[static_cast<size_t>(arg_idx)] : nullptr;
+        // In Java Formatter, a null varargs array supplies null for every specifier;
+        // a non-null array that is too short throws MissingFormatArgumentException.
+        if (args && arg_idx >= nargs) throw_missing_format_arg(spec);
+        McjObj* arg = args ? args->elems[static_cast<size_t>(arg_idx)] : nullptr;
 
         std::string piece;
         auto as_int64 = [](McjObj* o) -> int64_t {
@@ -1809,8 +1998,13 @@ McjObj* rt_String_format(McjObj* fmt_obj, McjObj* args_obj) {
             case 'C': {
                 uint32_t cp = 0;
                 if (!arg) { piece = "null"; break; }
-                if (arg->klass->cls_id == MCJ_CID_CHARACTER) cp = static_cast<McjBoxChar*>(arg)->value;
-                else if (auto* n = dynamic_cast<McjNumber*>(arg)) cp = static_cast<uint32_t>(n->num_int_value());
+                const int32_t cid = arg->klass->cls_id;
+                if (cid == MCJ_CID_CHARACTER) cp = static_cast<McjBoxChar*>(arg)->value;
+                else if (cid == MCJ_CID_BYTE || cid == MCJ_CID_SHORT || cid == MCJ_CID_INTEGER) {
+                    cp = static_cast<uint32_t>(static_cast<McjNumber*>(arg)->num_int_value());
+                } else {
+                    throw_illegal_format_conv(conv, arg->klass);
+                }
                 if (conv == 'C') cp = unicode_to_upper(cp);
                 std::u16string u;
                 if (cp < 0x10000) u.push_back(static_cast<char16_t>(cp));
@@ -1824,6 +2018,11 @@ McjObj* rt_String_format(McjObj* fmt_obj, McjObj* args_obj) {
             }
             case 'd': {
                 if (!arg) { piece = "null"; break; }
+                const int32_t cid = arg->klass->cls_id;
+                if (!dynamic_cast<McjNumber*>(arg) || cid == MCJ_CID_FLOAT || cid == MCJ_CID_DOUBLE ||
+                    arg->klass == &MCJ_CLS_java_math_BigDecimal) {
+                    throw_illegal_format_conv(conv, arg->klass);
+                }
                 int64_t v = as_int64(arg);
                 bool neg = v < 0;
                 uint64_t uv = neg ? (0ULL - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
@@ -1847,11 +2046,16 @@ McjObj* rt_String_format(McjObj* fmt_obj, McjObj* args_obj) {
             }
             case 'x': case 'X': case 'o': {
                 if (!arg) { piece = "null"; break; }
+                const int32_t cid = arg->klass->cls_id;
+                if (!dynamic_cast<McjNumber*>(arg) || cid == MCJ_CID_FLOAT || cid == MCJ_CID_DOUBLE ||
+                    arg->klass == &MCJ_CLS_java_math_BigDecimal) {
+                    throw_illegal_format_conv(conv, arg->klass);
+                }
                 uint64_t uv = static_cast<uint64_t>(as_int64(arg));
                 // Match Java masking for Byte/Short/Integer
-                if (arg->klass->cls_id == MCJ_CID_BYTE) uv &= 0xFFULL;
-                else if (arg->klass->cls_id == MCJ_CID_SHORT) uv &= 0xFFFFULL;
-                else if (arg->klass->cls_id == MCJ_CID_INTEGER) uv &= 0xFFFFFFFFULL;
+                if (cid == MCJ_CID_BYTE) uv &= 0xFFULL;
+                else if (cid == MCJ_CID_SHORT) uv &= 0xFFFFULL;
+                else if (cid == MCJ_CID_INTEGER) uv &= 0xFFFFFFFFULL;
                 char tmp[64];
                 std::string cfmt = "%";
                 if (fl_hash) cfmt += '#';
@@ -1872,8 +2076,12 @@ McjObj* rt_String_format(McjObj* fmt_obj, McjObj* args_obj) {
                 piece = tmp;
                 break;
             }
-            case 'f': case 'e': case 'E': case 'g': case 'G': {
+            case 'f': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
                 if (!arg) { piece = "null"; break; }
+                const int32_t cid = arg->klass->cls_id;
+                if (cid != MCJ_CID_FLOAT && cid != MCJ_CID_DOUBLE && arg->klass != &MCJ_CLS_java_math_BigDecimal) {
+                    throw_illegal_format_conv(conv, arg->klass);
+                }
                 double dv = as_double(arg);
                 if (std::isnan(dv)) { piece = "NaN"; break; }
                 if (std::isinf(dv)) { piece = std::signbit(dv) ? "-Infinity" : "Infinity"; break; }
