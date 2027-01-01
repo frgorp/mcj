@@ -87,3 +87,37 @@ Only the following gaps remain:
 - `javac_ep_worker_stw` passes real Chromium `path_utils_java` and `base_java` with Chromium's exact `errorprone.py` flags (both clean pass and negative diagnostic parity vs JDK 23).
 - `turbine_worker_stw` (`W=8`) returns unused STW arenas between jobs (or obeys a total-RSS cap), keeping `W=8` well below `11.7 GiB` across `base_sig`.
 - `turbine_ap_worker_stw` produces whole-JAR SHA-256 parity (including `META-INF/TRANSITIVE/*.turbine`) on `chrome_java`.
+
+---
+
+## FR-50 (P0): `CharBuffer.asReadOnlyBuffer()` (Real Chromium `base_java` ErrorProne), Per-Socket Pool Lock, & Warm `chrome_java` Pool Speed
+
+All 4 items of FR-49 were verified on `fa00979` (`--aot-opt=all`, `90.5%` idle):
+- **FR-49 #1 (`String.stripIndent()`):** **FIXED** — real Chromium `chrome_java` full (`1,804f`, `3,760` classes, `963` CP JARs) compiles **100% SHA-256 exact** on `javac_worker_stw` (`--oneshot` **`22.50 s` = `1.40×` vs JDK 23 `31.50 s`, `−83.2%` user CPU**; cold pool `24.24 s`) and `javac_ap_worker_stw` (`3,760/3,760` + gen exact).
+- **FR-49 #2 (Regex lookbehind):** **FIXED** — real Chromium `path_utils_java` passes Error Prone + NullAway (clean `823.3 ms` `--oneshot` `3.78×` / `426.8 ms` pool `7.30×`; negative `[SelfEquals]` `440.8 ms` `8.30×` / `143.9 ms` `25.41×`; both `exact=True`).
+- **FR-49 #3 (`MADV_DONTNEED` trim):** **FIXED** — `turbine_worker_stw` drops `207.6 -> 157.9 MiB` (`--mcj-gc-trim --mcj-gc-max-heap=512M`); `javac_worker_stw` drops `chrome_java` `1f` `VmHWM 1,581.1 -> VmRSS 520.4 MiB` (`−67.1%`).
+- **FR-49 #4 (`turbine_ap_worker_stw` determinism):** **FIXED** — real `chrome_java` (`1,624f`, `16` srcjars, `646` CP JARs) runs in **`1,623.0 ms` warm (`2.45×` vs JDK 23 `3,976.6 ms`)** with **`sha_exact=True`** across all `3,803/3,803` entries (including `META-INF/TRANSITIVE/*.turbine`).
+
+Remaining items:
+
+1. **P0 — `CharBuffer.asReadOnlyBuffer()` abstract/missing implementation (`javac_ep_worker_stw` on real Chromium `base_java`):**
+   - After FR-49 unblocked `path_utils_java`, real Chromium `base_java` (`46f`, exact `errorprone.py` flags) fails inside `BugPattern: FieldCanBeFinal` on `BinderCallsListener.java:5`:
+     - `java.lang.RuntimeException: java.lang.AbstractMethodError: asReadOnlyBuffer()Ljava/nio/CharBuffer;`
+     - `at com.google.errorprone.fixes.SuggestedFixes$FixCompiler$1.getCharContent(SuggestedFixes.java)`
+     - `at com.google.errorprone.fixes.SuggestedFixes.compilesWithFix(SuggestedFixes.java)`
+     - `at com.google.errorprone.bugpatterns.FieldCanBeFinal.matchCompilationUnit(FieldCanBeFinal.java)`
+   - Implement `CharBuffer.asReadOnlyBuffer()` (and ensure `HeapCharBuffer` / concrete subclasses inherit or override it cleanly) so `SuggestedFixes$FixCompiler` works on real Chromium `base_java` and larger targets.
+
+2. **P1 — Per-socket lock file in `src/nos/pool.cpp` (`<socket>.lock` instead of `flock(parent_path(--socket))`):**
+   - `src/nos/pool.cpp:176-179, 702-707` calls `flock(LOCK_EX | LOCK_NB)` on `parent_path(--socket)`.
+   - Two independent `--exec` pools placed in the same runtime directory (e.g., `/tmp/mcj-nos-<uid>/turbine-aot.sock` and `/tmp/mcj-nos-<uid>/javac-aot.sock`) collide on `"pool directory in use"` and hit a `15.0 s` `pool startup timed out` unless manually isolated in separate subdirectories.
+   - Lock `<socket>.lock` (or a per-socket hash lockfile) so multiple pools can coexist cleanly in one runtime directory.
+
+3. **P2 — Warm pooled `javac_worker_stw` slowdown on repeated 1,804-file `chrome_java` compiles:**
+   - On `chrome_java` full (`1,804f`, `963` CP JARs): `--oneshot` ran **`22.50 s`** (`1.40×` vs JDK 23 `31.50 s`) and cold pool ran **`24.24 s`**, while warm pooled `chrome_java` slowed to **`33.96 s`** (`4,535 MiB` RSS; `CACHE hits=6151 misses=964`).
+   - Profile post-job cache / heap fragmentation across repeated large compiles (likely triggered by the post-flush `System.gc()` + retained 185 MiB JAR cache or slab fragmentation).
+
+**Acceptance criteria:**
+- `javac_ep_worker_stw` passes real Chromium `base_java` (`46f`) with exact `errorprone.py` flags (clean pass + negative diagnostic parity vs JDK 23).
+- Two `mcj-nos pool` instances with distinct `--socket` paths in the same directory start concurrently without locking out each other.
+- Warm pooled `javac_worker_stw` matches or beats `--oneshot` (`<= 22.5 s`) on repeated full `chrome_java` (`1,804f`) compiles.
