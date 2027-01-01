@@ -7,6 +7,7 @@
 #include <elf.h>
 #include <linux/futex.h>
 #include <sstream>
+#include <string_view>
 #include <sys/prctl.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
@@ -375,6 +376,34 @@ void capture(const Options& opt, Image& im, int pages) {
         return false;
     };
 
+    // Default to C.UTF-8 so checkpoints stay UTF-8 without pinning a host's
+    // mutable /usr/lib/locale/locale-archive in meta.bin. On glibc, setting a
+    // non-empty LOCPATH when unpacked C.utf8 exists skips probing locale-archive
+    // altogether. Build argv/envp before fork so the child does no allocation.
+    string lc_all = "LC_ALL=C.UTF-8";
+    string locpath = "LOCPATH=/usr/lib/locale";
+    std::vector<char*> child_env;
+    if (!opt.keep_locale) {
+        std::error_code ec;
+        bool use_locpath = fs::is_directory("/usr/lib/locale/C.utf8", ec) ||
+                           fs::is_directory("/usr/lib/locale/C.UTF-8", ec);
+        bool has_locpath = false;
+        if (environ) {
+            for (char** e = environ; *e; ++e) {
+                std::string_view sv(*e);
+                if (sv.starts_with("LC_ALL=")) continue;
+                if (use_locpath && sv.starts_with("LOCPATH=")) {
+                    if (sv.size() == 8) continue;
+                    has_locpath = true;
+                }
+                child_env.push_back(*e);
+            }
+        }
+        child_env.push_back(lc_all.data());
+        if (use_locpath && !has_locpath) child_env.push_back(locpath.data());
+        child_env.push_back(nullptr);
+    }
+
     int input[2];
     check(pipe2(input, O_CLOEXEC), "checkpoint stdin pipe");
     Child child{int(check(fork(), "fork"))};
@@ -382,6 +411,7 @@ void capture(const Options& opt, Image& im, int pages) {
     if (!p) {
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || dup2(input[0], STDIN_FILENO) < 0 ||
             fcntl(STDIN_FILENO, F_SETFD, 0) || syscall(SYS_close_range, 3, ~0u, 0)) _exit(125);
+        if (!child_env.empty()) environ = child_env.data();
         execvp(opt.cmd[0], opt.cmd);
         perror(opt.cmd[0]);
         _exit(127);

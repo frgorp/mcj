@@ -34,7 +34,12 @@ printf 'second request\n' | /path/to/mcj-nos restore ./image --key-file inputs.t
 Use absent paths for both the image and ready file. Checkpoint supplies a
 private, empty stdin pipe and waits for the ready marker and idle threads.
 After capturing the child it kills it and publishes the image by atomic rename.
-The caller owns cleanup of the ready file. Restore replaces the launcher in
+The caller owns cleanup of the ready file. By default, `checkpoint` sets
+`LC_ALL=C.UTF-8` in the child environment (and `LOCPATH=/usr/lib/locale` when
+an unpacked `C.utf8` directory is present and `LOCPATH` is unset/empty) so
+snapshots keep UTF-8 encoding without mmapping a mutable host
+`/usr/lib/locale/locale-archive`; pass `--keep-locale` to inherit the caller's
+locale unchanged. Restore replaces the launcher in
 place, restarting the read with the new caller's stdin. Stdout and stderr are
 also inherited; **environment is from checkpoint**, and the working directory
 defaults to the checkpoint directory unless overridden with `--cwd DIR` or
@@ -52,7 +57,9 @@ them. Keep images on a filesystem that permits executable mappings.
 
 The optional key file should identify JVM flags, program and toolchain versions,
 and any other build inputs not covered by open files and mappings. Restore
-returns 42 for incompatible images or setup failures; use a cold build instead.
+returns 42 for incompatible images or setup failures (printing the exact
+mismatched path as `mcj-nos: stale backing file: <path> (...)` when an open or
+mapped backing file changed or disappeared); use a cold build instead.
 Recreate images after changing the engine. Metadata is checksummed, and pages
 are checked for length, not content. Do not modify an image or its dependencies
 while it is in use.
@@ -145,7 +152,13 @@ in-progress `--shutdown` client. The server exits after
 `--idle-timeout` seconds without work (60 by default); `--job-timeout` bounds
 an assigned job including worker startup (300 seconds). A worker failure returns 125
 without replaying a potentially non-idempotent job. Later requests boot a
-replacement. Each client receives the tool's exit status and exact output bytes.
+replacement. When a restored worker fails `mcj-nos restore` during startup with
+exit status 42 (for example, a stale backing file or mismatched key file), the
+pool instead forwards exit status 42 and the `mcj-nos:` stderr diagnostic to the
+calling and queued `pool run` clients, stops accepting new requests, lets any
+already-running workers finish, and exits cleanly so callers can re-checkpoint
+without a retry storm. Direct `--exec` workers and restored workers that fail
+after starting still return 125. Each client receives the tool's exit status and exact output bytes.
 
 Default endpoint: `IMAGE/.pool/control.sock` (0600). The server holds an
 exclusive `flock` on the private 0700 directory itself, checks peer UIDs and

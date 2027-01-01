@@ -153,10 +153,29 @@ void files(State& s) {
             f.fd = pin(pair[0], min);
             continue;
         }
-        int fd = check(open(f.path, f.flags | O_CLOEXEC | O_NOFOLLOW), f.path);
+        require(memchr(f.path, 0, sizeof f.path), "bad image file path");
+        int fd = open(f.path, f.flags | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) {
+            int err = errno;
+            throw std::runtime_error(string("stale backing file: ") + f.path +
+                                     " (" + strerror(err) + ")");
+        }
         File now = describe(f.path, fd);
-        require(f.dev == now.dev && f.ino == now.ino && f.seconds == now.seconds &&
-                f.nanos == now.nanos && f.size == now.size, string("file changed: ") + f.path);
+        if (f.dev != now.dev || f.ino != now.ino || f.seconds != now.seconds ||
+            f.nanos != now.nanos || f.size != now.size) {
+            string why;
+            auto add = [&](const char* what) {
+                if (!why.empty()) why += '/';
+                why += what;
+            };
+            if (f.dev != now.dev) add("dev");
+            if (f.ino != now.ino) add("inode");
+            if (f.size != now.size) add("size");
+            if (f.seconds != now.seconds || f.nanos != now.nanos) add("mtime");
+            close(fd);
+            throw std::runtime_error(string("stale backing file: ") + f.path +
+                                     " (" + why + " changed)");
+        }
         if (f.target >= 0) require(lseek(fd, f.offset, SEEK_SET) == off_t(f.offset), "bad file offset");
         f.fd = pin(fd, min);
     }
@@ -326,7 +345,7 @@ int main(int argc, char** argv) {
     bool load = argc > 1 && !strcmp(argv[1], "restore");
     bool pool = argc > 1 && !strcmp(argv[1], "pool");
     if (!pool && (argc < 3 || (!save && !load))) {
-        fprintf(stderr, "usage: mcj-nos checkpoint DIR --wait-stdin READY_FILE [--stdin-file FILE] [--forbid-prefix DIR]... [--key-file FILE] [--timeout-ms N] -- CMD ...\n"
+        fprintf(stderr, "usage: mcj-nos checkpoint DIR --wait-stdin READY_FILE [--stdin-file FILE] [--forbid-prefix DIR]... [--keep-locale] [--key-file FILE] [--timeout-ms N] -- CMD ...\n"
                         "       mcj-nos restore DIR [--key-file FILE] [--cwd DIR | --inherit-cwd]\n"
                         "       mcj-nos pool --help\n");
         return 2;
@@ -359,6 +378,7 @@ int main(int argc, char** argv) {
                 require(!p.empty() && p[0] == '/', "--forbid-prefix must be an absolute path");
                 opt.forbid_prefixes.push_back(std::move(p));
             }
+            else if (save && arg == "--keep-locale") opt.keep_locale = true;
             else if (save && arg == "--" && i+1 < argc) { opt.cmd = argv+i+1; break; }
             else throw std::runtime_error("unknown or incomplete option: " + arg);
         }
@@ -373,6 +393,6 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& e) {
         fprintf(stderr, "mcj-nos: %s\n", e.what());
-        return load ? 42 : 1;
+        return load ? Stale : 1;
     }
 }

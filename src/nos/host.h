@@ -45,10 +45,11 @@ inline void put(int fd, const void* buf, size_t len) {
     }
 }
 inline string proc(int pid) { return "/proc/" + to_string(pid) + "/"; }
+constexpr int Stale = 42;
 struct Options {
     string dir, key, marker, cwd, stdin_file;
     std::vector<string> forbid_prefixes;
-    bool has_cwd = false, inherit_cwd = false;
+    bool has_cwd = false, inherit_cwd = false, keep_locale = false;
     int timeout = 120000;
     char** cmd = nullptr;
 };

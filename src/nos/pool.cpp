@@ -256,16 +256,40 @@ struct Client {
 };
 
 struct Worker {
+    static constexpr size_t MaxDiag = 16384;
     pid_t pid = -1;
-    Fd input, output;
+    Fd input, output, error;
+    bool direct = false;
     int served = 0;
     Client* job = nullptr;
     Frame response;
+    string stderr_buf;
     Clock::time_point deadline;
     ~Worker() { stop(); }
+    void drain_error() {
+        if (error.fd < 0) return;
+        char buf[4096];
+        for (;;) {
+            ssize_t n = read(error.fd, buf, sizeof buf);
+            if (n > 0) {
+                if (!direct && served == 0 && stderr_buf.size() < MaxDiag) {
+                    size_t take = std::min(static_cast<size_t>(n), MaxDiag - stderr_buf.size());
+                    stderr_buf.append(buf, take);
+                }
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                error.reset();
+                break;
+            }
+        }
+    }
     void stop(bool graceful = false) {
         input.reset();
         output.reset();
+        error.reset();
         if (pid > 0) {
             // EOF lets cooperative tools release resources; never let an
             // unresponsive or crashed child wedge shutdown or recycling.
@@ -288,17 +312,66 @@ struct Worker {
             pid = -1;
         }
     }
-    void fail(const string& reason) {
-        if (job) job->error("worker " + to_string(pid) + " " + reason);
-        job = nullptr;
+    void fail(const string& reason, bool reap_status = false, string* stale_out = nullptr) {
+        pid_t saved_pid = pid;
+        input.reset();
+        output.reset();
+        bool check_stale = reap_status && !direct && served == 0 && response.bytes.empty() && pid > 0;
+        int status = 0;
+        bool exited = false;
+        if (check_stale) {
+            // Wait briefly for restore to finish exiting and flush its diagnostic line.
+            drain_error();
+            Fd child(syscall(SYS_pidfd_open, pid, 0));
+            auto end = Clock::now() + 500ms;
+            for (;;) {
+                if (!exited) {
+                    pid_t done;
+                    do { done = waitpid(pid, &status, WNOHANG); } while (done < 0 && errno == EINTR);
+                    if (done == pid) { exited = true; pid = -1; }
+                }
+                drain_error();
+                if (exited && error.fd < 0) break;
+                auto ms = std::chrono::ceil<std::chrono::milliseconds>(end - Clock::now()).count();
+                if (ms <= 0) break;
+                pollfd pfds[2] = {
+                    {exited || child.fd < 0 ? -1 : child.fd, POLLIN, 0},
+                    {error.fd, POLLIN, 0},
+                };
+                int wait_ms = (exited || child.fd >= 0) ? static_cast<int>(std::min<int64_t>(ms, 500))
+                                                        : static_cast<int>(std::min<int64_t>(ms, 10));
+                int rc = poll(pfds, 2, wait_ms);
+                if (rc < 0 && errno != EINTR) break;
+            }
+        }
         stop();
+        if (check_stale && exited && WIFEXITED(status) && WEXITSTATUS(status) == Stale &&
+            stderr_buf.find("mcj-nos:") != string::npos) {
+            string diag = stderr_buf;
+            if (!diag.empty() && diag.back() != '\n') diag.push_back('\n');
+            if (stale_out) *stale_out = diag;
+            if (job) job->respond(reply(Stale, {}, diag));
+            job = nullptr;
+            return;
+        }
+        if (job) job->error("worker " + to_string(saved_pid) + " " + reason);
+        job = nullptr;
     }
     void start(const Config& cfg) {
+        direct = !cfg.executable.empty();
+        stderr_buf.clear();
         int stream[2];
         check(pipe2(stream, O_CLOEXEC), "worker stdin");
         Fd in(stream[0]); input.reset(stream[1]);
         check(pipe2(stream, O_CLOEXEC), "worker stdout");
         Fd out(stream[1]); output.reset(stream[0]);
+        Fd err_write;
+        if (!direct) {
+            check(pipe2(stream, O_CLOEXEC), "worker stderr");
+            err_write.reset(stream[1]);
+            error.reset(stream[0]);
+            check(fcntl(error.fd, F_SETFL, O_NONBLOCK), "nonblocking worker stderr");
+        }
         check(fcntl(input.fd, F_SETFL, O_NONBLOCK), "nonblocking worker stdin");
         check(fcntl(output.fd, F_SETFL, O_NONBLOCK), "nonblocking worker stdout");
         pid_t parent = getpid();
@@ -308,13 +381,15 @@ struct Worker {
         // or another worker's pipes across exec, even if the server crashes.
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
             dup2(in.fd, STDIN_FILENO) < 0 || dup2(out.fd, STDOUT_FILENO) < 0 ||
-            fcntl(STDIN_FILENO, F_SETFD, 0) < 0 || fcntl(STDOUT_FILENO, F_SETFD, 0) < 0)
+            fcntl(STDIN_FILENO, F_SETFD, 0) < 0 || fcntl(STDOUT_FILENO, F_SETFD, 0) < 0 ||
+            (!direct && (dup2(err_write.fd, STDERR_FILENO) < 0 ||
+                         fcntl(STDERR_FILENO, F_SETFD, 0) < 0)))
             _exit(Failed);
         sigset_t empty;
         sigemptyset(&empty);
         sigprocmask(SIG_SETMASK, &empty, nullptr);
         signal(SIGPIPE, SIG_DFL);
-        if (!cfg.executable.empty()) {
+        if (direct) {
             // Direct workers already inherit the supervisor's cwd. Close
             // inherited orchestrator descriptors as restore would do.
             if (syscall(SYS_close_range, 3, ~0u, 0)) _exit(Failed);
@@ -340,6 +415,7 @@ class Pool {
     std::list<Worker> workers;
     uint64_t jobs = 0;
     bool draining = false;
+    string stale_diag;
     Fd shutdown_client;
 
     string status() const {
@@ -363,7 +439,40 @@ class Pool {
                " queued=" + to_string(queue.size()) + " rss_kib=" + to_string(kib) +
                " threads=" + to_string(total_threads) + " uptime_s=" + to_string((Clock::now() - started) / 1s) + "\n";
     }
+    void mark_stale(const string& diag) {
+        if (stale_diag.empty()) stale_diag = diag;
+        if (!draining) {
+            draining = true;
+            if (endpoint.listener.fd >= 0) {
+                // Accept already-connected clients so they receive 42 instead of ECONNRESET.
+                for (;;) {
+                    int fd = accept4(endpoint.listener.fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (fd < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (same_user(fd) && clients.size() < 512) clients.emplace_back(fd);
+                    else close(fd);
+                }
+                endpoint.listener.reset();
+            }
+        }
+        while (!queue.empty()) {
+            Client* q = queue.front();
+            queue.pop_front();
+            q->respond(reply(Stale, {}, stale_diag));
+        }
+    }
+    void fail_worker(Worker& w, const string& reason, bool reap_status = false) {
+        string stale;
+        w.fail(reason, reap_status, &stale);
+        if (!stale.empty()) mark_stale(stale);
+    }
     void schedule() {
+        if (!stale_diag.empty()) {
+            mark_stale(stale_diag);
+            return;
+        }
         while (!queue.empty()) {
             auto slot = std::find_if(workers.begin(), workers.end(), [](const Worker& w) { return !w.job; });
             if (slot == workers.end()) {
@@ -391,7 +500,7 @@ class Pool {
             if (n != 1) { c.state = Client::Done; return; }
             if (op == RunJob) c.state = Client::Reading;
             else if (op == Status) c.respond(reply(0, status()));
-            else if (op == Shutdown && !draining) {
+            else if (op == Shutdown && shutdown_client.fd < 0) {
                 draining = true;
                 endpoint.listener.reset();
                 shutdown_client.reset(c.socket.fd);
@@ -401,9 +510,13 @@ class Pool {
         } else if (c.state == Client::Reading) {
             if (!c.frame.receive(c.socket.fd)) c.state = Client::Done;
             else if (c.frame.done()) {
-                c.state = Client::Queued;
-                queue.push_back(&c);
-                last_use = Clock::now();
+                if (!stale_diag.empty()) {
+                    c.respond(reply(Stale, {}, stale_diag));
+                } else {
+                    c.state = Client::Queued;
+                    queue.push_back(&c);
+                    last_use = Clock::now();
+                }
             }
         }
     }
@@ -412,17 +525,21 @@ class Pool {
         if (!c) { w.stop(); return; } // idle child exited or wrote unsolicited data
         auto& req = c->frame;
         if (req.sent < req.bytes.size()) {
-            if (!req.send_to(w.input.fd)) w.fail("failed writing request");
+            if (!req.send_to(w.input.fd)) fail_worker(w, "failed writing request", true);
             return;
         }
-        if (!w.response.receive(w.output.fd)) { w.fail("exited or sent a malformed reply"); return; }
+        if (!w.response.receive(w.output.fd)) { fail_worker(w, "exited or sent a malformed reply", true); return; }
         if (!w.response.done()) return;
-        if (!w.response.valid_reply()) { w.fail("invalid response frame"); return; }
+        if (!w.response.valid_reply()) { fail_worker(w, "invalid response frame", false); return; }
         c->respond(std::move(w.response.bytes));
         w.response = {};
         ++jobs;
         w.job = nullptr;
-        if (++w.served == cfg.max_jobs) w.stop(true);
+        if (++w.served == 1) {
+            w.stderr_buf.clear();
+            w.stderr_buf.shrink_to_fit();
+        }
+        if (w.served == cfg.max_jobs || !stale_diag.empty()) w.stop(true);
         last_use = Clock::now();
     }
 public:
@@ -467,6 +584,7 @@ public:
             for (auto& w : workers) {
                 bool writing = w.job && w.job->frame.sent < w.job->frame.bytes.size();
                 watch(writing ? w.input.fd : w.output.fd, writing ? POLLOUT : POLLIN);
+                watch(w.error.fd, POLLIN);
                 if (w.job) deadline = std::min(deadline, w.deadline);
             }
             auto ms = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
@@ -483,8 +601,11 @@ public:
                 else if (event.revents) handle(c);
             }
             for (auto& w : workers) {
-                if (fds[i++].revents) transfer(w);
-                if (w.job && now >= w.deadline) w.fail("job timed out");
+                short io_revents = fds[i++].revents;
+                short err_revents = fds[i++].revents;
+                if (err_revents) w.drain_error();
+                if (io_revents) transfer(w);
+                if (w.job && now >= w.deadline) fail_worker(w, "job timed out", false);
             }
             workers.remove_if([](auto& w) { return w.pid < 0; });
             clients.remove_if([](auto& c) { return c.state == Client::Done; });
@@ -596,16 +717,17 @@ int submit(const Config& cfg, char op, const string& body) {
             int rc = poll(nullptr, 0, std::min(20, startup_ms(deadline)));
             if (rc < 0 && errno != EINTR) check(-1, "wait for pool startup");
         }
-        if (!connect_pool(cfg, socket_fd)) {
+        while (!connect_pool(cfg, socket_fd)) {
             try {
                 daemonize(cfg, deadline);
             } catch (const std::runtime_error& e) {
-                // A manual foreground start can race the autostart lock.
+                // A manual foreground start or an exiting stale pool can hold the directory lock.
                 if (!std::string_view(e.what()).starts_with("pool directory in use")) throw;
                 poll(nullptr, 0, std::min(20, startup_ms(deadline)));
-                if (!connect_pool(cfg, socket_fd)) throw;
+                continue;
             }
-            require(socket_fd.fd >= 0 || connect_pool(cfg, socket_fd), "pool exited before accepting request");
+            if (socket_fd.fd >= 0 || connect_pool(cfg, socket_fd)) break;
+            throw std::runtime_error("pool exited before accepting request");
         }
     }
     write_all(socket_fd.fd, &op, 1);

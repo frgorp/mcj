@@ -231,6 +231,7 @@ while True:
     if not size: break
     body = stdin.read(struct.unpack('!I', size)[0])
     if body.endswith(b'crash'): os._exit(10)
+    if body.endswith(b'exit42'): os._exit(42)
     if body.endswith(b'hold'): signal.pause()
     stdout.write(struct.pack('!IIII', 12 + len(body), 0, 4 + len(body), os.getpid()) + body)
     stdout.flush()
@@ -243,6 +244,8 @@ assert client('start', '--daemon', '--key-file', 'key', *options).returncode != 
 with detached():
     client('start', '--daemon', '--job-timeout', '1', *options).check_returncode()
     pid = status(workers=0, threads=1)['pid']
+    # Direct --exec worker exiting 42 before its first reply is still a worker crash (125).
+    assert client('run', data=b'exit42').returncode == 125
     first = job('direct', b'direct\0bytes')
     assert job('reuse') == first
     second = job('recycled')
@@ -336,6 +339,193 @@ try:
 finally:
     if fallback.exists():
         fallback.rmdir()
+
+# FR-45: Propagate stale-image exit code 42 and exact backing-file path through
+# mcj-nos pool (start, daemon, --autostart) without leaking PIDs or retrying forever,
+# while keeping restored-worker exits of 42 (without mcj-nos: restore error) at 125.
+import shutil
+
+def drain_detached():
+    children = Path('/proc/thread-self/children')
+    deadline = time.monotonic() + 8
+    while True:
+        pids = children.read_text().split()
+        if not pids:
+            return
+        for p in map(int, pids):
+            try:
+                done, code = os.waitpid(p, os.WNOHANG)
+                if done:
+                    assert os.waitstatus_to_exitcode(code) == 0, (p, code)
+            except ChildProcessError:
+                pass
+        assert time.monotonic() < deadline, f'leaked children: {children.read_text()}'
+        time.sleep(.02)
+
+fr45 = Path.cwd() / 'fr45'
+fr45.mkdir(mode=0o700)
+orig_worker = Path.cwd() / 'worker'
+
+def make_stale_case(name):
+    d = fr45 / name
+    d.mkdir(mode=0o700)
+    w = d / 'worker'
+    shutil.copy2(orig_worker, w)
+    im = d / 'image'
+    subprocess.run([sys.argv[1], 'checkpoint', im, '--wait-stdin', 'ready', '--', './worker'],
+                   cwd=d, check=True, capture_output=True)
+    return d, w, im
+
+# 1. Foreground pool start + backing-file mtime change -> rc=42 + exact path, server exits 0.
+d1, w1, im1 = make_stale_case('mtime')
+with detached():
+    proc = subprocess.Popen([*pool, 'start', im1, '-W', '1'], start_new_session=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 8
+    while client('--status', target=im1).returncode != 0:
+        assert time.monotonic() < deadline
+        time.sleep(.02)
+    os.utime(w1, (1234, 1234))
+    res = client('run', target=im1, data=b'hello')
+    assert res.returncode == 42, res
+    err = res.stderr.decode('utf-8', 'replace')
+    assert f'mcj-nos: stale backing file: {w1} (' in err and 'mtime' in err, err
+    assert proc.wait(timeout=10) == 0
+    assert not (im1 / '.pool' / 'control.sock').exists()
+    assert not (im1 / '.pool' / 'pid').exists()
+    drain_detached()
+
+# 2. Daemon pool start + respawn after --max-jobs + size change + pre-connected callers
+# -> all connected callers get rc=42 + exact path (no retry storm), daemon exits 0 cleanly.
+import socket
+d2, w2, im2 = make_stale_case('size')
+with detached():
+    client('start', '--daemon', '-W', '1', '--max-jobs', '1', target=im2).check_returncode()
+    pid2 = int((im2 / '.pool' / 'pid').read_text())
+    # Run one healthy job so worker 1 recycles; next job must respawn via mcj-nos restore.
+    ok_res = client('run', target=im2, data=b'warm')
+    assert ok_res.returncode == 0, ok_res
+    deadline = time.monotonic() + 8
+    while True:
+        st = client('--status', target=im2)
+        if st.returncode == 0 and b'workers=0 ' in st.stdout:
+            break
+        assert time.monotonic() < deadline, st
+        time.sleep(.02)
+    # Pre-connect 4 clients before modifying w2 so all 4 are guaranteed accepted before drain.
+    socks = []
+    sock2 = im2 / '.pool' / 'control.sock'
+    for _ in range(4):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(str(sock2))
+        socks.append(s)
+    with open(w2, 'ab') as f:
+        f.write(b'\x00')
+    body = field(d2) + struct.pack('!I', 0) + b'hi'
+    req = b'R' + field(body)
+    for s in socks:
+        s.sendall(req)
+    for s in socks:
+        hdr = b''
+        while len(hdr) < 4:
+            chunk = s.recv(4 - len(hdr))
+            assert chunk, 'unexpected EOF waiting for stale reply'
+            hdr += chunk
+        total = struct.unpack('!I', hdr)[0]
+        buf = b''
+        while len(buf) < total:
+            chunk = s.recv(total - len(buf))
+            assert chunk, 'truncated stale reply'
+            buf += chunk
+        s.close()
+        code, out_len = struct.unpack('!II', buf[:8])
+        err = buf[8 + out_len:].decode('utf-8', 'replace')
+        assert code == 42, (code, err)
+        assert f'mcj-nos: stale backing file: {w2} (' in err and 'size' in err, err
+    wait_server(pid2)
+    assert not sock2.exists()
+    assert not (im2 / '.pool' / 'pid').exists()
+
+# 2b. In-flight healthy worker finishes its job when a second worker fails stale with 42.
+d2b, w2b, im2b = make_stale_case('inflight')
+with detached():
+    client('start', '--daemon', '-W', '2', target=im2b).check_returncode()
+    pid2b = int((im2b / '.pool' / 'pid').read_text())
+    with ThreadPoolExecutor(2) as clients:
+        held = clients.submit(client, 'run', target=im2b, data=b'hold')
+        # Wait until worker 1 has actually restored and entered its hold loop.
+        deadline = time.monotonic() + 8
+        while not (d2b / 'workers').exists() or not (d2b / 'workers').read_text().strip():
+            assert time.monotonic() < deadline
+            time.sleep(.02)
+        os.utime(w2b, (2345, 2345))
+        stale_res = client('run', target=im2b, data=b'second')
+        assert stale_res.returncode == 42, stale_res
+        err = stale_res.stderr.decode('utf-8', 'replace')
+        assert f'mcj-nos: stale backing file: {w2b} (' in err and 'mtime' in err, err
+        (d2b / 'release').touch()
+        assert held.result().returncode == 0, held.result()
+    wait_server(pid2b)
+
+# 3. --autostart + inode replacement + concurrent callers -> all rc=42 + exact path, 0 leaks.
+d3, w3, im3 = make_stale_case('inode')
+with detached():
+    w3_new = d3 / 'worker.new'
+    shutil.copy2(w3, w3_new)
+    os.replace(w3_new, w3)
+    with ThreadPoolExecutor(4) as clients:
+        results = [f.result() for f in [clients.submit(client, 'run', '--autostart', '-W', '2', target=im3, data=b'hi')
+                                        for _ in range(4)]]
+    for res in results:
+        assert res.returncode == 42, res
+        err = res.stderr.decode('utf-8', 'replace')
+        assert f'mcj-nos: stale backing file: {w3} (' in err and 'inode' in err, err
+    drain_detached()
+    assert not (im3 / '.pool' / 'control.sock').exists()
+    assert not (im3 / '.pool' / 'pid').exists()
+
+# 4. Restored worker calling _exit(42) (without mcj-nos: restore error) stays rc=125.
+d4 = fr45 / 'app42'
+d4.mkdir(mode=0o700)
+(d4 / 'w42.c').write_text(r"""
+#include <arpa/inet.h>
+#include <assert.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(void) {
+    assert(!close(open("ready", O_WRONLY | O_EXCL | O_CREAT, 0600)));
+    uint32_t n;
+    while (fread(&n, 4, 1, stdin) == 1) {
+        n = ntohl(n);
+        char *b = malloc(n);
+        assert(b && fread(b, 1, n, stdin) == n);
+        if (n >= 6 && !memcmp(b + n - 6, "exit42", 6)) _exit(42);
+        uint32_t hdr[3] = {htonl(8), htonl(0), htonl(0)};
+        assert(fwrite(hdr, sizeof hdr, 1, stdout) == 1 && !fflush(stdout));
+        free(b);
+    }
+    return 0;
+}
+""")
+subprocess.run(['cc', '-Wall', '-Werror', '-static', '-O2', '-o', d4 / 'w42', d4 / 'w42.c'], check=True)
+im4 = d4 / 'image'
+subprocess.run([sys.argv[1], 'checkpoint', im4, '--wait-stdin', 'ready', '--', './w42'],
+               cwd=d4, check=True, capture_output=True)
+with detached():
+    client('start', '--daemon', '-W', '1', target=im4).check_returncode()
+    pid4 = int((im4 / '.pool' / 'pid').read_text())
+    r_first = client('run', target=im4, data=b'exit42')
+    assert r_first.returncode == 125, r_first
+    r_ok = client('run', target=im4, data=b'ok')
+    assert r_ok.returncode == 0, r_ok
+    r_second = client('run', target=im4, data=b'exit42')
+    assert r_second.returncode == 125, r_second
+    client('--shutdown', target=im4).check_returncode()
+    wait_server(pid4)
 
 print('mcj-nos pool PASS')
 PY

@@ -269,4 +269,117 @@ run "$nos" checkpoint "$t/chain_im_leak" \
 grep -q "CHAIN step=2 .* history=hop1->leak" "$t/chain_leak.out"
 grep -q "forbidden mutable file in checkpoint: $t/mutable-dir/R.jar" "$t/chain_leak.err"
 
+# FR-45: Default LC_ALL=C.UTF-8 (avoiding mutable locale-archive), --keep-locale,
+# and exact mismatched backing-file diagnostics with exit code 42.
+check_no_locale_archive() {
+    python3 - "$1" <<'PY'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+assert data[:8] == b"MCJNOS\x00\x03", data[:8]
+_, n_files, _, _ = struct.unpack_from("<iiii", data, 200)
+paths = [data[6504 + i * 4160:6504 + i * 4160 + 4096].split(b"\x00", 1)[0].decode("utf-8", "replace")
+         for i in range(n_files)]
+bad = [p for p in paths if "locale-archive" in p]
+assert not bad, f"unexpected locale-archive in {sys.argv[1]}: {bad}"
+PY
+}
+check_no_locale_archive "$t/jvm/meta.bin"
+
+cat > "$t/loc.c" <<'EOF'
+#include <assert.h>
+#include <fcntl.h>
+#include <langinfo.h>
+#include <locale.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    setlocale(LC_ALL, "");
+    assert(!close(open(argv[1], O_WRONLY | O_EXCL | O_CREAT, 0600)));
+    char buf[16];
+    assert(fgets(buf, sizeof buf, stdin));
+    const char *lc = getenv("LC_ALL");
+    const char *cs = nl_langinfo(CODESET);
+    printf("LC_ALL=%s CODESET=%s\n", lc ? lc : "UNSET", cs ? cs : "UNSET");
+    return 0;
+}
+EOF
+cc -Wall -Werror -O2 -o "$t/loc_bin" "$t/loc.c"
+
+# Default with unset LC_ALL -> C.UTF-8, UTF-8 codeset, no locale-archive.
+run "$nos" checkpoint "$t/loc_unset" --wait-stdin "$t/loc_unset.ready" -- "$t/loc_bin" "$t/loc_unset.ready"
+printf 'x\n' | restore "$t/loc_unset" > "$t/loc_unset.out"
+cat "$t/loc_unset.out"
+grep -qx "LC_ALL=C.UTF-8 CODESET=UTF-8" "$t/loc_unset.out"
+check_no_locale_archive "$t/loc_unset/meta.bin"
+
+# Default overrides caller LC_ALL=en_US.UTF-8 / LANG=en_US.UTF-8 -> C.UTF-8, no locale-archive.
+run LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 "$nos" checkpoint "$t/loc_override" \
+    --wait-stdin "$t/loc_override.ready" -- "$t/loc_bin" "$t/loc_override.ready"
+printf 'x\n' | restore "$t/loc_override" > "$t/loc_override.out"
+cat "$t/loc_override.out"
+grep -qx "LC_ALL=C.UTF-8 CODESET=UTF-8" "$t/loc_override.out"
+check_no_locale_archive "$t/loc_override/meta.bin"
+
+# --keep-locale preserves both unset and explicit caller LC_ALL.
+run "$nos" checkpoint "$t/loc_keep_unset" --keep-locale \
+    --wait-stdin "$t/loc_keep_unset.ready" -- "$t/loc_bin" "$t/loc_keep_unset.ready"
+printf 'x\n' | restore "$t/loc_keep_unset" > "$t/loc_keep_unset.out"
+grep -q "^LC_ALL=UNSET " "$t/loc_keep_unset.out"
+
+run LC_ALL=en_US.UTF-8 "$nos" checkpoint "$t/loc_keep_set" --keep-locale \
+    --wait-stdin "$t/loc_keep_set.ready" -- "$t/loc_bin" "$t/loc_keep_set.ready"
+printf 'x\n' | restore "$t/loc_keep_set" > "$t/loc_keep_set.out"
+grep -q "^LC_ALL=en_US.UTF-8 " "$t/loc_keep_set.out"
+
+# --keep-locale is checkpoint-only.
+cwd_fail "unknown or incomplete option" "$t/loc_unset" --keep-locale
+
+# JVM checkpoint under caller LANG/LC_ALL=en_US.UTF-8 still omits locale-archive.
+run LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 "$nos" checkpoint "$t/jvm_loc" \
+    --wait-stdin "$t/jvm_loc.ready" -- "$jdk/bin/java" -Xmx256m \
+    -XX:+UseParallelGC -XX:ActiveProcessorCount=4 -XX:-UsePerfData \
+    -XX:+DisableAttachMechanism -cp . Hello "$t/jvm_loc.ready"
+check_no_locale_archive "$t/jvm_loc/meta.bin"
+printf 'utf8-ok\n' | restore "$t/jvm_loc" > "$t/jvm_loc.out"
+grep -q "input=utf8-ok" "$t/jvm_loc.out"
+
+# Exact mismatched backing-file diagnostic + exit 42 (mtime, size, inode, missing, mapped binary).
+mkdir -p "$t/fr45"
+cp -p "$t/basic" "$t/fr45/basic"
+printf abc > "$t/fr45/data"
+(cd "$t/fr45" && run SNAP=yes "$nos" checkpoint "$t/fr45/im" --wait-stdin "$t/fr45/ready" -- ./basic "$t/fr45/ready")
+
+expect_stale_file() {
+    local expect_path=$1 expect_reason=$2
+    local rc=0
+    restore "$t/fr45/im" </dev/null >"$t/fr45.out" 2>"$t/fr45.err" || rc=$?
+    [[ $rc == 42 ]] || { echo "FAIL: expected rc=42, got $rc"; cat "$t/fr45.err"; return 1; }
+    grep -Fq "mcj-nos: stale backing file: $expect_path (" "$t/fr45.err" || { cat "$t/fr45.err"; return 1; }
+    grep -Fq "$expect_reason" "$t/fr45.err" || { cat "$t/fr45.err"; return 1; }
+}
+
+touch -r "$t/fr45/data" "$t/fr45/data.ts"
+touch -d @1234 "$t/fr45/data"
+expect_stale_file "$t/fr45/data" "mtime"
+
+touch -r "$t/fr45/data.ts" "$t/fr45/data"
+printf abcd > "$t/fr45/data"
+expect_stale_file "$t/fr45/data" "size"
+
+touch -r "$t/fr45/basic" "$t/fr45/basic.ts"
+printf abc > "$t/fr45/data"
+touch -r "$t/fr45/data.ts" "$t/fr45/data"
+touch -d @1234 "$t/fr45/basic"
+expect_stale_file "$t/fr45/basic" "mtime"
+touch -r "$t/fr45/basic.ts" "$t/fr45/basic"
+
+printf abc > "$t/fr45/data.new"
+mv "$t/fr45/data.new" "$t/fr45/data"
+expect_stale_file "$t/fr45/data" "inode"
+
+rm -f "$t/fr45/data"
+expect_stale_file "$t/fr45/data" "No such file or directory"
+
 echo 'mcj-nos PASS'
