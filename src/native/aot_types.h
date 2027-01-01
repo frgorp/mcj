@@ -65,6 +65,7 @@ struct AotOptFlags {
     bool thinlto = false;
     bool aggressive_inline = false;
     bool native_cpu = false;
+    bool lazy_frame = false;
 
     constexpr uint32_t mask() const;
 };
@@ -84,6 +85,7 @@ inline constexpr AotOptPass kAotOptPasses[] = {
     {"thinlto", &AotOptFlags::thinlto, "Enable LLVM ThinLTO"},
     {"aggressive-inline", &AotOptFlags::aggressive_inline, "Raise LLVM inlining thresholds"},
     {"native-cpu", &AotOptFlags::native_cpu, "Generate code for this CPU (-march=native, host only)"},
+    {"lazy-frame", &AotOptFlags::lazy_frame, "Defer stack frame push to cold throw paths in leaf-call methods"},
 };
 
 inline constexpr uint32_t AotOptFlags::mask() const {

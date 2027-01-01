@@ -743,7 +743,7 @@ bool compile_program_to_native(
                   << " builtin_caches=" << st.cached_dispatchers
                   << "; ir-meta: nonnull_this=" << st.nonnull_this << " fresh_decls=" << st.alloc_returns
                   << " cold_edges=" << st.cold_edges
-                  << "; nothrow-frame: elided=" << st.frames_elided
+                  << "; nothrow-frame: elided=" << st.frames_elided << " lazy=" << st.frames_lazy
                   << "; subtype-bitmap: sites=" << st.bitmap_sites << " bytes=" << ctx.subtype_bits().size()
                   << "; flat-vtable: tables=" << st.flat_tables << " bytes=" << st.flat_bytes
                   << " capped=" << st.flat_capped

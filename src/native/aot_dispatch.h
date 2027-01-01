@@ -159,7 +159,7 @@ std::string aot_lambda_sam_fn_name(int32_t id, size_t bridge_idx_or_max);
 struct AotPassStats {
     std::atomic<size_t> direct{0}, bimorphic{0}, getters{0}, intervals{0}, cached_dispatchers{0};
     std::atomic<size_t> nonnull_this{0}, alloc_returns{0}, cold_edges{0};
-    std::atomic<size_t> frames_elided{0}, bitmap_sites{0}, flat_tables{0}, flat_bytes{0}, flat_capped{0};
+    std::atomic<size_t> frames_elided{0}, frames_lazy{0}, bitmap_sites{0}, flat_tables{0}, flat_bytes{0}, flat_capped{0};
 };
 
 // Whole-program AOT analysis & dispatch context shared across aot_compiler, aot_dispatch, aot_indy, aot_llvm*.
@@ -180,6 +180,7 @@ public:
     size_t subtype_stride() const { return (topo_order_.size() + 7) / 8; }
     const std::vector<uint8_t>& subtype_bits() const { return subtype_bits_; }
     bool nothrow_method(const ParsedMethod& method) const { return nothrow_.contains(&method); }
+    bool lazy_frame_method(const ParsedMethod& method) const { return lazy_frame_.contains(&method); }
     bool clinit_is_noop(const std::string& cls_name) const { return clinit_noop_.contains(cls_name); }
     static bool is_pure_nothrow_static_builtin(std::string_view owner, std::string_view name, std::string_view desc);
 
@@ -331,10 +332,12 @@ private:
     std::vector<uint8_t> subtype_bits_;
     std::unordered_set<std::string> open_types_; // includes ancestors of exposed types
     std::unordered_set<const ParsedMethod*> nothrow_;
+    std::unordered_set<const ParsedMethod*> lazy_frame_;
     std::unordered_set<std::string> clinit_noop_;
     void build_subtype_bitmap();
     void analyze_clinit_noop();
     void analyze_nothrow();
+    void analyze_lazy_frame();
 
     std::unordered_map<std::string, BuiltinClassSpec> builtin_classes_;
     std::vector<BuiltinMethodSpec> builtin_methods_;

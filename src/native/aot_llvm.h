@@ -151,6 +151,18 @@ public:
     std::string next_reg() { return "%r" + std::to_string(reg_counter_++); }
     void reset_regs() { reg_counter_ = 0; }
 
+    // Active lazy-frame metadata for llvm_emit_call inside a deferred-frame method.
+    void set_lazy_frame(std::string_view meta_sym, size_t pc) {
+        lazy_meta_sym_.assign(meta_sym.data(), meta_sym.size());
+        lazy_pc_ = pc;
+    }
+    void clear_lazy_frame() {
+        lazy_meta_sym_.clear();
+        lazy_pc_ = 0;
+    }
+    const std::string& lazy_meta_sym() const { return lazy_meta_sym_; }
+    size_t lazy_pc() const { return lazy_pc_; }
+
     // Assemble final complete .ll module text.
     std::string finish() const;
 
@@ -186,6 +198,9 @@ private:
     bool need_irem_ = false;
     bool need_ldiv_ = false;
     bool need_lrem_ = false;
+
+    std::string lazy_meta_sym_;
+    size_t lazy_pc_ = 0;
 
     std::ostringstream body_;
 };
