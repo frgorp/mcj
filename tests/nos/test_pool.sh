@@ -503,7 +503,11 @@ int main(void) {
         n = ntohl(n);
         char *b = malloc(n);
         assert(b && fread(b, 1, n, stdin) == n);
-        if (n >= 6 && !memcmp(b + n - 6, "exit42", 6)) _exit(42);
+        if (n >= 6 && !memcmp(b + n - 6, "exit42", 6)) {
+            const char msg[] = "app warning: not mcj-nos: exit\n";
+            (void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+            _exit(42);
+        }
         uint32_t hdr[3] = {htonl(8), htonl(0), htonl(0)};
         assert(fwrite(hdr, sizeof hdr, 1, stdout) == 1 && !fflush(stdout));
         free(b);

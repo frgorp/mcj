@@ -345,8 +345,10 @@ struct Worker {
             }
         }
         stop();
+        bool has_nos_diag = stderr_buf.starts_with("mcj-nos: ") ||
+                            stderr_buf.find("\nmcj-nos: ") != string::npos;
         if (check_stale && exited && WIFEXITED(status) && WEXITSTATUS(status) == Stale &&
-            stderr_buf.find("mcj-nos:") != string::npos) {
+            has_nos_diag) {
             string diag = stderr_buf;
             if (!diag.empty() && diag.back() != '\n') diag.push_back('\n');
             if (stale_out) *stale_out = diag;
@@ -444,8 +446,8 @@ class Pool {
         if (!draining) {
             draining = true;
             if (endpoint.listener.fd >= 0) {
-                // Accept already-connected clients so they receive 42 instead of ECONNRESET.
-                for (;;) {
+                // Accept already-connected clients (bounded against floods) so they get 42 instead of ECONNRESET.
+                for (int accepted = 0; accepted < 512; ++accepted) {
                     int fd = accept4(endpoint.listener.fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
                     if (fd < 0) {
                         if (errno == EINTR) continue;
@@ -717,13 +719,15 @@ int submit(const Config& cfg, char op, const string& body) {
             int rc = poll(nullptr, 0, std::min(20, startup_ms(deadline)));
             if (rc < 0 && errno != EINTR) check(-1, "wait for pool startup");
         }
+        int backoff_ms = 20;
         while (!connect_pool(cfg, socket_fd)) {
             try {
                 daemonize(cfg, deadline);
             } catch (const std::runtime_error& e) {
                 // A manual foreground start or an exiting stale pool can hold the directory lock.
                 if (!std::string_view(e.what()).starts_with("pool directory in use")) throw;
-                poll(nullptr, 0, std::min(20, startup_ms(deadline)));
+                poll(nullptr, 0, std::min(backoff_ms, startup_ms(deadline)));
+                backoff_ms = std::min(backoff_ms * 2, 200);
                 continue;
             }
             if (socket_fd.fd >= 0 || connect_pool(cfg, socket_fd)) break;
@@ -781,7 +785,7 @@ int pool_main(int argc, char** argv) {
         require(i + 1 < argc, "missing value: " + arg);
         string val = argv[++i];
         auto positive = [&] {
-            int n;
+            int n = 0;
             auto result = std::from_chars(val.data(), val.data()+val.size(), n);
             require(result.ec == std::errc{} && result.ptr == val.data()+val.size() && n > 0,
                     "expected positive integer: " + arg);

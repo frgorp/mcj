@@ -300,8 +300,9 @@ int main(int argc, char **argv) {
     char buf[16];
     assert(fgets(buf, sizeof buf, stdin));
     const char *lc = getenv("LC_ALL");
+    const char *lp = getenv("LOCPATH");
     const char *cs = nl_langinfo(CODESET);
-    printf("LC_ALL=%s CODESET=%s\n", lc ? lc : "UNSET", cs ? cs : "UNSET");
+    printf("LC_ALL=%s CODESET=%s LOCPATH=%s\n", lc ? lc : "UNSET", cs ? cs : "UNSET", lp ? lp : "UNSET");
     return 0;
 }
 EOF
@@ -311,7 +312,7 @@ cc -Wall -Werror -O2 -o "$t/loc_bin" "$t/loc.c"
 run "$nos" checkpoint "$t/loc_unset" --wait-stdin "$t/loc_unset.ready" -- "$t/loc_bin" "$t/loc_unset.ready"
 printf 'x\n' | restore "$t/loc_unset" > "$t/loc_unset.out"
 cat "$t/loc_unset.out"
-grep -qx "LC_ALL=C.UTF-8 CODESET=UTF-8" "$t/loc_unset.out"
+grep -q "^LC_ALL=C.UTF-8 CODESET=UTF-8 " "$t/loc_unset.out"
 check_no_locale_archive "$t/loc_unset/meta.bin"
 
 # Default overrides caller LC_ALL=en_US.UTF-8 / LANG=en_US.UTF-8 -> C.UTF-8, no locale-archive.
@@ -319,8 +320,20 @@ run LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 "$nos" checkpoint "$t/loc_override" \
     --wait-stdin "$t/loc_override.ready" -- "$t/loc_bin" "$t/loc_override.ready"
 printf 'x\n' | restore "$t/loc_override" > "$t/loc_override.out"
 cat "$t/loc_override.out"
-grep -qx "LC_ALL=C.UTF-8 CODESET=UTF-8" "$t/loc_override.out"
+grep -q "^LC_ALL=C.UTF-8 CODESET=UTF-8 " "$t/loc_override.out"
 check_no_locale_archive "$t/loc_override/meta.bin"
+
+# Empty LOCPATH is treated as unset; non-empty custom LOCPATH is preserved.
+if [[ -d /usr/lib/locale/C.utf8 || -d /usr/lib/locale/C.UTF-8 ]]; then
+    run LOCPATH= "$nos" checkpoint "$t/loc_empty_lp" \
+        --wait-stdin "$t/loc_empty_lp.ready" -- "$t/loc_bin" "$t/loc_empty_lp.ready"
+    printf 'x\n' | restore "$t/loc_empty_lp" > "$t/loc_empty_lp.out"
+    grep -qx "LC_ALL=C.UTF-8 CODESET=UTF-8 LOCPATH=/usr/lib/locale" "$t/loc_empty_lp.out"
+fi
+run LOCPATH=/tmp/custom-locpath "$nos" checkpoint "$t/loc_custom_lp" \
+    --wait-stdin "$t/loc_custom_lp.ready" -- "$t/loc_bin" "$t/loc_custom_lp.ready"
+printf 'x\n' | restore "$t/loc_custom_lp" > "$t/loc_custom_lp.out"
+grep -q " LOCPATH=/tmp/custom-locpath$" "$t/loc_custom_lp.out"
 
 # --keep-locale preserves both unset and explicit caller LC_ALL.
 run "$nos" checkpoint "$t/loc_keep_unset" --keep-locale \

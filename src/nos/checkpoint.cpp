@@ -393,7 +393,7 @@ void capture(const Options& opt, Image& im, int pages) {
                 std::string_view sv(*e);
                 if (sv.starts_with("LC_ALL=")) continue;
                 if (use_locpath && sv.starts_with("LOCPATH=")) {
-                    if (sv.size() == 8) continue;
+                    if (sv.size() == 8 || has_locpath) continue;
                     has_locpath = true;
                 }
                 child_env.push_back(*e);
