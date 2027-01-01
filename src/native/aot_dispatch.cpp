@@ -1489,8 +1489,9 @@ void AotContext::build_dispatch_tables() {
     analyze_clinit_noop();
     if (opts.nothrow_frame) {
         analyze_nothrow();
-        if (opts.lazy_frame && !open_world) analyze_lazy_frame();
+        if (opts.lazy_frame && !opts.unwind_frames && !open_world) analyze_lazy_frame();
     }
+    if (opts.unwind_frames && !open_world) analyze_unwind_frames();
 }
 
 // Reserve a deterministic upper bound per selector in the sorted dispatch
@@ -1915,6 +1916,366 @@ void AotContext::analyze_lazy_frame() {
                 pc += len;
             }
             if (safe) lazy_frame_.insert(&m);
+        }
+    }
+}
+
+// Compute recursive strongly connected components (with virtual dispatch nodes
+// so the graph stays O(E)), mark DFS back-edge targets for stack-limit guards,
+// and mark caller-sensitive methods noinline when using native unwind frames.
+void AotContext::analyze_unwind_frames() {
+    recursive_scc_.clear();
+    stack_guard_.clear();
+    stack_sensitive_.clear();
+    if (open_world) return;
+
+    std::vector<const ParsedClass*> m_cls;
+    std::vector<const ParsedMethod*> m_ptr;
+    std::unordered_map<const ParsedMethod*, uint32_t> m_id;
+    for (const auto* cls : topo_order_) {
+        for (const auto& m : cls->methods) {
+            if (!is_method_compiled(*cls, m)) continue;
+            uint32_t id = static_cast<uint32_t>(m_ptr.size());
+            m_cls.push_back(cls);
+            m_ptr.push_back(&m);
+            m_id.emplace(&m, id);
+        }
+    }
+    const uint32_t n_methods = static_cast<uint32_t>(m_ptr.size());
+    const uint32_t n_vdisp = static_cast<uint32_t>(vdisp_list_.size());
+    const uint32_t n_nodes = n_methods + n_vdisp;
+    if (n_nodes == 0) return;
+
+    std::vector<std::vector<uint32_t>> adj(n_nodes);
+
+    auto find_method_id = [&](const ParsedClass* target, const std::string& name,
+                              const std::string& desc) -> uint32_t {
+        if (!target) return UINT32_MAX;
+        for (const auto& cm : target->methods) {
+            if (cm.name == name && cm.descriptor == desc) {
+                auto it = m_id.find(&cm);
+                return it != m_id.end() ? it->second : UINT32_MAX;
+            }
+        }
+        return UINT32_MAX;
+    };
+
+    auto find_vdisp_node = [&](const std::string& scope_pkg, const std::string& name,
+                               const std::string& desc) -> uint32_t {
+        ScopedVdispKey key{scope_pkg, name, desc};
+        auto it = std::lower_bound(vdisp_list_.begin(), vdisp_list_.end(), key);
+        if (it == vdisp_list_.end() ||
+            it->scope_pkg != scope_pkg || it->name != name || it->desc != desc) {
+            return UINT32_MAX;
+        }
+        return n_methods + static_cast<uint32_t>(it - vdisp_list_.begin());
+    };
+
+    auto add_method_edge = [&](uint32_t u, const ParsedClass* target,
+                               const std::string& name, const std::string& desc) {
+        uint32_t v = find_method_id(target, name, desc);
+        if (v != UINT32_MAX) adj[u].push_back(v);
+    };
+
+    // Returns true only when the call resolved exhaustively to non-builtin
+    // compiled targets (not routed through a shared vdisp or unresolved).
+    auto add_virtual_edge = [&](uint32_t u, const std::string& owner,
+                                const std::string& name, const std::string& desc) -> bool {
+        if (const ParsedClass* priv = find_private_method_owner(owner, name, desc)) {
+            add_method_edge(u, priv, name, desc);
+            return true;
+        }
+        if (opts.devirt) {
+            auto vt = virtual_targets(owner, name, desc);
+            if (vt.primary && !vt.guard_cid) {
+                add_method_edge(u, vt.primary, name, desc);
+                if (vt.secondary) add_method_edge(u, vt.secondary, name, desc);
+                return true;
+            }
+        }
+        std::string scope;
+        if (needs_vdisp(owner, name, desc, scope)) {
+            uint32_t vn = find_vdisp_node(scope, name, desc);
+            if (vn != UINT32_MAX) adj[u].push_back(vn);
+        }
+        return false;
+    };
+
+    auto add_lambda_edge = [&](uint32_t u, size_t li, const ParsedClass* caller_cls) {
+        if (li >= indy_lambdas_.size()) return;
+        const auto& lam = indy_lambdas_[li];
+        const ParsedClass* ctx_cls = caller_cls ? caller_cls : find_class(lam.owner_class);
+        if (lam.impl_ref_kind == 6) {
+            add_method_edge(u, resolve_static_impl(lam.impl_owner, lam.impl_name, lam.impl_desc),
+                            lam.impl_name, lam.impl_desc);
+        } else if (lam.impl_ref_kind == 7 || lam.impl_ref_kind == 8) {
+            if (ctx_cls) {
+                add_method_edge(u, resolve_special_impl(*ctx_cls, lam.impl_owner, lam.impl_name, lam.impl_desc),
+                                lam.impl_name, lam.impl_desc);
+            } else {
+                add_method_edge(u, resolve_class_method_in_chain(lam.impl_owner, lam.impl_name, lam.impl_desc, true),
+                                lam.impl_name, lam.impl_desc);
+            }
+        } else if (lam.impl_ref_kind == 5 || lam.impl_ref_kind == 9) {
+            add_virtual_edge(u, lam.impl_owner, lam.impl_name, lam.impl_desc);
+        }
+    };
+
+    // Connect callback-taking builtin invocations (e.g. Comparator, Function)
+    // to the corresponding global dispatch node — creating a synthetic graph
+    // node when the callback is invoked solely from C++ hooks (so no Java
+    // vdisp exists for it, e.g. Consumer.accept under Iterable.forEach).
+    std::map<MethodSigKey, uint32_t> extra_cb_nodes;
+    std::vector<MethodSigKey> extra_cb_sigs;
+    auto add_builtin_callback_edges = [&](uint32_t u, const std::string& desc) {
+        auto add_cb = [&](const char* cn, const char* cd) {
+            uint32_t vn = find_vdisp_node("", cn, cd);
+            if (vn == UINT32_MAX) {
+                MethodSigKey sig{cn, cd};
+                auto it = extra_cb_nodes.find(sig);
+                if (it != extra_cb_nodes.end()) {
+                    vn = it->second;
+                } else {
+                    vn = static_cast<uint32_t>(adj.size());
+                    adj.emplace_back();
+                    extra_cb_nodes.emplace(sig, vn);
+                    extra_cb_sigs.push_back(std::move(sig));
+                }
+            }
+            adj[u].push_back(vn);
+        };
+        for (const auto& pd : parse_method_param_descs(desc)) {
+            if (pd.size() < 4 || pd.front() != 'L' || pd.back() != ';') continue;
+            std::string_view iname(pd.data() + 1, pd.size() - 2);
+            if (iname == "java/lang/Runnable") add_cb("run", "()V");
+            else if (iname == "java/util/concurrent/Callable") add_cb("call", "()Ljava/lang/Object;");
+            else if (iname == "java/util/Comparator") add_cb("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I");
+            else if (iname == "java/util/function/Function" || iname == "java/util/function/UnaryOperator")
+                add_cb("apply", "(Ljava/lang/Object;)Ljava/lang/Object;");
+            else if (iname == "java/util/function/BiFunction" || iname == "java/util/function/BinaryOperator")
+                add_cb("apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+            else if (iname == "java/util/function/Consumer") add_cb("accept", "(Ljava/lang/Object;)V");
+            else if (iname == "java/util/function/BiConsumer") add_cb("accept", "(Ljava/lang/Object;Ljava/lang/Object;)V");
+            else if (iname == "java/util/function/Predicate") add_cb("test", "(Ljava/lang/Object;)Z");
+            else if (iname == "java/util/function/BiPredicate") add_cb("test", "(Ljava/lang/Object;Ljava/lang/Object;)Z");
+            else if (iname == "java/util/function/Supplier") add_cb("get", "()Ljava/lang/Object;");
+            else if (iname == "java/nio/file/FileVisitor")
+                add_cb("visitFile", "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;");
+        }
+    };
+
+    // 1. Outgoing edges from compiled methods + caller-sensitive detection.
+    std::vector<uint32_t> reflective_callers;
+    std::vector<uint8_t> caller_sensitive(n_methods, 0);
+    for (uint32_t u = 0; u < n_methods; ++u) {
+        const ParsedClass* cls = m_cls[u];
+        const ParsedMethod& m = *m_ptr[u];
+        for (const auto& an : m.annotations) {
+            if (an.type_desc == "Ljdk/internal/reflect/CallerSensitive;" ||
+                an.type_desc == "Lsun/reflect/CallerSensitive;") {
+                stack_sensitive_.insert(&m);
+                caller_sensitive[u] = 1;
+                break;
+            }
+        }
+        if (!m.has_code || m.code.bytecode.empty() || (m.access_flags & ACC_NATIVE)) continue;
+        const auto& bc = m.code.bytecode;
+        bool is_reflective = false;
+        for (size_t pc = 0; pc < bc.size();) {
+            size_t len = aot_jvm_insn_len(bc, pc);
+            if (!len || pc + len > bc.size()) break;
+            uint8_t op = bc[pc];
+            if (op == 0xB6 || op == 0xB7 || op == 0xB8 || op == 0xB9) {
+                auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                if (op == 0xB8) {
+                    if (ref.name == "getCallerClass" &&
+                        (ref.owner == "jdk/internal/reflect/Reflection" ||
+                         ref.owner == "sun/reflect/Reflection")) {
+                        stack_sensitive_.insert(&m);
+                        caller_sensitive[u] = 1;
+                    }
+                    const ParsedClass* target = resolve_static_impl(ref.owner, ref.name, ref.desc);
+                    if (target) {
+                        add_method_edge(u, target, ref.name, ref.desc);
+                    } else if (find_builtin_method(ref.owner, ref.name, ref.desc, true, false)) {
+                        add_builtin_callback_edges(u, ref.desc);
+                    }
+                } else if (op == 0xB7) {
+                    const ParsedClass* target = resolve_special_impl(*cls, ref.owner, ref.name, ref.desc);
+                    if (target) {
+                        add_method_edge(u, target, ref.name, ref.desc);
+                    } else if (find_builtin_method(ref.owner, ref.name, ref.desc, false, ref.name == "<init>")) {
+                        add_builtin_callback_edges(u, ref.desc);
+                    }
+                } else {
+                    if (ref.owner == "java/lang/StackWalker" &&
+                        (ref.name == "walk" || ref.name == "forEach" || ref.name == "getCallerClass")) {
+                        stack_sensitive_.insert(&m);
+                        if (ref.name == "getCallerClass") caller_sensitive[u] = 1;
+                    }
+                    if ((ref.owner == "java/lang/reflect/Method" && ref.name == "invoke") ||
+                        (ref.owner == "java/lang/reflect/Constructor" && ref.name == "newInstance") ||
+                        (ref.owner == "java/lang/invoke/MethodHandle" &&
+                         (ref.name == "invoke" || ref.name == "invokeExact" || ref.name == "invokeWithArguments"))) {
+                        is_reflective = true;
+                    }
+                    if (!add_virtual_edge(u, ref.owner, ref.name, ref.desc) &&
+                        find_builtin_method(ref.owner, ref.name, ref.desc, false, false)) {
+                        add_builtin_callback_edges(u, ref.desc);
+                    }
+                }
+            } else if (op == 0xBA) {
+                std::string key = cls->name + "#" + m.name + "#" + m.descriptor + "@" + std::to_string(pc);
+                auto it = indy_site_map_.find(key);
+                if (it != indy_site_map_.end() && it->second >= 0) {
+                    add_lambda_edge(u, static_cast<size_t>(it->second), cls);
+                }
+            }
+            pc += len;
+        }
+        if (is_reflective) reflective_callers.push_back(u);
+    }
+
+    // 2. Outgoing edges from vdisp (and synthetic callback) virtual nodes.
+    const uint32_t proxy_invoke_node = uses_proxy_
+        ? find_vdisp_node("", "invoke", "(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;")
+        : UINT32_MAX;
+    auto populate_virtual_node = [&](uint32_t vn, const MethodSigKey& sig, bool is_global) {
+        if (auto it = sig_defining_classes_.find(sig); it != sig_defining_classes_.end()) {
+            for (const ParsedClass* def : it->second) {
+                add_method_edge(vn, def, sig.name, sig.desc);
+            }
+        }
+        if (is_global) {
+            if (auto it = sig_indy_lambdas_.find(sig); it != sig_indy_lambdas_.end()) {
+                for (const auto& [li, bi] : it->second) {
+                    (void)bi;
+                    add_lambda_edge(vn, li, nullptr);
+                }
+            }
+            if (auto it = sig_indy_defaults_.find(sig); it != sig_indy_defaults_.end()) {
+                for (const auto& [li, def_cls] : it->second) {
+                    (void)li;
+                    add_method_edge(vn, def_cls, sig.name, sig.desc);
+                }
+            }
+            if (proxy_invoke_node != UINT32_MAX && vn != proxy_invoke_node) {
+                adj[vn].push_back(proxy_invoke_node);
+            }
+        }
+    };
+    for (uint32_t vi = 0; vi < n_vdisp; ++vi) {
+        const auto& vk = vdisp_list_[vi];
+        populate_virtual_node(n_methods + vi, MethodSigKey{vk.name, vk.desc}, vk.scope_pkg.empty());
+    }
+    for (uint32_t ci = 0; ci < extra_cb_sigs.size(); ++ci) {
+        populate_virtual_node(n_methods + n_vdisp + ci, extra_cb_sigs[ci], true);
+    }
+
+    const uint32_t n_virtual = static_cast<uint32_t>(adj.size()) - n_methods;
+    const uint32_t n_all_nodes = n_methods + n_virtual;
+
+    // Deduplicate adjacency lists for faster, deterministic traversal.
+    for (auto& nb : adj) {
+        if (nb.size() > 1) {
+            std::sort(nb.begin(), nb.end());
+            nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+        }
+    }
+
+    // 2b. Propagate stack_sensitive_ one hop backward from @CallerSensitive /
+    // getCallerClass-calling methods so their immediate callers are neither
+    // inlined nor sibcall-eliminated (which would shift frame 1's class).
+    std::vector<uint8_t> cs_vdisp(n_virtual, 0);
+    for (uint32_t vi = 0; vi < n_virtual; ++vi) {
+        for (uint32_t v : adj[n_methods + vi]) {
+            if (v < n_methods && caller_sensitive[v]) {
+                cs_vdisp[vi] = 1;
+                break;
+            }
+        }
+    }
+    for (uint32_t u = 0; u < n_methods; ++u) {
+        for (uint32_t v : adj[u]) {
+            if ((v < n_methods && caller_sensitive[v]) ||
+                (v >= n_methods && cs_vdisp[v - n_methods])) {
+                stack_sensitive_.insert(m_ptr[u]);
+                break;
+            }
+        }
+    }
+
+    // 3. Iterative Tarjan SCC + back-edge feedback vertex set.
+    struct Frame { uint32_t u; size_t ei; };
+    std::vector<uint32_t> dfn(n_all_nodes, 0), low(n_all_nodes, 0);
+    std::vector<uint8_t> on_stack(n_all_nodes, 0), self_loop(n_all_nodes, 0);
+    std::vector<uint8_t> backedge(n_methods, 0), vdisp_be(n_virtual, 0);
+    std::vector<uint32_t> tstack, scc;
+    std::vector<Frame> dfs;
+    tstack.reserve(256);
+    dfs.reserve(256);
+    uint32_t timer = 0;
+    uint32_t next_scc_id = 0;
+
+    for (uint32_t start = 0; start < n_all_nodes; ++start) {
+        if (dfn[start] != 0) continue;
+        dfn[start] = low[start] = ++timer;
+        tstack.push_back(start);
+        on_stack[start] = 1;
+        dfs.push_back({start, 0});
+        while (!dfs.empty()) {
+            auto& fr = dfs.back();
+            uint32_t u = fr.u;
+            if (fr.ei < adj[u].size()) {
+                uint32_t v = adj[u][fr.ei++];
+                if (dfn[v] == 0) {
+                    dfn[v] = low[v] = ++timer;
+                    tstack.push_back(v);
+                    on_stack[v] = 1;
+                    dfs.push_back({v, 0});
+                } else if (on_stack[v]) {
+                    if (dfn[v] < low[u]) low[u] = dfn[v];
+                    if (v == u) self_loop[u] = 1;
+                    if (v < n_methods) backedge[v] = 1;
+                    else if (u < n_methods) backedge[u] = 1;
+                    else vdisp_be[v - n_methods] = 1;
+                }
+            } else {
+                dfs.pop_back();
+                if (!dfs.empty()) {
+                    uint32_t p = dfs.back().u;
+                    if (low[u] < low[p]) low[p] = low[u];
+                }
+                if (low[u] == dfn[u]) {
+                    scc.clear();
+                    bool any_vbe = false;
+                    while (true) {
+                        uint32_t w = tstack.back();
+                        tstack.pop_back();
+                        on_stack[w] = 0;
+                        scc.push_back(w);
+                        if (w >= n_methods && vdisp_be[w - n_methods]) any_vbe = true;
+                        if (w == u) break;
+                    }
+                    if (scc.size() > 1 || self_loop[u]) {
+                        uint32_t sid = ++next_scc_id;
+                        for (uint32_t w : scc) {
+                            if (w < n_methods) {
+                                recursive_scc_.emplace(m_ptr[w], sid);
+                                if (backedge[w] || any_vbe) stack_guard_.insert(m_ptr[w]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Conservatively guard reflective invocation callers against indirect cycles.
+    for (uint32_t u : reflective_callers) {
+        stack_guard_.insert(m_ptr[u]);
+        if (!recursive_scc_.contains(m_ptr[u])) {
+            recursive_scc_.emplace(m_ptr[u], ++next_scc_id);
         }
     }
 }

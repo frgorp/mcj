@@ -73,7 +73,9 @@ bool is_compiled_method_nothrow(const AotContext& ctx, const ParsedClass& impl,
                                 std::string_view name, std::string_view desc) {
     if (!ctx.opts.nothrow_frame) return false;
     for (const auto& m : impl.methods) {
-        if (m.name == name && m.descriptor == desc) return ctx.nothrow_method(m);
+        if (m.name == name && m.descriptor == desc) {
+            return ctx.nothrow_method(m) && !ctx.needs_stack_guard(m);
+        }
     }
     return false;
 }
@@ -698,6 +700,15 @@ std::string llvm_emit_ci_ptr(LlvmTuEmitter& em, const AotContext& ctx,
     return llvm_emit_call(em, "ptr", "mcjc_find_class_info", "ptr " + s, unwind_lpad);
 }
 
+namespace {
+thread_local bool g_notail_calls = false;
+struct NotailCallScope {
+    bool prev;
+    explicit NotailCallScope(bool enable) : prev(g_notail_calls) { g_notail_calls = enable; }
+    ~NotailCallScope() { g_notail_calls = prev; }
+};
+} // namespace
+
 std::string llvm_emit_call(LlvmTuEmitter& em,
                            const std::string& ret_ty,
                            const std::string& fn_sym,
@@ -732,6 +743,7 @@ std::string llvm_emit_call(LlvmTuEmitter& em,
     } else {
         em.body() << "  ";
         if (ret_ty != "void") em.body() << res << " = ";
+        if (g_notail_calls && !is_noreturn && !fn_sym.starts_with("llvm.")) em.body() << "notail ";
         em.body() << "call " << ret_ty << " @" << fn_sym << "(" << args_ir << ")\n";
         if (is_noreturn) {
             em.body() << "  unreachable\n";
@@ -2719,16 +2731,22 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         for (size_t t : tgts) enq(t, nd);
     }
 
+    bool unwind = ctx.opts.unwind_frames && !ctx.open_world;
     bool trivial_getter = ctx.opts.devirt && getter_offset(ctx, lay, cls, m) != 0;
     bool safe = ctx.opts.nothrow_frame && ctx.nothrow_method(m);
-    bool lazy = ctx.opts.nothrow_frame && ctx.opts.lazy_frame && !ctx.open_world &&
+    bool lazy = !unwind && ctx.opts.nothrow_frame && ctx.opts.lazy_frame && !ctx.open_world &&
                 any_can_throw && !trivial_getter && !safe && !is_sync && !has_ex &&
                 ctx.lazy_frame_method(m);
     bool inline_ops = lazy || (ctx.opts.inline_fast_ops && !ctx.open_world);
-    bool has_frame = (any_can_throw && !trivial_getter && !safe && !lazy) || is_sync || has_ex;
+    bool has_frame = !unwind && ((any_can_throw && !trivial_getter && !safe && !lazy) || is_sync || has_ex);
     bool has_meta = has_frame || lazy;
+    bool need_pc = has_meta || has_ex;
+    bool need_guard = unwind && !trivial_getter && !is_native && ctx.needs_stack_guard(m);
+    uint32_t scc_id = (unwind && !trivial_getter && !is_native) ? ctx.recursive_scc_id(m) : 0;
+    bool stack_sensitive = unwind && !trivial_getter && !is_native && ctx.is_stack_sensitive(m);
     if (safe && any_can_throw && !trivial_getter) ctx.stats.frames_elided.fetch_add(1, std::memory_order_relaxed);
     if (lazy) ctx.stats.frames_lazy.fetch_add(1, std::memory_order_relaxed);
+    if (stack_sensitive) ctx.stats.unwind_noinline.fetch_add(1, std::memory_order_relaxed);
     bool need_personality = has_frame || lazy || is_sync || has_ex;
 
     // Emit McjMethodMeta + LineNumberTable as private TU globals when has_meta
@@ -2769,7 +2787,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     // Even cleaner: write function header + entry allocas placeholder? No: buffer body into a local stringstream by swapping?
     // Since LlvmTuEmitter::body() returns std::ostringstream&, let's capture the body instructions cleanly via a swap!
     std::ostringstream fn_hdr;
-    fn_hdr << "define " << ret_ty << " @" << fn_sym << "(";
+    fn_hdr << "define " << (unwind ? "hidden " : "") << ret_ty << " @" << fn_sym << "(";
     {
         bool first = true;
         if (!is_static) {
@@ -2783,8 +2801,11 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             first = false;
         }
     }
-    fn_hdr << ") uwtable";
-    if (safe && !has_frame && !is_sync && !has_ex && !is_native) {
+    fn_hdr << ") " << (unwind ? "local_unnamed_addr " : "") << "uwtable";
+    if (stack_sensitive) {
+        fn_hdr << " noinline";
+    }
+    if (safe && !has_frame && !is_sync && !has_ex && !is_native && !need_guard) {
         fn_hdr << " nounwind";
     }
     if (need_personality) {
@@ -2802,9 +2823,11 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     for (int i = 0; i < nstack; ++i) {
         entry_allocas << "  %S_" << i << " = alloca i64, align 8\n";
     }
+    if (need_pc) {
+        entry_allocas << "  %__pc = alloca i32, align 4\n";
+    }
     if (has_meta) {
-        entry_allocas << "  %__pc = alloca i32, align 4\n"
-                      << "  %__frame = alloca %McjStackFrame, align 8\n";
+        entry_allocas << "  %__frame = alloca %McjStackFrame, align 8\n";
     }
     if (is_sync) {
         entry_allocas << "  %__sync_obj = alloca ptr, align 8\n";
@@ -2828,6 +2851,16 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     if (has_frame) {
         em.body() << "  store i32 0, ptr %__pc, align 4\n"
                   << "  call void @mcjc_frame_push(ptr %__frame, ptr " << meta_sym << ", ptr %__pc)\n";
+    } else if (need_pc) {
+        em.body() << "  store i32 0, ptr %__pc, align 4\n";
+    }
+    if (need_guard) {
+        em.decl_fn("llvm.stacksave.p0", "ptr", "", false, false, true);
+        em.decl_fn("mcjc_stack_check", "void", "ptr");
+        std::string sp_reg = em.next_reg();
+        em.body() << "  " << sp_reg << " = call ptr @llvm.stacksave.p0()\n"
+                  << "  call void @mcjc_stack_check(ptr " << sp_reg << ")\n";
+        ctx.stats.unwind_guards.fetch_add(1, std::memory_order_relaxed);
     }
     if (is_sync) {
         em.body() << "  store ptr null, ptr %__sync_obj, align 8\n";
@@ -2873,6 +2906,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 }
             }
         }
+        if (!has_frame && !lazy && !is_sync) return "";
         used_lpad_cleanup = true;
         return "lpad_cleanup";
     };
@@ -2949,7 +2983,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
         }
         std::string lp = can_throw_here ? lpad_for_pc(pc) : "";
-        if (has_frame && can_throw_here) {
+        if ((has_frame || (has_ex && lp == "lpad_catch")) && can_throw_here) {
             em.body() << "  store i32 " << pc << ", ptr %__pc, align 4\n";
         } else if (lazy) {
             if (can_throw_here) em.set_lazy_frame(meta_sym, pc);
@@ -3548,6 +3582,9 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             // Invocations
             case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
+                const bool need_notail = (scc_id != 0 || stack_sensitive);
+                NotailCallScope notail_scope(need_notail);
+                if (need_notail) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
                 if (emit_llvm_invoke_op(em, ctx, lay, cls, op, sp, o, n, dc, lp, is_static, is_iface)) block_terminated = true;
                 break;
             }

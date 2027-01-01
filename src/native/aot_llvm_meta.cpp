@@ -1771,6 +1771,59 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         }
     }
 
+    // 2c. Native unwind frame table (closed-world --aot-opt=+unwind-frames)
+    std::string unwind_sym;
+    size_t unwind_count = 0;
+    if (ctx.opts.unwind_frames && !ctx.open_world) {
+        std::vector<std::pair<std::string, std::string>> entries;
+        for (const auto* c : ctx.topo_order()) {
+            if (ctx.is_plugin() && ctx.imports.count(c->name)) continue;
+            std::string dot_s;
+            std::string file_s;
+            for (const auto& m : c->methods) {
+                if (!ctx.is_method_compiled(*c, m)) continue;
+                bool is_sync = (m.access_flags & ACC_SYNCHRONIZED) != 0;
+                if (ctx.opts.nothrow_frame && ctx.nothrow_method(m) &&
+                    !is_sync && m.code.exceptions.empty() &&
+                    !ctx.needs_stack_guard(m) && !ctx.is_stack_sensitive(m)) {
+                    continue;
+                }
+                if (dot_s.empty()) {
+                    dot_s = em.intern_cstr(slash_to_dot(c->name));
+                    file_s = c->source_file.empty() ? "null" : em.intern_cstr(c->source_file);
+                }
+                std::string fn_sym = aot_fn_name(c->name, m.name, m.descriptor);
+                std::string ret_ty = llvm_type_for_desc(parse_method_return_desc(m.descriptor));
+                auto params = parse_method_param_descs(m.descriptor);
+                std::string params_ty;
+                if (!(m.access_flags & ACC_STATIC)) params_ty = "ptr";
+                for (const auto& pd : params) {
+                    if (!params_ty.empty()) params_ty += ", ";
+                    params_ty += llvm_type_for_desc(pd);
+                }
+                em.decl_fn(fn_sym, ret_ty, params_ty);
+                std::string mname_s = em.intern_cstr(m.name);
+                std::string meta_sym = "@.umeta." + std::to_string(em.next_tu_id());
+                em.add_module_global(
+                    meta_sym + " = private unnamed_addr constant %McjMethodMeta { ptr " + dot_s +
+                    ", ptr " + mname_s + ", ptr " + file_s + ", ptr null, i32 0 }, align 8");
+                entries.emplace_back(std::move(fn_sym), std::move(meta_sym));
+            }
+        }
+        if (!entries.empty()) {
+            unwind_sym = "g_mcj_unwind_table";
+            unwind_count = entries.size();
+            em.mark_defined_global(unwind_sym);
+            em.body() << "@" << unwind_sym << " = internal constant [" << unwind_count
+                      << " x { ptr, ptr }] [\n";
+            for (size_t i = 0; i < unwind_count; ++i) {
+                em.body() << "  { ptr, ptr } { ptr @" << entries[i].first << ", ptr " << entries[i].second << " }"
+                          << (i + 1 < unwind_count ? "," : "") << "\n";
+            }
+            em.body() << "], align 8\n\n";
+        }
+    }
+
     // 3. mcj_program_init()
     em.mark_defined_fn("mcj_program_init");
     em.reset_regs();
@@ -1784,6 +1837,11 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         em.decl_fn("mcj_register_class_signatures", "void", "ptr, i64");
         em.body() << "  call void @mcj_register_class_signatures(ptr @" << cls_sig_sym
                   << ", i64 " << cls_sig_count << ")\n";
+    }
+    if (!unwind_sym.empty()) {
+        em.decl_fn("mcjc_register_unwind_table", "void", "ptr, i64");
+        em.body() << "  call void @mcjc_register_unwind_table(ptr @" << unwind_sym
+                  << ", i64 " << unwind_count << ")\n";
     }
     const char* reg = !ctx.is_plugin() ? "mcjc_register_class" : "mcjc_register_dynamic_class";
     em.decl_fn(reg, "void", "ptr");

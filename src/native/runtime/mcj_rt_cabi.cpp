@@ -285,6 +285,14 @@ void mcjc_frame_push(McjStackFrame* f, const McjMethodMeta* meta, const int32_t*
     ::new (f) McjStackFrame(meta, pc);
 }
 void mcjc_frame_pop(McjStackFrame* f) { f->~McjStackFrame(); }
+void mcjc_register_unwind_table(const McjUnwindEntry* entries, size_t count) {
+    mcj_register_unwind_table(entries, count);
+}
+void mcjc_stack_check(const void* sp) {
+    if (__builtin_expect(reinterpret_cast<uintptr_t>(sp) < mcj_tl_stack_limit, 0)) {
+        mcj_stack_check_slow(sp);
+    }
+}
 
 // Clinit & Monitors
 void mcjc_clinit_exec(McjClinitState* st, const McjClassInfo* ci, void (*body)()) {

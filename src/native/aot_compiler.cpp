@@ -744,6 +744,11 @@ bool compile_program_to_native(
                   << "; ir-meta: nonnull_this=" << st.nonnull_this << " fresh_decls=" << st.alloc_returns
                   << " cold_edges=" << st.cold_edges
                   << "; nothrow-frame: elided=" << st.frames_elided << " lazy=" << st.frames_lazy
+                  << ((ctx.opts.unwind_frames && !ctx.open_world)
+                          ? ("; unwind-frames: guards=" + std::to_string(st.unwind_guards) +
+                             " notail=" + std::to_string(st.unwind_notail) +
+                             " noinline=" + std::to_string(st.unwind_noinline))
+                          : std::string())
                   << "; inline-fast-ops: arr=" << st.inline_arrays << " div=" << st.inline_divs
                   << " cast=" << st.inline_casts << " iof=" << st.inline_instanceofs
                   << "; subtype-bitmap: sites=" << st.bitmap_sites << " bytes=" << ctx.subtype_bits().size()

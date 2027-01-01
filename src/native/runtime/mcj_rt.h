@@ -1183,6 +1183,16 @@ struct McjStackTraceEntry {
     int32_t line_number = -1;
 };
 
+struct McjUnwindEntry {
+    uintptr_t fn_addr;
+    const McjMethodMeta* meta;
+};
+
+extern constinit thread_local uintptr_t mcj_tl_stack_limit;
+
+void mcj_register_unwind_table(const McjUnwindEntry* entries, size_t count);
+[[gnu::noinline]] void mcj_stack_check_slow(const void* sp);
+
 // ---------------------------------------------------------------------------
 // 7. Embedded JAR Resources & Runtime Lifecycle
 // ---------------------------------------------------------------------------
@@ -3130,6 +3140,8 @@ McjObj* mcjc_clone_subobj(const McjObj* src);
 
 void mcjc_frame_push(McjStackFrame* f, const McjMethodMeta* meta, const int32_t* pc);
 void mcjc_frame_pop(McjStackFrame* f);
+void mcjc_register_unwind_table(const McjUnwindEntry* entries, size_t count);
+void mcjc_stack_check(const void* sp);
 
 void mcjc_clinit_exec(McjClinitState* st, const McjClassInfo* ci, void (*body)());
 void mcjc_clinit_exec_slow(McjClinitState* st, const McjClassInfo* ci, void (*body)());

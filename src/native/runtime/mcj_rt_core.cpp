@@ -10,6 +10,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,24 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <unwind.h>
+
+#if defined(__has_feature)
+#define MCJ_RT_ASAN __has_feature(address_sanitizer)
+#define MCJ_RT_TSAN __has_feature(thread_sanitizer)
+#else
+#if defined(__SANITIZE_ADDRESS__)
+#define MCJ_RT_ASAN 1
+#else
+#define MCJ_RT_ASAN 0
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define MCJ_RT_TSAN 1
+#else
+#define MCJ_RT_TSAN 0
+#endif
+#endif
+#define MCJ_RT_SANITIZER (MCJ_RT_ASAN || MCJ_RT_TSAN)
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <linux/futex.h>
@@ -51,12 +70,15 @@ uint64_t current_tid_u64() {
 std::atomic<int32_t> g_active_threads{1};
 thread_local McjStackFrame* tl_stack_top = nullptr;
 thread_local int32_t tl_stack_depth = 0;
+thread_local uint32_t tl_stack_probe_cnt = 0;
 
 // Thread interrupt state — exported via internal hooks for mcj_rt_concurrent.cpp
 thread_local std::atomic<bool> tl_interrupted{false};
 thread_local std::atomic<std::condition_variable*> tl_waiting_cv{nullptr};
 
 } // namespace
+
+constinit thread_local uintptr_t mcj_tl_stack_limit = UINTPTR_MAX;
 
 // Internal hooks used by other mcj_rt_*.cpp translation units
 namespace mcj_rt_internal {
@@ -3580,6 +3602,179 @@ static int32_t resolve_line_for_pc(const McjMethodMeta* meta, int32_t pc) {
     return best;
 }
 
+namespace {
+
+struct UnwindRegistry {
+    std::mutex mu;
+    std::vector<McjUnwindEntry> entries;
+    std::atomic<bool> has_entries{false};
+    bool sorted = true;
+};
+
+UnwindRegistry& unwind_registry() {
+    static UnwindRegistry* r = new UnwindRegistry();
+    return *r;
+}
+
+struct UnwindCollectState {
+    uintptr_t regions[256];
+    size_t count = 0;
+};
+
+_Unwind_Reason_Code unwind_collect_cb(struct _Unwind_Context* uctx, void* arg) {
+    auto* st = static_cast<UnwindCollectState*>(arg);
+    if (st->count >= 256) return _URC_END_OF_STACK;
+    uintptr_t region = static_cast<uintptr_t>(_Unwind_GetRegionStart(uctx));
+    if (region != 0) st->regions[st->count++] = region;
+    return _URC_NO_REASON;
+}
+
+struct UnwindDepthState {
+    uint32_t count = 0;
+    uint32_t cap = 0;
+};
+
+_Unwind_Reason_Code unwind_depth_cb(struct _Unwind_Context* /*uctx*/, void* arg) {
+    auto* st = static_cast<UnwindDepthState*>(arg);
+    if (++st->count >= st->cap) return _URC_END_OF_STACK;
+    return _URC_NO_REASON;
+}
+
+uint32_t count_unwind_frames_capped(uint32_t cap) {
+    UnwindDepthState st{0, cap};
+    _Unwind_Backtrace(unwind_depth_cb, &st);
+    return st.count;
+}
+
+bool query_stack_limit(const void* sp, uintptr_t& limit_out) {
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_RT_SANITIZER
+    constexpr size_t kHeadroom = 128u * 1024u;
+    // Reject unbounded main-thread stacks (e.g. `ulimit -s unlimited`, where
+    // glibc reports the entire gap down to the previous VMA) into probe mode.
+    constexpr size_t kMaxBoundedStack = 64u * 1024u * 1024u;
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return false;
+    void* addr = nullptr;
+    size_t sz = 0;
+    size_t guard = 0;
+    bool ok = false;
+    if (pthread_attr_getstack(&attr, &addr, &sz) == 0 && addr && sz > 0) {
+        if (pthread_attr_getguardsize(&attr, &guard) != 0) guard = 0;
+        uintptr_t low = reinterpret_cast<uintptr_t>(addr);
+        if (sz <= kMaxBoundedStack && sz > guard && sz - guard > kHeadroom && low <= UINTPTR_MAX - sz) {
+            uintptr_t high = low + sz;
+            uintptr_t lim = low + guard + kHeadroom;
+            uintptr_t cur = reinterpret_cast<uintptr_t>(sp);
+            if (lim < UINTPTR_MAX - 1 && cur >= low + guard && cur <= high) {
+                limit_out = lim;
+                ok = true;
+            }
+        }
+    }
+    pthread_attr_destroy(&attr);
+    return ok;
+#else
+    (void)sp;
+    (void)limit_out;
+    return false;
+#endif
+}
+
+void capture_unwind_stack_trace(std::vector<McjStackTraceEntry>& out) {
+    auto& reg = unwind_registry();
+    if (!reg.has_entries.load(std::memory_order_acquire)) return;
+
+    UnwindCollectState collected;
+    _Unwind_Backtrace(unwind_collect_cb, &collected);
+    if (collected.count == 0) return;
+
+    const McjMethodMeta* metas[128];
+    size_t meta_count = 0;
+    {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        if (reg.entries.empty()) return;
+        if (!reg.sorted) {
+            std::sort(reg.entries.begin(), reg.entries.end(),
+                      [](const McjUnwindEntry& a, const McjUnwindEntry& b) {
+                          return a.fn_addr < b.fn_addr;
+                      });
+            reg.entries.erase(
+                std::unique(reg.entries.begin(), reg.entries.end(),
+                            [](const McjUnwindEntry& a, const McjUnwindEntry& b) {
+                                return a.fn_addr == b.fn_addr;
+                            }),
+                reg.entries.end());
+            reg.sorted = true;
+        }
+        for (size_t i = 0; i < collected.count && meta_count < 128; ++i) {
+            uintptr_t region = collected.regions[i];
+            auto it = std::lower_bound(reg.entries.begin(), reg.entries.end(), region,
+                                       [](const McjUnwindEntry& e, uintptr_t key) {
+                                           return e.fn_addr < key;
+                                       });
+            if (it != reg.entries.end() && it->fn_addr == region && it->meta) {
+                metas[meta_count++] = it->meta;
+            }
+        }
+    }
+
+    out.reserve(meta_count);
+    for (size_t i = 0; i < meta_count; ++i) {
+        const McjMethodMeta* meta = metas[i];
+        McjStackTraceEntry e;
+        e.class_name = meta->class_dot_name ? meta->class_dot_name : "";
+        e.method_name = meta->method_name ? meta->method_name : "";
+        e.file_name = meta->source_file ? meta->source_file : "";
+        e.line_number = -1;
+        out.push_back(std::move(e));
+    }
+}
+
+} // namespace
+
+void mcj_register_unwind_table(const McjUnwindEntry* entries, size_t count) {
+    if (!entries || count == 0) return;
+    auto& reg = unwind_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.entries.reserve(reg.entries.size() + count);
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].fn_addr != 0 && entries[i].meta != nullptr) {
+            reg.entries.push_back(entries[i]);
+        }
+    }
+    if (!reg.entries.empty()) {
+        reg.sorted = false;
+        reg.has_entries.store(true, std::memory_order_release);
+    }
+}
+
+void mcj_stack_check_slow(const void* sp) {
+    constexpr uintptr_t kUninitialized = UINTPTR_MAX;
+    constexpr uintptr_t kFallbackProbe = UINTPTR_MAX - 1;
+    if (mcj_tl_stack_limit == kUninitialized) {
+        uintptr_t lim = 0;
+        if (query_stack_limit(sp, lim)) {
+            mcj_tl_stack_limit = lim;
+        } else {
+            mcj_tl_stack_limit = kFallbackProbe;
+        }
+    }
+    if (mcj_tl_stack_limit == kFallbackProbe) {
+        // Sampled live-frame depth probe when stack bounds are unavailable
+        // (e.g. ASan/TSan or unbounded/tiny initial stack VMA): zero exit hook.
+        constexpr uint32_t kStride = MCJ_RT_SANITIZER ? 64u : 256u;
+        constexpr uint32_t kMaxDepth = MCJ_RT_SANITIZER ? 1024u : 4096u;
+        if ((++tl_stack_probe_cnt & (kStride - 1u)) == 0u &&
+            count_unwind_frames_capped(kMaxDepth) >= kMaxDepth) {
+            mcj_throw_stack_overflow();
+        }
+        return;
+    }
+    if (reinterpret_cast<uintptr_t>(sp) < mcj_tl_stack_limit) {
+        mcj_throw_stack_overflow();
+    }
+}
+
 // ===========================================================================
 // 5. McjObj Default Methods
 // ===========================================================================
@@ -5085,6 +5280,10 @@ McjThrowable::McjThrowable(const McjClassInfo* k, McjString* msg, McjObj* c)
 
 void McjThrowable::capture_stack_trace() {
     stack_trace.clear();
+    if (!tl_stack_top) {
+        capture_unwind_stack_trace(stack_trace);
+        return;
+    }
     int depth = 0;
     for (McjStackFrame* f = tl_stack_top; f && depth < 128; f = f->prev, ++depth) {
         if (!f->meta) continue;
