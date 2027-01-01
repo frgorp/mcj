@@ -457,7 +457,7 @@ struct MmapVec {
     bool empty() const noexcept { return len == 0; }
     T pop_back() noexcept { return data[--len]; }
 
-    void grow() {
+    [[gnu::noinline, gnu::cold]] void grow() {
         size_t new_cap = (cap == 0) ? (65536u / sizeof(T) > 64u ? 65536u / sizeof(T) : 64u) : cap * 2u;
         if (new_cap < cap || new_cap > SIZE_MAX / sizeof(T)) gc_throw_oom();
         size_t new_bytes = (new_cap * sizeof(T) + 4095u) & ~size_t(4095u);
@@ -741,6 +741,7 @@ struct GcGlobal {
     size_t arena_size = kDefaultGcArenaSize;
     size_t base_threshold = (kDefaultGcArenaSize * 3ULL) / 4ULL;
     std::atomic<size_t> gc_threshold{(kDefaultGcArenaSize * 3ULL) / 4ULL};
+    std::atomic<size_t> gc_soft_threshold{(kDefaultGcArenaSize * 3ULL) / 4ULL};
     std::atomic<size_t> bytes_since_gc{0};
     std::atomic<size_t> total_allocated{0};
     std::atomic<size_t> live_bytes{0};
@@ -1096,20 +1097,37 @@ GcSlab* gc_carve_virgin_slab_locked(GcGlobal& g) {
 void gc_rebuild_free_list(GcSlab* s) noexcept {
     void* head = nullptr;
     void** tail = &head;
-    uint32_t words = (s->bump_idx + 63u) >> 6;
-    uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
-    uint32_t ss = s->slot_size;
-    for (uint32_t wi = 0; wi < words; ++wi) {
+    const uint32_t bump = s->bump_idx;
+    const uint32_t full_words = bump >> 6;
+    uint8_t* word_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
+    const size_t ss = s->slot_size;
+    const size_t word_stride = ss << 6;
+    for (uint32_t wi = 0; wi < full_words; ++wi, word_base += word_stride) {
         uint64_t avail = ~s->alloc_bits[wi];
-        uint32_t base_idx = wi << 6;
-        if (base_idx + 64u > s->bump_idx) {
-            uint32_t rem = s->bump_idx - base_idx;
-            avail &= (1ULL << rem) - 1ULL;
+        if (avail == ~0ULL) {
+            uint8_t* p = word_base;
+            for (uint32_t k = 0; k < 64u; ++k, p += ss) {
+                if ((k & 7u) == 0u) __builtin_prefetch(p + (ss << 3), 1, 1);
+                *tail = p;
+                tail = reinterpret_cast<void**>(p);
+            }
+            continue;
         }
         while (avail) {
             uint32_t b = static_cast<uint32_t>(__builtin_ctzll(avail));
             avail &= avail - 1ULL;
-            void* p = data_base + static_cast<size_t>(base_idx | b) * ss;
+            void* p = word_base + static_cast<size_t>(b) * ss;
+            *tail = p;
+            tail = reinterpret_cast<void**>(p);
+        }
+    }
+    uint32_t rem = bump & 63u;
+    if (rem) {
+        uint64_t avail = (~s->alloc_bits[full_words]) & ((1ULL << rem) - 1ULL);
+        while (avail) {
+            uint32_t b = static_cast<uint32_t>(__builtin_ctzll(avail));
+            avail &= avail - 1ULL;
+            void* p = word_base + static_cast<size_t>(b) * ss;
             *tail = p;
             tail = reinterpret_cast<void**>(p);
         }
@@ -1338,41 +1356,17 @@ inline void gc_trace_obj(McjObj* cur, Visitor& visitor, MmapVec<McjObj*>& weaks)
 #if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
 struct ParMarkVisitor : McjGcVisitor {
     GcGlobal& g;
+    const uint64_t* const* radix_l1;
     MmapVec<McjObj*>& stack;
     MmapVec<McjObj*>& unmanaged;
     uintptr_t heap_lo;
     uintptr_t heap_hi;
     ParMarkVisitor(GcGlobal& gg, MmapVec<McjObj*>& st, MmapVec<McjObj*>& unm)
-        : g(gg), stack(st), unmanaged(unm), heap_lo(gg.radix.min_addr), heap_hi(gg.radix.max_addr) {}
+        : g(gg), radix_l1(gg.radix.l1), stack(st), unmanaged(unm),
+          heap_lo(gg.radix.min_addr), heap_hi(gg.radix.max_addr) {}
 
-    [[gnu::always_inline]] inline void mark_slab_obj(GcSlab* s, McjObj* obj, uint32_t idx) {
-        uint64_t bit = 1ULL << (idx & 63u);
-        uint32_t wi = idx >> 6;
-        if ((__atomic_load_n(&s->mark_bits[wi], __ATOMIC_RELAXED) & bit) != 0) return;
-        if ((s->alloc_bits[wi] & bit) == 0) return;
-        if ((__atomic_fetch_or(&s->mark_bits[wi], bit, __ATOMIC_RELAXED) & bit) != 0) return;
-        __builtin_prefetch(obj, 0, 1);
-        stack.push(obj);
-    }
-
-    [[gnu::always_inline]] inline void visit_nonnull(McjObj* obj) {
+    [[gnu::noinline, gnu::cold]] void visit_nonslab(McjObj* obj) {
         uintptr_t w = reinterpret_cast<uintptr_t>(obj);
-        if ((w & 7u) != 0) return;
-        if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
-            auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
-            uint8_t st = s->load_state_relaxed();
-            if (s->magic == kSlabMagic && st != SLAB_FREE && st != SLAB_DRAINING) {
-                uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
-                if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
-                    uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
-                    uint32_t idx = mcj_gc_div_class(rel, s->size_class);
-                    if (idx < s->capacity && idx * s->slot_size == rel) {
-                        mark_slab_obj(s, obj, idx);
-                    }
-                }
-            }
-            return;
-        }
         if (g.large_count != 0) {
             if (GcLargeObj* lo = gc_find_large_stw(g, w)) {
                 if (!__atomic_load_n(&lo->marked, __ATOMIC_RELAXED) &&
@@ -1387,6 +1381,46 @@ struct ParMarkVisitor : McjGcVisitor {
             unmanaged.push(obj);
             stack.push(obj);
         }
+    }
+
+    [[gnu::always_inline]] inline void mark_slab_obj(GcSlab* s, McjObj* obj, uint32_t idx) {
+        uint64_t bit = 1ULL << (idx & 63u);
+        uint32_t wi = idx >> 6;
+        if ((__atomic_load_n(&s->mark_bits[wi], __ATOMIC_RELAXED) & bit) != 0) return;
+        if ((s->alloc_bits[wi] & bit) == 0) return;
+        if ((__atomic_fetch_or(&s->mark_bits[wi], bit, __ATOMIC_RELAXED) & bit) != 0) return;
+        __builtin_prefetch(obj, 0, 1);
+        stack.push(obj);
+    }
+
+    [[gnu::always_inline]] inline void visit_nonnull(McjObj* obj) {
+        uintptr_t w = reinterpret_cast<uintptr_t>(obj);
+        if ((w & 7u) != 0) [[unlikely]] return;
+        if (w >= heap_lo && w < heap_hi) [[likely]] {
+            size_t i1 = static_cast<size_t>(w >> 32);
+            if (i1 < kRadixL1Size) [[likely]] {
+                const uint64_t* leaf = radix_l1[i1];
+                if (leaf) [[likely]] {
+                    size_t slab_idx = static_cast<size_t>((w >> 16) & 0xFFFFu);
+                    if (((__atomic_load_n(&leaf[slab_idx >> 6], __ATOMIC_RELAXED) >> (slab_idx & 63u)) & 1u) != 0) [[likely]] {
+                        auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
+                        uint8_t st = s->load_state_relaxed();
+                        if (s->magic == kSlabMagic && st != SLAB_FREE && st != SLAB_DRAINING) [[likely]] {
+                            uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
+                            if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) [[likely]] {
+                                uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
+                                uint32_t idx = mcj_gc_div_class(rel, s->size_class);
+                                if (idx < s->capacity && idx * s->slot_size == rel) [[likely]] {
+                                    mark_slab_obj(s, obj, idx);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        visit_nonslab(obj);
     }
 
     void visit(McjObj* obj) override {
@@ -1832,7 +1866,7 @@ void gc_release_excess_arenas_locked(GcGlobal& g, size_t live_bytes) {
     }
 }
 
-void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
+void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, bool soft_limit = false) {
     GcGlobal& g = gc_global();
     if (!g.enabled || g.shutting_down.load(std::memory_order_acquire)) return;
     if (std::uncaught_exceptions() > 0) return;
@@ -1851,8 +1885,12 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
     if (expected_cycle != SIZE_MAX && g.cycle_count.load(std::memory_order_acquire) != expected_cycle) {
         return;
     }
-    if (!forced && g.bytes_since_gc.load(std::memory_order_acquire) < g.gc_threshold.load(std::memory_order_acquire)) {
-        return;
+    if (!forced) {
+        size_t thresh = soft_limit ? g.gc_soft_threshold.load(std::memory_order_acquire)
+                                   : g.gc_threshold.load(std::memory_order_acquire);
+        if (g.bytes_since_gc.load(std::memory_order_acquire) < thresh) {
+            return;
+        }
     }
 
     // Lazily spawn parallel mark helpers BEFORE stopping the world (pthread_create uses malloc).
@@ -2344,6 +2382,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
 
     size_t next_thresh = live_bytes + (live_bytes / 2u);
     if (next_thresh < g.base_threshold) next_thresh = g.base_threshold;
+    g.gc_soft_threshold.store(next_thresh, std::memory_order_release);
     g.gc_threshold.store(next_thresh, std::memory_order_release);
     g.cycle_count.fetch_add(1, std::memory_order_release);
     if (forced) g.forced_cycles.fetch_add(1, std::memory_order_relaxed);
@@ -2506,14 +2545,26 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         gc_release_excess_arenas_locked(g, live_bytes);
         flush_large_cache = (g.munmap_arenas.load(std::memory_order_relaxed) != prev_munmap);
         if (!g.threshold_pinned_by_env && !forced) {
-            // Reuse already-faulted reclaimed slabs (post-drain, post-release) before
-            // triggering another STW cycle, leaving at least want_headroom (and >= 25%
-            // of faulted_free) untouched so we neither ping-pong arenas nor fault
-            // virgin pages just to raise the threshold.
-            size_t faulted_free = g.free_slabs.count * kMcjGcSlabSize;
-            if (faulted_free > want_headroom) {
-                size_t reuse_thresh = faulted_free - want_headroom;
-                size_t cap = (faulted_free / 4u) * 3u;
+            // Reuse already-faulted free slabs plus free-slot slack inside partial slabs
+            // (post-drain, post-release) before triggering another STW cycle. Because
+            // partial_slabs hold all live non-full/non-large objects (plus a conservative
+            // margin from full/large/active slabs subtracted via live_bytes),
+            // partial_payload - live_bytes is an O(kMcjGcNumClasses) lower bound on
+            // already-faulted free bytes sitting in partial_slabs.
+            size_t partial_payload = 0;
+            constexpr size_t kSlabPayload = kMcjGcSlabSize - kMcjGcSlabDataOff;
+            for (size_t sc = 0; sc < kMcjGcNumClasses; ++sc) {
+                size_t cnt = g.partial_slabs[sc].count;
+                if (cnt) {
+                    size_t ss = kMcjGcClassSizes[sc];
+                    partial_payload += cnt * ((kSlabPayload / ss) * ss);
+                }
+            }
+            size_t partial_free = (partial_payload > live_bytes) ? (partial_payload - live_bytes) : 0u;
+            size_t faulted_free = g.free_slabs.count * kMcjGcSlabSize + partial_free;
+            if (faulted_free > live_bytes) {
+                size_t reuse_thresh = faulted_free - live_bytes;
+                size_t cap = (faulted_free / 8u) * 7u;
                 if (reuse_thresh > cap) reuse_thresh = cap;
                 if (reuse_thresh > next_thresh) {
                     g.gc_threshold.store(reuse_thresh, std::memory_order_release);
@@ -2531,7 +2582,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
 }
 
 __attribute__((noinline))
-void gc_collect_trampoline(bool forced, size_t expected_cycle) {
+void gc_collect_trampoline(bool forced, size_t expected_cycle, bool soft_limit) {
     jmp_buf regs;
     std::memset(&regs, 0, sizeof(regs));
     (void)setjmp(regs);
@@ -2539,16 +2590,16 @@ void gc_collect_trampoline(bool forced, size_t expected_cycle) {
     uintptr_t rlo = reinterpret_cast<uintptr_t>(&regs);
     uintptr_t slo = reinterpret_cast<uintptr_t>(&sp_probe);
     uintptr_t low = (rlo < slo) ? rlo : slo;
-    gc_collect_impl(low, forced, expected_cycle);
+    gc_collect_impl(low, forced, expected_cycle, soft_limit);
 }
 
 __attribute__((noinline))
-void gc_collect_internal(bool forced, size_t expected_cycle = SIZE_MAX) {
+void gc_collect_internal(bool forced, size_t expected_cycle = SIZE_MAX, bool soft_limit = false) {
     if (!gc_global().enabled) return;
     volatile uint64_t pad = 0;
     (void)pad;
     gc_scrub_below_frame();
-    gc_collect_trampoline(forced, expected_cycle);
+    gc_collect_trampoline(forced, expected_cycle, soft_limit);
 }
 
 void gc_init_stack_bounds() {
@@ -2568,6 +2619,7 @@ void gc_init_stack_bounds() {
             g.threshold_pinned_by_env = true;
         }
     }
+    g.gc_soft_threshold.store(g.base_threshold, std::memory_order_release);
     g.gc_threshold.store(g.base_threshold, std::memory_order_release);
     if (const char* se = std::getenv("MCJ_GC_STATS")) {
         if (se[0] == '1') g.stats_enabled = true;
@@ -2817,6 +2869,7 @@ void* mcj_gc_alloc_slow(size_t size) {
     while (true) {
         bool need_gc = false;
         bool forced_gc = false;
+        bool soft_gc = false;
         bool wait_drain = false;
         bool need_rebuild = false;
         size_t seen_cycle = SIZE_MAX;
@@ -2844,9 +2897,13 @@ void* mcj_gc_alloc_slow(size_t size) {
                 seen_cycle = g.cycle_count.load(std::memory_order_acquire);
             } else {
                 // Prefer already-empty reclaimed slabs (contiguous bump-pointer, zero new
-                // page faults) over partial slabs, and drain partial slabs before carving
-                // virgin pages so RSS and arena count stay bounded.
-                s = g.free_slabs.pop_front();
+                // page faults) above a class-agnostic reserve (1/4 of arena_size),
+                // then drain per-class partial_slabs[sc], then draw down the remaining
+                // free_slabs reserve for skewed size classes before carving virgin pages.
+                const size_t free_reserve = g.arena_size / (4u * kMcjGcSlabSize);
+                if (g.free_slabs.count > free_reserve) {
+                    s = g.free_slabs.pop_front();
+                }
                 if (s) {
                     if (s->arena && s->arena->free_count > 0) --s->arena->free_count;
                     gc_init_slab_for_class(s, sc);
@@ -2859,13 +2916,35 @@ void* mcj_gc_alloc_slow(size_t size) {
                     g.bytes_since_gc.fetch_add(avail_bytes, std::memory_order_relaxed);
                     g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
                     if (!slot && s->free_list_dirty) gc_rebuild_free_list(s);
+                } else if ((s = g.free_slabs.pop_front()) != nullptr) {
+                    if (s->arena && s->arena->free_count > 0) --s->arena->free_count;
+                    gc_init_slab_for_class(s, sc);
+                    size_t avail_bytes = static_cast<size_t>(s->capacity) * ss;
+                    g.bytes_since_gc.fetch_add(avail_bytes, std::memory_order_relaxed);
+                    g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
+                } else if (g.draining_slabs.count > 0 &&
+                           __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u) {
+                    // A GC just swept and is running deferred destructors; wait for slab recycle.
+                    wait_drain = true;
+                } else if (!did_gc && g.enabled &&
+                           g.bytes_since_gc.load(std::memory_order_relaxed) >=
+                               g.gc_soft_threshold.load(std::memory_order_relaxed) &&
+                           __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u &&
+                           std::uncaught_exceptions() == 0) {
+                    // Already past the un-boosted GC threshold and out of already-faulted
+                    // free/partial slabs for this size class: collect now instead of carving
+                    // virgin pages or mapping a new arena solely because reuse_thresh raised
+                    // gc_threshold.
+                    need_gc = true;
+                    soft_gc = true;
+                    seen_cycle = g.cycle_count.load(std::memory_order_acquire);
                 } else if ((s = gc_carve_virgin_slab_locked(g)) != nullptr) {
                     gc_init_slab_for_class(s, sc);
                     size_t avail_bytes = static_cast<size_t>(s->capacity) * ss;
                     g.bytes_since_gc.fetch_add(avail_bytes, std::memory_order_relaxed);
                     g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
                 }
-                if (!s) {
+                if (!s && !need_gc && !wait_drain) {
                     if (g.draining_slabs.count > 0 &&
                         __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u) {
                         // A GC just swept and is running deferred destructors; wait for slab recycle.
@@ -2874,7 +2953,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                                __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u &&
                                std::uncaught_exceptions() == 0 &&
                                g.arena_count.load(std::memory_order_relaxed) > 0 &&
-                               g.bytes_since_gc.load(std::memory_order_relaxed) >= (g.gc_threshold.load(std::memory_order_relaxed) / 4u)) {
+                               g.bytes_since_gc.load(std::memory_order_relaxed) >= (g.gc_soft_threshold.load(std::memory_order_relaxed) / 4u)) {
                         need_gc = true;
                         forced_gc = true;
                         seen_cycle = g.cycle_count.load(std::memory_order_acquire);
@@ -2921,7 +3000,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                 std::atomic_signal_fence(std::memory_order_seq_cst);
                 __atomic_store_n(&g_mcj_gc_tls.defer_depth, 0u, __ATOMIC_RELAXED);
             }
-            gc_collect_internal(forced_gc, seen_cycle);
+            gc_collect_internal(forced_gc, seen_cycle, soft_gc);
             if (cur_d == 1u) {
                 __atomic_store_n(&g_mcj_gc_tls.defer_depth, 1u, __ATOMIC_RELAXED);
                 std::atomic_signal_fence(std::memory_order_seq_cst);
