@@ -195,6 +195,27 @@ if [[ -n "$javac_bin" ]]; then
     echo "LazyFrameTraceTest (javac jar) AOT --gc=$gc: $out"
   done
 
+  # InlineFastOpsTest (JDK 17+ compatible): exercises opt-in --aot-opt=+inline-fast-ops
+  # inline array/div/checkcast/instanceof fast paths and IndyLambda SAM adapter casts.
+  ifo_src="$root/tests/runtime/InlineFastOpsTest.java"
+  ifo_cls="$t/ifo_classes"
+  ifo_jar="$t/ifo.jar"
+  mkdir -p "$ifo_cls"
+  "$javac_bin" -d "$ifo_cls" "$ifo_src"
+  if [[ -n "$java_bin" ]]; then
+    ref=$("$java_bin" -cp "$ifo_cls" InlineFastOpsTest)
+    [[ "$ref" == "INLINE_FAST_OPS_OK" ]] || { echo "FAIL (InlineFastOpsTest JVM ref): $ref"; exit 1; }
+    echo "InlineFastOpsTest JVM ref: $ref"
+  fi
+  (cd "$ifo_cls" && "$jar_bin" cf "$ifo_jar" .)
+  for gc in stw none; do
+    bin="$t/InlineFastOpsTest_jar_${gc}"
+    "$mcj" aot --no-android --main InlineFastOpsTest --aot-opt=+inline-fast-ops --gc="$gc" -O1 "$ifo_jar" -o "$bin"
+    out=$("$bin")
+    [[ "$out" == "INLINE_FAST_OPS_OK" ]] || { echo "FAIL (InlineFastOpsTest jar --gc=$gc): $out"; exit 1; }
+    echo "InlineFastOpsTest (javac jar) AOT --gc=$gc: $out"
+  done
+
   # UnsafeVarHandleTest exercises JDK 22+ byteArrayViewVarHandle CAS UOE semantics
   # and --jdk-home jmods (Atomic*FieldUpdater, VarHandle, Unsafe, Reflection, java.time).
   if [[ -n "$java_major" && "$java_major" -ge 22 ]]; then
@@ -236,6 +257,7 @@ else
   echo "FunctionalHooksTest: SKIP (javac not found; requires javac for invokedynamic LambdaMetafactory)"
   echo "StringInlineGcTest: SKIP (javac not found)"
   echo "LazyFrameTraceTest: SKIP (javac not found)"
+  echo "InlineFastOpsTest: SKIP (javac not found)"
   echo "UnsafeVarHandleTest: SKIP (javac not found)"
 fi
 
