@@ -58,6 +58,8 @@ run_case Fr49ArenaTrimTest FR49_ARENA_TRIM_OK
 run_case Fr49EpRuntimeTest FR49_EP_RUNTIME_OK
 run_case Fr49MapSubclassTest FR49_MAP_SUBCLASS_OK
 run_case Fr50DoubleStreamTest FR50_DOUBLE_STREAM_OK
+run_case Fr8ExecutorTest FR8_EXECUTOR_OK
+run_case Fr8MapSetOptTest FR8_MAP_SET_OPT_OK
 
 # Fr48Jdk15StreamTest uses JDK 15–16 APIs (String.translateEscapes, Stream.toList);
 # TurbineStdlibJdk21Test, LinkedHashMapFlatTest, ColFastPathTest, and JdkStubsTest
@@ -305,6 +307,28 @@ if [[ -n "$javac_bin" ]]; then
     echo "AotHotLoopTest (javac jar) AOT --gc=$gc: $out"
   done
 
+  # Fr8AotHotTest (JDK 17+ compatible, no --jdk-home required): exercises inline
+  # discarded getClass/Objects.requireNonNull, exact checkcast unreachable,
+  # preserve_most inline stack guard, and McjObj hashCode/equals TLS cache.
+  fah_src="$root/tests/runtime/Fr8AotHotTest.java"
+  fah_cls="$t/fah_classes"
+  fah_jar="$t/fah.jar"
+  mkdir -p "$fah_cls"
+  "$javac_bin" -d "$fah_cls" "$fah_src"
+  if [[ -n "$java_bin" ]]; then
+    ref=$("$java_bin" -cp "$fah_cls" Fr8AotHotTest)
+    [[ "$ref" == "FR8_AOT_HOT_OK" ]] || { echo "FAIL (Fr8AotHotTest JVM ref): $ref"; exit 1; }
+    echo "Fr8AotHotTest JVM ref: $ref"
+  fi
+  (cd "$fah_cls" && "$jar_bin" cf "$fah_jar" .)
+  for gc in stw none; do
+    bin="$t/Fr8AotHotTest_jar_${gc}"
+    "$mcj" aot --no-android --main Fr8AotHotTest --aot-opt=+inline-fast-ops,+unwind-frames --gc="$gc" -O1 "$fah_jar" -o "$bin"
+    out=$("$bin")
+    [[ "$out" == "FR8_AOT_HOT_OK" ]] || { echo "FAIL (Fr8AotHotTest jar --gc=$gc): $out"; exit 1; }
+    echo "Fr8AotHotTest (javac jar) AOT --gc=$gc: $out"
+  done
+
   # UnsafeVarHandleTest exercises JDK 22+ byteArrayViewVarHandle CAS UOE semantics
   # and --jdk-home jmods (Atomic*FieldUpdater, VarHandle, Unsafe, Reflection, java.time).
   if [[ -n "$java_major" && "$java_major" -ge 22 ]]; then
@@ -371,6 +395,7 @@ else
   echo "AotDevirtTest: SKIP (javac not found)"
   echo "UnwindFrameTest: SKIP (javac not found)"
   echo "AotHotLoopTest: SKIP (javac not found)"
+  echo "Fr8AotHotTest: SKIP (javac not found)"
   echo "UnsafeVarHandleTest: SKIP (javac not found)"
   echo "Fr49VarHandleTest: SKIP (javac not found)"
 fi
