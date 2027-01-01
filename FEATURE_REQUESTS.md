@@ -119,15 +119,3 @@
 **Acceptance criteria:**
 - Default `mcj-nos checkpoint` (or document and offer a flag/default in JVM runners) to `LC_ALL=C.UTF-8` so snapshots avoid mmapping mutable system `/usr/lib/locale/locale-archive` whenever the caller does not require a specific host locale.
 - When `mcj-nos restore` rejects an image due to a modified backing file (size/mtime/inode mismatch), print the exact mismatched path to stderr and propagate a distinct stale-image exit code (`42`, separate from generic worker crash `125`) through `mcj-nos pool` so build wrappers / `--autostart` can automatically re-checkpoint instead of failing or falling back blindly.
-
----
-
-## FR-46 (P2): Incremental / Cached-AST Mode for Pooled `turbine` (`McjNosTurbineWorker`)
-
-**Current status:**
-- Upstream `turbine.jar` has no partial/incremental mode: even with FR-42's persistent `McjNosTurbineWorker` caching `ct.sym` and classpath JARs, editing a single line in a large target like Chromium's `chrome_java` (`1,624` `.java` files) still forces Turbine to re-parse and re-bind all `1,624` source files (`~1.0 s` on every 1-file edit — and `5–30 s` on coarser multi-thousand-file bundles).
-- Because `McjNosTurbineWorker` already keeps persistent state and `(fileKey, mtime_ns, size)` validation in memory across invocations, caching parsed `Tree.CompUnit` ASTs (or per-source header symbols) keyed by `(fileKey, mtime_ns, size)` inside the persistent worker would skip re-lexing/re-parsing the `99.9%` of unchanged `.java` files on incremental edits.
-
-**Acceptance criteria:**
-- Add an opt-in `(fileKey, mtime_ns, size)`-validated `Tree.CompUnit` AST cache (bounded LRU) in `runner/McjNosTurbineWorker.java` so unchanged `.java` files in repeated invocations skip disk read + lex + parse while always re-running binding/ABI emission for exactness.
-- Verify **100% SHA-256 parity** on `.turbine.jar` and `.gensrc.jar` vs. clean `turbine` across 1-file body edits, signature edits, file additions/deletions, and in-place mutations, and measure wall-clock reduction on `1,600+`-file targets (target: `>= 2×` faster on 1-file incremental edits).
