@@ -1319,18 +1319,21 @@ void rt_DOS_writeBytes(McjObj* self, McjObj* s) {
     const char16_t* u16 = str->data.data();
     const size_t n = str->data.size();
     if (os->klass == &MCJ_CLS_java_io_DataOutputStream) {
-        uint8_t chunk[512];
-        size_t off = 0;
-        while (off < n) {
-            size_t k = std::min(n - off, sizeof(chunk));
-            for (size_t i = 0; i < k; ++i) chunk[i] = static_cast<uint8_t>(u16[off + i] & 0xFFu);
-            if (!dos_try_write_baos_raw(os, chunk, static_cast<int32_t>(k))) {
-                for (size_t i = off; i < n; ++i) os->os_write(u16[i] & 0xFF);
-                return;
+        auto* dos = static_cast<McjDataOutputStream*>(os);
+        if (dos->out && dos->out->klass == &MCJ_CLS_java_io_ByteArrayOutputStream) {
+            uint8_t chunk[512];
+            size_t off = 0;
+            while (off < n) {
+                size_t k = std::min(n - off, sizeof(chunk));
+                for (size_t i = 0; i < k; ++i) chunk[i] = static_cast<uint8_t>(u16[off + i] & 0xFFu);
+                if (!dos_try_write_baos_raw(os, chunk, static_cast<int32_t>(k))) {
+                    for (size_t i = off; i < n; ++i) os->os_write(u16[i] & 0xFF);
+                    return;
+                }
+                off += k;
             }
-            off += k;
+            return;
         }
-        return;
     }
     for (size_t i = 0; i < n; ++i) os->os_write(u16[i] & 0xFF);
 }

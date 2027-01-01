@@ -658,8 +658,12 @@ void rt_String_init_S(McjObj* self, McjObj* orig) {
     auto* s = static_cast<McjString*>(mcj_check_null(self));
     auto* o = static_cast<McjString*>(mcj_check_null(orig));
     s->data = o->data;
-    s->cached_hash = o->cached_hash;
-    s->hash_computed = o->hash_computed;
+    if (__atomic_load_n(&o->hash_computed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s->cached_hash, __atomic_load_n(&o->cached_hash, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+        __atomic_store_n(&s->hash_computed, true, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&s->hash_computed, false, __ATOMIC_RELAXED);
+    }
     sync_string_dtor(s);
 }
 void rt_String_init_C(McjObj* self, McjObj* chars) {
@@ -1446,6 +1450,7 @@ McjObj* rt_String_valueOf_D(double v) { return mcj_val_str_d(v); }
 // ===========================================================================
 McjString* McjStringBuilder::j_toString() {
     if (buf.empty()) return empty_str_singleton();
+    McjGcKeep _kself(this);
     return mcj_alloc<McjString>(buf);
 }
 uint16_t McjStringBuilder::j_charSequenceCharAt(int32_t idx) {
@@ -1465,7 +1470,7 @@ static inline void sync_sb_dtor(McjStringBuilder* sb) noexcept {
 
 static inline void sb_reserve_grow(McjStringBuilder* sb, size_t extra) {
     const size_t cur = sb->buf.size();
-    if (extra > static_cast<size_t>(INT32_MAX) - cur) {
+    if (cur > static_cast<size_t>(INT32_MAX) || extra > static_cast<size_t>(INT32_MAX) - cur) {
         mcj_throw_oom("Required length exceeds implementation limit");
     }
     const size_t need = cur + extra;
