@@ -7854,7 +7854,16 @@ McjObj* rt_Instant_ofEpochSecond_JJ(int64_t sec, int64_t nano_adj) {
     int64_t q = nano_adj / 1000000000LL;
     int64_t r = nano_adj % 1000000000LL;
     if (r < 0) { r += 1000000000LL; --q; }
-    return mcj_alloc<McjInstantObj>(sec + q, static_cast<int32_t>(r));
+    __int128 total = static_cast<__int128>(sec) + static_cast<__int128>(q);
+    constexpr int64_t kMinSecond = -31557014167219200LL;
+    constexpr int64_t kMaxSecond = 31556889864403199LL;
+    if (total < kMinSecond || total > kMaxSecond) {
+        McjObj* ex = mcj_new_DateTimeException();
+        McjGcKeep _ke(ex);
+        rt_Throwable_init_S(ex, mcj_str_from_utf8("Instant exceeds minimum or maximum instant"));
+        mcj_throw(ex);
+    }
+    return mcj_alloc<McjInstantObj>(static_cast<int64_t>(total), static_cast<int32_t>(r));
 }
 McjObj* rt_Instant_ofEpochMilli(int64_t ms) {
     int64_t sec = ms / 1000;

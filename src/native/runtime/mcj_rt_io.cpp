@@ -3723,7 +3723,18 @@ struct McjFileTimeObj : McjObj {
     }
     int32_t j_hashCode() override {
         uint64_t s = static_cast<uint64_t>(seconds);
-        return static_cast<int32_t>(s ^ (s >> 32)) + 51 * nanos;
+        uint32_t h = static_cast<uint32_t>(s ^ (s >> 32)) + 51u * static_cast<uint32_t>(nanos);
+        return static_cast<int32_t>(h);
+    }
+    int32_t j_compareTo(McjObj* o) override {
+        mcj_check_null(o);
+        if (!o->klass || o->klass->cls_id != 604) {
+            mcj_throw_class_cast(o->klass, &MCJ_CLS_java_nio_file_attribute_FileTime);
+        }
+        const auto* b = static_cast<const McjFileTimeObj*>(o);
+        if (seconds != b->seconds) return seconds < b->seconds ? -1 : 1;
+        if (nanos != b->nanos) return nanos < b->nanos ? -1 : 1;
+        return 0;
     }
     McjString* j_toString() override {
         char buf[64];
@@ -3750,6 +3761,12 @@ struct McjBasicFileAttrsObj : McjObj {
           is_reg(r), is_dir(d), is_sym(s), has_file_key(fk), size(sz),
           dev(dv), ino(in), mtime_sec(ms), mtime_nsec(mns) {}
 };
+#if MCJ_GC_MODE != 0
+} // namespace
+template <> struct McjGcTrivialPayload<McjFileTimeObj> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjBasicFileAttrsObj> : std::true_type {};
+namespace {
+#endif
 
 struct McjFileSystemObj : McjObj {
     std::string root;
@@ -5166,14 +5183,13 @@ McjObj* rt_FileTime_toInstant(McjObj* self) {
 }
 int64_t rt_FileTime_toMillis(McjObj* self) {
     auto* ft = static_cast<McjFileTimeObj*>(mcj_check_null(self));
-    return ft->seconds * 1000LL + ft->nanos / 1000000LL;
+    __int128 ms = static_cast<__int128>(ft->seconds) * 1000 + static_cast<__int128>(ft->nanos / 1000000);
+    if (ms > INT64_MAX) return INT64_MAX;
+    if (ms < INT64_MIN) return INT64_MIN;
+    return static_cast<int64_t>(ms);
 }
 int32_t rt_FileTime_compareTo(McjObj* self, McjObj* other_obj) {
-    auto* a = static_cast<McjFileTimeObj*>(mcj_check_null(self));
-    auto* b = static_cast<McjFileTimeObj*>(mcj_check_null(other_obj));
-    if (a->seconds != b->seconds) return a->seconds < b->seconds ? -1 : 1;
-    if (a->nanos != b->nanos) return a->nanos < b->nanos ? -1 : 1;
-    return 0;
+    return mcj_check_null(self)->j_compareTo(other_obj);
 }
 McjObj* rt_Path_relativize(McjObj* self, McjObj* other) {
     auto* a = static_cast<McjPathObj*>(mcj_check_null(self));

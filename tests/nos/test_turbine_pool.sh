@@ -274,7 +274,12 @@ class Worker:
 
     def close(self):
         self.proc.stdin.close()
-        rc = self.proc.wait(timeout=15)
+        try:
+            rc = self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            raise
         err = self.proc.stderr.read().decode(errors="replace")
         assert rc == 0, f"worker exited {rc}, stderr={err!r}"
 
@@ -499,7 +504,7 @@ if aot_bin and nos:
         st = subprocess.run([nos, "pool", "--status", str(state)], capture_output=True, check=True, env=env)
         assert st.returncode == 0
     finally:
-        subprocess.run([nos, "pool", "--shutdown", str(state)], check=True, env=env)
+        subprocess.run([nos, "pool", "--shutdown", str(state)], check=False, env=env)
     after = subprocess.run([nos, "pool", "--status", str(state)], capture_output=True, env=env)
     assert after.returncode != 0, f"pool still running after shutdown: {after.stdout!r}"
     print("PASS: mcj-nos pool --exec")

@@ -263,7 +263,7 @@ public final class McjNosTurbineWorker {
             for (int i = raw.length - 22; i >= minEocd; i--) {
                 if (raw[i] == 0x50 && raw[i + 1] == 0x4b && raw[i + 2] == 0x05 && raw[i + 3] == 0x06) {
                     int commentLen = u16(raw, i + 20);
-                    if (i + 22 + commentLen == raw.length) {
+                    if (raw.length - 22 - i == commentLen) {
                         eocd = i;
                         break;
                     }
@@ -286,7 +286,7 @@ public final class McjNosTurbineWorker {
             int end = (int) (cdOffset + cdSize);
             boolean sawManifest = false;
             for (int i = 0; i < totalEntries; i++) {
-                if (pos + 46 > end) return null;
+                if (end - pos < 46) return null;
                 if (u32(raw, pos) != 0x02014b50L) return null;
                 int method = u16(raw, pos + 10);
                 long compSize = u32(raw, pos + 20);
@@ -300,9 +300,11 @@ public final class McjNosTurbineWorker {
                 }
                 if (compSize > Integer.MAX_VALUE || uncompSize > Integer.MAX_VALUE) return null;
                 if (method != 0 && method != 8) return null;
-                if (pos + 46 + nameLen + extraLen + commentLen > end) return null;
+                if (method == 0 && compSize != uncompSize) return null;
+                long entryLen = 46L + nameLen + extraLen + commentLen;
+                if (entryLen > (long) (end - pos)) return null;
                 String name = new String(raw, pos + 46, nameLen, UTF_8);
-                pos += 46 + nameLen + extraLen + commentLen;
+                pos += (int) entryLen;
                 if (name.endsWith("/")) continue;
                 if (lfhOff + 30 > cdOffset) return null;
                 int lo = (int) lfhOff;
@@ -711,7 +713,8 @@ public final class McjNosTurbineWorker {
 
                     @Override public Iterable<ClassSymbol> classes() {
                         if (candidates.size() == 1) {
-                            return candidates.get(0).jar.pkgBySimpleName.get(pkg).values();
+                            return Collections.unmodifiableCollection(
+                                    candidates.get(0).jar.pkgBySimpleName.get(pkg).values());
                         }
                         LinkedHashSet<ClassSymbol> all = new LinkedHashSet<>();
                         for (int i = 0; i < candidates.size(); i++) {
@@ -798,7 +801,8 @@ public final class McjNosTurbineWorker {
             return false;
         }
         if (!opts.processors().isEmpty() || !opts.processorPath().isEmpty()
-                || !opts.builtinProcessors().isEmpty() || opts.system().isPresent()) {
+                || !opts.builtinProcessors().isEmpty() || opts.system().isPresent()
+                || opts.profile().isPresent()) {
             return false;
         }
         // Check reduced classpath mode inputs exist before committing to cached path.
@@ -815,7 +819,8 @@ public final class McjNosTurbineWorker {
         ClassPath bootclasspath;
         try {
             bootclasspath = resolveBootclasspath(cwd, opts, javaHome);
-        } catch (IllegalArgumentException | IllegalStateException e) {
+        } catch (IllegalArgumentException | IllegalStateException
+                | IOException | java.io.UncheckedIOException e) {
             return false;
         }
         if (bootclasspath == null) return false;
@@ -824,7 +829,7 @@ public final class McjNosTurbineWorker {
         ClassPath classpath;
         try {
             classpath = bindClasspath(cwd, opts.classPath());
-        } catch (IOException e) {
+        } catch (IOException | java.io.UncheckedIOException e) {
             return false; // Missing/unreadable jar: fall back to Main.compile diagnostics.
         }
         if (classpath == null) return false;
@@ -1070,8 +1075,8 @@ public final class McjNosTurbineWorker {
     }
 
     // Matches TurbineOptionsParser.expandParamsFiles while resolving @files relative to cwd.
-    private static void expandParams(Path cwd, Iterable<String> args, int depth, List<String> out)
-            throws IOException {
+    private static void expandParams(Path cwd, Iterable<String> args, int depth,
+                                     Set<Path> active, List<String> out) throws IOException {
         for (String arg : args) {
             if (arg.isEmpty()) continue;
             if (arg.charAt(0) == '\'') {
@@ -1091,7 +1096,15 @@ public final class McjNosTurbineWorker {
                 if (!Files.exists(file)) {
                     throw new AssertionError(file + " does not exist");
                 }
-                expandParams(cwd, Files.readAllLines(file), depth + 1, out);
+                Path canon = file.toRealPath();
+                if (!active.add(canon)) {
+                    throw new IOException("params file cycle: " + file);
+                }
+                try {
+                    expandParams(cwd, Files.readAllLines(file), depth + 1, active, out);
+                } finally {
+                    active.remove(canon);
+                }
             } else {
                 out.add(arg);
             }
@@ -1144,7 +1157,7 @@ public final class McjNosTurbineWorker {
         }
         try {
             List<String> expanded = new ArrayList<>();
-            expandParams(cwd, args, 0, expanded);
+            expandParams(cwd, args, 0, new HashSet<>(), expanded);
             TurbineOptions opts = TurbineOptionsParser.parse(escapeForParser(expanded));
             if (!compileCached(cwd, opts, effectiveJavaHome)) {
                 Main.compile(resolveOptions(cwd, opts));
