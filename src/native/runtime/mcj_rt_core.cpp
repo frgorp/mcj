@@ -859,6 +859,9 @@ struct GcGlobal {
     GcMarkWorker mark_workers[kMaxMarkThreads]{};
 
     GcThreadSlot slots[kMaxThreads]{};
+    // Scratch array for stop-the-world targets (owned exclusively under stw_mu)
+    // so gc_collect_impl does not reserve 8 KiB on the collector thread stack.
+    GcThreadSlot* stw_targets[kMaxThreads]{};
 };
 
 // Deferred post-STW enqueue helper defined alongside McjRefQueueObj.
@@ -2077,8 +2080,11 @@ size_t gc_flush_large_cache(GcGlobal& g) noexcept {
 
 __attribute__((noinline))
 void gc_scrub_below_frame() {
-    alignas(16) volatile uint64_t buf[64];
-    for (size_t i = 0; i < 64; ++i) buf[i] = 0;
+    // Cover gc_collect_trampoline's entire frame (jmp_buf + saved registers +
+    // alignment padding) on x86_64 and aarch64 so stale dead-frame pointers do
+    // not survive above scan_low.
+    alignas(16) volatile uint64_t buf[128];
+    for (size_t i = 0; i < 128; ++i) buf[i] = 0;
     (void)buf[0];
 }
 
@@ -2264,6 +2270,10 @@ size_t gc_trim_free_slabs_locked(GcGlobal& g, size_t keep_free_bytes) {
 #endif
 }
 
+// Keep out of gc_collect_trampoline's frame so gc_collect_impl locals stay
+// strictly below scan_low; inlining pulls uninitialized frame slots above
+// scan_low and pins stale dead-call pointers across collections.
+__attribute__((noinline))
 void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
                      bool soft_limit = false, bool trim = false) {
     GcGlobal& g = gc_global();
@@ -2300,7 +2310,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    GcThreadSlot* targets[kMaxThreads];
+    GcThreadSlot** targets = g.stw_targets;
     size_t n_targets = 0;
     bool stopped_all = false;
     uint64_t ep = 0;
@@ -3084,6 +3094,7 @@ void gc_collect_trampoline(bool forced, size_t expected_cycle, bool soft_limit, 
     uintptr_t slo = reinterpret_cast<uintptr_t>(&sp_probe);
     uintptr_t low = (rlo < slo) ? rlo : slo;
     gc_collect_impl(low, forced, expected_cycle, soft_limit, trim);
+    __asm__ __volatile__("" : : "m"(regs) : "memory");
 }
 
 __attribute__((noinline))

@@ -1,5 +1,6 @@
 import java.io.BufferedReader;
 import java.io.FileReader;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -101,6 +102,65 @@ public final class Fr49ArenaTrimTest {
         System.gc();
     }
 
+    private static volatile WeakReference<byte[]> probeRef;
+
+    private static boolean isGcActive() {
+        probeRef = null;
+        Thread t = new Thread(() -> {
+            byte[] b = new byte[4096];
+            b[0] = 7;
+            probeRef = new WeakReference<>(b);
+        });
+        t.start();
+        try {
+            t.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        clearStackAndGc();
+        WeakReference<byte[]> p = probeRef;
+        probeRef = null;
+        return p != null && p.get() == null;
+    }
+
+    private static int fillDeepStack(int depth, int limit, List<WeakReference<byte[]>> refs) {
+        if (depth >= limit) {
+            return depth;
+        }
+        byte[] payload = new byte[1024];
+        payload[0] = (byte) depth;
+        payload[1023] = (byte) (depth ^ 0x3c);
+        refs.add(new WeakReference<>(payload));
+        int sub = fillDeepStack(depth + 1, limit, refs);
+        return sub + (payload[0] & 0xff) + (payload[1023] & 0xff);
+    }
+
+    // Regression for gc_collect_impl inlining its large uninitialized stack frame
+    // into gc_collect_trampoline above scan_low, which conservatively pinned dead
+    // pointers from deep returned call frames across System.gc().
+    private static void testDeepStackNotPinned(boolean verbose) {
+        if (!isGcActive()) {
+            return; // --gc=none
+        }
+        final int depth = 64;
+        List<WeakReference<byte[]>> refs = new ArrayList<>(depth);
+        int checksum = fillDeepStack(0, depth, refs);
+        if (checksum == 0x7fffffff) System.out.println(checksum);
+        System.gc();
+        int alive = 0;
+        // Skip frame 0 in case aggressive inlining peels the first recursive iteration
+        // into the caller's live register/spill frame; frames 1..depth-1 live strictly
+        // below this frame in the region gc_collect_trampoline previously scanned.
+        for (int i = 1; i < refs.size(); i++) {
+            if (refs.get(i).get() != null) alive++;
+        }
+        if (verbose) {
+            System.out.println("DEEP_STACK_ALIVE=" + alive + "/" + (depth - 1));
+        }
+        check(alive == 0, "stale stack frame pinned dead objects: " + alive + "/" + (depth - 1));
+    }
+
     public static void main(String[] args) {
         boolean assertRssDrop = false;
         boolean verbose = false;
@@ -159,6 +219,7 @@ public final class Fr49ArenaTrimTest {
             byte[] b = new byte[2048];
             check(b[0] == 0 && b[1024] == 0 && b[2047] == 0, "fresh array zeroed");
         }
+        testDeepStackNotPinned(verbose);
         checkRuntimeStats();
         anchors = null;
         System.out.println("FR49_ARENA_TRIM_OK");
