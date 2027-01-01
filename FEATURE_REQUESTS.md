@@ -14,23 +14,6 @@
 
 ---
 
-## FR-26 (P1): Fix Multi-Threaded `--gc=stw` Race Crash & Reduce XL D8 `sys`/Locking Overhead
-
-**Current status (Phase B5-B + B6-B + STW/OpenSSL/FR-41/FR-44 fixes landed; throughput target met, soak fix in progress):**
-- **STW GC & exit-race hardening landed:** Fixed `visit_conservative` arena-gap UAF (`ae6791a`), `TreeMap`/`TreeSet` `Iterator.remove` infinite loop & libstdc++ `emplace_hint` UAF (`de0ac10`), monitor/`Thread.join`/`Arrays.sort`/`ZipFile`/`Map` `McjGcKeep` roots (`8d23e37`), and OpenSSL 3 `atexit()` worker-thread race (`fb282e2`, `OPENSSL_INIT_NO_ATEXIT`). Verified with `100/100` `d8gson`, `100/100` `jsoup` (`50× 100M` + `50× 256M`), `30/30` `mem154`, and `35.8M`-op 12-thread poisoned STW GC stress.
-- **XL throughput (`byte-buddy.jar`, 5,966 classes, 9 MB — ~4.5–5.0 GiB total alloc, ~50 MiB live):**
-  - Landed 2 MiB-aligned arenas without `MADV_HUGEPAGE`, 4-tier inline-tail `McjArrayStorage`, flat GC-managed `McjMapImpl`, `McjListVec`, thin-lock CAS monitors, waiter-gated `ConcurrentKeyGuard`, seqlock `IdentityHashMap`, 16-stripe sharded `CHM`, `McjObj` `24 B` header, and `pending_dtors` trimming.
-  - **`512M` now beats the `<= 3.6 s` @ `< 1.5 GiB` target under BOTH modes** vs. JDK 23 `-XX:TieredStopAtLevel=1` (`3.65 s`, `958 MiB`):
-    - `--aot-opt=default`: `4.02 s` → **`3.28 s`** (`1,217 MiB` RSS, `vol_cs` `6.3k`, `dtor` `259 ms`).
-    - `--aot-opt=all`: `3.62 s` → **`2.79 s`** (`1,241 MiB` RSS, `vol_cs` `83k → 6.9k`, `dtor` `970 → 274 ms`).
-- **Remaining gap:** `100/100` `jsoup` passed cleanly, while the `byte-buddy` `128M` soak caught a `2/150` `SIGSEGV` + `2` TSan data races currently being fixed before closing FR-26.
-
-**Acceptance criteria:**
-- Confirm `100/100` clean runs on `jsoup` and `byte-buddy` with `--mcj-gc-arena=100M..512M` and ASan/TSan checks.
-- Match or beat JDK 23 `-XX:TieredStopAtLevel=1` (`<= 3.6 s`) at `< 1.5 GiB` RSS on XL 5,966-class D8 (including under default `--aot-opt`).
-
----
-
 ## FR-33 (P2): Optimize Large-APK (~300 MB) `apksigner` AOT Throughput (`MessageDigest` / Chunked I/O)
 
 **Current status:**
