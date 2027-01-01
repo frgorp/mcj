@@ -161,7 +161,10 @@ McjObj* build_list_bundle_map(McjObj* self) {
     auto* outer = static_cast<McjObjArray*>(outer_obj);
     McjObj* map = mcj_new_HashMap();
     McjGcKeep _km(map);
-    rt_Map_init_I(map, static_cast<int32_t>(outer->elems.size() + outer->elems.size() / 3 + 4));
+    int64_t cap = static_cast<int64_t>(outer->elems.size()) +
+                  static_cast<int64_t>(outer->elems.size()) / 3 + 4;
+    if (cap > 1073741824LL) cap = 1073741824LL;
+    rt_Map_init_I(map, static_cast<int32_t>(cap));
     for (McjObj* row_obj : outer->elems) {
         if (!row_obj) mcj_throw_npe("ListResourceBundle.getContents() contains null row");
         auto* row = static_cast<McjObjArray*>(row_obj);
@@ -181,26 +184,34 @@ McjObj* rb_get_map(McjObj* self) {
     if (!mcj_is_assignable_from(&MCJ_CLS_java_util_ListResourceBundle, self->klass)) {
         return nullptr;
     }
+    const McjClassInfo* self_cls = self->klass;
     bool is_cached_singleton = false;
     {
         auto& rc = rb_cache();
         std::lock_guard<std::mutex> lk(rc.mu);
         is_cached_singleton = (rc.cached_objs.find(self) != rc.cached_objs.end());
         if (is_cached_singleton) {
-            auto it = rc.list_maps.find(self->klass);
+            auto it = rc.list_maps.find(self_cls);
             if (it != rc.list_maps.end()) return it->second;
         }
     }
+    McjGcKeep _ks(self);
     McjObj* map = build_list_bundle_map(self);
     if (map && is_cached_singleton) {
+        McjGcKeep _km(map);
+        McjObj* unmod = rt_Collections_unmodifiableMap(map);
+        McjGcKeep _ku(unmod);
         auto& rc = rb_cache();
         std::lock_guard<std::mutex> lk(rc.mu);
-        auto [it, inserted] = rc.list_maps.emplace(self->klass, map);
-        if (inserted) {
-            mcj_gc_pin_object(map);
-        } else {
-            map = it->second;
+        if (rc.cached_objs.find(self) == rc.cached_objs.end()) {
+            return unmod;
         }
+        auto [it, inserted] = rc.list_maps.emplace(self_cls, unmod);
+        if (inserted) {
+            mcj_gc_pin_object(unmod);
+            return unmod;
+        }
+        return it->second;
     }
     return map;
 }
@@ -626,32 +637,54 @@ int32_t rt_ResourceBundle_containsKey(McjObj* self, McjObj* key) {
 }
 McjObj* rt_ResourceBundle_keySet(McjObj* self) {
     mcj_check_null(self);
-    if (McjObj* map = rb_get_map(self)) return rt_Map_keySet(map);
+    if (McjObj* map = rb_get_map(self)) {
+        McjGcKeep _km(map);
+        McjObj* ks = rt_Map_keySet(map);
+        McjGcKeep _kks(ks);
+        return rt_Collections_unmodifiableSet(ks);
+    }
     return rt_Collections_emptySet();
 }
 McjObj* rt_ResourceBundle_getKeys(McjObj* self) {
     mcj_check_null(self);
-    if (McjObj* map = rb_get_map(self)) return rt_Map_keySet(map)->j_iterator();
+    if (McjObj* map = rb_get_map(self)) {
+        McjGcKeep _km(map);
+        McjObj* ks = rt_Map_keySet(map);
+        McjGcKeep _kks(ks);
+        return rt_Collections_unmodifiableSet(ks)->j_iterator();
+    }
     return rt_Collections_emptyEnumeration();
 }
 void rt_ResourceBundle_clearCache() {
     auto& rc = rb_cache();
     std::lock_guard<std::mutex> lk(rc.mu);
     rc.by_key.clear();
+    rc.cached_objs.clear();
+    rc.list_maps.clear();
 }
 void rt_ResourceBundle_clearCache_CL(McjObj* /*cl*/) { rt_ResourceBundle_clearCache(); }
 void rt_MissingResourceException_init(McjObj* self, McjObj* msg, McjObj* cls_name, McjObj* key) {
-    auto* ex = static_cast<McjMissingResourceExObj*>(mcj_check_null(self));
+    mcj_check_null(self);
+    if (self->klass != &MCJ_CLS_java_util_MissingResourceException) {
+        rt_Throwable_init_S(self, msg);
+        return;
+    }
+    McjGcKeep _ks(self), _km(msg), _kc(cls_name), _kk(key);
+    auto* ex = static_cast<McjMissingResourceExObj*>(self);
     ex->detail_message = static_cast<McjString*>(msg);
     ex->class_name = static_cast<McjString*>(cls_name);
     ex->key = static_cast<McjString*>(key);
     ex->capture_stack_trace();
 }
 McjObj* rt_MissingResourceException_getClassName(McjObj* self) {
-    return static_cast<McjMissingResourceExObj*>(mcj_check_null(self))->class_name;
+    mcj_check_null(self);
+    if (self->klass != &MCJ_CLS_java_util_MissingResourceException) return nullptr;
+    return static_cast<McjMissingResourceExObj*>(self)->class_name;
 }
 McjObj* rt_MissingResourceException_getKey(McjObj* self) {
-    return static_cast<McjMissingResourceExObj*>(mcj_check_null(self))->key;
+    mcj_check_null(self);
+    if (self->klass != &MCJ_CLS_java_util_MissingResourceException) return nullptr;
+    return static_cast<McjMissingResourceExObj*>(self)->key;
 }
 
 // sun.security.util.Debug
@@ -694,19 +727,31 @@ McjObj* rt_ModuleFinder_findAll(McjObj* self) {
 }
 
 // java.util.TimeZone
+static McjTimeZoneObj* as_tz(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass != &MCJ_CLS_java_util_TimeZone) {
+        mcj_throw_uoe("TimeZone subclass not supported");
+    }
+    return static_cast<McjTimeZoneObj*>(self);
+}
 McjObj* rt_TimeZone_getDefault() {
     McjTimeZoneObj* def = get_default_tz();
-    return mcj_alloc<McjTimeZoneObj>(def->id, def->raw_offset_ms);
+    std::string id = def->id;
+    int32_t off = def->raw_offset_ms;
+    return mcj_alloc<McjTimeZoneObj>(std::move(id), off);
 }
 void rt_TimeZone_setDefault(McjObj* tz_obj) {
-    std::lock_guard<std::mutex> lk(tz_mutex());
     if (!tz_obj) {
+        std::lock_guard<std::mutex> lk(tz_mutex());
         tz_default_slot() = nullptr;
         return;
     }
-    auto* tz = static_cast<McjTimeZoneObj*>(tz_obj);
-    auto* copy = new McjTimeZoneObj(tz->id, tz->raw_offset_ms);
+    McjTimeZoneObj* tz = as_tz(tz_obj);
+    std::string id = tz->id;
+    int32_t off = tz->raw_offset_ms;
+    auto* copy = new McjTimeZoneObj(std::move(id), off);
     mcj_gc_pin_object(copy);
+    std::lock_guard<std::mutex> lk(tz_mutex());
     tz_default_slot() = copy;
 }
 McjObj* rt_TimeZone_getTimeZone_S(McjObj* id_obj) {
@@ -714,25 +759,26 @@ McjObj* rt_TimeZone_getTimeZone_S(McjObj* id_obj) {
     std::string norm = "GMT";
     int32_t off = 0;
     parse_gmt_offset(id, norm, off);
-    return mcj_alloc<McjTimeZoneObj>(norm, off);
+    return mcj_alloc<McjTimeZoneObj>(std::move(norm), off);
 }
 McjObj* rt_TimeZone_getID(McjObj* self) {
-    return mcj_str_from_utf8(static_cast<McjTimeZoneObj*>(mcj_check_null(self))->id);
+    std::string id = as_tz(self)->id;
+    return mcj_str_from_utf8(id);
 }
 void rt_TimeZone_setID(McjObj* self, McjObj* id_obj) {
-    static_cast<McjTimeZoneObj*>(mcj_check_null(self))->id = str_to_utf8(id_obj);
+    as_tz(self)->id = str_to_utf8(id_obj);
 }
 int32_t rt_TimeZone_getRawOffset(McjObj* self) {
-    return static_cast<McjTimeZoneObj*>(mcj_check_null(self))->raw_offset_ms;
+    return as_tz(self)->raw_offset_ms;
 }
 void rt_TimeZone_setRawOffset(McjObj* self, int32_t off) {
-    static_cast<McjTimeZoneObj*>(mcj_check_null(self))->raw_offset_ms = off;
+    as_tz(self)->raw_offset_ms = off;
 }
 int32_t rt_TimeZone_getOffset_J(McjObj* self, int64_t /*date*/) {
-    return static_cast<McjTimeZoneObj*>(mcj_check_null(self))->raw_offset_ms;
+    return as_tz(self)->raw_offset_ms;
 }
 int32_t rt_TimeZone_getOffset_6I(McjObj* self, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
-    return static_cast<McjTimeZoneObj*>(mcj_check_null(self))->raw_offset_ms;
+    return as_tz(self)->raw_offset_ms;
 }
 int32_t rt_TimeZone_getDSTSavings(McjObj* self) { mcj_check_null(self); return 0; }
 int32_t rt_TimeZone_useDaylightTime(McjObj* self) { mcj_check_null(self); return 0; }
@@ -745,8 +791,10 @@ McjObj* rt_TimeZone_getAvailableIDs() {
     return arr;
 }
 McjObj* rt_TimeZone_clone(McjObj* self) {
-    auto* tz = static_cast<McjTimeZoneObj*>(mcj_check_null(self));
-    return mcj_alloc<McjTimeZoneObj>(tz->id, tz->raw_offset_ms);
+    McjTimeZoneObj* tz = as_tz(self);
+    std::string id = tz->id;
+    int32_t off = tz->raw_offset_ms;
+    return mcj_alloc<McjTimeZoneObj>(std::move(id), off);
 }
 
 // jdk.internal.misc.VM
@@ -760,7 +808,12 @@ void rt_VM_initialize() {}
 int64_t rt_VM_getNanoTimeAdjustment(int64_t offset_in_seconds) {
     struct timespec ts{};
     ::clock_gettime(CLOCK_REALTIME, &ts);
-    return (static_cast<int64_t>(ts.tv_sec) - offset_in_seconds) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+    __extension__ using i128 = __int128;
+    i128 diff = static_cast<i128>(ts.tv_sec) - static_cast<i128>(offset_in_seconds);
+    if (diff < -static_cast<i128>(4294967296LL) || diff > static_cast<i128>(4294967295LL)) {
+        return -1;
+    }
+    return static_cast<int64_t>(diff * 1000000000LL + static_cast<i128>(ts.tv_nsec));
 }
 McjObj* rt_VM_latestUserDefinedLoader() { return rt_ClassLoader_getSystemClassLoader(); }
 int32_t rt_VM_isDirectMemoryPageAligned() { return 0; }
@@ -816,9 +869,11 @@ McjObj* rt_InetAddress_getByAddress_SB(McjObj* host_obj, McjObj* bytes_obj) {
     if (ba->elems.size() != 4 && ba->elems.size() != 16) {
         throw_unknown_host("addr is of illegal length");
     }
+    uint8_t tmp[16];
+    int32_t n = static_cast<int32_t>(ba->elems.size());
+    std::memcpy(tmp, ba->elems.data(), static_cast<size_t>(n));
     std::string h = host_obj ? str_to_utf8(host_obj) : "";
-    return mcj_alloc<McjInetAddressObj>(std::move(h), reinterpret_cast<const uint8_t*>(ba->elems.data()),
-                                        static_cast<int32_t>(ba->elems.size()));
+    return mcj_alloc<McjInetAddressObj>(std::move(h), tmp, n);
 }
 McjObj* rt_InetAddress_getHostAddress(McjObj* self) {
     return mcj_str_from_utf8(static_cast<McjInetAddressObj*>(mcj_check_null(self))->ip_string());
@@ -961,7 +1016,22 @@ void rt_AIOOBE_init_I(McjObj* self, int32_t idx) {
     rt_Throwable_init_S(self, mcj_str_from_utf8("Array index out of range: " + std::to_string(idx)));
 }
 McjObj* rt_Class_getProtectionDomain(McjObj* self) { mcj_check_null(self); return nullptr; }
-McjObj* rt_Lookup_ensureInitialized(McjObj* self, McjObj* target) { mcj_check_null(self); return mcj_check_null(target); }
+McjObj* rt_Lookup_ensureInitialized(McjObj* self, McjObj* target) {
+    mcj_check_null(self);
+    mcj_check_null(target);
+    McjGcKeep _kt(target);
+    const McjClassInfo* ci = static_cast<McjClass*>(target)->target;
+    if (ci) {
+        for (uint32_t i = 0; i < ci->method_count; ++i) {
+            const McjMethodInfo& m = ci->methods[i];
+            if (m.invoke && std::strcmp(m.name, "<clinit>") == 0 && std::strcmp(m.desc, "()V") == 0) {
+                m.invoke(nullptr, nullptr, 0);
+                break;
+            }
+        }
+    }
+    return target;
+}
 McjObj* rt_AccessController_getContext() { return nullptr; }
 void rt_ServiceLoader_reload(McjObj* self) { mcj_check_null(self); }
 McjObj* rt_Stream_reduce_1(McjObj* self, McjObj* op) {

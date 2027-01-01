@@ -1,6 +1,8 @@
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.StringReader;
+import java.lang.invoke.MethodHandles;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
@@ -9,9 +11,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.FileVisitOption;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.AbstractQueue;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -63,6 +68,23 @@ public class JdkStubsTest {
         @Override public boolean offer(String s) { return items.add(s); }
         @Override public String poll() { return items.isEmpty() ? null : items.remove(0); }
         @Override public String peek() { return items.isEmpty() ? null : items.get(0); }
+    }
+
+    static final class SubMre extends MissingResourceException {
+        SubMre(String s, String c, String k) { super(s, c, k); }
+    }
+
+    static final class SubTz extends TimeZone {
+        @Override public int getOffset(int era, int y, int m, int d, int dow, int ms) { return 0; }
+        @Override public void setRawOffset(int off) {}
+        @Override public int getRawOffset() { return 0; }
+        @Override public boolean useDaylightTime() { return false; }
+        @Override public boolean inDaylightTime(java.util.Date date) { return false; }
+    }
+
+    static final class LazyInit {
+        static boolean inited;
+        static { inited = true; }
     }
 
     private static void check(boolean cond, String msg) {
@@ -260,6 +282,183 @@ public class JdkStubsTest {
         byte[] rnb = new byte[5];
         int got = new ByteArrayInputStream("hello world".getBytes(StandardCharsets.UTF_8)).readNBytes(rnb, 1, 3);
         check(got == 3 && new String(rnb, 1, 3, StandardCharsets.UTF_8).equals("hel"), "InputStream.readNBytes");
+
+        // 8. Audit regressions: unmodifiable keySet, MRE subclass, URI colon, readNBytes NPE,
+        // overlapping CharBuffer.put, TimeZone.clone, non-existent isSameFile, bad jar URI,
+        // Lookup.ensureInitialized, walkFileTree symlink/cycle/exception/SKIP_SIBLINGS.
+        try { rb.keySet().clear(); } catch (UnsupportedOperationException expected) {}
+        check("hello".equals(rb.getString("greeting")) && rb.keySet().size() == 2, "rb keySet isolated");
+        try { prb.keySet().remove("k1"); } catch (UnsupportedOperationException expected) {}
+        check("v1".equals(prb.getString("k1")) && prb.keySet().size() == 2, "prb keySet isolated");
+
+        ResourceBundle.clearCache();
+        ResourceBundle rb2 = ResourceBundle.getBundle(SampleBundle.class.getName(), Locale.ROOT);
+        check("hello".equals(rb2.getString("greeting")), "rb reload after clearCache");
+
+        SubMre smre = new SubMre("msg", "cls", "key");
+        check("msg".equals(smre.getMessage()), "SubMre message");
+        check(smre.getClassName() == null || "cls".equals(smre.getClassName()), "SubMre className safe");
+        check(smre.getKey() == null || "key".equals(smre.getKey()), "SubMre key safe");
+
+        TimeZone utcClone = (TimeZone) utc.clone();
+        check("UTC".equals(utcClone.getID()) && utcClone.getRawOffset() == 0, "TimeZone.clone");
+        SubTz stz = new SubTz();
+        try {
+            TimeZone.setDefault(stz);
+            TimeZone.setDefault(saved);
+        } catch (UnsupportedOperationException expected) {
+        }
+
+        URI relColon = new URI("foo/bar:baz");
+        check(!relColon.isAbsolute() && "foo/bar:baz".equals(relColon.getSchemeSpecificPart()), "URI foo/bar:baz");
+        URI absPathColon = new URI("/a:b");
+        check(!absPathColon.isAbsolute() && "/a:b".equals(absPathColon.getSchemeSpecificPart()), "URI /a:b");
+        URI qColon = new URI("a?x:y#frag");
+        check(!qColon.isAbsolute() && "a?x:y".equals(qColon.getSchemeSpecificPart()), "URI a?x:y#frag");
+        check(new URI("file:///x").isAbsolute(), "URI file absolute");
+
+        threw = false;
+        try {
+            InputStream nil = null;
+            nil.readNBytes(rnb, 0, 0);
+        } catch (NullPointerException ex) {
+            threw = true;
+        }
+        check(threw, "readNBytes null receiver NPE");
+
+        char[] backing = "abcdef".toCharArray();
+        CharBuffer srcCb = CharBuffer.wrap(backing, 0, 4);
+        CharBuffer dstCb = CharBuffer.wrap(backing, 1, 5);
+        dstCb.put(srcCb);
+        check("aabcdf".equals(new String(backing)), "CharBuffer overlapping put: " + new String(backing));
+
+        MethodHandles.lookup().ensureInitialized(LazyInit.class);
+        check(LazyInit.inited, "Lookup.ensureInitialized");
+
+        threw = false;
+        try {
+            FileSystems.newFileSystem(URI.create("jar:http://example.invalid/a.jar!/"), Map.of());
+        } catch (IllegalArgumentException | java.nio.file.FileSystemNotFoundException ex) {
+            threw = true;
+        }
+        check(threw, "unsupported jar URI throws IAE/FSNFE");
+
+        Path wdir = Files.createTempDirectory("mcj-walk-");
+        try {
+            Path missing = wdir.resolve("does-not-exist");
+            check(Files.isSameFile(missing, wdir.resolve("does-not-exist")), "isSameFile equal nonexistent");
+
+            Path realDir = Files.createDirectories(wdir.resolve("real"));
+            Path realFile = realDir.resolve("f.txt");
+            Files.writeString(realFile, "x");
+            Path linkDir = Files.createSymbolicLink(wdir.resolve("linkdir"), realDir);
+            Path brokenLink = Files.createSymbolicLink(wdir.resolve("broken"), wdir.resolve("nope"));
+            Path loopDir = Files.createDirectories(wdir.resolve("loop"));
+            Path loopLink = Files.createSymbolicLink(loopDir.resolve("back"), loopDir);
+            Path sibDir = Files.createDirectories(wdir.resolve("sibs"));
+            Path s1 = Files.createDirectories(sibDir.resolve("d1"));
+            Path s2 = Files.createDirectories(sibDir.resolve("d2"));
+
+            // Default walk (no FOLLOW_LINKS): symlink dir not entered, broken link visited via visitFile.
+            int[] counts = new int[3]; // [realFileVisits, linkDirAsFile, brokenAsFile]
+            Files.walkFileTree(wdir, Set.of(), 10, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    if (file.getFileName().toString().equals("f.txt")) counts[0]++;
+                    if (file.equals(linkDir) && attrs.isSymbolicLink() && !attrs.isDirectory()) counts[1]++;
+                    if (file.equals(brokenLink) && attrs.isSymbolicLink() && !attrs.isDirectory()) counts[2]++;
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            check(counts[0] == 1, "walk default visits f.txt once, got " + counts[0]);
+            check(counts[1] == 1, "walk default visits linkdir as file");
+            check(counts[2] == 1, "walk default visits broken symlink as file");
+
+            // FOLLOW_LINKS on cycle: visitFileFailed called with IOException (no stack overflow).
+            int[] failed = new int[1];
+            Files.walkFileTree(loopDir, Set.of(FileVisitOption.FOLLOW_LINKS), 20, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    if (file.equals(loopLink) && exc != null) failed[0]++;
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            check(failed[0] == 1, "walk FOLLOW_LINKS detects symlink loop");
+
+            // RuntimeException and IOException from visitFile propagate without postVisitDirectory.
+            int[] postCalled = new int[1];
+            threw = false;
+            try {
+                Files.walkFileTree(realDir, Set.of(), 5, new SimpleFileVisitor<Path>() {
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                        throw new IllegalStateException("boom");
+                    }
+                    @Override
+                    public FileVisitResult postVisitDirectory(Path d, IOException exc) {
+                        postCalled[0]++;
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
+            } catch (IllegalStateException ex) {
+                threw = "boom".equals(ex.getMessage());
+            }
+            check(threw && postCalled[0] == 0, "walk propagates RuntimeException without postVisitDirectory");
+
+            threw = false;
+            try {
+                Files.walkFileTree(realDir, Set.of(), 5, new SimpleFileVisitor<Path>() {
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                        throw new IOException("io-boom");
+                    }
+                    @Override
+                    public FileVisitResult postVisitDirectory(Path d, IOException exc) {
+                        postCalled[0]++;
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
+            } catch (IOException ex) {
+                threw = "io-boom".equals(ex.getMessage());
+            }
+            check(threw && postCalled[0] == 0, "walk propagates IOException without postVisitDirectory");
+
+            // SKIP_SIBLINGS from postVisitDirectory acts as CONTINUE (OpenJDK Files.walkFileTree),
+            // while SKIP_SIBLINGS from preVisitDirectory skips remaining sibling directories.
+            int[] postSibVisited = new int[1];
+            Files.walkFileTree(sibDir, Set.of(), 5, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) {
+                    if (d.equals(s1) || d.equals(s2)) postSibVisited[0]++;
+                    return FileVisitResult.CONTINUE;
+                }
+                @Override
+                public FileVisitResult postVisitDirectory(Path d, IOException exc) {
+                    if (d.equals(s1) || d.equals(s2)) return FileVisitResult.SKIP_SIBLINGS;
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            check(postSibVisited[0] == 2, "walk SKIP_SIBLINGS from postVisitDirectory -> CONTINUE, got " + postSibVisited[0]);
+
+            int[] preSibVisited = new int[1];
+            Files.walkFileTree(sibDir, Set.of(), 5, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) {
+                    if (d.equals(s1) || d.equals(s2)) {
+                        preSibVisited[0]++;
+                        return FileVisitResult.SKIP_SIBLINGS;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            check(preSibVisited[0] == 1, "walk SKIP_SIBLINGS from preVisitDirectory, got " + preSibVisited[0]);
+        } finally {
+            for (String rel : new String[] { "real/f.txt", "real", "linkdir", "broken",
+                                             "loop/back", "loop", "sibs/d1", "sibs/d2", "sibs" }) {
+                Files.deleteIfExists(wdir.resolve(rel));
+            }
+            Files.deleteIfExists(wdir);
+        }
 
         // Force GC across cached/pinned singletons
         for (int i = 0; i < 8; i++) System.gc();

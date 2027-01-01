@@ -1279,6 +1279,10 @@ struct LoaderState {
             // java.util.ListResourceBundle / java.nio.file hooks
             {"getContents", "()[[Ljava/lang/Object;"},
             {"accept", "(Ljava/lang/Object;)Z"},
+            {"preVisitDirectory", "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;"},
+            {"visitFile", "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;"},
+            {"visitFileFailed", "(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;"},
+            {"postVisitDirectory", "(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;"},
             // java.util.concurrent.Callable hook (invoked via McjMethodInfo::invoke)
             {"call", "()Ljava/lang/Object;"},
             // java.lang.Number hooks

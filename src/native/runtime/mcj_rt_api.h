@@ -3144,6 +3144,7 @@ McjObj* rt_Path_resolveSibling_S(McjObj* self, McjObj* other);
 McjObj* rt_Files_newBufferedWriter_2(McjObj* path_obj, McjObj* opts_obj);
 int32_t rt_Files_isSameFile(McjObj* p1, McjObj* p2);
 int32_t rt_Files_isSymbolicLink(McjObj* path_obj);
+McjObj* rt_Files_createSymbolicLink(McjObj* link_obj, McjObj* target_obj, McjObj* attrs);
 int32_t rt_Files_notExists(McjObj* path_obj, McjObj* opts);
 int32_t rt_InputStream_readNBytes_BII(McjObj* self, McjObj* b, int32_t off, int32_t len);
 McjObj* rt_Files_newDirectoryStream_Filter(McjObj* dir_obj, McjObj* filter_obj);

@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <zlib.h>
 
@@ -1888,7 +1889,21 @@ McjObj* rt_CharBuffer_put_CB(McjObj* self, McjObj* src_obj) {
     if (dst->read_only) mcj_throw(mcj_new_ReadOnlyBufferException());
     int32_t n = src->lim - src->pos;
     if (n > dst->lim - dst->pos) mcj_throw_buffer_overflow();
-    for (int32_t i = 0; i < n; ++i) dst->put_at(dst->pos + i, src->get_at(src->pos + i));
+    bool backward = false;
+    if (dst->hb && dst->hb == src->hb) {
+        backward = (static_cast<int64_t>(dst->offset) + dst->pos) >
+                   (static_cast<int64_t>(src->offset) + src->pos);
+    } else if (dst->byte_view && src->byte_view &&
+               dst->byte_view->backing() != nullptr &&
+               dst->byte_view->backing() == src->byte_view->backing()) {
+        backward = (static_cast<int64_t>(dst->byte_offset) + static_cast<int64_t>(dst->pos) * 2) >
+                   (static_cast<int64_t>(src->byte_offset) + static_cast<int64_t>(src->pos) * 2);
+    }
+    if (backward) {
+        for (int32_t i = n - 1; i >= 0; --i) dst->put_at(dst->pos + i, src->get_at(src->pos + i));
+    } else {
+        for (int32_t i = 0; i < n; ++i) dst->put_at(dst->pos + i, src->get_at(src->pos + i));
+    }
     dst->pos += n;
     src->pos += n;
     return dst;
@@ -4585,14 +4600,28 @@ void rt_URI_init_SSS(McjObj* self, McjObj* scheme, McjObj* ssp, McjObj* frag) {
     if (frag) out += "#" + static_cast<McjString*>(frag)->to_utf8();
     static_cast<McjUriObj*>(mcj_check_null(self))->spec = std::move(out);
 }
+static size_t uri_scheme_colon(const std::string& sp) {
+    size_t c = sp.find(':');
+    if (c == std::string::npos || c == 0) return std::string::npos;
+    size_t delim = sp.find_first_of("/?#");
+    if (delim != std::string::npos && c >= delim) return std::string::npos;
+    unsigned char first = static_cast<unsigned char>(sp[0]);
+    if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z'))) return std::string::npos;
+    for (size_t i = 1; i < c; ++i) {
+        unsigned char ch = static_cast<unsigned char>(sp[i]);
+        bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                  (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.';
+        if (!ok) return std::string::npos;
+    }
+    return c;
+}
 int32_t rt_URI_isAbsolute(McjObj* self) {
     const std::string& sp = static_cast<McjUriObj*>(mcj_check_null(self))->spec;
-    size_t c = sp.find(':');
-    return (c != std::string::npos && c > 0) ? 1 : 0;
+    return uri_scheme_colon(sp) != std::string::npos ? 1 : 0;
 }
 McjObj* rt_URI_getSchemeSpecificPart(McjObj* self) {
     const std::string& sp = static_cast<McjUriObj*>(mcj_check_null(self))->spec;
-    size_t c = sp.find(':');
+    size_t c = uri_scheme_colon(sp);
     size_t f = sp.find('#');
     size_t s = (c == std::string::npos) ? 0 : c + 1;
     size_t e = (f == std::string::npos || f < s) ? sp.size() : f;
@@ -5101,7 +5130,8 @@ McjObj* rt_FileSystems_newFileSystem_3(McjObj* uri_obj, McjObj* env, McjObj* cl)
         size_t bang = inner.find("!/");
         if (bang != std::string::npos) inner.resize(bang);
         std::string fp = file_uri_to_path(inner);
-        auto state = open_zip_fs_state(fp.empty() ? inner : fp);
+        if (fp.empty()) mcj_throw_iae(("Unsupported jar URI: " + u->spec).c_str());
+        auto state = open_zip_fs_state(fp);
         return mcj_alloc<McjFileSystemObj>("/", std::move(state), /*can_close=*/true);
     }
     std::string r = u->spec;
@@ -5357,6 +5387,7 @@ int32_t rt_Files_isSameFile(McjObj* p1, McjObj* p2) {
         if (a->fs_obj != b->fs_obj) return 0;
         return jrt_abs_path(a->path) == jrt_abs_path(b->path) ? 1 : 0;
     }
+    if (a->path == b->path) return 1;
     std::error_code ec;
     bool eq = fs::equivalent(a->path, b->path, ec);
     if (ec) mcj_throw_ioe(ec.message().c_str());
@@ -5368,10 +5399,18 @@ int32_t rt_Files_isSymbolicLink(McjObj* path_obj) {
     std::error_code ec;
     return fs::is_symlink(p->path, ec) && !ec ? 1 : 0;
 }
+McjObj* rt_Files_createSymbolicLink(McjObj* link_obj, McjObj* target_obj, McjObj* /*attrs*/) {
+    auto* l = static_cast<McjPathObj*>(mcj_check_null(link_obj));
+    auto* t = static_cast<McjPathObj*>(mcj_check_null(target_obj));
+    if (path_is_jrt(l) || path_is_jrt(t)) mcj_throw_uoe("Symbolic links unsupported on virtual filesystem");
+    if (::symlink(t->path.c_str(), l->path.c_str()) != 0) mcj_throw_ioe(std::strerror(errno));
+    return link_obj;
+}
 int32_t rt_Files_notExists(McjObj* path_obj, McjObj* opts) {
     return rt_Files_exists(path_obj, opts) ? 0 : 1;
 }
 int32_t rt_InputStream_readNBytes_BII(McjObj* self, McjObj* b, int32_t off, int32_t len) {
+    mcj_check_null(self);
     auto* arr = static_cast<McjByteArray*>(mcj_check_null(b));
     check_buf_range(arr->length, off, len);
     McjGcKeep _ks(self);
@@ -5489,19 +5528,62 @@ McjObj* rt_Files_newDirectoryStream_Filter(McjObj* dir_obj, McjObj* filter_obj) 
     }
     return mcj_alloc<McjDirectoryStreamObj>(out);
 }
-static int32_t walk_file_tree_rec(McjObj* cur_path, int32_t depth, int32_t max_depth, McjObj* visitor,
+static McjBasicFileAttrsObj* read_attrs_impl(McjObj* path_obj, bool follow, bool fallback_broken_link) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
+    if (path_is_jrt(p)) {
+        bool is_dir = false, is_reg = false;
+        uint64_t sz = 0;
+        if (!jrt_stat(p->fs_obj, p->path, is_dir, is_reg, sz)) throw_no_such_file(jrt_abs_path(p->path));
+        return mcj_alloc<McjBasicFileAttrsObj>(is_reg, is_dir, false, static_cast<int64_t>(sz));
+    }
+    struct stat st {};
+    int rc = follow ? ::stat(p->path.c_str(), &st) : ::lstat(p->path.c_str(), &st);
+    if (rc != 0 && follow && fallback_broken_link && errno == ENOENT) {
+        struct stat lst {};
+        if (::lstat(p->path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+            st = lst;
+            rc = 0;
+        }
+    }
+    if (rc != 0) {
+        if (errno == ENOENT) throw_no_such_file(p->path);
+        mcj_throw_ioe(std::strerror(errno));
+    }
+#if defined(__APPLE__)
+    int64_t m_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+    int32_t m_nsec = static_cast<int32_t>(st.st_mtimespec.tv_nsec);
+#else
+    int64_t m_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    int32_t m_nsec = static_cast<int32_t>(st.st_mtim.tv_nsec);
+#endif
+    return mcj_alloc<McjBasicFileAttrsObj>(S_ISREG(st.st_mode), S_ISDIR(st.st_mode), S_ISLNK(st.st_mode),
+                                           static_cast<int64_t>(st.st_size), true,
+                                           static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                                           m_sec, m_nsec);
+}
+static McjObj* make_walk_ioe(const std::string& msg) {
+    McjString* ms = mcj_str_from_utf8(msg);
+    McjGcKeep _km(ms);
+    McjObj* ex = mcj_new_IOException();
+    McjGcKeep _ke(ex);
+    rt_Throwable_init_S(ex, ms);
+    return ex;
+}
+static int32_t walk_file_tree_rec(McjObj* cur_path, int32_t depth, int32_t max_depth, bool follow,
+                                  McjObj* visitor,
                                   const McjMethodInfo* pre_dir, const McjMethodInfo* visit_file,
-                                  const McjMethodInfo* post_dir, const McjMethodInfo* visit_failed) {
+                                  const McjMethodInfo* post_dir, const McjMethodInfo* visit_failed,
+                                  std::vector<std::pair<uint64_t, uint64_t>>& ancestors) {
     McjGcKeep _kp(cur_path);
     auto fvr_ord = [](McjObj* r) -> int32_t {
         if (!r || r->klass != &MCJ_CLS_java_nio_file_FileVisitResult) return 0;
         return static_cast<McjEnumBase*>(r)->enum_ordinal;
     };
-    McjObj* attrs = nullptr;
+    McjBasicFileAttrsObj* attrs = nullptr;
     try {
-        attrs = rt_Files_readAttributes(cur_path, nullptr, nullptr);
+        attrs = read_attrs_impl(cur_path, follow, /*fallback_broken_link=*/true);
     } catch (McjObj* ex) {
-        if (!visit_failed) mcj_throw(ex);
+        if (!mcj_instanceof(ex, &MCJ_CLS_java_io_IOException) || !visit_failed) mcj_throw(ex);
         McjGcKeep _ke(ex);
         McjSlot args[2]{};
         args[0].r = cur_path;
@@ -5509,13 +5591,29 @@ static int32_t walk_file_tree_rec(McjObj* cur_path, int32_t depth, int32_t max_d
         return fvr_ord(visit_failed->invoke(visitor, args, 2).r);
     }
     McjGcKeep _ka(attrs);
-    bool is_dir = rt_Files_isDirectory(cur_path, nullptr) != 0;
+    bool is_dir = attrs->is_dir;
+    bool has_key = attrs->has_file_key;
+    uint64_t dev = attrs->dev;
+    uint64_t ino = attrs->ino;
     if (!is_dir || depth >= max_depth) {
         if (!visit_file) return 0;
         McjSlot args[2]{};
         args[0].r = cur_path;
         args[1].r = attrs;
         return fvr_ord(visit_file->invoke(visitor, args, 2).r);
+    }
+    if (follow && has_key) {
+        for (const auto& anc : ancestors) {
+            if (anc.first == dev && anc.second == ino) {
+                McjObj* loop_ex = make_walk_ioe("File system loop");
+                if (!visit_failed) mcj_throw(loop_ex);
+                McjGcKeep _ke(loop_ex);
+                McjSlot args[2]{};
+                args[0].r = cur_path;
+                args[1].r = loop_ex;
+                return fvr_ord(visit_failed->invoke(visitor, args, 2).r);
+            }
+        }
     }
     if (pre_dir) {
         McjSlot args[2]{};
@@ -5526,21 +5624,70 @@ static int32_t walk_file_tree_rec(McjObj* cur_path, int32_t depth, int32_t max_d
         if (r == 2) return 0; // SKIP_SUBTREE
         if (r == 3) return 3; // SKIP_SIBLINGS
     }
+    bool pushed = false;
+    struct AncestorPop {
+        std::vector<std::pair<uint64_t, uint64_t>>& vec;
+        bool& active;
+        ~AncestorPop() {
+            if (active) vec.pop_back();
+        }
+    } pop_guard{ancestors, pushed};
+    if (follow && has_key) {
+        ancestors.emplace_back(dev, ino);
+        pushed = true;
+    }
     McjObj* io_err = nullptr;
+    McjObj* ds = nullptr;
     try {
-        McjObj* ds = rt_Files_newDirectoryStream(cur_path);
-        McjGcKeep _kds(ds);
-        McjObj* it = rt_DirectoryStream_iterator(ds);
+        ds = rt_Files_newDirectoryStream(cur_path);
+    } catch (McjObj* ex) {
+        if (!mcj_instanceof(ex, &MCJ_CLS_java_io_IOException)) mcj_throw(ex);
+        io_err = ex;
+    }
+    McjGcKeep _kds(ds);
+    if (!io_err && ds) {
+        struct DsCloser {
+            McjObj* stream;
+            void close() {
+                if (!stream) return;
+                McjObj* s = stream;
+                stream = nullptr;
+                try {
+                    rt_DirectoryStream_close(s);
+                } catch (...) {
+                }
+            }
+            ~DsCloser() { close(); }
+        } ds_closer{ds};
+        McjObj* it = nullptr;
+        try {
+            it = rt_DirectoryStream_iterator(ds);
+        } catch (McjObj* ex) {
+            if (!mcj_instanceof(ex, &MCJ_CLS_java_io_IOException)) mcj_throw(ex);
+            io_err = ex;
+        }
         McjGcKeep _ki(it);
-        while (rt_Iterator_hasNext(it)) {
-            McjObj* child = rt_Iterator_next(it);
-            int32_t cr = walk_file_tree_rec(child, depth + 1, max_depth, visitor,
-                                            pre_dir, visit_file, post_dir, visit_failed);
+        while (!io_err && it) {
+            bool has_next = false;
+            McjObj* child = nullptr;
+            try {
+                has_next = rt_Iterator_hasNext(it) != 0;
+                if (has_next) child = rt_Iterator_next(it);
+            } catch (McjObj* ex) {
+                if (!mcj_instanceof(ex, &MCJ_CLS_java_io_IOException)) mcj_throw(ex);
+                io_err = ex;
+                break;
+            }
+            if (!has_next) break;
+            int32_t cr = walk_file_tree_rec(child, depth + 1, max_depth, follow, visitor,
+                                            pre_dir, visit_file, post_dir, visit_failed, ancestors);
             if (cr == 1) return 1;
             if (cr == 3) break;
         }
-    } catch (McjObj* ex) {
-        io_err = ex;
+        if (io_err) {
+            McjGcKeep _ke_close(io_err);
+            ds_closer.close();
+        }
     }
     McjGcKeep _ke(io_err);
     if (post_dir) {
@@ -5548,6 +5695,7 @@ static int32_t walk_file_tree_rec(McjObj* cur_path, int32_t depth, int32_t max_d
         args[0].r = cur_path;
         args[1].r = io_err;
         int32_t r = fvr_ord(post_dir->invoke(visitor, args, 2).r);
+        // OpenJDK Files.walkFileTree converts SKIP_SIBLINGS from postVisitDirectory to CONTINUE.
         if (r == 1) return 1;
     } else if (io_err) {
         mcj_throw(io_err);
@@ -5560,7 +5708,9 @@ McjObj* rt_Files_walkFileTree_4(McjObj* start, McjObj* opts, int32_t max_depth, 
     mcj_check_null(visitor);
     if (max_depth < 0) mcj_throw_iae("maxDepth is negative");
     McjGcKeep _ks(start);
+    McjGcKeep _ko(opts);
     McjGcKeep _kv(visitor);
+    bool follow = rt_Collection_contains(opts, mcj_file_visit_option(0)) != 0;
     auto find2 = [&](const char* nm, const char* d1, const char* d2) {
         const McjMethodInfo* m = io_find_method(visitor->klass, nm, d1);
         return m ? m : io_find_method(visitor->klass, nm, d2);
@@ -5577,7 +5727,9 @@ McjObj* rt_Files_walkFileTree_4(McjObj* start, McjObj* opts, int32_t max_depth, 
     const McjMethodInfo* visit_failed = find2("visitFileFailed",
         "(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;",
         "(Ljava/nio/file/Path;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;");
-    walk_file_tree_rec(start, 0, max_depth, visitor, pre_dir, visit_file, post_dir, visit_failed);
+    std::vector<std::pair<uint64_t, uint64_t>> ancestors;
+    walk_file_tree_rec(start, 0, max_depth, follow, visitor,
+                       pre_dir, visit_file, post_dir, visit_failed, ancestors);
     return start;
 }
 McjObj* rt_DirectoryStream_iterator(McjObj* self) {
@@ -5587,29 +5739,7 @@ void rt_DirectoryStream_close(McjObj* self) {
     mcj_check_null(self)->j_close();
 }
 McjObj* rt_Files_readAttributes(McjObj* path_obj, McjObj* /*type*/, McjObj* /*opts*/) {
-    auto* p = static_cast<McjPathObj*>(mcj_check_null(path_obj));
-    if (path_is_jrt(p)) {
-        bool is_dir = false, is_reg = false;
-        uint64_t sz = 0;
-        if (!jrt_stat(p->fs_obj, p->path, is_dir, is_reg, sz)) throw_no_such_file(jrt_abs_path(p->path));
-        return mcj_alloc<McjBasicFileAttrsObj>(is_reg, is_dir, false, static_cast<int64_t>(sz));
-    }
-    struct stat st {};
-    if (::stat(p->path.c_str(), &st) != 0) {
-        if (errno == ENOENT) throw_no_such_file(p->path);
-        mcj_throw_ioe(std::strerror(errno));
-    }
-#if defined(__APPLE__)
-    int64_t m_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
-    int32_t m_nsec = static_cast<int32_t>(st.st_mtimespec.tv_nsec);
-#else
-    int64_t m_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
-    int32_t m_nsec = static_cast<int32_t>(st.st_mtim.tv_nsec);
-#endif
-    return mcj_alloc<McjBasicFileAttrsObj>(S_ISREG(st.st_mode), S_ISDIR(st.st_mode), S_ISLNK(st.st_mode),
-                                           static_cast<int64_t>(st.st_size), true,
-                                           static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
-                                           m_sec, m_nsec);
+    return read_attrs_impl(path_obj, /*follow=*/true, /*fallback_broken_link=*/false);
 }
 int32_t rt_BasicFileAttributes_isRegularFile(McjObj* self) {
     return static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self))->is_reg ? 1 : 0;
