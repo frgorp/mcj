@@ -1801,21 +1801,135 @@ extern const McjClassInfo MCJ_CLS_sun_misc_Unsafe;
 // 11. Core Inheritable Java Object Structs
 // ---------------------------------------------------------------------------
 
-// True UTF-16 java.lang.String
-struct McjString : McjObj {
-    std::u16string data;
-    mutable int32_t cached_hash = 0;
-    mutable bool hash_computed = false;
+// Inline-tail (non-owning) or malloc-owned UTF-16 backing for McjString.
+// Length (bits 0..29, up to 1,073,741,823 code units), heap ownership (bit 30), and
+// cached-hash readiness (bit 31, release/acquire) share one uint32_t so McjString stays 40 B.
+struct McjStringStorage {
+    static constexpr uint32_t kLenMask = 0x3FFFFFFFu;
+    static constexpr uint32_t kOwnsHeap = 1u << 30;
+    static constexpr uint32_t kHashComputed = 1u << 31;
+    static constexpr size_t kMaxLen = kLenMask;
+    static constexpr char16_t kEmpty[1] = { u'\0' };
+    static constexpr size_t npos = std::u16string_view::npos;
 
-    explicit McjString(std::u16string s = {})
-        : McjObj(&MCJ_CLS_java_lang_String), data(std::move(s)) {}
+    char16_t* ptr = const_cast<char16_t*>(kEmpty);
+    uint32_t len_flags = 0;
 
-    int32_t length() const { return static_cast<int32_t>(data.size()); }
-    bool gc_needs_dtor() const noexcept {
-        const auto* p = reinterpret_cast<const unsigned char*>(data.data());
-        const auto* lo = reinterpret_cast<const unsigned char*>(this);
-        return p < lo || p >= lo + sizeof(McjString);
+    McjStringStorage() noexcept = default;
+    McjStringStorage(char16_t* p, uint32_t len, bool owns) noexcept
+        : ptr(p ? p : const_cast<char16_t*>(kEmpty)),
+          len_flags((len & kLenMask) | (owns ? kOwnsHeap : 0u)) {}
+    template <size_t N>
+    McjStringStorage(const char16_t (&lit)[N]) noexcept
+        : ptr(N > 1 ? const_cast<char16_t*>(lit) : const_cast<char16_t*>(kEmpty)),
+          len_flags(static_cast<uint32_t>(N > 1 ? N - 1 : 0)) {}
+    McjStringStorage(const McjStringStorage& o) {
+        size_t n = o.size();
+        if (n > 0) {
+            auto* p = static_cast<char16_t*>(std::malloc(n * sizeof(char16_t)));
+            if (!p) mcj_throw_oom("string allocation failed");
+            std::memcpy(p, o.ptr, n * sizeof(char16_t));
+            ptr = p;
+            len_flags = static_cast<uint32_t>(n) | kOwnsHeap;
+        }
     }
+    McjStringStorage& operator=(const McjStringStorage& o) {
+        if (this != &o) assign_copy(o.ptr, o.size());
+        return *this;
+    }
+    McjStringStorage& operator=(std::u16string_view sv) {
+        assign_copy(sv.data(), sv.size());
+        return *this;
+    }
+    ~McjStringStorage() noexcept {
+        if ((__atomic_load_n(&len_flags, __ATOMIC_RELAXED) & kOwnsHeap) && ptr) std::free(ptr);
+    }
+
+    void assign_copy(const char16_t* src, size_t n) {
+        if (n > kMaxLen) mcj_throw_oom("Required length exceeds implementation limit");
+        char16_t* np = const_cast<char16_t*>(kEmpty);
+        uint32_t nf = 0;
+        if (n > 0) {
+#if MCJ_GC_MODE == 0
+            np = static_cast<char16_t*>(mcj_tlab_alloc(n * sizeof(char16_t), 8));
+            std::memcpy(np, src, n * sizeof(char16_t));
+            nf = static_cast<uint32_t>(n);
+#else
+            np = static_cast<char16_t*>(std::malloc(n * sizeof(char16_t)));
+            if (!np) mcj_throw_oom("string allocation failed");
+            std::memcpy(np, src, n * sizeof(char16_t));
+            nf = static_cast<uint32_t>(n) | kOwnsHeap;
+#endif
+        }
+        char16_t* old = ptr;
+        bool had = owns_heap();
+        {
+            McjGcDeferGuard _gd;
+            ptr = np;
+            __atomic_store_n(&len_flags, nf, __ATOMIC_RELAXED);
+        }
+        if (had && old) std::free(old);
+    }
+    void clear() noexcept {
+        char16_t* old = ptr;
+        bool had = owns_heap();
+        {
+            McjGcDeferGuard _gd;
+            ptr = const_cast<char16_t*>(kEmpty);
+            __atomic_store_n(&len_flags, 0u, __ATOMIC_RELAXED);
+        }
+        if (had && old) std::free(old);
+    }
+    char16_t* raw_mut() noexcept { return ptr; }
+    const char16_t* data() const noexcept { return ptr; }
+    size_t size() const noexcept { return __atomic_load_n(&len_flags, __ATOMIC_RELAXED) & kLenMask; }
+    size_t length() const noexcept { return size(); }
+    bool empty() const noexcept { return size() == 0; }
+    bool owns_heap() const noexcept { return (__atomic_load_n(&len_flags, __ATOMIC_RELAXED) & kOwnsHeap) != 0u; }
+    bool hash_ready() const noexcept { return (__atomic_load_n(&len_flags, __ATOMIC_ACQUIRE) & kHashComputed) != 0u; }
+    void mark_hash_ready() noexcept { __atomic_fetch_or(&len_flags, kHashComputed, __ATOMIC_RELEASE); }
+    void clear_hash_ready() noexcept { __atomic_fetch_and(&len_flags, ~kHashComputed, __ATOMIC_RELAXED); }
+    char16_t operator[](size_t i) const noexcept { return ptr[i]; }
+    char16_t front() const noexcept { return ptr[0]; }
+    char16_t back() const noexcept { return ptr[size() - 1]; }
+    const char16_t* begin() const noexcept { return ptr; }
+    const char16_t* end() const noexcept { return ptr + size(); }
+    std::u16string_view view() const noexcept { return {ptr, size()}; }
+    operator std::u16string_view() const noexcept { return {ptr, size()}; }
+    operator std::u16string() const { return std::u16string(ptr, size()); }
+    bool operator==(const McjStringStorage& o) const noexcept {
+        size_t n = size();
+        return n == o.size() && (n == 0 || std::memcmp(ptr, o.ptr, n * sizeof(char16_t)) == 0);
+    }
+    bool operator==(std::u16string_view sv) const noexcept { return view() == sv; }
+    size_t find(std::u16string_view sv, size_t pos = 0) const noexcept { return view().find(sv, pos); }
+    size_t find(const char16_t* s, size_t pos, size_t count) const noexcept { return view().find(s, pos, count); }
+    size_t find(char16_t c, size_t pos = 0) const noexcept { return view().find(c, pos); }
+    size_t rfind(std::u16string_view sv, size_t pos = npos) const noexcept { return view().rfind(sv, pos); }
+    size_t rfind(const char16_t* s, size_t pos, size_t count) const noexcept { return view().rfind(s, pos, count); }
+    size_t rfind(char16_t c, size_t pos = npos) const noexcept { return view().rfind(c, pos); }
+    std::u16string substr(size_t pos, size_t n = npos) const {
+        auto sv = view().substr(pos, n);
+        return std::u16string(sv.data(), sv.size());
+    }
+    int compare(size_t pos, size_t n, std::u16string_view sv) const { return view().compare(pos, n, sv); }
+    int compare(std::u16string_view sv) const noexcept { return view().compare(sv); }
+};
+
+// True UTF-16 java.lang.String (40 B header; stays a GC leaf with no outgoing GC pointers).
+struct McjString : McjObj {
+    [[no_unique_address]] McjStringStorage data;
+    mutable int32_t cached_hash = 0;
+
+    McjString() noexcept : McjObj(&MCJ_CLS_java_lang_String) {}
+    McjString(char16_t* p, uint32_t len, bool owns_heap) noexcept
+        : McjObj(&MCJ_CLS_java_lang_String), data(p, len, owns_heap) {}
+    explicit McjString(std::u16string_view sv) : McjObj(&MCJ_CLS_java_lang_String) {
+        if (!sv.empty()) data.assign_copy(sv.data(), sv.size());
+    }
+
+    int32_t length() const noexcept { return static_cast<int32_t>(data.size()); }
+    bool gc_needs_dtor() const noexcept { return data.owns_heap(); }
     std::string to_utf8() const;
 
     McjString* j_toString() override { return this; }
@@ -1825,6 +1939,7 @@ struct McjString : McjObj {
     int32_t j_charSequenceLength() override { return length(); }
     uint16_t j_charSequenceCharAt(int32_t idx) override;
 };
+static_assert(sizeof(McjString) == sizeof(McjObj) + 16u, "McjString must be 40 bytes");
 
 // String creation / formatting helpers
 McjString* mcj_str_literal(const char* mutf8, size_t len);

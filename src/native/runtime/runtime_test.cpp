@@ -2347,7 +2347,16 @@ void test_phase_b5() {
         CHECK(!hm->gc_needs_dtor());
         CHECK(!ihm->gc_needs_dtor());
         CHECK(!S("short")->gc_needs_dtor());
-        CHECK(S("a much longer heap-allocated string for test")->gc_needs_dtor());
+        CHECK(!S("a much longer heap-allocated string for test")->gc_needs_dtor());
+        {
+            std::string s_inline(4076, 'a');
+            std::string s_med(5000, 'b');
+            std::string s_large(40000, 'c');
+            CHECK(!mcj_str_from_utf8(s_inline)->gc_needs_dtor());
+            CHECK(mcj_str_from_utf8(s_med)->gc_needs_dtor());
+            CHECK(!mcj_str_from_utf8(s_large)->gc_needs_dtor());
+            static_assert(sizeof(McjString) == sizeof(McjObj) + 16u, "McjString must be 40 bytes");
+        }
 #endif
         CHECK(mcj_unbox_int(rt_Map_get(hm, S("k1"))) == 7);
         CHECK(mcj_unbox_int(rt_Map_get(ihm, k1)) == 9);
