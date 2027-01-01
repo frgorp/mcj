@@ -121,3 +121,28 @@ Remaining items:
 - `javac_ep_worker_stw` passes real Chromium `base_java` (`46f`) with exact `errorprone.py` flags (clean pass + negative diagnostic parity vs JDK 23).
 - Two `mcj-nos pool` instances with distinct `--socket` paths in the same directory start concurrently without locking out each other.
 - Warm pooled `javac_worker_stw` matches or beats `--oneshot` (`<= 22.5 s`) on repeated full `chrome_java` (`1,804f`) compiles.
+
+---
+
+## FR-51 (P1): Pooled `McjNosTurbineWorker` `tabmodel/internal` Mismatch & Live `chrome_java` Warm-Pool Slowdown Addendum
+
+*(Note: FR-50 #1 [`2be5f6a`: `Buffer.asReadOnlyBuffer()`] and FR-50 #2 [`fe8e98c` / `e69872d`: per-socket `<socket>.lock`] landed on `origin/main` at `e69872d`; not yet rebuilt/verified on Chromium.)*
+
+Full-graph Chromium `chrome_public_apk` Phase 12 verification on `fa00979` (`30,099` tool calls, `fb=0`, `bad=0`, **`0` `stripIndent` fallbacks**, **ALL `830/830` `*.javac.jar` 100% SHA-256 exact**, Zero-Daemon Clean W1 `108.18 s` = `3.20×` / W2 `148.19 s` = `2.30×`, Zero-JVM AOT Pool peak RSS `15.5–15.9 GiB` [`−40%` vs `25.9–27.8 GiB`]) surfaced:
+
+1. **P1 — `McjNosTurbineWorker` (`turbine_worker_stw` AST-cached pool) `1/817` JAR mismatch on `tabmodel/internal`:**
+   - Across all `817` Chromium `*.turbine.jar` files in `chrome_public_apk`, `816/817` — including `chrome_java.turbine.jar` (`d8107b3e`) via `turbine_ap_worker_stw` — are 100% SHA-256 identical to Stock JDK 23.
+   - Stateless `turbine_stw` in Zero-Daemon mode also matches Stock on `obj/chrome/browser/tabmodel/internal/java.turbine.jar` (`e4b16a4e`).
+   - ONLY pooled `turbine_worker_stw` (run with `--cache-asts --ast-cache-max-mb 128 --mcj-gc-trim --mcj-gc-max-heap=512M`) produced `436f5f6a` instead of Stock `e4b16a4e` on `obj/chrome/browser/tabmodel/internal/java.turbine.jar` (a non-AP mixed Kotlin+Java target).
+   - Points directly to AST-cache or per-job state contamination in `runner/McjNosTurbineWorker.java` (verify with `--cache-asts` off vs on, and diff ZIP entries between `436f5f6a` and `e4b16a4e`).
+
+2. **P2 — Live Chromium build confirmation for FR-50 #3 (`chrome_java` warm-pool `javac_worker_stw` slowdown):**
+   - On `chrome_java` (`1,804` files) during live `chrome_public_apk` builds:
+     - Warm pooled `javac_worker_stw`: **`35.0–39.3 s`**
+     - Stateless `--oneshot` `javac_worker_stw` (with free cores): **`17–21 s`**
+     - Warm HotSpot C2 JVM: **`15.7 s`** (incremental `mixed` fallback) / `36.1 s` (Clean W1)
+   - This accounts for the incremental regression in pure Zero-JVM pool mode (`10file_mixed_sig` `28.8 → 41.4 s`, `base_sig` `34.2 → 45.5 s`).
+
+**Acceptance criteria:**
+- Pooled `turbine_worker_stw` (with `--cache-asts`) produces SHA-256 `e4b16a4e` on `obj/chrome/browser/tabmodel/internal/java.turbine.jar` (`817/817` `*.turbine.jar` exact).
+- Warm pooled `javac_worker_stw` avoids the `17–21 s → 35–39 s` slowdown on repeated `1,804f` `chrome_java` compiles (tracked alongside FR-50 #3).
