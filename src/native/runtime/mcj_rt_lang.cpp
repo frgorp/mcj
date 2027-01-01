@@ -1830,6 +1830,66 @@ McjObj* rt_String_format(McjObj* fmt_obj, McjObj* args_obj) {
 }
 McjObj* rt_String_format_L(McjObj* /*locale*/, McjObj* fmt, McjObj* args) { return rt_String_format(fmt, args); }
 McjObj* rt_String_formatted(McjObj* self, McjObj* args) { return rt_String_format(self, args); }
+McjObj* rt_String_translateEscapes(McjObj* self) {
+    auto* s = static_cast<McjString*>(mcj_check_null(self));
+    const char16_t* p = s->data.data();
+    const size_t n = s->data.size();
+    size_t first = 0;
+    while (first < n && p[first] != u'\\') ++first;
+    if (first == n) return self;
+
+    McjGcKeep _ks(s);
+    char16_t stack_buf[256];
+    std::vector<char16_t> heap_buf;
+    char16_t* dst = stack_buf;
+    if (n > sizeof(stack_buf) / sizeof(stack_buf[0])) {
+        heap_buf.resize(n);
+        dst = heap_buf.data();
+    }
+    if (first > 0) std::memcpy(dst, p, first * sizeof(char16_t));
+    size_t out_len = first;
+    for (size_t i = first; i < n; ) {
+        char16_t c = p[i++];
+        if (c != u'\\') {
+            dst[out_len++] = c;
+            continue;
+        }
+        if (i >= n) mcj_throw_iae("Escape sequence at end of string");
+        char16_t ch = p[i++];
+        switch (ch) {
+            case u'b':  dst[out_len++] = u'\b'; break;
+            case u'f':  dst[out_len++] = u'\f'; break;
+            case u'n':  dst[out_len++] = u'\n'; break;
+            case u'r':  dst[out_len++] = u'\r'; break;
+            case u's':  dst[out_len++] = u' ';  break;
+            case u't':  dst[out_len++] = u'\t'; break;
+            case u'\'': dst[out_len++] = u'\''; break;
+            case u'"':  dst[out_len++] = u'"';  break;
+            case u'\\': dst[out_len++] = u'\\'; break;
+            case u'0': case u'1': case u'2': case u'3':
+            case u'4': case u'5': case u'6': case u'7': {
+                int code = static_cast<int>(ch - u'0');
+                if (i < n && p[i] >= u'0' && p[i] <= u'7') {
+                    code = (code << 3) | static_cast<int>(p[i++] - u'0');
+                    if (ch <= u'3' && i < n && p[i] >= u'0' && p[i] <= u'7') {
+                        code = (code << 3) | static_cast<int>(p[i++] - u'0');
+                    }
+                }
+                dst[out_len++] = static_cast<char16_t>(code);
+                break;
+            }
+            case u'\n':
+                break;
+            case u'\r':
+                if (i < n && p[i] == u'\n') ++i;
+                break;
+            default:
+                mcj_throw_iae("Invalid escape sequence");
+        }
+    }
+    if (out_len == 0) return empty_str_singleton();
+    return mcj_str_from_u16_copy(dst, out_len);
+}
 
 McjObj* rt_String_valueOf_Obj(McjObj* o) { return mcj_val_str_r(o); }
 McjObj* rt_String_valueOf_C_arr(McjObj* arr) {

@@ -3321,6 +3321,46 @@ McjObj* mcjc_obj_base_toString(McjObj* o);
 int32_t mcjc_obj_base_equals(McjObj* a, McjObj* b);
 int32_t mcjc_obj_base_hashCode(McjObj* o);
 McjObj* mcjc_obj_base_clone(McjObj* o);
+
+// String.translateEscapes (Java 15+) & lazy IntStream / LongStream / PrimitiveIterator
+extern const McjClassInfo MCJ_CLS_java_util_PrimitiveIterator;
+extern const McjClassInfo MCJ_CLS_java_util_PrimitiveIterator_OfInt;
+extern const McjClassInfo MCJ_CLS_java_util_PrimitiveIterator_OfLong;
+McjObj* rt_String_translateEscapes(McjObj* self);
+McjObj* rt_IntStream_empty();
+McjObj* rt_IntStream_of_1(int32_t v);
+McjObj* rt_IntStream_iterate_2(int32_t seed, McjObj* fn);
+McjObj* rt_IntStream_iterate_3(int32_t seed, McjObj* has_next, McjObj* fn);
+McjObj* rt_IntStream_limit(McjObj* self, int64_t max_size);
+McjObj* rt_IntStream_skip(McjObj* self, int64_t n);
+McjObj* rt_IntStream_takeWhile(McjObj* self, McjObj* pred);
+McjObj* rt_IntStream_dropWhile(McjObj* self, McjObj* pred);
+McjObj* rt_IntStream_iterator(McjObj* self);
+McjObj* rt_IntStream_findFirst(McjObj* self);
+McjObj* rt_IntStream_max(McjObj* self);
+McjObj* rt_LongStream_empty();
+McjObj* rt_LongStream_of_1(int64_t v);
+McjObj* rt_LongStream_of_arr(McjObj* arr);
+McjObj* rt_LongStream_iterate_2(int64_t seed, McjObj* fn);
+McjObj* rt_LongStream_iterate_3(int64_t seed, McjObj* has_next, McjObj* fn);
+McjObj* rt_LongStream_filter(McjObj* self, McjObj* pred);
+McjObj* rt_LongStream_map(McjObj* self, McjObj* fn);
+McjObj* rt_LongStream_limit(McjObj* self, int64_t max_size);
+McjObj* rt_LongStream_skip(McjObj* self, int64_t n);
+McjObj* rt_LongStream_takeWhile(McjObj* self, McjObj* pred);
+McjObj* rt_LongStream_dropWhile(McjObj* self, McjObj* pred);
+McjObj* rt_LongStream_iterator(McjObj* self);
+void rt_LongStream_forEach(McjObj* self, McjObj* consumer);
+McjObj* rt_LongStream_findFirst(McjObj* self);
+int32_t rt_LongStream_anyMatch(McjObj* self, McjObj* pred);
+int32_t rt_LongStream_allMatch(McjObj* self, McjObj* pred);
+int32_t rt_LongStream_noneMatch(McjObj* self, McjObj* pred);
+McjObj* rt_LongStream_min(McjObj* self);
+McjObj* rt_LongStream_max(McjObj* self);
+int32_t rt_PrimitiveIteratorOfInt_nextInt(McjObj* self);
+void rt_PrimitiveIteratorOfInt_forEachRemaining(McjObj* self, McjObj* action);
+int64_t rt_PrimitiveIteratorOfLong_nextLong(McjObj* self);
+void rt_PrimitiveIteratorOfLong_forEachRemaining(McjObj* self, McjObj* action);
 } // extern "C"
 
 // Runtime factory & method API declarations
