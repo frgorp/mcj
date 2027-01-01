@@ -55,6 +55,8 @@ run_case ListVecGcTest LIST_VEC_GC_OK
 run_case Fr48ClassLoaderTest FR48_CLASSLOADER_OK
 run_case Fr48RegexTest FR48_REGEX_OK
 run_case Fr49ArenaTrimTest FR49_ARENA_TRIM_OK
+run_case Fr49EpRuntimeTest FR49_EP_RUNTIME_OK
+run_case Fr49MapSubclassTest FR49_MAP_SUBCLASS_OK
 
 # Fr48Jdk15StreamTest uses JDK 15–16 APIs (String.translateEscapes, Stream.toList);
 # TurbineStdlibJdk21Test, LinkedHashMapFlatTest, ColFastPathTest, and JdkStubsTest
@@ -333,11 +335,32 @@ if [[ -n "$javac_bin" ]]; then
         [[ "$out" == "UNSAFE_VARHANDLE_OK" ]] || { echo "FAIL (UnsafeVarHandleTest jar --gc=$gc): $out"; exit 1; }
         echo "UnsafeVarHandleTest (javac jar) AOT --gc=$gc: $out"
       done
+
+      fvh_src="$root/tests/runtime/Fr49VarHandleTest.java"
+      fvh_cls="$t/fvh_classes"
+      fvh_jar="$t/fvh.jar"
+      mkdir -p "$fvh_cls"
+      "$javac_bin" -d "$fvh_cls" "$fvh_src"
+      if [[ -n "$java_bin" ]]; then
+        ref=$("$java_bin" -cp "$fvh_cls" Fr49VarHandleTest)
+        [[ "$ref" == "FR49_VARHANDLE_OK" ]] || { echo "FAIL (Fr49VarHandleTest JVM ref): $ref"; exit 1; }
+        echo "Fr49VarHandleTest JVM ref: $ref"
+      fi
+      (cd "$fvh_cls" && "$jar_bin" cf "$fvh_jar" .)
+      for gc in stw none; do
+        bin="$t/Fr49VarHandleTest_jar_${gc}"
+        "$mcj" aot --no-android --jdk-home "$uvh_jdk" --main Fr49VarHandleTest --gc="$gc" -O1 "$fvh_jar" -o "$bin"
+        out=$("$bin")
+        [[ "$out" == "FR49_VARHANDLE_OK" ]] || { echo "FAIL (Fr49VarHandleTest jar --gc=$gc): $out"; exit 1; }
+        echo "Fr49VarHandleTest (javac jar) AOT --gc=$gc: $out"
+      done
     else
       echo "UnsafeVarHandleTest: SKIP (requires JDK 22+ with jmods/java.base.jmod)"
+      echo "Fr49VarHandleTest: SKIP (requires JDK 22+ with jmods/java.base.jmod)"
     fi
   else
     echo "UnsafeVarHandleTest: SKIP (requires JDK 22+ with jmods/java.base.jmod; active java major=${java_major:-none})"
+    echo "Fr49VarHandleTest: SKIP (requires JDK 22+ with jmods/java.base.jmod; active java major=${java_major:-none})"
   fi
 else
   echo "FunctionalHooksTest: SKIP (javac not found; requires javac for invokedynamic LambdaMetafactory)"
@@ -348,6 +371,7 @@ else
   echo "UnwindFrameTest: SKIP (javac not found)"
   echo "AotHotLoopTest: SKIP (javac not found)"
   echo "UnsafeVarHandleTest: SKIP (javac not found)"
+  echo "Fr49VarHandleTest: SKIP (javac not found)"
 fi
 
 # C++ STW GC regression test: GcLargeObj landing between two arenas.
