@@ -1,3 +1,7 @@
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -228,10 +232,66 @@ public final class StringInlineGcTest {
         }
     }
 
+    private static String makeUnpinnedFilePath(int i) {
+        return new File("/virtual/unpinned/path/segment_exceeding_sso_" + i).getPath();
+    }
+
+    private static String makeUnpinnedBaosString(byte[] payload, int initCap, int len, boolean explicitUtf8) throws Exception {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(initCap);
+        baos.write(payload, 0, len);
+        return explicitUtf8 ? baos.toString("UTF-8") : baos.toString();
+    }
+
+    private static String makeUnpinnedDisUtf(byte[] encoded) throws Exception {
+        DataInputStream dis = new DataInputStream(new ByteArrayInputStream(encoded));
+        return dis.readUTF();
+    }
+
+    private static void testUnpinnedSourceSnapshotUnderGc() throws Exception {
+        // Exercise mcj_str_from_utf8 on tail-called File.getPath() (>15 B out-of-SSO std::string).
+        for (int i = 0; i < 8000; i++) {
+            String p = makeUnpinnedFilePath(i);
+            String expected = "/virtual/unpinned/path/segment_exceeding_sso_" + i;
+            if (!p.equals(expected)) throw new AssertionError("file path mismatch at " + i);
+        }
+
+        // Exercise mcj_str_from_utf8 on medium malloc-backed ByteArrayOutputStream (16384 initCap):
+        // both small-tier output (<= 4076) and large-tier output (> 32768).
+        byte[] payload = new byte[40000];
+        for (int i = 0; i < payload.length; i++) payload[i] = (byte) ('a' + (i % 26));
+        String expSmall = new String(payload, 0, 120, StandardCharsets.UTF_8);
+        String expLarge = new String(payload, 0, 40000, StandardCharsets.UTF_8);
+        for (int i = 0; i < 2000; i++) {
+            String s = makeUnpinnedBaosString(payload, 16384, 120, (i & 1) == 0);
+            if (!s.equals(expSmall)) throw new AssertionError("baos small mismatch at " + i);
+        }
+        for (int i = 0; i < 250; i++) {
+            String s = makeUnpinnedBaosString(payload, 16384, 40000, (i & 1) == 0);
+            if (s.length() != 40000 || s.charAt(0) != 'a' || s.charAt(39999) != expLarge.charAt(39999)) {
+                throw new AssertionError("baos large mismatch at " + i);
+            }
+        }
+
+        // Exercise mcj_str_from_mutf8 on DataInputStream.readUTF() with > 32768 ASCII bytes
+        // (medium malloc-backed byte[] -> large-tier McjString GcLargeObj mmap).
+        byte[] encoded = new byte[2 + 40000];
+        encoded[0] = (byte) ((40000 >> 8) & 0xFF);
+        encoded[1] = (byte) (40000 & 0xFF);
+        System.arraycopy(payload, 0, encoded, 2, 40000);
+        for (int i = 0; i < 250; i++) {
+            String s = makeUnpinnedDisUtf(encoded);
+            if (s.length() != 40000 || s.charAt(12345) != expLarge.charAt(12345) ||
+                s.charAt(39999) != expLarge.charAt(39999)) {
+                throw new AssertionError("dis readUTF mismatch at " + i);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testEmptyAndBoundaries();
         testUnicodeNulAndCompareSwar();
         testOpsInternAndConcat();
+        testUnpinnedSourceSnapshotUnderGc();
         testConcurrentAndGcStress();
         System.out.println("STRING_INLINE_GC_OK");
     }

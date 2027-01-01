@@ -469,6 +469,8 @@ static bool is_valid_java_float_str(const std::string& s, std::string& norm_out)
 //     * len > 32768: inline tail inside GcLargeObj mmap (owns_heap = false, needs_dtor = false).
 template <typename Fill>
 static inline McjString* alloc_string_fill(size_t len, Fill&& fill) {
+    static_assert(noexcept(fill(static_cast<char16_t*>(nullptr))),
+                  "alloc_string_fill callback must be noexcept");
     constexpr size_t kHdr = sizeof(McjString);
     static_assert((kHdr & 7u) == 0u, "McjString header must be 8-byte aligned");
     if (len > McjStringStorage::kMaxLen || len > (SIZE_MAX - kHdr) / sizeof(char16_t)) [[unlikely]] {
@@ -498,6 +500,7 @@ static inline McjString* alloc_string_fill(size_t len, Fill&& fill) {
         auto* buf = static_cast<char16_t*>(std::malloc(elem_bytes));
         if (!buf) [[unlikely]] mcj_throw_oom("string allocation failed");
         fill(buf);
+        mcj_gc_record_external_bytes(elem_bytes);
         McjGcDeferGuard defer_guard;
         void* mem = nullptr;
         try {
@@ -616,10 +619,112 @@ static inline McjString* mcj_str_from_u16_copy(const char16_t* src, size_t len) 
     });
 }
 
+#if MCJ_GC_MODE != 0
+// Snapshot-safe slow path for alloc_string_from_unpinned when TLS bump/free-list misses.
+// Marked noinline so the 4-8 KiB stack buffer is not reserved on the hot TLS fast path.
+template <typename SrcElem>
+[[gnu::noinline]] static McjString* alloc_string_unpinned_small_slow(
+    const SrcElem* src, size_t len, uint32_t sc, size_t sz) {
+    constexpr size_t kHdr = sizeof(McjString);
+    constexpr size_t kSmallMaxLen = (kMcjGcMaxSmall - kHdr) / sizeof(char16_t);
+    SrcElem tmp[kSmallMaxLen];
+    std::memcpy(tmp, src, len * sizeof(SrcElem));
+    void* mem = mcj_gc_alloc_slow(sz);
+    auto* tail = reinterpret_cast<char16_t*>(static_cast<uint8_t*>(mem) + kHdr);
+    if constexpr (std::is_same_v<SrcElem, uint8_t>) {
+        widen_ascii(tail, tmp, len);
+    } else {
+        std::memcpy(tail, tmp, len * sizeof(char16_t));
+    }
+    auto* obj = ::new (mem) McjString(tail, static_cast<uint32_t>(len), false);
+    obj->gc_bits_set_init(MCJ_GC_MANAGED);
+    mcj_gc_publish_small_sc(obj, sc, false);
+    return obj;
+}
+
+// Public mcj_str_from_{mutf8,utf8,utf16} callers may pass raw pointers into an unpinned GC
+// object's C++-heap-backed std::string or medium McjByteArray (not marked by visit_conservative).
+// On the TLS fast path no GC can run, so fill directly; on slow-path refill or large-tier mmap,
+// snapshot `src` before entering mcj_gc_alloc_slow(). Precondition: len > 0.
+template <typename SrcElem>
+static inline McjString* alloc_string_from_unpinned(const SrcElem* src, size_t len) {
+    static_assert(std::is_same_v<SrcElem, uint8_t> || std::is_same_v<SrcElem, char16_t>);
+    constexpr size_t kHdr = sizeof(McjString);
+    if (len > McjStringStorage::kMaxLen || len > (SIZE_MAX - kHdr) / sizeof(char16_t)) [[unlikely]] {
+        mcj_throw_oom("Required length exceeds implementation limit");
+    }
+    const size_t elem_bytes = len * sizeof(char16_t);
+    if (elem_bytes <= kMcjGcMaxSmall - kHdr) [[likely]] {
+        const size_t sz = kHdr + elem_bytes;
+        const uint32_t sc = mcj_gc_size_class(sz);
+        const uint32_t ss = kMcjGcClassSizes[sc];
+        McjGcDeferGuard defer_guard;
+        uint8_t* p = g_mcj_gc_tls.bump_cur[sc];
+        void* mem = nullptr;
+        if (p != nullptr && p + ss <= g_mcj_gc_tls.bump_end[sc]) [[likely]] {
+            g_mcj_gc_tls.bump_cur[sc] = p + ss;
+            mem = p;
+        } else if (void* f = g_mcj_gc_tls.free_head[sc]; f != nullptr) [[likely]] {
+            void* next = *reinterpret_cast<void**>(f);
+            if (next != nullptr) __builtin_prefetch(next, 1, 1);
+            g_mcj_gc_tls.free_head[sc] = next;
+            mem = f;
+        }
+        if (mem != nullptr) [[likely]] {
+            auto* tail = reinterpret_cast<char16_t*>(static_cast<uint8_t*>(mem) + kHdr);
+            if constexpr (std::is_same_v<SrcElem, uint8_t>) {
+                widen_ascii(tail, src, len);
+            } else {
+                std::memcpy(tail, src, len * sizeof(char16_t));
+            }
+            auto* obj = ::new (mem) McjString(tail, static_cast<uint32_t>(len), false);
+            obj->gc_bits_set_init(MCJ_GC_MANAGED);
+            mcj_gc_publish_small_sc(obj, sc, false);
+            return obj;
+        }
+        return alloc_string_unpinned_small_slow(src, len, sc, sz);
+    }
+    if (elem_bytes <= kMcjGcSlabSize) {
+        // Medium tier in alloc_string_fill() already fills its malloc buffer before any GC alloc.
+        return alloc_string_fill(len, [src, len](char16_t* dst) noexcept {
+            if constexpr (std::is_same_v<SrcElem, uint8_t>) {
+                widen_ascii(dst, src, len);
+            } else {
+                std::memcpy(dst, src, len * sizeof(char16_t));
+            }
+        });
+    }
+    const size_t src_bytes = len * sizeof(SrcElem);
+    auto* tmp = static_cast<SrcElem*>(std::malloc(src_bytes));
+    if (!tmp) [[unlikely]] mcj_throw_oom("string allocation failed");
+    std::memcpy(tmp, src, src_bytes);
+    try {
+        McjString* res = alloc_string_fill(len, [tmp, len](char16_t* dst) noexcept {
+            if constexpr (std::is_same_v<SrcElem, uint8_t>) {
+                widen_ascii(dst, tmp, len);
+            } else {
+                std::memcpy(dst, tmp, len * sizeof(char16_t));
+            }
+        });
+        std::free(tmp);
+        return res;
+    } catch (...) {
+        std::free(tmp);
+        throw;
+    }
+}
+#endif
+
 McjString* mcj_str_from_mutf8(const char* mutf8, size_t len) {
     if (!mutf8 || len == 0) return empty_str_singleton();
     const auto* u = reinterpret_cast<const uint8_t*>(mutf8);
-    if (scan_ascii_prefix(u, len) == len) return alloc_string_ascii(u, len);
+    if (scan_ascii_prefix(u, len) == len) {
+#if MCJ_GC_MODE != 0
+        return alloc_string_from_unpinned(u, len);
+#else
+        return alloc_string_ascii(u, len);
+#endif
+    }
     std::u16string u16 = decode_mutf8_to_u16(mutf8, len);
     return mcj_str_from_u16_copy(u16.data(), u16.size());
 }
@@ -627,7 +732,13 @@ McjString* mcj_str_from_mutf8(const char* mutf8, size_t len) {
 McjString* mcj_str_from_utf8(const char* utf8, size_t len) {
     if (!utf8 || len == 0) return empty_str_singleton();
     const auto* u = reinterpret_cast<const uint8_t*>(utf8);
-    if (scan_ascii_prefix(u, len) == len) return alloc_string_ascii(u, len);
+    if (scan_ascii_prefix(u, len) == len) {
+#if MCJ_GC_MODE != 0
+        return alloc_string_from_unpinned(u, len);
+#else
+        return alloc_string_ascii(u, len);
+#endif
+    }
     std::u16string u16 = decode_utf8_to_u16(utf8, len);
     return mcj_str_from_u16_copy(u16.data(), u16.size());
 }
@@ -638,7 +749,11 @@ McjString* mcj_str_from_utf8(std::string_view sv) {
 
 McjString* mcj_str_from_utf16(const uint16_t* data, size_t len) {
     if (!data || len == 0) return empty_str_singleton();
+#if MCJ_GC_MODE != 0
+    return alloc_string_from_unpinned(reinterpret_cast<const char16_t*>(data), len);
+#else
     return mcj_str_from_u16_copy(reinterpret_cast<const char16_t*>(data), len);
+#endif
 }
 
 McjString* mcj_str_from_u16(std::u16string s) {
@@ -720,6 +835,7 @@ void gc_sweep_intern_pool_erase_dead_locked() {
 }
 } // namespace mcj_rt_internal
 
+// Caller must keep `parts[0..n)` stack-rooted or GC-pinned across allocation.
 McjString* mcj_str_concat(McjString* const* parts, int32_t n) {
     if (!parts || n <= 0) return empty_str_singleton();
     size_t total = 0;
