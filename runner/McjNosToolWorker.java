@@ -608,7 +608,7 @@ public final class McjNosToolWorker {
         return new String(in.readNBytes(n), UTF_8);
     }
 
-    private int fuse(Path cwd, String cp, List<String> args) throws Exception {
+    private int fuse(Path cwd, String cp, List<String> args, JarCache jobCache) throws Exception {
         Path output = null, compliment = null;
         boolean excludeR = false, async = false;
         int start = args.indexOf("--javac"), end = args.indexOf("--d8");
@@ -625,10 +625,10 @@ public final class McjNosToolWorker {
         }
         if (output == null) throw new IOException("missing --javac-out");
         var classes = new TreeMap<String, byte[]>();
-        int status = compile(cwd, cp, expand(cwd, args.subList(start + 1, end)), true, classes);
+        int status = compile(cwd, cp, expand(cwd, args.subList(start + 1, end)), jobCache != null, classes);
         if (status != 0) return status;
         var fusion = new Fusion(classes, output, compliment, excludeR, async);
-        dex.run(cwd, args.subList(end + 1, args.size()), cache, fusion);
+        dex.run(cwd, args.subList(end + 1, args.size()), jobCache, fusion);
         return 0;
     }
 
@@ -658,16 +658,19 @@ public final class McjNosToolWorker {
             tool = args.get(1);
             args = args.subList(2, args.size());
         }
+        JarCache jobCache = cached ? cache : null;
         switch (tool) {
             case "javac" -> { return compile(cwd, cp, expand(cwd, args), cached, null); }
             case "turbine" -> {
                 if (turbine == null) turbine = (Tool) Class.forName("McjNosMultiWorker").getConstructor().newInstance();
-                return turbine.run(cwd, args, cache);
+                // Without --cache-jars keep the archive view only for this request.
+                // Turbine's ordinary lazy bindings otherwise keep input FDs open.
+                return turbine.run(cwd, args, cached ? cache : new JarCache(cache.limit));
             }
             case "d8", "fuse-javac-d8" -> {
                 if (dex == null) dex = (DexTool) Class.forName("McjNosD8Bridge").getConstructor().newInstance();
-                if (tool.equals("fuse-javac-d8")) return fuse(cwd, cp, args);
-                dex.run(cwd, args, cache, null);
+                if (tool.equals("fuse-javac-d8")) return fuse(cwd, cp, args, jobCache);
+                dex.run(cwd, args, jobCache, null);
                 return 0;
             }
             default -> throw new IOException("unknown tool: " + tool);

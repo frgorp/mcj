@@ -17,7 +17,11 @@ d8=$(realpath "$D8_JAR")
 android=$(realpath "$ANDROID_JAR")
 turbine=$(realpath "$TURBINE")
 t=$(mktemp -d "${TMPDIR:-/tmp}/nos-fused.XXXXXXXX")
-trap 'rm -rf "$t"' EXIT
+cleanup() {
+    if [[ -d $t/im ]]; then timeout 10 "$nos" pool --shutdown "$t/im" >/dev/null 2>&1 || true; fi
+    rm -rf "$t"
+}
+trap cleanup EXIT
 cd "$t"
 run() { env -i PATH=/usr/bin:/bin HOME="$t" TZ=UTC "$@"; }
 flags=(-XX:-UsePerfData -XX:+DisableAttachMechanism -XX:+UseParallelGC -XX:ParallelGCThreads=2 -XX:CICompilerCount=2)
@@ -101,7 +105,7 @@ def check_idle():
             target = os.readlink(fd)
         except FileNotFoundError:  # transient VM descriptor
             continue
-        assert not re.search(r'\.jar( \(deleted\))?$', target, re.I), (fd, target)
+        assert not re.search(r'(?:\.jar|/ct\.sym)( \(deleted\))?$', target, re.I), (fd, target)
 
 
 def job(tool, *args, hits=0, misses=None, error=False):
@@ -145,8 +149,12 @@ def single_tools():
     job('d8', '@d8.args', hits=1, misses=1)
     parity('ref.dex.jar', 'single.dex.jar')
 
-    (cwd / 't.params').write_text('--classpath\ndeps.jar\n--sources\nSibling.java\n'
-                                  '--javacopts\n--release\n17\n--\n--output\nt.jar\n')
+    (cwd / '# source dir').mkdir()
+    (cwd / '# source dir/Sibling.java').symlink_to('../Sibling.java')
+    (cwd / 't.params').write_text("--classpath\n'deps.jar'\n'@nested args'\n--output\nt.jar\n")
+    (cwd / 'nested args').write_text('--sources\n# source dir/Sibling.java\n--javacopts\n--release\n17\n--\n')
+    (cwd / 'cycle').write_text('@./cycle\n')
+    job('turbine', '@cycle', error=True)
     stock(*turbine, '@t.params')
     (cwd / 't.jar').rename(cwd / 'ref.t.jar')
     job('turbine', '@t.params', hits=1, misses=0)
@@ -247,10 +255,10 @@ try:
     fused('ten', 10)
     fused('clean', 20, clean=True)
     # Synchronous, no --exclude-r: both R definitions become program classes.
-    job('fuse-javac-d8', '--javac-out', 'all.jar', '--javac', '-proc:none', '--release', '17',
+    job('fuse-javac-d8', '--javac-out', 'nested/all.jar', '--javac', '-proc:none', '--release', '17',
         '-cp', 'siblings.jar:deps.jar:android.jar', 'View0.java', '--d8', *dex_opts,
         '--classpath', 'siblings.jar', '--output', 'all.dex.jar', hits=6, misses=0)
-    parity('one.ref.javac.jar', 'all.jar')
+    parity('one.ref.javac.jar', 'nested/all.jar')
     with zipfile.ZipFile(cwd / 'all.dex.jar') as dex:
         assert {'app/R.dex', 'app/R$id.dex', 'app/Reader.dex'} <= set(dex.namelist())
     # A failed async write must be reported before the reply, not swallowed.
@@ -260,8 +268,13 @@ try:
         '--d8', *dex_opts, '--output', 'bad.dex.jar', error=True)
     invalidate()
 finally:
-    subprocess.run([nos, 'pool', '--shutdown', 'im'], timeout=15, check=False)
-    assert pool.wait(timeout=15) == 0
+    try:
+        subprocess.run([nos, 'pool', '--shutdown', 'im'], timeout=15, check=False)
+        assert pool.wait(timeout=15) == 0
+    except subprocess.TimeoutExpired:
+        pool.kill()
+        pool.wait()
+        raise
 assert not Path(f'/proc/{worker_pid}').exists(), worker_pid
 print('PASS: one worker, javac/D8/Turbine/fusion parity, shared cache, invalidation, no idle JAR FDs')
 PY

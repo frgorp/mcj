@@ -9,6 +9,8 @@ import com.android.tools.r8.origin.Origin;
 import com.android.tools.r8.origin.PathOrigin;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -19,6 +21,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -63,7 +66,7 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
 
     private static boolean isR(String path) {
         String name = path.substring(path.lastIndexOf('/') + 1);
-        return name.equals("R.class") || name.startsWith("R$");
+        return name.equals("R.class") || (name.startsWith("R$") && name.endsWith(".class"));
     }
 
     private static final class Provider implements ClassFileResourceProvider {
@@ -89,7 +92,8 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
     private record Dependency(Path path, boolean library) {
         void attach(D8Command.Builder builder, McjNosToolWorker.JarCache cache) throws IOException {
             String name = path.toString();
-            Map<String, byte[]> classes = name.endsWith(".jar") || name.endsWith(".zip") ? cache.dexClasses(path) : null;
+            boolean archive = name.endsWith(".jar") || name.endsWith(".zip");
+            var classes = cache != null && archive ? cache.dexClasses(path) : null;
             if (classes != null) {
                 var provider = new Provider(path, classes);
                 if (library) builder.addLibraryResourceProvider(provider);
@@ -163,6 +167,28 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
         }
     }
 
+    // try-with-resources suppresses a secondary write error on a D8 failure.
+    // Never race cleanup with the writer, even if our waiter is interrupted.
+    private record JarWrite(Future<Void> pending) implements AutoCloseable {
+        @Override public void close() throws ExecutionException, InterruptedIOException {
+            if (pending == null) return;
+            boolean interrupted = false;
+            try {
+                for (;;) {
+                    try {
+                        pending.get();
+                        break;
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+            if (interrupted) throw new InterruptedIOException("interrupted waiting for javac JAR");
+        }
+    }
+
     @Override public void run(Path cwd, List<String> args, McjNosToolWorker.JarCache cache,
                               McjNosToolWorker.Fusion fusion) throws Exception {
         Path outputJar = fusion == null ? null : fusion.outputJar();
@@ -196,17 +222,23 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
         }
         // Publish only after both stages succeed. Even a failed D8 job must
         // wait for the writer before touching the temporary file or replying.
-        Path temp = Files.createTempFile(outputJar.getParent(), ".javac-", ".tmp");
+        Path parent = outputJar.toAbsolutePath().getParent();
+        if (parent == null) throw new IOException("invalid javac output: " + outputJar);
+        Files.createDirectories(parent);
+        Path temp = Files.createTempFile(parent, ".javac-", ".tmp");
         try {
             Future<Void> pending = null;
             if (fusion.async()) pending = writer.submit(() -> { writeJar(temp, fusion.classes()); return null; });
             else writeJar(temp, fusion.classes());
-            try {
+            var write = new JarWrite(pending);
+            try (write) {
                 D8.run(command);
-            } finally {
-                if (pending != null) pending.get();
             }
-            Files.move(temp, outputJar, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(temp, outputJar, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temp, outputJar, StandardCopyOption.REPLACE_EXISTING);
+            }
         } finally {
             Files.deleteIfExists(temp);
         }

@@ -4,10 +4,10 @@ import com.google.common.collect.ImmutableMap;
 import com.google.turbine.binder.Binder;
 import com.google.turbine.binder.ClassPath;
 import com.google.turbine.binder.ClassPathBinder;
-import com.google.turbine.binder.CtSymClassBinder;
 import com.google.turbine.binder.JimageClassBinder;
 import com.google.turbine.binder.Processing;
 import com.google.turbine.binder.bound.ModuleInfo;
+import com.google.turbine.binder.bytecode.BytecodeBinder;
 import com.google.turbine.binder.bytecode.BytecodeBoundClass;
 import com.google.turbine.binder.env.Env;
 import com.google.turbine.binder.lookup.SimpleTopLevelIndex;
@@ -24,6 +24,7 @@ import com.google.turbine.options.TurbineOptions;
 import com.google.turbine.options.TurbineOptionsParser;
 import com.google.turbine.parse.Parser;
 import com.google.turbine.tree.Tree;
+import com.google.turbine.zip.Zip;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -33,9 +34,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
@@ -59,20 +63,39 @@ import java.util.zip.ZipFile;
  * paths in Turbine metadata. Never call Turbine's process-exiting main method.
  */
 public final class McjNosMultiWorker implements McjNosToolWorker.Tool {
+    // Turbine params have one argument per line. Expand only file references
+    // here, so the stock parser handles single quotes and @@ escapes exactly
+    // once without resolving nested paths against the supervisor's cwd.
+    private static void expandParams(Path cwd, List<String> args, Set<Path> active, List<String> result)
+            throws IOException {
+        for (String arg : args) {
+            String value = arg;
+            if (arg.startsWith("'")) {
+                if (arg.length() < 2 || arg.indexOf('\'', 1) != arg.length() - 1)
+                    throw new IOException("invalid quoted Turbine argument: " + arg);
+                value = arg.substring(1, arg.length() - 1);
+            }
+            if (!value.startsWith("@") || value.startsWith("@@")) {
+                result.add(arg);
+                continue;
+            }
+            if (active.size() >= 32) throw new IOException("params depth exceeded: " + value);
+            Path file = cwd.resolve(value.substring(1)).toRealPath();
+            if (!active.add(file)) throw new IOException("params cycle: " + file);
+            expandParams(cwd, Files.readAllLines(file), active, result);
+            active.remove(file);
+        }
+    }
+
     @Override public int run(Path cwd, List<String> args, McjNosToolWorker.JarCache cache)
             throws Exception {
         try {
             var expanded = new ArrayList<String>();
-            for (String arg : McjNosToolWorker.expand(cwd, args)) {
-                // Don't let Turbine expand a literal @@ or quoted argument a second time.
-                if (arg.startsWith("@")) arg = "@" + arg;
-                if (arg.startsWith("'")) arg = "'" + arg + "'";
-                expanded.add(arg);
-            }
+            expandParams(cwd, args, new HashSet<>(), expanded);
             var builder = TurbineOptions.builder();
             TurbineOptionsParser.parse(builder, expanded);
             var opts = builder.build();
-            if (!compileCached(cwd, opts, cache)) {
+            if (cache == null || !compileHeaders(cwd, opts, cache)) {
                 Main.compile(resolve(cwd, builder, opts));
             }
             return 0;
@@ -108,7 +131,7 @@ public final class McjNosMultiWorker implements McjNosToolWorker.Tool {
         return result.build();
     }
 
-    private static boolean compileCached(Path cwd, TurbineOptions opts, McjNosToolWorker.JarCache cache)
+    private static boolean compileHeaders(Path cwd, TurbineOptions opts, McjNosToolWorker.JarCache cache)
             throws IOException {
         var mode = opts.reducedClasspathMode();
         if (mode != TurbineOptions.ReducedClasspathMode.NONE
@@ -122,21 +145,48 @@ public final class McjNosMultiWorker implements McjNosToolWorker.Tool {
                 || !opts.builtinProcessors().isEmpty()) return false;
 
         var release = opts.languageVersion().release();
-        if (opts.classPath().isEmpty() && (release.isPresent() || opts.bootClassPath().isEmpty())) {
-            return false;
-        }
         ClassPath cp = bind(cwd, opts.classPath(), cache);
         if (cp == null) return false;
-        ClassPath boot;
-        if (release.isPresent()) {
-            int version = release.getAsInt();
-            boot = CtSymClassBinder.bind(version);
-            if (boot == null && version == Runtime.version().feature()) boot = JimageClassBinder.bindDefault();
-        } else {
-            boot = bind(cwd, opts.bootClassPath(), cache);
+        if (release.isEmpty()) {
+            var boot = bind(cwd, opts.bootClassPath(), cache);
+            return boot != null && emit(cwd, opts, cp, boot);
         }
-        if (boot == null) return false;
+        // CtSymClassBinder.bind leaves an open channel behind lazy entry
+        // suppliers. Own the iterable until binding *and* lowering finish.
+        Path path = Path.of(System.getProperty("turbine.ctSymPath",
+                Path.of(System.getProperty("java.home"), "lib/ct.sym").toString()));
+        try (var signatures = new Zip.ZipIterable(path)) {
+            var boot = releasePath(path, signatures, release.getAsInt());
+            if (boot == null) throw new IOException("unsupported release: " + release.getAsInt());
+            return emit(cwd, opts, cp, boot);
+        }
+    }
 
+    private static ClassPath releasePath(Path path, Zip.ZipIterable signatures, int release) throws IOException {
+        // ct.sym paths are <release codes>/<module>/<binary name>.sig.
+        char code = Character.toUpperCase(Character.forDigit(release, 36));
+        var classes = new HashMap<ClassSymbol, BytecodeBoundClass>();
+        var modules = new HashMap<ModuleSymbol, ModuleInfo>();
+        Env<ClassSymbol, BytecodeBoundClass> env = classes::get;
+        for (var entry : signatures) {
+            String name = entry.name();
+            int first = name.indexOf('/');
+            if (first < 0 || !name.endsWith(".sig") || name.substring(0, first).indexOf(code) < 0) continue;
+            int second = name.indexOf('/', first + 1);
+            if (second < 0) continue;
+            if (name.endsWith("/module-info.sig")) {
+                var info = BytecodeBinder.bindModuleInfo(name, entry);
+                modules.put(new ModuleSymbol(info.name()), info);
+            } else {
+                var symbol = new ClassSymbol(name.substring(second + 1, name.length() - 4));
+                classes.putIfAbsent(symbol, new BytecodeBoundClass(symbol, entry, env, path + "!" + name));
+            }
+        }
+        if (classes.isEmpty()) return release == Runtime.version().feature() ? JimageClassBinder.bindDefault() : null;
+        return new Classes(env, modules::get, SimpleTopLevelIndex.of(classes.keySet()));
+    }
+
+    private static boolean emit(Path cwd, TurbineOptions opts, ClassPath cp, ClassPath boot) throws IOException {
         var processors = Processing.ProcessorInfo.create(ImmutableList.of(), null, ImmutableMap.of(),
                 opts.languageVersion().sourceVersion());
         var bound = Binder.bind(parse(cwd, opts), cp, processors, boot, Optional.empty());
@@ -207,9 +257,8 @@ public final class McjNosMultiWorker implements McjNosToolWorker.Tool {
     }
 
     // Keep paths, symbol bindings and lookup order local to the job, not the byte cache.
-    private record Classes(Env<ClassSymbol, BytecodeBoundClass> env, TopLevelIndex index)
-            implements ClassPath {
-        @Override public Env<ModuleSymbol, ModuleInfo> moduleEnv() { return symbol -> null; }
+    private record Classes(Env<ClassSymbol, BytecodeBoundClass> env, Env<ModuleSymbol, ModuleInfo> moduleEnv,
+                           TopLevelIndex index) implements ClassPath {
         @Override public Supplier<byte[]> resource(String name) { return null; }
     }
 
@@ -251,7 +300,7 @@ public final class McjNosMultiWorker implements McjNosToolWorker.Tool {
         }
         // Direct definitions anywhere on the classpath win over transitive stubs.
         stubs.forEach(classes::putIfAbsent);
-        return new Classes(env, SimpleTopLevelIndex.of(classes.keySet()));
+        return new Classes(env, symbol -> null, SimpleTopLevelIndex.of(classes.keySet()));
     }
 
     // Match Turbine's deterministic STORED entries, including its local DOS timestamp.
