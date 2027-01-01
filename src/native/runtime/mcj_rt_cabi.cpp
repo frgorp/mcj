@@ -15,16 +15,14 @@ inline size_t align_up_8(size_t n) { return (n + 7u) & ~size_t(7u); }
 
 #if MCJ_GC_MODE != 0
 // Constant-size-class specialization for plain McjObj subclasses (<= 128 B):
-// lets LLVM fold mcj_gc_size_class/div_class to constants and lower the tail
-// zero-init to inline stores instead of calling memset@plt.
+// lets LLVM fold mcj_gc_size_class/div_class to constants, lower the tail
+// zero-init to inline stores, and keep mcjc_new_obj_24..128 leaf / spill-free
+// by tail-calling the slow slab refill path on TLS miss.
 template <size_t kSlot>
-inline McjObj* alloc_plain_obj_sz(const McjClassInfo* ci) {
+[[gnu::noinline, gnu::cold]] McjObj* alloc_plain_obj_sz_slow(const McjClassInfo* ci) {
     constexpr uint32_t kSc = mcj_gc_size_class(kSlot);
-    static_assert(kMcjGcClassSizes[kSc] == kSlot && kSlot >= sizeof(McjObj) &&
-                  kSlot <= kMcjGcMaxSmall,
-                  "invalid object size class");
     McjGcDeferGuard defer_guard;
-    void* mem = mcj_gc_alloc_fast_sc(kSc, kSlot);
+    void* mem = mcj_gc_alloc_slow(kSlot);
     auto* obj = ::new (mem) McjObj(ci);
     if constexpr (kSlot > sizeof(McjObj)) {
         std::memset(reinterpret_cast<uint8_t*>(mem) + sizeof(McjObj), 0, kSlot - sizeof(McjObj));
@@ -32,6 +30,27 @@ inline McjObj* alloc_plain_obj_sz(const McjClassInfo* ci) {
     obj->gc_bits_set_init(MCJ_GC_MANAGED | MCJ_GC_UNSIZED_ALLOC);
     mcj_gc_publish_small_sc(obj, kSc, false);
     return obj;
+}
+
+template <size_t kSlot>
+inline McjObj* alloc_plain_obj_sz(const McjClassInfo* ci) {
+    constexpr uint32_t kSc = mcj_gc_size_class(kSlot);
+    static_assert(kMcjGcClassSizes[kSc] == kSlot && kSlot >= sizeof(McjObj) &&
+                  kSlot <= kMcjGcMaxSmall,
+                  "invalid object size class");
+    {
+        McjGcDeferGuard defer_guard;
+        if (void* mem = mcj_gc_try_alloc_tls_sc(kSc)) [[likely]] {
+            auto* obj = ::new (mem) McjObj(ci);
+            if constexpr (kSlot > sizeof(McjObj)) {
+                std::memset(reinterpret_cast<uint8_t*>(mem) + sizeof(McjObj), 0, kSlot - sizeof(McjObj));
+            }
+            obj->gc_bits_set_init(MCJ_GC_MANAGED | MCJ_GC_UNSIZED_ALLOC);
+            mcj_gc_publish_small_sc(obj, kSc, false);
+            return obj;
+        }
+    }
+    return alloc_plain_obj_sz_slow<kSlot>(ci);
 }
 #else
 template <size_t kSlot>
@@ -198,22 +217,12 @@ McjObj* mcjc_new_obj_96(const McjClassInfo* ci) { return alloc_plain_obj_sz<96>(
 McjObj* mcjc_new_obj_112(const McjClassInfo* ci) { return alloc_plain_obj_sz<112>(ci); }
 McjObj* mcjc_new_obj_128(const McjClassInfo* ci) { return alloc_plain_obj_sz<128>(ci); }
 
-McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_size) {
-    if (base_kind == MCJ_BASE_OBJ) [[likely]] {
-#if MCJ_GC_MODE != 0
-        if (total_size <= 24u) return alloc_plain_obj_sz<24>(ci);
-        if (total_size <= 32u) return alloc_plain_obj_sz<32>(ci);
-        if (total_size <= 40u) return alloc_plain_obj_sz<40>(ci);
-        if (total_size <= 48u) return alloc_plain_obj_sz<48>(ci);
-        if (total_size <= 56u) return alloc_plain_obj_sz<56>(ci);
-        if (total_size <= 64u) return alloc_plain_obj_sz<64>(ci);
-        if (total_size <= 80u) return alloc_plain_obj_sz<80>(ci);
-        if (total_size <= 96u) return alloc_plain_obj_sz<96>(ci);
-        if (total_size <= 112u) return alloc_plain_obj_sz<112>(ci);
-        if (total_size <= 128u) return alloc_plain_obj_sz<128>(ci);
-#endif
-        return alloc_subobj_impl<McjObj>(ci, total_size);
-    }
+[[gnu::noinline, gnu::cold]] static McjObj* new_subobj_large_slow(const McjClassInfo* ci, size_t total_size) {
+    return alloc_subobj_impl<McjObj>(ci, total_size);
+}
+
+[[gnu::noinline, gnu::cold]] static McjObj* new_subobj_kind_slow(
+    const McjClassInfo* ci, int32_t base_kind, size_t total_size) {
     switch (base_kind) {
 #ifdef MCJ_PLUGIN_HOST
         case MCJ_BASE_URL_LOADER:           return alloc_subobj_impl<McjUrlClassLoaderObj>(ci, total_size);
@@ -244,6 +253,24 @@ McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_
         case MCJ_BASE_REENTRANT_LOCK:          return alloc_subobj_impl<McjReentrantLockObj>(ci, total_size);
         default:                               return alloc_subobj_impl<McjObj>(ci, total_size);
     }
+}
+
+McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_size) {
+    if (base_kind != MCJ_BASE_OBJ) [[unlikely]] {
+        return new_subobj_kind_slow(ci, base_kind, total_size);
+    }
+#if MCJ_GC_MODE != 0
+    if (total_size <= 128u) [[likely]] {
+        using NewObjFn = McjObj* (*)(const McjClassInfo*);
+        static constexpr NewObjFn kPlainNewObj[10] = {
+            mcjc_new_obj_24,  mcjc_new_obj_32, mcjc_new_obj_40, mcjc_new_obj_48, mcjc_new_obj_56,
+            mcjc_new_obj_64,  mcjc_new_obj_80, mcjc_new_obj_96, mcjc_new_obj_112, mcjc_new_obj_128,
+        };
+        static_assert(mcj_gc_size_class(128u) == 9u, "plain new-obj table size mismatch");
+        return kPlainNewObj[mcj_gc_size_class(total_size)](ci);
+    }
+#endif
+    return new_subobj_large_slow(ci, total_size);
 }
 
 McjObj* mcjc_clone_subobj(const McjObj* src) {

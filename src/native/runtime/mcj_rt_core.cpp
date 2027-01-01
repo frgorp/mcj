@@ -2505,6 +2505,21 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         size_t prev_munmap = g.munmap_arenas.load(std::memory_order_relaxed);
         gc_release_excess_arenas_locked(g, live_bytes);
         flush_large_cache = (g.munmap_arenas.load(std::memory_order_relaxed) != prev_munmap);
+        if (!g.threshold_pinned_by_env && !forced) {
+            // Reuse already-faulted reclaimed slabs (post-drain, post-release) before
+            // triggering another STW cycle, leaving at least want_headroom (and >= 25%
+            // of faulted_free) untouched so we neither ping-pong arenas nor fault
+            // virgin pages just to raise the threshold.
+            size_t faulted_free = g.free_slabs.count * kMcjGcSlabSize;
+            if (faulted_free > want_headroom) {
+                size_t reuse_thresh = faulted_free - want_headroom;
+                size_t cap = (faulted_free / 4u) * 3u;
+                if (reuse_thresh > cap) reuse_thresh = cap;
+                if (reuse_thresh > next_thresh) {
+                    g.gc_threshold.store(reuse_thresh, std::memory_order_release);
+                }
+            }
+        }
     }
     if (flush_large_cache) gc_flush_large_cache(g);
     // Wait for all resumed threads to exit gc_suspend_handler before releasing stw_mu.
@@ -4594,6 +4609,7 @@ struct ClassRegistry {
 #else
     std::atomic<int32_t> dynamic_cid{900000};
 #endif
+    std::atomic<uint64_t> gen{1};
     bool initialized = false;
 
     void init_builtins_locked() {
@@ -4912,8 +4928,22 @@ void mcj_register_class(const McjClassInfo* ci) {
     auto& reg = class_registry();
     std::lock_guard<std::mutex> lk(reg.mu);
     reg.init_builtins_locked();
-    if (ci->name) reg.by_internal[ci->name] = ci;
-    if (ci->dot_name) reg.by_dot[ci->dot_name] = ci;
+    bool replaced = false;
+    if (ci->name) {
+        auto [it, ins] = reg.by_internal.emplace(ci->name, ci);
+        if (!ins && it->second != ci) {
+            it->second = ci;
+            replaced = true;
+        }
+    }
+    if (ci->dot_name) {
+        auto [it, ins] = reg.by_dot.emplace(ci->dot_name, ci);
+        if (!ins && it->second != ci) {
+            it->second = ci;
+            replaced = true;
+        }
+    }
+    if (replaced) reg.gen.fetch_add(1, std::memory_order_release);
 }
 
 namespace {
@@ -4988,11 +5018,31 @@ const McjClassInfo* mcj_array_class(const McjClassInfo* comp) {
     return arr;
 }
 
-const McjClassInfo* mcj_find_class_info_exact(const char* name) {
-    if (!name || !*name) return nullptr;
-    std::string s(name);
-    if (s[0] == '[') {
-        std::string sub = s.substr(1);
+namespace {
+struct FindClassCacheEntry {
+    uint64_t hash;
+    uint64_t gen;
+    const McjClassInfo* ci;
+};
+constexpr size_t kFindClassCacheMask = 127u;
+thread_local FindClassCacheEntry g_mcj_find_cls_cache[kFindClassCacheMask + 1u];
+
+inline uint64_t fnv1a_cstr(const char* s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (const auto* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+} // namespace
+
+const McjClassInfo* mcj_find_class_info_exact(const char* name);
+
+[[gnu::noinline]] static const McjClassInfo* mcj_find_class_info_exact_slow(const char* name, uint64_t& out_gen) {
+    if (name[0] == '[') {
+        uint64_t pre_gen = class_registry().gen.load(std::memory_order_acquire);
+        std::string sub(name + 1);
         const McjClassInfo* comp = nullptr;
         if (sub.size() == 1) {
             comp = mcj_find_class_info_exact(sub.c_str());
@@ -5002,11 +5052,14 @@ const McjClassInfo* mcj_find_class_info_exact(const char* name) {
             std::string inner = sub.substr(1, sub.size() - 2);
             comp = mcj_find_class_info_exact(inner.c_str());
         }
+        out_gen = pre_gen;
         return comp ? mcj_array_class(comp) : nullptr;
     }
+    std::string s(name);
     auto& reg = class_registry();
     std::lock_guard<std::mutex> lk(reg.mu);
     reg.init_builtins_locked();
+    out_gen = reg.gen.load(std::memory_order_relaxed);
     auto it = reg.by_internal.find(s);
     if (it != reg.by_internal.end()) return it->second;
     auto it2 = reg.by_dot.find(s);
@@ -5015,6 +5068,27 @@ const McjClassInfo* mcj_find_class_info_exact(const char* name) {
     auto it3 = reg.by_internal.find(in);
     if (it3 != reg.by_internal.end()) return it3->second;
     return nullptr;
+}
+
+const McjClassInfo* mcj_find_class_info_exact(const char* name) {
+    if (!name || !*name) return nullptr;
+    uint64_t h = fnv1a_cstr(name);
+    uint64_t cur_gen = class_registry().gen.load(std::memory_order_acquire);
+    auto& e = g_mcj_find_cls_cache[h & kFindClassCacheMask];
+    if (__builtin_expect(e.hash == h && e.gen == cur_gen && e.ci != nullptr, 1)) {
+        if ((e.ci->name && std::strcmp(e.ci->name, name) == 0) ||
+            (e.ci->dot_name && std::strcmp(e.ci->dot_name, name) == 0)) {
+            return e.ci;
+        }
+    }
+    uint64_t hit_gen = 0;
+    const McjClassInfo* ci = mcj_find_class_info_exact_slow(name, hit_gen);
+    if (ci != nullptr) {
+        e.hash = h;
+        e.gen = hit_gen;
+        e.ci = ci;
+    }
+    return ci;
 }
 
 const McjClassInfo* mcj_find_class_info(const char* internal_name) {

@@ -774,21 +774,33 @@ inline constexpr uint32_t kMcjGcClassRecips[kMcjGcNumClasses] = {
     0x002aaaabu, 0x00200000u, 0x00155556u, 0x00100000u, 0x000aaaabu, 0x00080000u
 };
 
+inline constexpr auto kMcjGcSmallClassLut = []() noexcept {
+    struct { uint8_t v[129]; } t{};
+    for (uint32_t q = 0; q <= 128u; ++q) {
+        uint32_t sz = q << 3;
+        uint32_t sc = 0;
+        while (sc + 1u < kMcjGcNumClasses && kMcjGcClassSizes[sc] < sz) ++sc;
+        t.v[q] = static_cast<uint8_t>(sc);
+    }
+    return t;
+}();
+
 constexpr uint32_t mcj_gc_size_class(size_t sz) noexcept {
-    if (sz <= 64u) {
-        if (sz <= 24u) return 0u;
-        return static_cast<uint32_t>(((sz - 1u) >> 3) - 2u);
+    if (sz <= 1024u) [[likely]] {
+        return kMcjGcSmallClassLut.v[(sz + 7u) >> 3];
     }
-    if (sz <= 128u) {
-        return static_cast<uint32_t>(((sz - 1u) >> 4) + 2u);
-    }
-    if (sz <= 256u) return (sz <= 160u) ? 10u : (sz <= 192u ? 11u : 12u);
-    if (sz <= 512u) return (sz <= 320u) ? 13u : (sz <= 384u ? 14u : 15u);
-    if (sz <= 1024u) return (sz <= 768u) ? 16u : 17u;
     if (sz <= 2048u) return (sz <= 1536u) ? 18u : 19u;
     if (sz <= 4096u) return (sz <= 3072u) ? 20u : 21u;
     return (sz <= 6144u) ? 22u : 23u;
 }
+static_assert([]() {
+    for (size_t sz = 0; sz <= 1024u; ++sz) {
+        uint32_t sc = mcj_gc_size_class(sz);
+        if (sc >= kMcjGcNumClasses || kMcjGcClassSizes[sc] < sz) return false;
+        if (sc > 0u && kMcjGcClassSizes[sc - 1u] >= sz) return false;
+    }
+    return true;
+}(), "kMcjGcSmallClassLut mismatch");
 
 constexpr uint32_t mcj_gc_div_class(uint32_t rel, uint32_t sc) noexcept {
     return static_cast<uint32_t>((static_cast<uint64_t>(rel) * kMcjGcClassRecips[sc]) >> 32);
@@ -838,10 +850,14 @@ struct [[maybe_unused]] McjGcKeep {
     McjGcKeep& operator=(const McjGcKeep&) = delete;
 };
 
-[[gnu::always_inline]] inline void* mcj_gc_alloc_fast_sc(uint32_t sc, size_t size) {
+// Try to pop a slot of size class `sc` from the current thread's TLS bump cursor
+// or free list without invoking mcj_gc_alloc_slow. Caller MUST hold McjGcDeferGuard.
+// Both bump_cur[sc] and bump_end[sc] are maintained as a pair (either both nullptr,
+// where C++20 [expr.add] yields 0, or bump_cur <= bump_end within the same slab).
+[[gnu::always_inline]] inline void* mcj_gc_try_alloc_tls_sc(uint32_t sc) noexcept {
     uint32_t ss = kMcjGcClassSizes[sc];
     uint8_t* p = g_mcj_gc_tls.bump_cur[sc];
-    if (p != nullptr && p + ss <= g_mcj_gc_tls.bump_end[sc]) [[likely]] {
+    if (static_cast<size_t>(g_mcj_gc_tls.bump_end[sc] - p) >= ss) [[likely]] {
         g_mcj_gc_tls.bump_cur[sc] = p + ss;
         return p;
     }
@@ -851,6 +867,13 @@ struct [[maybe_unused]] McjGcKeep {
         if (next != nullptr) __builtin_prefetch(next, 1, 1);
         g_mcj_gc_tls.free_head[sc] = next;
         return f;
+    }
+    return nullptr;
+}
+
+[[gnu::always_inline]] inline void* mcj_gc_alloc_fast_sc(uint32_t sc, size_t size) {
+    if (void* mem = mcj_gc_try_alloc_tls_sc(sc)) [[likely]] {
+        return mem;
     }
     return mcj_gc_alloc_slow(size);
 }
@@ -1007,18 +1030,12 @@ inline uint32_t mcj_identity_hash_ptr(const void* obj) noexcept {
 }
 
 #if MCJ_GC_MODE != 0
-// Inline-tail array allocation for --gc=stw:
-//   - n == 0 or elem_bytes <= 8128 B: inline right after 64 B header inside GC slab (zero malloc/free/dtor).
-//   - 8129..65536 B: 64 B slab header + calloc backing (avoids mmap/munmap TLB storms on I/O buffers).
-//   - > 65536 B: inline right after 64 B header inside OS zero-filled GcLargeObj mmap (zero memset/dtor).
+// Out-of-line slow path for mcj_alloc_array_stw (TLS slab miss, elem_bytes > 64 B,
+// medium calloc-backed 8129..65536 B, large mmap > 65536 B, or negative length).
 template <typename T>
-inline T* mcj_alloc_array_stw(const McjClassInfo* cls, int32_t len_i) {
+[[gnu::noinline]] inline T* mcj_alloc_array_stw_slow(const McjClassInfo* cls, int32_t len_i) {
     using E = typename McjArrayElemTrait<T>::elem_type;
     constexpr size_t kArrTailOff = 64u;
-    static_assert((kArrTailOff & 15u) == 0u, "array inline tail offset must be 16-byte aligned");
-    static_assert(sizeof(T) <= kArrTailOff, "array header exceeds 64-byte inline tail offset");
-    static_assert(kMcjGcClassSizes[mcj_gc_size_class(sizeof(T))] % alignof(T) == 0u,
-                  "array header size class must preserve alignment");
     size_t n = len_i > 0 ? static_cast<size_t>(len_i) : 0u;
     if (n > (SIZE_MAX - kArrTailOff) / sizeof(E)) [[unlikely]] {
         mcj_throw_oom("array size overflow");
@@ -1063,6 +1080,58 @@ inline T* mcj_alloc_array_stw(const McjClassInfo* cls, int32_t len_i) {
     obj->gc_bits_set_init(MCJ_GC_MANAGED);
     mcj_gc_publish_large(obj, sz, false);
     return obj;
+}
+
+// Inline-tail array allocation for --gc=stw:
+//   - n == 0 or elem_bytes <= 64 B (TLS hit): leaf fast path (zero calls/spills/EH pad,
+//     constant 16-byte SIMD zero stores covering the 16-byte-aligned slab slot tail).
+//   - elem_bytes 65..8128 B (or TLS miss): inline right after 64 B header in GC slab.
+//   - 8129..65536 B: 64 B slab header + calloc backing (avoids mmap/munmap TLB storms on I/O buffers).
+//   - > 65536 B: inline right after 64 B header inside OS zero-filled GcLargeObj mmap (zero memset/dtor).
+template <typename T>
+inline T* mcj_alloc_array_stw(const McjClassInfo* cls, int32_t len_i) {
+    using E = typename McjArrayElemTrait<T>::elem_type;
+    constexpr size_t kArrTailOff = 64u;
+    constexpr uint32_t kTinyMaxElems = static_cast<uint32_t>(64u / sizeof(E));
+    static_assert((kArrTailOff & 15u) == 0u, "array inline tail offset must be 16-byte aligned");
+    static_assert(sizeof(T) <= kArrTailOff, "array header exceeds 64-byte inline tail offset");
+    static_assert(kMcjGcClassSizes[mcj_gc_size_class(sizeof(T))] % alignof(T) == 0u,
+                  "array header size class must preserve alignment");
+    static_assert(kMcjGcClassSizes[mcj_gc_size_class(kArrTailOff + 1u)] >= kArrTailOff + 16u &&
+                  kMcjGcClassSizes[mcj_gc_size_class(kArrTailOff + 17u)] >= kArrTailOff + 32u &&
+                  kMcjGcClassSizes[mcj_gc_size_class(kArrTailOff + 33u)] >= kArrTailOff + 48u &&
+                  kMcjGcClassSizes[mcj_gc_size_class(kArrTailOff + 49u)] >= kArrTailOff + 64u,
+                  "tiny array slab classes must provide 16-byte-granular tail capacity");
+    if (static_cast<uint32_t>(len_i) > kTinyMaxElems) [[unlikely]] {
+        return mcj_alloc_array_stw_slow<T>(cls, len_i);
+    }
+    size_t n = static_cast<size_t>(len_i);
+    size_t elem_bytes = n * sizeof(E);
+    size_t sz = (n == 0u) ? sizeof(T) : (kArrTailOff + elem_bytes);
+    uint32_t sc = mcj_gc_size_class(sz);
+    {
+        McjGcDeferGuard defer_guard;
+        if (void* mem = mcj_gc_try_alloc_tls_sc(sc)) [[likely]] {
+            E* tail = nullptr;
+            if (n != 0u) {
+                uint8_t* dst = static_cast<uint8_t*>(mem) + kArrTailOff;
+                tail = reinterpret_cast<E*>(dst);
+                std::memset(dst, 0, 16u);
+                if (elem_bytes > 16u) {
+                    std::memset(dst + 16u, 0, 16u);
+                    if (elem_bytes > 32u) {
+                        std::memset(dst + 32u, 0, 16u);
+                        if (elem_bytes > 48u) std::memset(dst + 48u, 0, 16u);
+                    }
+                }
+            }
+            T* obj = ::new (mem) T(cls, len_i, tail);
+            obj->gc_bits_set_init(MCJ_GC_MANAGED);
+            mcj_gc_publish_small_sc(obj, sc, false);
+            return obj;
+        }
+    }
+    return mcj_alloc_array_stw_slow<T>(cls, len_i);
 }
 #endif
 
