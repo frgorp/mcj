@@ -11,3 +11,39 @@
 
 **Remaining acceptance criteria:**
 - `r8 --release --min-api 26 ...` shrinks and dexes full 154-JAR `memories` end-to-end natively with `--no-java-fallback` faster than JVM `R8` (`< 70 s` wall) and passes `dexdump -f`.
+
+---
+
+## FR-48 (P0): Unblock Real Chromium AOT `javac` / `ErrorProne+NullAway` / AP `turbine` & Fix `apksigner --gc=none` Sign
+
+Real Chromium `chrome_public_apk` verification on `ffe50a8` (`--aot-opt=all`, `90.3–92.2%` idle) confirmed `manifest_merger_stw` (`59.8 ms` vs `640.8 ms` = `10.71×`, byte-exact `92,592 B`), `apksigner_stw` (`verify` `1.13 s` @ `104 MiB`, `sign` `3.19 s` @ `488 MiB`, APK + `.idsig` exact), `turbine_worker_stw` (`base_java` `18.6 ms` @ `100M` / `166 MiB`, `ui_no_recycler_view_java` `88.0 ms` @ `100M` / `212 MiB`, exact), `custom_d8_upstream_stw` (`path_utils_java` `101.9 ms` = `15.41×`, `chrome_java.dex.jar` merge `2.55 s` = `1.50×`, `final_dex` `1,033` JARs `22.74 s` @ `512M` / `−21.7%` user CPU, `10/10` exact), `javac_ap_worker_stw` (`SampleFeature.java` `125.1 ms` warm = `6.88×`, exact), and `javac_ep_worker_stw` (`Buggy.java` `65.0 ms` warm, exact `[SelfEquals]` + `[NullAway]`). The following real-target blockers remain:
+
+1. **P0 — Missing `java.lang.String.translateEscapes()` (`src/native/runtime/mcj_rt_builtins.def`):**
+   - Blocks real Chromium `javac_worker_stw` and `javac_ep_worker_stw` on `path_utils_java` (`1f`), `chrome_java` `1f` (`IntentHandler.java`), and `chrome_java` full (`1,804f`, `963` CP JARs).
+   - Error: `java.lang.NoSuchMethodError: java/lang/String.translateEscapes()Ljava/lang/String;` at `com.sun.tools.javac.parser.JavaTokenizer.readToken(JavaTokenizer.java)`.
+   - Implement Java 15+ `String.translateEscapes()` (standard backslash escapes `\b \t \n \f \r \s \" \' \\`, octal `\0..\377`, and line continuations `\<LF>`, `\<CR>`, `\<CR><LF>`, throwing `IllegalArgumentException` on invalid/truncated escapes) and register in `mcj_rt_builtins.def`.
+
+2. **P0 — Missing `java.util.stream.IntStream.iterate(int, IntUnaryOperator)` (`src/native/runtime/mcj_rt_builtins.def`):**
+   - Blocks real Chromium `javac_worker_stw` and `javac_ep_worker_stw` on `base_java` (`46f`, `53` CP JARs).
+   - Error: `java.lang.NoSuchMethodError: java/util/stream/IntStream.iterate(ILjava/util/function/IntUnaryOperator;)Ljava/util/stream/IntStream;` at `com.sun.tools.javac.jvm.ClassReader$TypeAnnotationStructuralTypeMapping.visitClassType(ClassReader.java)`.
+   - Implement `IntStream.iterate(int seed, IntUnaryOperator f)` (and consider sibling `LongStream.iterate` / `DoubleStream.iterate` and the 3-arg `hasNext` overload) and register in `mcj_rt_builtins.def`.
+
+3. **P1 — Stateless 1-shot CLI mode on `--aot` `McjNosToolWorker`:**
+   - Currently `runner/McjNosToolWorker.java` only accepts framed stdin under `mcj-nos pool --exec` when launched with `--aot` (no stateless 1-shot CLI entrypoint).
+   - Support direct 1-shot invocation (e.g. `javac_worker_stw --oneshot ...` or `-- ...`) so Zero-Daemon Tier 1 and ephemeral CQ/RBE containers can execute sealed `javac` / `javac + ErrorProne + NullAway` / `javac + MIP` with zero resident daemon.
+   - Integration note: Chromium's `gen/tools/android/errorprone_plugin/errorprone_plugin.build_config.json` includes `obj/build/android/build_java.javac.jar` and `../../third_party/android_build_tools/error_prone_javac/cipd/javac.jar` on `-processorpath` alongside `error_prone_core.jar`, `nullaway.jar`, and `errorprone_plugin.javac.jar`; callers either strip those two or seal them.
+
+4. **P1 — `apksigner --gc=none sign` regression:**
+   - Signing 823 MB `ChromePublic.apk` with `--v4-signing-enabled true` using `apksigner` (`--gc=none`) fails immediately in `26–33 ms` (`~26 MiB` RSS, even with `--mcj-gc-arena=2G`) with `rc=1` and `Exception in thread "main" [C@<hex>`.
+   - `apksigner_stw` (`--gc=stw`) succeeds `100%` bit-exact (`3,194.6 ms`, `487.9 MiB` RSS vs JDK 23 `3,451.1 ms`, `2,594.0 MiB` RSS; `apk_exact=True`, `idsig_exact=True`).
+   - Fix the `--gc=none` exception / `char[]` handling on `sign` (Chromium currently routes `apksigner` to `apksigner_stw`).
+
+5. **P2 — `turbine_worker_stw` AP probe `ClassLoader.<init>(ClassLoader)` mismatch:**
+   - On `chrome_java` (`6/830` Chromium targets using `ModuleInterfaceProcessor`), `turbine_worker_stw` still throws `java.lang.NoSuchMethodError: java/lang/ClassLoader.<init>(Ljava/lang/ClassLoader;)V` at `com.google.turbine.binder.Processing.processorLoader(Processing.java)`, even though `src/native/aot_dispatch.cpp:203` already maps `rt_ClassLoader_init_CL`.
+   - Fix dispatch/emission for subclasses calling `super(parent)` so sealed/AP Turbine (or a clear diagnostic) works on Chromium's 6 AP targets.
+
+**Acceptance criteria:**
+- `javac_worker_stw` and `javac_ep_worker_stw` compile real Chromium `path_utils_java` (`1f`), `base_java` (`46f`), and `chrome_java` (`1f` `IntentHandler.java` & `1,804f` clean, `963` CP JARs) with `100%` `.class` SHA-256 parity and matching Error Prone / NullAway diagnostics vs JDK 23.
+- `javac_worker_stw` / `javac_ep_worker_stw` support stateless 1-shot CLI execution without `mcj-nos pool`.
+- `apksigner` (`--gc=none`) `sign --v4-signing-enabled true` passes on 823 MB `ChromePublic.apk` with exact APK + `.idsig` SHA-256 parity (or cleanly rejects unsupported mode if intentional).
+- `turbine_worker_stw` resolves `ClassLoader.<init>(ClassLoader)` in `Processing.processorLoader` (removing the `NoSuchMethodError`).
