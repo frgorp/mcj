@@ -504,6 +504,7 @@ struct alignas(64) GcSlab {
     uint64_t drain_bits[kSlabBitmapWords];
     uint32_t draining_count;
     uint8_t free_list_dirty;
+    uint8_t rebuild_word;
 };
 static_assert(offsetof(GcSlab, alloc_bits) == kMcjGcAllocBitsOff, "alloc_bits offset mismatch");
 static_assert(offsetof(GcSlab, mark_bits) == kMcjGcMarkBitsOff, "mark_bits offset mismatch");
@@ -658,10 +659,48 @@ struct alignas(64) GcMarkWorker {
     MmapVec<McjObj*> local_weaks;
     MmapVec<McjObj*> local_unmanaged;
 #if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+    struct SweepList {
+        GcSlab* head = nullptr;
+        GcSlab* tail = nullptr;
+        size_t count = 0;
+        void clear() noexcept { head = nullptr; tail = nullptr; count = 0; }
+        inline void push(GcSlab* s) noexcept {
+            s->list_prev = nullptr;
+            s->list_next = head;
+            if (head) head->list_prev = s;
+            else tail = s;
+            head = s;
+            ++count;
+        }
+        inline void splice_into(GcSlabList& dst) noexcept {
+            if (count == 0) return;
+            tail->list_next = dst.head;
+            if (dst.head) dst.head->list_prev = tail;
+            dst.head = head;
+            dst.count += count;
+            clear();
+        }
+    };
+    SweepList local_partial[kMcjGcNumClasses]{};
+    SweepList local_full{};
+    SweepList local_draining{};
+    SweepList local_free{};
+    size_t local_live_bytes = 0;
     sem_t start_sem{};
     sem_t done_sem{};
 #endif
 };
+
+constexpr size_t kLargeCacheBins = 64;
+
+inline size_t gc_large_cache_bin(size_t msz) noexcept {
+    size_t pages = msz >> 12;
+    if (pages < 4u) return pages;
+    uint32_t msb = static_cast<uint32_t>(63 - __builtin_clzll(static_cast<unsigned long long>(pages)));
+    size_t sub = (pages >> (msb - 2u)) & 3u;
+    size_t bin = static_cast<size_t>(msb) * 4u + sub;
+    return bin < kLargeCacheBins ? bin : (kLargeCacheBins - 1u);
+}
 
 struct GcGlobal {
     std::mutex stw_mu;   // serializes collectors & thread register/unregister
@@ -712,7 +751,8 @@ struct GcGlobal {
     size_t large_bytes = 0;
     uintptr_t large_min = UINTPTR_MAX;
     uintptr_t large_max = 0;
-    GcLargeObj* large_cache_head = nullptr;
+    GcLargeObj* large_cache_bins[kLargeCacheBins]{};
+    uint64_t large_cache_mask = 0;
     size_t large_cache_bytes = 0;
 
     MmapVec<McjObj*> pinned_roots;
@@ -726,13 +766,21 @@ struct GcGlobal {
     MmapVec<GcLargeRange> large_ranges;
     bool large_ranges_valid = false;
 
-    // Parallel STW marking pool (worker 0 = collector thread; 1..mark_helper_count = helper pthreads).
+    // Parallel STW mark/sweep pool (worker 0 = collector thread; 1..mark_helper_count = helper pthreads).
     bool mark_pool_inited = false;
     uint32_t mark_helper_count = 0;
     uint32_t mark_total_threads = 1;
+    uint32_t worker_mode = 0; // 0 = mark, 1 = sweep
+    uint32_t sweep_num_arenas = 0;
+    uint32_t sweep_total_slabs = 0;
+    uint32_t sweep_arena_ids[kMaxArenas]{};
+    uint32_t sweep_arena_prefix[kMaxArenas + 1]{};
+    std::atomic<uint32_t> sweep_cursor{0};
     GcSpinLock mark_lock;
     std::atomic<uint32_t> mark_active{0};
     std::atomic<uint32_t> mark_work_nonempty{0};
+    std::atomic<uint32_t> mark_futex{0};
+    std::atomic<uint32_t> mark_waiters{0};
     GcMarkWorker mark_workers[kMaxMarkThreads]{};
 
     GcThreadSlot slots[kMaxThreads]{};
@@ -920,6 +968,14 @@ void gc_flush_slot_locked(GcGlobal& g, GcThreadSlot* slot, bool to_lists) {
             tls->free_head[sc] = nullptr;
         }
         slot->cur_slab[sc] = nullptr;
+        if (s->free_list_dirty != 0) {
+            // Reset the incremental free-list cursor whenever flushing a dirty slab
+            // (both thread exit and STW GC flushes where a slab sweeps with dead_total == 0)
+            // so aborted bump slots in [rebuild_word * 64, bump_idx) are never simultaneously
+            // reachable via s->free_head and a subsequent gc_rebuild_free_list_chunk scan.
+            s->free_head = nullptr;
+            s->rebuild_word = 0;
+        }
         if (to_lists) {
             if (s->bump_idx < s->capacity || s->free_head != nullptr || s->free_list_dirty != 0) {
                 s->store_state_release(SLAB_PARTIAL);
@@ -943,14 +999,20 @@ GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
     const size_t align = (sz >= kHugePageSize) ? kHugePageSize : kMcjGcSlabSize;
     size_t req = sz + align;
     void* raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED && g.large_cache_head) {
-        GcLargeObj* list = g.large_cache_head;
-        g.large_cache_head = nullptr;
+    if (raw == MAP_FAILED && g.large_cache_mask != 0) {
+        uint64_t m = g.large_cache_mask;
+        g.large_cache_mask = 0;
         g.large_cache_bytes = 0;
-        while (list) {
-            GcLargeObj* nxt = list->next;
-            ::munmap(list, list->map_size);
-            list = nxt;
+        while (m) {
+            uint32_t b = static_cast<uint32_t>(__builtin_ctzll(m));
+            m &= m - 1ULL;
+            GcLargeObj* list = g.large_cache_bins[b];
+            g.large_cache_bins[b] = nullptr;
+            while (list) {
+                GcLargeObj* nxt = list->next;
+                ::munmap(list, list->map_size);
+                list = nxt;
+            }
         }
         raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     }
@@ -986,12 +1048,11 @@ void gc_init_slab_for_class(GcSlab* s, uint32_t sc) noexcept {
     s->live_count = 0;
     s->draining_count = 0;
     s->free_list_dirty = 0;
+    s->rebuild_word = 0;
     s->size_class = static_cast<uint8_t>(sc);
     s->free_head = nullptr;
-    std::memset(s->alloc_bits, 0, sizeof(s->alloc_bits));
-    std::memset(s->mark_bits, 0, sizeof(s->mark_bits));
-    std::memset(s->dtor_bits, 0, sizeof(s->dtor_bits));
-    std::memset(s->drain_bits, 0, sizeof(s->drain_bits));
+    // Callers only pass virgin mmap slabs or SLAB_FREE slabs returned from sweep /
+    // recycle_drained_slab_locked, both of which already have all 4 bitmaps zeroed.
     s->store_state_release(SLAB_ACTIVE);
 }
 
@@ -1014,13 +1075,21 @@ GcSlab* gc_carve_virgin_slab_locked(GcGlobal& g) {
     return nullptr;
 }
 
-void gc_rebuild_free_list(GcSlab* s) noexcept {
+// Incrementally rebuild a LIFO chunk of free slots (keeping newly linked lines hot
+// in L1d and overlapping write-allocate RFOs with an 8-slot prefetch ring).
+void gc_rebuild_free_list_chunk(GcSlab* s) noexcept {
+    constexpr uint32_t kMinChunk = 128u;
+    constexpr uint32_t kPf = 8u;
+    void* pf[kPf];
+    uint32_t pf_head = 0;
+    uint32_t pf_cnt = 0;
     void* head = nullptr;
-    void** tail = &head;
+    uint32_t built = 0;
     uint32_t words = (s->bump_idx + 63u) >> 6;
+    uint32_t wi = s->rebuild_word;
     uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
     uint32_t ss = s->slot_size;
-    for (uint32_t wi = 0; wi < words; ++wi) {
+    while (wi < words && built < kMinChunk) {
         uint64_t avail = ~s->alloc_bits[wi];
         uint32_t base_idx = wi << 6;
         if (base_idx + 64u > s->bump_idx) {
@@ -1031,13 +1100,33 @@ void gc_rebuild_free_list(GcSlab* s) noexcept {
             uint32_t b = static_cast<uint32_t>(__builtin_ctzll(avail));
             avail &= avail - 1ULL;
             void* p = data_base + static_cast<size_t>(base_idx | b) * ss;
-            *tail = p;
-            tail = reinterpret_cast<void**>(p);
+            __builtin_prefetch(p, 1, 1);
+            if (pf_cnt == kPf) {
+                void* q = pf[pf_head];
+                *reinterpret_cast<void**>(q) = head;
+                head = q;
+                pf[pf_head] = p;
+                pf_head = (pf_head + 1u) & (kPf - 1u);
+            } else {
+                pf[(pf_head + pf_cnt) & (kPf - 1u)] = p;
+                ++pf_cnt;
+            }
+            ++built;
         }
+        ++wi;
     }
-    *tail = nullptr;
+    while (pf_cnt > 0u) {
+        void* q = pf[pf_head];
+        *reinterpret_cast<void**>(q) = head;
+        head = q;
+        pf_head = (pf_head + 1u) & (kPf - 1u);
+        --pf_cnt;
+    }
     s->free_head = head;
-    s->free_list_dirty = 0;
+    s->rebuild_word = static_cast<uint8_t>(wi);
+    if (wi >= words) {
+        s->free_list_dirty = 0;
+    }
 }
 
 GcLargeObj* gc_find_large_locked(GcGlobal& g, uintptr_t addr) noexcept {
@@ -1084,12 +1173,15 @@ struct MarkVisitor : McjGcVisitor {
     explicit MarkVisitor(GcGlobal& gg)
         : g(gg), heap_lo(gg.radix.min_addr), heap_hi(gg.radix.max_addr) {}
 
-    inline void mark_slab_obj(GcSlab* s, McjObj* obj, uint32_t idx) {
+    [[gnu::always_inline]] inline void mark_slab_obj(GcSlab* s, McjObj* obj, uint32_t idx) {
         uint64_t bit = 1ULL << (idx & 63u);
         uint32_t wi = idx >> 6;
-        if ((s->alloc_bits[wi] & bit) == 0) return;
+        // mark_bits is only ever set for allocated slots; checking it first avoids
+        // loading the cold alloc_bits cache line on already-marked edges.
         if ((s->mark_bits[wi] & bit) != 0) return;
+        if ((s->alloc_bits[wi] & bit) == 0) return;
         s->mark_bits[wi] |= bit;
+        __builtin_prefetch(obj, 0, 1);
         g.mark_stack.push(obj);
     }
 
@@ -1207,6 +1299,13 @@ inline void gc_trace_obj(McjObj* cur, Visitor& visitor, MmapVec<McjObj*>& weaks)
         McjObj* const* p = arr->elems.data();
         size_t n = arr->elems.size();
         for (size_t i = 0; i < n; ++i) {
+            if (i + 8u < n) {
+                if (McjObj* pe = p[i + 8u]) {
+                    __builtin_prefetch(
+                        reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(pe) & ~uintptr_t(kMcjGcSlabSize - 1u)),
+                        0, 1);
+                }
+            }
             if (McjObj* e = p[i]) visitor.visit_nonnull(e);
         }
         return;
@@ -1256,16 +1355,17 @@ struct ParMarkVisitor : McjGcVisitor {
     ParMarkVisitor(GcGlobal& gg, MmapVec<McjObj*>& st, MmapVec<McjObj*>& unm)
         : g(gg), stack(st), unmanaged(unm), heap_lo(gg.radix.min_addr), heap_hi(gg.radix.max_addr) {}
 
-    inline void mark_slab_obj(GcSlab* s, McjObj* obj, uint32_t idx) {
+    [[gnu::always_inline]] inline void mark_slab_obj(GcSlab* s, McjObj* obj, uint32_t idx) {
         uint64_t bit = 1ULL << (idx & 63u);
         uint32_t wi = idx >> 6;
-        if ((s->alloc_bits[wi] & bit) == 0) return;
         if ((__atomic_load_n(&s->mark_bits[wi], __ATOMIC_RELAXED) & bit) != 0) return;
+        if ((s->alloc_bits[wi] & bit) == 0) return;
         if ((__atomic_fetch_or(&s->mark_bits[wi], bit, __ATOMIC_RELAXED) & bit) != 0) return;
+        __builtin_prefetch(obj, 0, 1);
         stack.push(obj);
     }
 
-    inline void visit_nonnull(McjObj* obj) {
+    [[gnu::always_inline]] inline void visit_nonnull(McjObj* obj) {
         uintptr_t w = reinterpret_cast<uintptr_t>(obj);
         if ((w & 7u) != 0) return;
         if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
@@ -1332,63 +1432,98 @@ struct ParMarkVisitor : McjGcVisitor {
     }
 };
 
+inline void gc_futex_wake(std::atomic<uint32_t>& addr, int count) noexcept {
+    (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&addr), FUTEX_WAKE_PRIVATE,
+                    count, nullptr, nullptr, 0);
+}
+
+inline void gc_futex_wait(std::atomic<uint32_t>& addr, uint32_t expected) noexcept {
+    (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&addr), FUTEX_WAIT_PRIVATE,
+                    expected, nullptr, nullptr, 0);
+}
+
+inline void gc_take_mark_batch_locked(GcGlobal& g, MmapVec<McjObj*>& dst, uint32_t n_total) {
+    size_t avail = g.mark_stack.len;
+    size_t take = avail / n_total;
+    if (take < 1u) take = 1u;
+    if (take > 2048u) take = 2048u;
+    if (take > avail) take = avail;
+    dst.push_batch(g.mark_stack.data + (avail - take), take);
+    g.mark_stack.len = avail - take;
+    if (g.mark_stack.empty()) g.mark_work_nonempty.store(0u, std::memory_order_relaxed);
+}
+
 void gc_run_mark_worker(GcGlobal& g, GcMarkWorker& w) {
-    w.local_stack.clear();
+    // w.local_stack is pre-seeded by gc_collect_impl before sem_post.
     w.local_weaks.clear();
     w.local_unmanaged.clear();
     ParMarkVisitor vis(g, w.local_stack, w.local_unmanaged);
     const uint32_t n_total = g.mark_total_threads;
     bool active = true;
     uint32_t idle_spins = 0;
+    constexpr uint32_t kPfLen = 16u;
+    McjObj* pf[kPfLen];
+    uint32_t pf_head = 0u;
+    uint32_t pf_cnt = 0u;
     while (true) {
-        while (!w.local_stack.empty()) {
-            size_t cur_len = w.local_stack.len;
-            if (cur_len >= 12u) __builtin_prefetch(w.local_stack.data[cur_len - 12u], 0, 3);
-            McjObj* cur = w.local_stack.pop_back();
+        while (!w.local_stack.empty() || pf_cnt > 0u) {
+            while (pf_cnt < kPfLen && !w.local_stack.empty()) {
+                McjObj* o = w.local_stack.pop_back();
+                __builtin_prefetch(o, 0, 1);
+                pf[(pf_head + pf_cnt) & (kPfLen - 1u)] = o;
+                ++pf_cnt;
+            }
+            McjObj* cur = pf[pf_head];
+            pf_head = (pf_head + 1u) & (kPfLen - 1u);
+            --pf_cnt;
             gc_trace_obj(cur, vis, w.local_weaks);
             size_t llen = w.local_stack.len;
-            if (llen >= 2048u || (llen >= 256u && g.mark_active.load(std::memory_order_relaxed) < n_total)) {
+            if (llen >= 4096u || (llen >= 256u && g.mark_active.load(std::memory_order_relaxed) < n_total)) {
                 size_t spill = llen / 2u;
                 if (spill > 16384u) spill = 16384u;
                 g.mark_lock.lock();
                 g.mark_stack.push_batch(w.local_stack.data + (llen - spill), spill);
                 g.mark_work_nonempty.store(1u, std::memory_order_release);
+                g.mark_futex.fetch_add(1u, std::memory_order_release);
+                uint32_t waiters = g.mark_waiters.load(std::memory_order_acquire);
                 g.mark_lock.unlock();
                 w.local_stack.len = llen - spill;
+                if (waiters > 0u) {
+                    uint32_t want = static_cast<uint32_t>((spill + 255u) / 256u);
+                    if (want < 1u) want = 1u;
+                    if (want > waiters) want = waiters;
+                    gc_futex_wake(g.mark_futex, static_cast<int>(want));
+                }
             }
         }
         if (active) {
             g.mark_lock.lock();
             if (!g.mark_stack.empty()) {
-                size_t avail = g.mark_stack.len;
-                size_t take = avail / n_total;
-                if (take < 1u) take = 1u;
-                if (take > 512u) take = 512u;
-                if (take > avail) take = avail;
-                w.local_stack.push_batch(g.mark_stack.data + (avail - take), take);
-                g.mark_stack.len = avail - take;
-                if (g.mark_stack.empty()) g.mark_work_nonempty.store(0u, std::memory_order_relaxed);
+                gc_take_mark_batch_locked(g, w.local_stack, n_total);
                 g.mark_lock.unlock();
                 idle_spins = 0;
                 continue;
             }
             active = false;
-            g.mark_active.fetch_sub(1u, std::memory_order_acq_rel);
+            uint32_t prev = g.mark_active.fetch_sub(1u, std::memory_order_acq_rel);
+            uint32_t waiters = 0u;
+            if (prev == 1u) {
+                g.mark_futex.fetch_add(1u, std::memory_order_release);
+                waiters = g.mark_waiters.load(std::memory_order_acquire);
+            }
             g.mark_lock.unlock();
+            if (prev == 1u) {
+                if (waiters > 0u) gc_futex_wake(g.mark_futex, static_cast<int>(kMaxMarkThreads));
+                return;
+            }
             idle_spins = 0;
         }
         if (g.mark_active.load(std::memory_order_acquire) == 0u) return;
-        if (g.mark_work_nonempty.load(std::memory_order_acquire) != 0u) {
-            g.mark_lock.lock();
+        if (g.mark_work_nonempty.load(std::memory_order_acquire) != 0u &&
+            g.mark_lock.flag.load(std::memory_order_relaxed) == 0u &&
+            g.mark_lock.flag.exchange(1u, std::memory_order_acquire) == 0u) {
             if (!g.mark_stack.empty()) {
-                size_t avail = g.mark_stack.len;
-                size_t take = avail / n_total;
-                if (take < 1u) take = 1u;
-                if (take > 512u) take = 512u;
-                if (take > avail) take = avail;
-                w.local_stack.push_batch(g.mark_stack.data + (avail - take), take);
-                g.mark_stack.len = avail - take;
-                if (g.mark_stack.empty()) g.mark_work_nonempty.store(0u, std::memory_order_relaxed);
+                gc_take_mark_batch_locked(g, w.local_stack, n_total);
                 g.mark_active.fetch_add(1u, std::memory_order_acq_rel);
                 active = true;
                 g.mark_lock.unlock();
@@ -1397,15 +1532,138 @@ void gc_run_mark_worker(GcGlobal& g, GcMarkWorker& w) {
             }
             g.mark_lock.unlock();
         }
-        if (idle_spins < 4096u) {
+        if (idle_spins < 512u) {
             ++idle_spins;
             gc_cpu_relax_early();
-        } else if ((idle_spins++ & 63u) == 0u) {
-            std::this_thread::yield();
         } else {
-            gc_cpu_relax_early();
+            g.mark_lock.lock();
+            if (!g.mark_stack.empty()) {
+                gc_take_mark_batch_locked(g, w.local_stack, n_total);
+                g.mark_active.fetch_add(1u, std::memory_order_acq_rel);
+                active = true;
+                g.mark_lock.unlock();
+                idle_spins = 0;
+                continue;
+            }
+            if (g.mark_active.load(std::memory_order_acquire) == 0u) {
+                g.mark_lock.unlock();
+                return;
+            }
+            uint32_t seq = g.mark_futex.load(std::memory_order_relaxed);
+            g.mark_waiters.fetch_add(1u, std::memory_order_acq_rel);
+            g.mark_lock.unlock();
+            gc_futex_wait(g.mark_futex, seq);
+            g.mark_waiters.fetch_sub(1u, std::memory_order_acq_rel);
+            idle_spins = 0;
         }
     }
+}
+
+void gc_run_sweep_worker(GcGlobal& g, GcMarkWorker& w) {
+    // Reuse w.local_stack to collect dead dtor objects for this worker.
+    w.local_stack.clear();
+    for (size_t sc = 0; sc < kMcjGcNumClasses; ++sc) w.local_partial[sc].clear();
+    w.local_full.clear();
+    w.local_draining.clear();
+    w.local_free.clear();
+    size_t live_bytes = 0;
+    const uint32_t total = g.sweep_total_slabs;
+    const uint32_t na = g.sweep_num_arenas;
+    constexpr uint32_t kSweepChunk = 64u;
+    while (true) {
+        uint32_t lo = g.sweep_cursor.fetch_add(kSweepChunk, std::memory_order_relaxed);
+        if (lo >= total) break;
+        uint32_t hi = lo + kSweepChunk;
+        if (hi > total) hi = total;
+        uint32_t ai = 0u;
+        while (ai + 1u < na && g.sweep_arena_prefix[ai + 1u] <= lo) ++ai;
+        while (lo < hi) {
+            uint32_t base_off = g.sweep_arena_prefix[ai];
+            uint32_t seg_end = g.sweep_arena_prefix[ai + 1u];
+            if (seg_end > hi) seg_end = hi;
+            GcArena& a = g.arenas[g.sweep_arena_ids[ai]];
+            uint32_t sidx = lo - base_off;
+            uint32_t send = seg_end - base_off;
+            uint32_t freed_in_seg = 0u;
+            for (; sidx < send; ++sidx) {
+                if (sidx + 4u < send) {
+                    const uint8_t* ns = a.base + static_cast<size_t>(sidx + 4u) * kMcjGcSlabSize;
+                    __builtin_prefetch(ns, 0, 1);
+                    __builtin_prefetch(ns + kMcjGcAllocBitsOff, 1, 1);
+                    __builtin_prefetch(ns + kMcjGcMarkBitsOff, 1, 1);
+                }
+                auto* s = reinterpret_cast<GcSlab*>(a.base + static_cast<size_t>(sidx) * kMcjGcSlabSize);
+                if (s->load_state_relaxed() == SLAB_FREE) continue;
+                s->list_prev = nullptr;
+                s->list_next = nullptr;
+                uint32_t words = (s->bump_idx + 63u) >> 6;
+                uint32_t live = 0;
+                uint32_t draining = 0;
+                uint32_t dead_total = 0;
+                uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
+                uint32_t ss = s->slot_size;
+                for (uint32_t wi = 0; wi < words; ++wi) {
+                    uint64_t a_bits = s->alloc_bits[wi];
+                    uint64_t m_bits = s->mark_bits[wi];
+                    uint64_t keep = a_bits & m_bits;
+                    uint64_t dead = a_bits & ~m_bits;
+                    if (keep) live += static_cast<uint32_t>(__builtin_popcountll(keep));
+                    if (dead) {
+                        dead_total += static_cast<uint32_t>(__builtin_popcountll(dead));
+                        uint64_t dt = __atomic_load_n(&s->dtor_bits[wi], __ATOMIC_RELAXED);
+                        uint64_t need_d = dead & dt;
+                        while (need_d) {
+                            uint32_t b = static_cast<uint32_t>(__builtin_ctzll(need_d));
+                            need_d &= need_d - 1ULL;
+                            uint32_t idx = (wi << 6) | b;
+                            auto* obj = reinterpret_cast<McjObj*>(data_base + static_cast<size_t>(idx) * ss);
+                            s->drain_bits[wi] |= (1ULL << b);
+                            w.local_stack.push(obj);
+                            ++draining;
+                        }
+                        s->alloc_bits[wi] = keep;
+                    }
+                    if (m_bits != 0u) s->mark_bits[wi] = 0;
+                }
+                s->live_count = static_cast<uint16_t>(live);
+                live_bytes += static_cast<size_t>(live) * ss;
+                if (draining > 0) {
+                    s->draining_count = draining;
+                    s->rebuild_word = 0;
+                    s->store_state_release(SLAB_DRAINING);
+                    w.local_draining.push(s);
+                } else if (live == 0) {
+                    s->bump_idx = 0;
+                    s->free_head = nullptr;
+                    s->free_list_dirty = 0;
+                    s->rebuild_word = 0;
+                    s->store_state_release(SLAB_FREE);
+                    w.local_free.push(s);
+                    ++freed_in_seg;
+                } else if (live < s->capacity) {
+                    if (dead_total > 0) {
+                        s->free_head = nullptr;
+                        s->free_list_dirty = 1;
+                        s->rebuild_word = 0;
+                    }
+                    s->store_state_release(SLAB_PARTIAL);
+                    w.local_partial[s->size_class].push(s);
+                } else {
+                    s->free_head = nullptr;
+                    s->free_list_dirty = 0;
+                    s->rebuild_word = 0;
+                    s->store_state_release(SLAB_FULL);
+                    w.local_full.push(s);
+                }
+            }
+            if (freed_in_seg > 0u) {
+                __atomic_fetch_add(&a.free_count, freed_in_seg, __ATOMIC_RELAXED);
+            }
+            lo = seg_end;
+            ++ai;
+        }
+    }
+    w.local_live_bytes = live_bytes;
 }
 
 void* gc_mark_helper_main(void* arg) {
@@ -1424,7 +1682,11 @@ void* gc_mark_helper_main(void* arg) {
             sem_post(&w->done_sem);
             return nullptr;
         }
-        gc_run_mark_worker(g, *w);
+        if (g.worker_mode == 1u) {
+            gc_run_sweep_worker(g, *w);
+        } else {
+            gc_run_mark_worker(g, *w);
+        }
         sem_post(&w->done_sem);
     }
 }
@@ -1484,19 +1746,33 @@ struct GcLockDeferSafe {
 };
 
 size_t gc_flush_large_cache(GcGlobal& g) noexcept {
-    GcLargeObj* list = nullptr;
+    GcLargeObj* lists[kLargeCacheBins];
+    uint64_t mask = 0;
     {
         GcLockDeferSafe hlk(g.heap_mu);
-        list = g.large_cache_head;
-        g.large_cache_head = nullptr;
+        mask = g.large_cache_mask;
+        if (mask == 0) return 0;
+        g.large_cache_mask = 0;
         g.large_cache_bytes = 0;
+        uint64_t m = mask;
+        while (m) {
+            uint32_t b = static_cast<uint32_t>(__builtin_ctzll(m));
+            m &= m - 1ULL;
+            lists[b] = g.large_cache_bins[b];
+            g.large_cache_bins[b] = nullptr;
+        }
     }
     size_t freed = 0;
-    while (list) {
-        GcLargeObj* nxt = list->next;
-        freed += list->map_size;
-        ::munmap(list, list->map_size);
-        list = nxt;
+    while (mask) {
+        uint32_t b = static_cast<uint32_t>(__builtin_ctzll(mask));
+        mask &= mask - 1ULL;
+        GcLargeObj* list = lists[b];
+        while (list) {
+            GcLargeObj* nxt = list->next;
+            freed += list->map_size;
+            ::munmap(list, list->map_size);
+            list = nxt;
+        }
     }
     return freed;
 }
@@ -1798,9 +2074,28 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
                                (g.mark_stack.len >= 512u || g.live_bytes.load(std::memory_order_relaxed) >= 4ULL * 1024ULL * 1024ULL));
     if (use_parallel) {
         uint32_t nh = g.mark_helper_count;
-        g.mark_total_threads = nh + 1u;
-        g.mark_active.store(nh + 1u, std::memory_order_release);
-        g.mark_work_nonempty.store(g.mark_stack.empty() ? 0u : 1u, std::memory_order_release);
+        size_t live_est = g.live_bytes.load(std::memory_order_relaxed);
+        if (live_est < 16ULL * 1024ULL * 1024ULL && g.mark_stack.len < 2048u && nh > 3u) nh = 3u;
+        else if (live_est < 64ULL * 1024ULL * 1024ULL && g.mark_stack.len < 8192u && nh > 7u) nh = 7u;
+        uint32_t nt = nh + 1u;
+        for (uint32_t i = 0u; i < nt; ++i) g.mark_workers[i].local_stack.clear();
+        size_t root_n = g.mark_stack.len;
+        if (root_n > 0u) {
+            size_t per = (root_n + nt - 1u) / nt;
+            for (uint32_t i = 0u; i < nt; ++i) {
+                size_t lo = static_cast<size_t>(i) * per;
+                if (lo >= root_n) break;
+                size_t hi = (lo + per < root_n) ? (lo + per) : root_n;
+                g.mark_workers[i].local_stack.push_batch(g.mark_stack.data + lo, hi - lo);
+            }
+            g.mark_stack.clear();
+        }
+        g.worker_mode = 0u;
+        g.mark_total_threads = nt;
+        g.mark_futex.store(0u, std::memory_order_relaxed);
+        g.mark_waiters.store(0u, std::memory_order_relaxed);
+        g.mark_active.store(nt, std::memory_order_release);
+        g.mark_work_nonempty.store(0u, std::memory_order_release);
         for (uint32_t i = 1u; i <= nh; ++i) {
             sem_post(&g.mark_workers[i].start_sem);
         }
@@ -1916,6 +2211,49 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
     g.full_slabs.count = 0;
 
     size_t live_bytes = 0;
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+    uint32_t na = 0u;
+    uint32_t total_slabs = 0u;
+    g.sweep_arena_prefix[0] = 0u;
+    for (uint32_t i = 0u; i < g.arena_hwm; ++i) {
+        if (g.arenas[i].active && g.arenas[i].next_virgin > 0u) {
+            g.sweep_arena_ids[na] = i;
+            total_slabs += g.arenas[i].next_virgin;
+            g.sweep_arena_prefix[na + 1u] = total_slabs;
+            ++na;
+        }
+    }
+    if (g.mark_helper_count > 0u && total_slabs >= 512u) {
+        uint32_t s_nh = g.mark_helper_count;
+        if (total_slabs < 2048u && s_nh > 3u) s_nh = 3u;
+        else if (total_slabs < 8192u && s_nh > 7u) s_nh = 7u;
+        g.sweep_num_arenas = na;
+        g.sweep_total_slabs = total_slabs;
+        g.sweep_cursor.store(0u, std::memory_order_relaxed);
+        g.worker_mode = 1u;
+        for (uint32_t i = 1u; i <= s_nh; ++i) {
+            sem_post(&g.mark_workers[i].start_sem);
+        }
+        gc_run_sweep_worker(g, g.mark_workers[0]);
+        for (uint32_t i = 1u; i <= s_nh; ++i) {
+            while (sem_wait(&g.mark_workers[i].done_sem) != 0 && errno == EINTR) {}
+        }
+        for (uint32_t i = 0u; i <= s_nh; ++i) {
+            auto& w = g.mark_workers[i];
+            live_bytes += w.local_live_bytes;
+            for (size_t sc = 0; sc < kMcjGcNumClasses; ++sc) {
+                w.local_partial[sc].splice_into(g.partial_slabs[sc]);
+            }
+            w.local_full.splice_into(g.full_slabs);
+            w.local_draining.splice_into(g.draining_slabs);
+            w.local_free.splice_into(g.free_slabs);
+            if (!w.local_stack.empty()) {
+                g.pending_dtors.push_batch(w.local_stack.data, w.local_stack.len);
+                w.local_stack.clear();
+            }
+        }
+    } else
+#endif
     for (GcSlab* s = g.all_slabs; s; s = s->all_next) {
         if (s->load_state_relaxed() == SLAB_FREE) continue;
         s->list_prev = nullptr;
@@ -1947,18 +2285,20 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
                 }
                 s->alloc_bits[wi] = keep;
             }
-            s->mark_bits[wi] = 0;
+            if (m != 0u) s->mark_bits[wi] = 0;
         }
         s->live_count = static_cast<uint16_t>(live);
         live_bytes += static_cast<size_t>(live) * ss;
         if (draining > 0) {
             s->draining_count = draining;
+            s->rebuild_word = 0;
             s->store_state_release(SLAB_DRAINING);
             g.draining_slabs.push_front(s);
         } else if (live == 0) {
             s->bump_idx = 0;
             s->free_head = nullptr;
             s->free_list_dirty = 0;
+            s->rebuild_word = 0;
             s->store_state_release(SLAB_FREE);
             g.free_slabs.push_front(s);
             if (s->arena) ++s->arena->free_count;
@@ -1966,12 +2306,14 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
             if (dead_total > 0) {
                 s->free_head = nullptr;
                 s->free_list_dirty = 1;
+                s->rebuild_word = 0;
             }
             s->store_state_release(SLAB_PARTIAL);
             g.partial_slabs[s->size_class].push_front(s);
         } else {
             s->free_head = nullptr;
             s->free_list_dirty = 0;
+            s->rebuild_word = 0;
             s->store_state_release(SLAB_FULL);
             g.full_slabs.push_front(s);
         }
@@ -2059,6 +2401,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
             }
         }
         s->draining_count = 0;
+        s->rebuild_word = 0;
         if (s->live_count == 0) {
             s->bump_idx = 0;
             s->free_head = nullptr;
@@ -2094,6 +2437,9 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         ready_cnt = 0;
     };
     for (size_t i = 0; i < g.pending_dtors.len; ++i) {
+        if (i + 8u < g.pending_dtors.len) {
+            __builtin_prefetch(g.pending_dtors.data[i + 8u], 0, 1);
+        }
         McjObj* obj = g.pending_dtors.data[i];
         auto* s = reinterpret_cast<GcSlab*>(reinterpret_cast<uintptr_t>(obj) & ~uintptr_t(kMcjGcSlabSize - 1u));
         obj->~McjObj();
@@ -2126,9 +2472,11 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
                 dead_lo->obj_size = 0;
                 std::lock_guard<std::mutex> hlk(g.heap_mu);
                 if (g.large_cache_bytes + msz <= large_cache_cap) {
+                    size_t bin = gc_large_cache_bin(msz);
                     dead_lo->prev = nullptr;
-                    dead_lo->next = g.large_cache_head;
-                    g.large_cache_head = dead_lo;
+                    dead_lo->next = g.large_cache_bins[bin];
+                    g.large_cache_bins[bin] = dead_lo;
+                    g.large_cache_mask |= (1ULL << bin);
                     g.large_cache_bytes += msz;
                     cached = true;
                 }
@@ -2383,21 +2731,38 @@ void* mcj_gc_alloc_slow(size_t size) {
         if (map_sz <= large_cache_max_obj) {
             size_t max_ok = map_sz + (map_sz >> 2);
             if (max_ok < map_sz) max_ok = SIZE_MAX;
+            size_t b0 = gc_large_cache_bin(map_sz);
+            size_t b1 = gc_large_cache_bin(max_ok);
             GcLockDeferSafe hlk(g.heap_mu);
+            uint32_t span = static_cast<uint32_t>(b1 - b0 + 1u);
+            uint64_t range_mask = (span >= 64u) ? ~0ULL : (((1ULL << span) - 1ULL) << b0);
+            uint64_t cand = g.large_cache_mask & range_mask;
             GcLargeObj** best_pp = nullptr;
+            size_t best_bin = 0;
             size_t best_sz = SIZE_MAX;
-            for (GcLargeObj** pp = &g.large_cache_head; *pp; pp = &(*pp)->next) {
-                size_t csz = (*pp)->map_size;
-                if (csz >= map_sz && csz <= max_ok && csz < best_sz) {
-                    best_sz = csz;
-                    best_pp = pp;
-                    if (csz == map_sz) break;
+            while (cand) {
+                uint32_t b = static_cast<uint32_t>(__builtin_ctzll(cand));
+                cand &= cand - 1ULL;
+                uint32_t probes = 0u;
+                for (GcLargeObj** pp = &g.large_cache_bins[b]; *pp; pp = &(*pp)->next) {
+                    size_t csz = (*pp)->map_size;
+                    if (csz >= map_sz && csz <= max_ok && csz < best_sz) {
+                        best_sz = csz;
+                        best_pp = pp;
+                        best_bin = b;
+                        if (csz == map_sz) break;
+                    }
+                    if (++probes >= 32u && best_pp != nullptr) break;
                 }
+                if (best_sz == map_sz || best_pp != nullptr) break;
             }
             if (best_pp) {
                 GcLargeObj* hit = *best_pp;
                 *best_pp = hit->next;
                 hit->next = nullptr;
+                if (g.large_cache_bins[best_bin] == nullptr) {
+                    g.large_cache_mask &= ~(1ULL << best_bin);
+                }
                 g.large_cache_bytes = (g.large_cache_bytes >= best_sz) ? (g.large_cache_bytes - best_sz) : 0;
                 p = hit;
                 map_sz = best_sz;
@@ -2448,6 +2813,23 @@ void* mcj_gc_alloc_slow(size_t size) {
 
     uint32_t sc = mcj_gc_size_class(size);
     uint32_t ss = kMcjGcClassSizes[sc];
+    // Lock-free incremental chunk refill when this thread's active partial slab still has
+    // unlinked bitmap words (avoids acquiring heap_mu and keeps rebuilt slots hot in L1d).
+    if (slot && g_mcj_gc_tls.free_head[sc] == nullptr) {
+        McjGcDeferGuard _gd;
+        GcSlab* cur = slot->cur_slab[sc];
+        if (cur && cur->free_list_dirty != 0 &&
+            (g_mcj_gc_tls.bump_cur[sc] == nullptr ||
+             g_mcj_gc_tls.bump_cur[sc] + ss > g_mcj_gc_tls.bump_end[sc])) {
+            gc_rebuild_free_list_chunk(cur);
+            void* f = cur->free_head;
+            cur->free_head = nullptr;
+            if (f != nullptr) {
+                g_mcj_gc_tls.free_head[sc] = *reinterpret_cast<void**>(f);
+                return f;
+            }
+        }
+    }
     bool did_gc = false;
 
     while (true) {
@@ -2465,6 +2847,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                 old->bump_idx = old->capacity;
                 old->free_head = nullptr;
                 old->free_list_dirty = 0;
+                old->rebuild_word = 0;
                 old->store_state_release(SLAB_FULL);
                 g.full_slabs.push_front(old);
                 slot->cur_slab[sc] = nullptr;
@@ -2494,7 +2877,9 @@ void* mcj_gc_alloc_slow(size_t size) {
                     size_t avail_bytes = static_cast<size_t>(s->capacity - s->live_count) * ss;
                     g.bytes_since_gc.fetch_add(avail_bytes, std::memory_order_relaxed);
                     g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
-                    if (!slot && s->free_list_dirty) gc_rebuild_free_list(s);
+                    if (!slot && s->free_list_dirty) {
+                        while (s->free_list_dirty && !s->free_head) gc_rebuild_free_list_chunk(s);
+                    }
                 } else if ((s = gc_carve_virgin_slab_locked(g)) != nullptr) {
                     gc_init_slab_for_class(s, sc);
                     size_t avail_bytes = static_cast<size_t>(s->capacity) * ss;
@@ -2530,7 +2915,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                     g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(s->bump_idx) * ss;
                     g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(s->capacity) * ss;
                     g_mcj_gc_tls.free_head[sc] = s->free_head;
-                    need_rebuild = (s->free_list_dirty != 0);
+                    need_rebuild = (s->free_head == nullptr && s->bump_idx >= s->capacity && s->free_list_dirty != 0);
                     s->free_head = nullptr;
                     slot->cur_slab[sc] = s;
                 }
@@ -2540,8 +2925,9 @@ void* mcj_gc_alloc_slow(size_t size) {
             // Re-verify slot->cur_slab[sc] == s under McjGcDeferGuard before dereferencing s,
             // in case a STW GC flushed (or unmapped) s in the tiny window after heap_mu unlocked.
             McjGcDeferGuard _gd;
-            if (slot && slot->cur_slab[sc] == s && s->free_list_dirty) {
-                gc_rebuild_free_list(s);
+            if (slot && slot->cur_slab[sc] == s && s->free_head == nullptr &&
+                g_mcj_gc_tls.free_head[sc] == nullptr && s->free_list_dirty) {
+                gc_rebuild_free_list_chunk(s);
                 g_mcj_gc_tls.free_head[sc] = s->free_head;
                 s->free_head = nullptr;
             }
