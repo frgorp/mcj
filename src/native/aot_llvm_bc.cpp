@@ -1018,7 +1018,7 @@ std::string emit_class_id_at(LlvmTuEmitter& em, uint32_t off_obj_klass, uint32_t
                              const std::string& obj) {
     auto kp = em.next_reg(), klass = em.next_reg(), cp = em.next_reg(), id = em.next_reg();
     em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
-              << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
+              << "  " << klass << " = load ptr, ptr " << kp << ", align 8\n"
               << "  " << cp << " = getelementptr inbounds i8, ptr " << klass << ", i64 " << off_ci_cls_id << "\n"
               << "  " << id << " = load i32, ptr " << cp << ", align 4" << em.immutable_load() << "\n";
     return id;
@@ -1057,7 +1057,7 @@ bool emit_class_test_at(LlvmTuEmitter& em, const AotContext& ctx,
         ctx.stats.intervals.fetch_add(1, std::memory_order_relaxed);
         auto kp = em.next_reg(), klass = em.next_reg();
         em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
-                  << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
+                  << "  " << klass << " = load ptr, ptr " << kp << ", align 8\n"
                   << "  " << match << " = icmp eq ptr " << klass << ", " << ci << "\n";
     } else if (range.count) {
         // Preorder intervals are cheaper for classes and cover both bounds
@@ -1204,7 +1204,7 @@ bool emit_array_class_test_at(LlvmTuEmitter& em, const AotContext& ctx,
               << bb_chk << ":\n";
     std::string kp = em.next_reg(), klass = em.next_reg(), cp = em.next_reg(), comp = em.next_reg();
     em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
-              << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
+              << "  " << klass << " = load ptr, ptr " << kp << ", align 8\n"
               << "  " << cp << " = getelementptr inbounds %McjClassInfo, ptr " << klass << ", i32 0, i32 7\n"
               << "  " << comp << " = load ptr, ptr " << cp << ", align 8" << em.immutable_load() << "\n";
     if (elem == "java/lang/Object") {
@@ -1283,7 +1283,7 @@ void emit_direct_checkcast(LlvmTuEmitter& em, const AotContext& ctx,
     } else {
         std::string kp = em.next_reg(), klass = em.next_reg(), eq = em.next_reg();
         em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
-                  << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
+                  << "  " << klass << " = load ptr, ptr " << kp << ", align 8\n"
                   << "  " << eq << " = icmp eq ptr " << klass << ", " << ci << "\n"
                   << "  br i1 " << eq << ", label %" << bb_done << ", label %" << bb_miss
                   << em.cold_edge(false) << "\n"
@@ -1334,7 +1334,7 @@ void emit_direct_instanceof(LlvmTuEmitter& em, const AotContext& ctx,
     }
     std::string kp = em.next_reg(), klass = em.next_reg(), eq = em.next_reg();
     em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
-              << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
+              << "  " << klass << " = load ptr, ptr " << kp << ", align 8\n"
               << "  " << eq << " = icmp eq ptr " << klass << ", " << ci << "\n";
     if (is_final) {
         std::string r = em.next_reg();
@@ -3054,11 +3054,12 @@ void emit_inline_array_bounds(LlvmTuEmitter& em, const LlvmLayoutTable& lay,
     std::string bb_oob = "oob_" + id, bb_ok = "ab_ok_" + id;
     // Load elems.ptr alongside length before the bounds branch so LICM can hoist
     // both out of loops (Mcj*Array always contains elems.ptr even when length == 0;
-    // it is never dereferenced on the OOB path).
+    // it is never dereferenced on the OOB path). Omit !invariant.load because
+    // runtime constructors/helpers store nullptr/0 before writing the final ptr/length.
     em.body() << "  " << len_p << " = getelementptr inbounds i8, ptr " << arr << ", i64 " << len_off << "\n"
-              << "  " << len << " = load i32, ptr " << len_p << ", align 4" << em.immutable_load() << "\n"
+              << "  " << len << " = load i32, ptr " << len_p << ", align 4\n"
               << "  " << dp << " = getelementptr inbounds i8, ptr " << arr << ", i64 " << data_off << "\n"
-              << "  " << data_out << " = load ptr, ptr " << dp << ", align 8" << em.immutable_load() << "\n"
+              << "  " << data_out << " = load ptr, ptr " << dp << ", align 8\n"
               << "  " << oob << " = icmp uge i32 " << idx << ", " << len << "\n"
               << "  br i1 " << oob << ", label %" << bb_oob << ", label %" << bb_ok << em.cold_edge(true) << "\n"
               << bb_oob << ":\n";
@@ -3154,12 +3155,12 @@ void emit_inline_array_store(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint
         std::string is_obj = em.next_reg(), is_eq = em.next_reg(), ok = em.next_reg();
         em.body() << "  " << akp << " = getelementptr inbounds i8, ptr " << arr
                   << ", i64 " << lay.target().off_obj_klass << "\n"
-                  << "  " << ak << " = load ptr, ptr " << akp << ", align 8" << em.immutable_load() << "\n"
+                  << "  " << ak << " = load ptr, ptr " << akp << ", align 8\n"
                   << "  " << cp << " = getelementptr inbounds %McjClassInfo, ptr " << ak << ", i32 0, i32 7\n"
                   << "  " << comp << " = load ptr, ptr " << cp << ", align 8" << em.immutable_load() << "\n"
                   << "  " << vkp << " = getelementptr inbounds i8, ptr " << val
                   << ", i64 " << lay.target().off_obj_klass << "\n"
-                  << "  " << vk << " = load ptr, ptr " << vkp << ", align 8" << em.immutable_load() << "\n"
+                  << "  " << vk << " = load ptr, ptr " << vkp << ", align 8\n"
                   << "  " << is_obj << " = icmp eq ptr " << comp << ", @MCJ_CLS_java_lang_Object\n"
                   << "  " << is_eq << " = icmp eq ptr " << comp << ", " << vk << "\n"
                   << "  " << ok << " = or i1 " << is_obj << ", " << is_eq << "\n"
@@ -4391,7 +4392,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     std::string lp_ptr = em.next_reg(), len_r = em.next_reg();
                     em.body() << "  " << lp_ptr << " = getelementptr inbounds i8, ptr " << arr
                               << ", i64 " << lay.target().base_user_offset[MCJ_BK_OBJ] << "\n"
-                              << "  " << len_r << " = load i32, ptr " << lp_ptr << ", align 4" << em.immutable_load() << "\n";
+                              << "  " << len_r << " = load i32, ptr " << lp_ptr << ", align 4\n";
                     store_slot(em, S(sp - 1), "I", len_r);
                 } else {
                     em.decl_fn("mcjc_array_length", "i32", "ptr");

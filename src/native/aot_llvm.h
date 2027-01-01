@@ -113,7 +113,15 @@ public:
         ctx_.stats.cold_edges.fetch_add(1, std::memory_order_relaxed);
         return true_is_cold ? ", !prof !0" : ", !prof !1";
     }
-    const char* immutable_load() const { return ctx_.opts.ir_meta ? ", !invariant.load !2" : ""; }
+    // Only valid for static read-only metadata globals (McjClassInfo fields and
+    // @mcj_subtypes) in closed-world builds. Do NOT attach to heap-object loads
+    // (klass, array length/elems.ptr, lambda captures): runtime constructors and
+    // allocators write an initial placeholder (e.g. nullptr/0/memset/base klass)
+    // before the final store, which LLVM treats as UB under !invariant.load when
+    // ThinLTO inlines the constructor.
+    const char* immutable_load() const {
+        return (ctx_.opts.ir_meta && !ctx_.open_world) ? ", !invariant.load !2" : "";
+    }
 
     std::ostringstream& body() { return body_; }
 

@@ -199,8 +199,6 @@ void AotContext::enable_plugin_builtins() {
         builtin_methods_by_sig_[std::string(name) + "#" + desc].push_back(builtin_methods_.size());
         builtin_methods_.push_back({cls, name, desc, sym, flags});
     };
-    add("java/lang/ClassLoader", "<init>", "()V", "rt_ClassLoader_init", MCJ_BM_CTOR);
-    add("java/lang/ClassLoader", "<init>", "(Ljava/lang/ClassLoader;)V", "rt_ClassLoader_init_CL", MCJ_BM_CTOR);
     add("java/lang/ClassLoader", "defineClass", "(Ljava/lang/String;[BII)Ljava/lang/Class;",
         "rt_ClassLoader_defineClass", MCJ_BM_VIRTUAL);
     add("java/net/URLClassLoader", "addURL", "(Ljava/net/URL;)V", "rt_URLClassLoader_addURL", MCJ_BM_VIRTUAL);
@@ -245,6 +243,11 @@ void AotContext::init_builtins() {
     #define MCJ_BUILTIN_SFIELD(owner, name, desc, expr) add_sfield(owner, name, desc, expr);
     #define MCJ_BUILTIN_FIELD(owner, name, desc, getter, setter) add_bfield(owner, name, desc, getter, setter);
     #include "native/runtime/mcj_rt_builtins.def"
+    // Available unconditionally (not only in open-world plugin hosts) so closed-world
+    // ClassLoader subclasses (e.g. annotation-processor delegating loaders) work.
+    add_method("java/lang/ClassLoader", "<init>", "()V", "rt_ClassLoader_init", MCJ_BM_CTOR);
+    add_method("java/lang/ClassLoader", "<init>", "(Ljava/lang/ClassLoader;)V", "rt_ClassLoader_init_CL", MCJ_BM_CTOR);
+    add_method("java/lang/ClassLoader", "getParent", "()Ljava/lang/ClassLoader;", "rt_ClassLoader_getParent", MCJ_BM_VIRTUAL);
     #undef MCJ_BUILTIN_CLASS
     #undef MCJ_BUILTIN_IFACE
     #undef MCJ_BUILTIN_METHOD

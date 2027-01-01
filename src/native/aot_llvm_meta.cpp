@@ -779,7 +779,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
                 std::string fp = em.next_reg(), fv = em.next_reg();
                 em.body() << "  " << fp << " = getelementptr inbounds i8, ptr %self, i64 " << ll.cap_offsets[i] << "\n"
                           << "  " << fv << " = load " << llvm_type_for_desc(lam.cap_descs[i]) << ", ptr " << fp
-                          << ", align " << llvm_align_for_desc(lam.cap_descs[i]) << em.immutable_load() << "\n";
+                          << ", align " << llvm_align_for_desc(lam.cap_descs[i]) << "\n";
                 raw_regs.push_back(fv);
                 raw_descs.push_back(lam.cap_descs[i]);
             }
@@ -1281,7 +1281,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             ctx.stats.unwind_vdisp_guards.fetch_add(1, std::memory_order_relaxed);
         }
         em.body() << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
-                  << "  %klass = load ptr, ptr %kp, align 8" << em.immutable_load() << "\n"
+                  << "  %klass = load ptr, ptr %kp, align 8\n"
                   << "  %cidp = getelementptr inbounds i8, ptr %klass, i64 " << lay.target().off_ci_cls_id << "\n"
                   << "  %cid = load i32, ptr %cidp, align 4" << em.immutable_load() << "\n";
 
@@ -1494,7 +1494,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
             em.body() << ") noinline cold uwtable {\nentry:\n"
                       << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
-                      << "  %klass = load ptr, ptr %kp, align 8" << em.immutable_load() << "\n"
+                      << "  %klass = load ptr, ptr %kp, align 8\n"
                       << "  %cidp = getelementptr inbounds i8, ptr %klass, i64 " << lay.target().off_ci_cls_id << "\n"
                       << "  %cid = load i32, ptr %cidp, align 4" << em.immutable_load() << "\n";
             if (cache_slots >= 8) {

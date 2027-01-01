@@ -5196,15 +5196,6 @@ bool mcj_has_plugin_classes(McjObj* loader) {
     return plugin_loaders.count(loader) != 0;
 }
 
-extern "C" void rt_ClassLoader_init(McjObj* self) { mcj_check_null(self); }
-extern "C" void rt_ClassLoader_init_CL(McjObj* self, McjObj* parent) {
-    mcj_check_null(self);
-    if (!parent) return;
-    std::lock_guard<std::mutex> lock(plugin_mu);
-    mcj_gc_pin_object(parent);
-    retain_loader(self).parent = parent;
-}
-
 extern "C" McjObj* rt_ClassLoader_defineClass(McjObj* self, McjObj* name, McjObj* bytes,
                                               int32_t off, int32_t len) {
     McjGcKeep keep_loader(mcj_check_null(self)), keep_bytes(mcj_check_null(bytes));
@@ -5266,23 +5257,78 @@ bool mcj_plugin_services(McjObj* cl, const std::string& path, std::string& text)
 }
 #endif
 
-McjObj* mcj_new_URLClassLoader() { return mcj_alloc<McjUrlClassLoaderObj>(); }
-void rt_URLClassLoader_init_U(McjObj* self, McjObj* urls_obj) {
+namespace {
+struct ClassLoaderParentState {
+    std::mutex mu;
+    std::unordered_map<McjObj*, McjObj*> parents;
+};
+
+ClassLoaderParentState& cl_parent_state() {
+    static auto* st = new ClassLoaderParentState();
+    return *st;
+}
+
+void set_classloader_parent(McjObj* self, McjObj* parent) {
+    // Pin before taking the leaf mutex so GC heap_mu never nests inside st.mu
+    // and GC slot reuse cannot alias a stale parent onto a new ClassLoader.
+    mcj_gc_pin_object(self);
+    if (parent && parent != self) mcj_gc_pin_object(parent);
+    auto& st = cl_parent_state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    st.parents[self] = parent;
+}
+
+void init_url_classloader(McjObj* self, McjObj* urls_obj, McjObj* parent) {
     auto* ucl = static_cast<McjUrlClassLoaderObj*>(mcj_check_null(self));
     auto* src = static_cast<McjObjArray*>(mcj_check_null(urls_obj));
     McjGcKeep _ku(ucl);
     McjGcKeep _ks(src);
+    McjGcKeep _kp(parent);
     auto* copy = mcj_new_obj_array(&MCJ_CLS_java_net_URL, static_cast<int32_t>(src->elems.size()));
     for (size_t i = 0; i < src->elems.size(); ++i) copy->elems[i] = src->elems[i];
     ucl->urls = copy;
+    set_classloader_parent(ucl, parent);
+}
+} // namespace
+
+#ifndef MCJ_PLUGIN_HOST
+extern "C" void rt_ClassLoader_init(McjObj* self);
+extern "C" void rt_ClassLoader_init_CL(McjObj* self, McjObj* parent);
+#endif
+extern "C" McjObj* rt_ClassLoader_getParent(McjObj* self);
+
+extern "C" void rt_ClassLoader_init(McjObj* self) {
+    McjGcKeep keep(mcj_check_null(self));
+    set_classloader_parent(self, rt_ClassLoader_getSystemClassLoader());
+}
+extern "C" void rt_ClassLoader_init_CL(McjObj* self, McjObj* parent) {
+    McjGcKeep keep_self(mcj_check_null(self));
+    McjGcKeep keep_parent(parent);
+    set_classloader_parent(self, parent);
+#ifdef MCJ_PLUGIN_HOST
+    if (parent) {
+        std::lock_guard<std::mutex> lock(plugin_mu);
+        retain_loader(self).parent = parent;
+    }
+#endif
+}
+extern "C" McjObj* rt_ClassLoader_getParent(McjObj* self) {
+    mcj_check_null(self);
+    auto& st = cl_parent_state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    auto it = st.parents.find(self);
+    return it != st.parents.end() ? it->second : nullptr;
+}
+
+McjObj* mcj_new_URLClassLoader() { return mcj_alloc<McjUrlClassLoaderObj>(); }
+void rt_URLClassLoader_init_U(McjObj* self, McjObj* urls_obj) {
+    McjGcKeep _ks(self);
+    McjGcKeep _ku(urls_obj);
+    init_url_classloader(self, urls_obj, rt_ClassLoader_getSystemClassLoader());
 }
 void rt_URLClassLoader_init_UCL(McjObj* self, McjObj* urls_obj, McjObj* parent) {
-#ifdef MCJ_PLUGIN_HOST
-    McjGcKeep keep(parent);
-#else
-    (void)parent;
-#endif
-    rt_URLClassLoader_init_U(self, urls_obj);
+    McjGcKeep _kp(parent);
+    init_url_classloader(self, urls_obj, parent);
 #ifdef MCJ_PLUGIN_HOST
     static_cast<McjUrlClassLoaderObj*>(self)->parent = parent;
 #endif
