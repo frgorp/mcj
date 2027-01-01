@@ -27,7 +27,8 @@ constexpr int Failed = 125;
 constexpr char RunJob = 'R', Status = 'S', Shutdown = 'Q';
 
 struct Config {
-    string image, socket, key;
+    string image, socket, key, executable;
+    std::vector<const char*> exec_args;
     bool custom_socket = false, inherit_cwd = false, autostart = false;
     int workers = std::clamp<int>(sysconf(_SC_NPROCESSORS_ONLN) / 2, 1, 8);
     int max_jobs = 100, idle = 60, timeout = 300;
@@ -150,15 +151,7 @@ string default_socket(const string& image, bool create) {
     for (unsigned char c : image) hash = (hash ^ c) * 1099511628211ULL;
     const string suffix = "/" + to_string(hash) + "/control.sock";
     string base = "/tmp/mcj-nos-" + to_string(getuid());
-    if (const char* xdg = getenv("XDG_RUNTIME_DIR"); xdg && *xdg == '/') {
-        struct stat st{};
-        string root(xdg);
-        while (root.size() > 1 && root.back() == '/') root.pop_back();
-        string candidate = root + "/mcj-nos";
-        if (candidate.size() + suffix.size() < sizeof(sockaddr_un::sun_path) &&
-            !lstat(root.c_str(), &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() &&
-            (st.st_mode & 0777) == 0700) base = candidate;
-    }
+    // A scrubbed build action and a login shell must reach the same pool.
     ensure_private(base, create);
     return base + suffix;
 }
@@ -321,6 +314,13 @@ struct Worker {
         sigemptyset(&empty);
         sigprocmask(SIG_SETMASK, &empty, nullptr);
         signal(SIGPIPE, SIG_DFL);
+        if (!cfg.executable.empty()) {
+            // Direct workers already inherit the supervisor's cwd. Close
+            // inherited orchestrator descriptors as restore would do.
+            if (syscall(SYS_close_range, 3, ~0u, 0)) _exit(Failed);
+            execv(cfg.executable.c_str(), const_cast<char* const*>(cfg.exec_args.data()));
+            _exit(Failed);
+        }
         const char* args[7] = {"mcj-nos", "restore", cfg.image.c_str()};
         int n = 3;
         if (!cfg.key.empty()) { args[n++] = "--key-file"; args[n++] = cfg.key.c_str(); }
@@ -578,10 +578,18 @@ int submit(const Config& cfg, char op, const string& body) {
     if (!connect_pool(cfg, socket_fd)) {
         if (op == Shutdown) return 0;
         require(cfg.autostart, "no pool listening at " + cfg.socket);
-        // Use the immutable image metadata inode as a *startup-only* lock.
-        // No lockfile races, and no serialization once the endpoint is live.
-        Fd startup(check(open((cfg.image + "/meta.bin").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW),
-                         "open pool metadata"));
+        // Direct workers have no image metadata. Their startup lock lives in
+        // the private state directory and is never unlinked under waiters.
+        const bool direct = !cfg.executable.empty();
+        const string lock = cfg.image + (direct ? "/lock" : "/meta.bin");
+        int mode = direct ? O_CREAT | O_RDWR | O_NONBLOCK : O_RDONLY;
+        Fd startup(check(open(lock.c_str(), mode | O_CLOEXEC | O_NOFOLLOW, 0600), lock));
+        if (direct) {
+            struct stat st{};
+            check(fstat(startup.fd, &st), lock);
+            require(S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_nlink == 1 &&
+                    (st.st_mode & 0777) == 0600, "invalid pool startup lock");
+        }
         const auto deadline = Clock::now() + 15s;
         while (flock(startup.fd, LOCK_EX | LOCK_NB) < 0) {
             if (errno != EINTR && errno != EWOULDBLOCK) check(-1, "lock pool startup");
@@ -623,6 +631,7 @@ int pool_main(int argc, char** argv) {
                              "       mcj-nos pool run IMAGE [--autostart [pool options]] [--cwd DIR] [--env K=V]... [-- ARG...]\n"
                              "       mcj-nos pool --status|--shutdown IMAGE\n"
                              "       pool options: [-W N] [--max-jobs N] [--idle-timeout SEC] [--job-timeout SEC] [--key-file KEY] [--inherit-cwd]\n"
+                             "       use a private state directory instead of IMAGE with --exec PATH [--exec-arg ARG]...\n"
                              "       all commands accept --socket PATH (private pool directory)\n");
         return argc == 3 && !std::strcmp(argv[2], "--help") ? 0 : 2;
     }
@@ -668,7 +677,11 @@ int pool_main(int argc, char** argv) {
             env.push_back(val);
         } else {
             server_options = true;
-            if (arg == "--key-file") cfg.key = val;
+            if (arg == "--exec") {
+                require(!val.empty() && cfg.executable.empty(), "expected a single --exec PATH");
+                cfg.executable = fs::absolute(val);
+            } else if (arg == "--exec-arg") cfg.exec_args.push_back(argv[i]);
+            else if (arg == "--key-file") cfg.key = val;
             else if (arg == "-W" || arg == "--workers") cfg.workers = positive();
             else if (arg == "--max-jobs") cfg.max_jobs = positive();
             else if (arg == "--idle-timeout") cfg.idle = positive();
@@ -677,7 +690,17 @@ int pool_main(int argc, char** argv) {
         }
     }
     require(!server_options || server || cfg.autostart, "pool options require start or run --autostart");
-    if (server || cfg.autostart) {
+    require(cfg.exec_args.empty() || !cfg.executable.empty(), "--exec-arg requires --exec");
+    if (!cfg.executable.empty()) {
+        require(cfg.key.empty(), "cannot combine --exec and --key-file");
+        struct stat st{};
+        check(stat(cfg.executable.c_str(), &st), cfg.executable);
+        require(S_ISREG(st.st_mode) && !(st.st_mode & (S_ISUID | S_ISGID)),
+                "--exec requires a regular non-set-id executable");
+        check(access(cfg.executable.c_str(), X_OK), cfg.executable);
+        cfg.exec_args.insert(cfg.exec_args.begin(), cfg.executable.c_str());
+        cfg.exec_args.push_back(nullptr);
+    } else if (server || cfg.autostart) {
         require(fs::is_regular_file(cfg.image + "/meta.bin") && fs::is_regular_file(cfg.image + "/pages.bin"),
                 "pool requires a checkpoint image");
     }

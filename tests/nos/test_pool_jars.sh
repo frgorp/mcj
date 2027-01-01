@@ -195,8 +195,13 @@ def manifests():
         z.writestr('lib/Dep.class', dep)
         z.writestr('META-INF/versions/09/lib/Dep.class', dep.replace(b'REV1', b'BAD9'))
         z.writestr('META-INF/versions/17/lib/Dep.class', dep.replace(b'REV1', b'MR17'))
+        z.writestr('META-INF/versions/17/ext/Dep.class', dep.replace(b'lib/Dep', b'ext/Dep'))
     for out, release, expected in [('base', '11', b'REV1'), ('overlay', '17', b'MR17'), ('again', '11', b'REV1')]:
         compile(out, expected, '--release', release, '-cp', 'mr.jar')
+    # A package introduced only by the overlay must disappear again under 11.
+    compile('ext', b'REV1', '--release', '17', '-cp', 'mr.jar', expr='ext.Dep.ID', delta=(1, 0))
+    job('-proc:none', '--release', '11', '-d', 'no-ext', '-cp', 'mr.jar', 'Use.java',
+        error=b'package ext does not exist', delta=(1, 0))
 
 
 def lru():

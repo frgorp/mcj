@@ -1,7 +1,7 @@
 # mcj-nos (“New Old Stock” / N2O)
 
 Experimental local process images for stock OpenJDK 17 on Linux x86-64. This
-is a launcher: no JVM plugin, daemon, or attachment to unrelated processes.
+is a launcher: no JVM plugin, required daemon, or attachment to unrelated processes.
 
 ```sh
 cmake -S . -B build
@@ -77,7 +77,8 @@ while it is in use.
 
 A pool runs in the foreground unless explicitly detached. Ordinary `mcj build`, `checkpoint`
 and `restore` never start one. Use one dedicated, immutable image per tool and
-trusted build. The image must implement the **looping binary protocol** below:
+trusted build, or a dedicated state directory for direct execution. Either
+worker must implement the **looping binary protocol** below:
 a one-shot program that waits for EOF before answering is not a pool worker.
 
 Example from the repository root, with `JAVA_HOME` pointing to stock JDK 17:
@@ -98,14 +99,37 @@ env -i PATH=/usr/bin:/bin HOME="$work" "$nos" checkpoint "$work/image" \
 ```
 
 Pass GC/JIT flags explicitly as above: `checkpoint` launches arbitrary commands
-and never alters their arguments. A pool starts empty and restores workers on
-demand, up to `-W` / `--workers` (default half the online CPUs, clamped to
-1–8). Each worker serves at most `--max-jobs` requests (100 by default).
+and never alters their arguments.
+
+For fast-starting binaries, `--exec PATH` starts workers directly, with no
+checkpoint. Supply an existing, owned 0700 state directory in place of `IMAGE`:
+
+```sh
+state=$(mktemp -d)
+mcj-nos pool start "$state" --exec ./worker --exec-arg --serve -W 2 --daemon
+mcj-nos pool run "$state" -- input.java
+mcj-nos pool --shutdown "$state"
+# Or launch lazily on the first request:
+mcj-nos pool run "$state" --autostart --exec ./worker --exec-arg --serve -W 2 -- input.java
+mcj-nos pool --shutdown "$state"
+```
+
+`PATH` is resolved from the supervisor's initial cwd, without a shell or
+`PATH` search. Repeat `--exec-arg ARG` for each worker argument; everything
+after `--` belongs to the job. Direct workers inherit the supervisor's cwd
+and environment (`--inherit-cwd` is implicit); `--key-file` is image-only.
+Use a separate directory for each binary and configuration and don't replace
+them while the pool is running. Clients select a pool by directory, not by
+comparing startup flags or binary contents.
+
+A pool starts empty and launches workers on demand, up to `-W` / `--workers`
+(default half the online CPUs, clamped to 1–8). Each worker serves at most `--max-jobs` requests (100 by default).
 `pool start IMAGE --daemon` detaches with `setsid`, redirects stdio to
 `/dev/null`, and returns success only after the socket is listening. To launch
 lazily use `pool run IMAGE --autostart -W 8 -- ...`. Concurrent first clients
-serialize startup using a short-lived lock on the image metadata. Locking and
-waiting for daemon readiness share a 15-second deadline. Startup
+serialize startup using a short-lived lock on the image metadata, or on
+`STATE/lock` for direct workers. Locking and waiting for daemon readiness
+share a 15-second deadline. Startup
 options are used only by the first client; later ones reuse that pool. `run`
 without `--autostart` never starts a server. `--inherit-cwd` on `start` or
 `run --autostart` passes the supervisor's initial working directory to each
@@ -119,16 +143,16 @@ when no server is listening succeeds.
 SIGINT or SIGTERM instead cancels outstanding work and returns 125 to an
 in-progress `--shutdown` client. The server exits after
 `--idle-timeout` seconds without work (60 by default); `--job-timeout` bounds
-an assigned job including restore (300 seconds). A worker failure returns 125
+an assigned job including worker startup (300 seconds). A worker failure returns 125
 without replaying a potentially non-idempotent job. Later requests boot a
 replacement. Each client receives the tool's exit status and exact output bytes.
 
 Default endpoint: `IMAGE/.pool/control.sock` (0600). The server holds an
 exclusive `flock` on the private 0700 directory itself, checks peer UIDs and
 removes the socket and PID file on exit. If the default name would exceed the
-Unix socket limit, all commands use a hash of the canonical image path under
-`$XDG_RUNTIME_DIR/mcj-nos/` (owned, mode 0700) or `/tmp/mcj-nos-<uid>/`.
-Use the same runtime directory for all clients. Alternatively pass the same
+Unix socket limit, all commands use `/tmp/mcj-nos-<uid>/<hash>/control.sock`
+(owned directories, mode 0700). The hash uses the canonical image or state
+path, independent of `XDG_RUNTIME_DIR`. Alternatively pass the same
 `--socket /short/private/worker.sock` to every command, in a dedicated private
 directory exclusive to this image. After an unclean exit, startup can replace
 an owned, private socket with no listener and its private PID file.
@@ -165,8 +189,10 @@ trusted inputs.
 `--cache-jars` enables a per-worker LRU of indexed, decompressed JAR contents.
 Every job checks device, inode (or canonical path if unavailable), nanosecond
 modification time and size. JARs close immediately and compilation errors do
-not invalidate the cache. Classpath ordering and directory entries are resolved
-anew for each request. Multi-release entries are selected per `--release`.
+not invalidate the cache. Each job indexes packages in the JARs selected by
+its classpath and `--release`, including multi-release overlays. Exact lookups
+visit only matching JARs, recursive listings use the sorted package prefix,
+and live directory lookups are merged in classpath order to preserve shadowing.
 Cached jobs require an explicit classpath, `-proc:none` and non-module Java
 sources. `-encoding`, `-sourcepath`, `-Xlint:*`, `-XD*` and `--add-exports`
 are supported subject to ordinary javac restrictions. Missing, oversized or

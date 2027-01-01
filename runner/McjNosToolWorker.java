@@ -176,23 +176,30 @@ public final class McjNosToolWorker {
 
     // Intercept CLASS_PATH before javac's SearchPath would open/examine each
     // archive. Only directories are given to the delegate, always fresh per job.
-    private record Root(Path path, Index index) implements JavaFileManager.Location {
+    private record Root(int position, Path path, Index index) implements JavaFileManager.Location {
         @Override public String getName() { return path.toString(); }
         @Override public boolean isOutputLocation() { return false; }
     }
     private static final class ClassPath extends ForwardingJavaFileManager<StandardJavaFileManager> {
-        private final List<Root> roots;
+        // Only index the effective release view. The lists are in classpath
+        // order, even when a class is present in several archives.
+        private final NavigableMap<String, List<Root>> pkgToRoots = new TreeMap<>();
+        private final List<Root> directories = new ArrayList<>();
         private final Charset charset;
 
         ClassPath(StandardJavaFileManager files, List<Root> roots, Charset charset) throws IOException {
             super(files);
-            this.roots = roots;
             this.charset = charset;
             // Give each directory a location so javac handles symlinks, relative
             // paths and recursive listings without changing classpath order.
             var dirs = new ArrayList<Path>();
             for (Root root : roots) {
-                if (root.index != null) continue;
+                if (root.index != null) {
+                    for (String pkg : root.index.packages.keySet())
+                        pkgToRoots.computeIfAbsent(pkg, k -> new ArrayList<>()).add(root);
+                    continue;
+                }
+                directories.add(root);
                 files.setLocationFromPaths(root, List.of(root.path));
                 dirs.add(root.path);
             }
@@ -216,6 +223,24 @@ public final class McjNosToolWorker {
 
         private static String prefix(String pkg) { return pkg.isEmpty() ? "" : pkg.replace('.', '/') + "/"; }
 
+        // Directory contents can change during a job (generated sources).
+        // Keep them live instead of walking arbitrary directory trees. Merge
+        // just those roots with the indexed hits, never unrelated archives.
+        private List<Root> candidates(String pkg) {
+            List<Root> jars = pkgToRoots.get(pkg);
+            if (jars == null) return directories;
+            if (directories.isEmpty()) return jars;
+            var ordered = new ArrayList<Root>(directories.size() + jars.size());
+            int d = 0;
+            for (var jar : jars) {
+                while (d < directories.size() && directories.get(d).position < jar.position)
+                    ordered.add(directories.get(d++));
+                ordered.add(jar);
+            }
+            while (d < directories.size()) ordered.add(directories.get(d++));
+            return ordered;
+        }
+
         private JarInput lookup(Root root, String name) {
             int split = name.lastIndexOf('/') + 1;
             var pkg = root.index.packages.get(name.substring(0, split));
@@ -226,7 +251,7 @@ public final class McjNosToolWorker {
         @Override public JavaFileObject getJavaFileForInput(Location l, String name, Kind kind) throws IOException {
             if (l != CLASS_PATH) return super.getJavaFileForInput(l, name, kind);
             String path = name.replace('.', '/') + kind.extension;
-            for (Root root : roots) {
+            for (Root root : candidates(path.substring(0, path.lastIndexOf('/') + 1))) {
                 var file = root.index == null ? fileManager.getJavaFileForInput(root, name, kind) : lookup(root, path);
                 if (file != null) return file;
             }
@@ -235,7 +260,7 @@ public final class McjNosToolWorker {
         @Override public FileObject getFileForInput(Location l, String pkg, String name) throws IOException {
             if (l != CLASS_PATH) return super.getFileForInput(l, pkg, name);
             String path = prefix(pkg) + name;
-            for (Root root : roots) {
+            for (Root root : candidates(path.substring(0, path.lastIndexOf('/') + 1))) {
                 var file = root.index == null ? fileManager.getFileForInput(root, pkg, name) : lookup(root, path);
                 if (file != null) return file;
             }
@@ -247,16 +272,27 @@ public final class McjNosToolWorker {
             if (l != CLASS_PATH) return super.list(l, pkg, kinds, recurse);
             String prefix = prefix(pkg);
             var result = new ArrayList<JavaFileObject>();
-            for (Root root : roots) {
-                if (root.index == null) {
-                    fileManager.list(root, pkg, kinds, recurse).forEach(result::add);
-                } else if (!recurse) {
-                    listPackage(root, prefix, kinds, result);
-                } else {
-                    for (String sub : root.index.packages.keySet()) {
-                        if (sub.startsWith(prefix) && !sub.startsWith("META-INF/"))
-                            listPackage(root, sub, kinds, result);
-                    }
+            if (!recurse) {
+                for (Root root : candidates(prefix)) {
+                    if (root.index == null) fileManager.list(root, pkg, kinds, false).forEach(result::add);
+                    else listPackage(root, prefix, kinds, result);
+                }
+            } else {
+                // Gather matching packages only, then emit root-major so
+                // shadowing is identical for recursive and exact lookups.
+                var matches = new TreeMap<Root, List<String>>(Comparator.comparingInt(Root::position));
+                for (Root dir : directories) matches.put(dir, List.of());
+                for (var entry : pkgToRoots.tailMap(prefix).entrySet()) {
+                    String sub = entry.getKey();
+                    if (!sub.startsWith(prefix)) break;
+                    if (sub.startsWith("META-INF/")) continue;
+                    for (Root root : entry.getValue())
+                        matches.computeIfAbsent(root, k -> new ArrayList<>()).add(sub);
+                }
+                for (var item : matches.entrySet()) {
+                    Root root = item.getKey();
+                    if (root.index == null) fileManager.list(root, pkg, kinds, true).forEach(result::add);
+                    else for (String sub : item.getValue()) listPackage(root, sub, kinds, result);
                 }
             }
             return result;
@@ -275,11 +311,11 @@ public final class McjNosToolWorker {
         for (Path path : paths) {
             var stat = Files.readAttributes(path, BasicFileAttributes.class);
             if (stat.isDirectory()) {
-                roots.add(new Root(path, null));
+                roots.add(new Root(roots.size(), path, null));
             } else if (stat.isRegularFile() && path.toString().endsWith(".jar")) {
                 var archive = cache.get(path, stat);
                 if (archive == null) return null;
-                roots.add(new Root(path, archive.view(release)));
+                roots.add(new Root(roots.size(), path, archive.view(release)));
             } else return null;
         }
         return roots;
