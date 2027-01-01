@@ -22,6 +22,7 @@ import java.util.NoSuchElementException;
 import java.util.RandomAccess;
 import java.util.SequencedCollection;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
@@ -435,11 +436,138 @@ public final class ColFastPathTest {
         check(threw && !chmView.containsKey("bad2"), "sync chm keySet add UOE");
     }
 
+    private static void testGetOrDefaultAndPreSize() {
+        String def = "DEFAULT";
+        String alphaDup = new String(new char[]{'a', 'l', 'p', 'h', 'a'});
+        String betaDup = new String(new char[]{'b', 'e', 't', 'a'});
+        String uncached = new String(new char[]{'u', 'n', 'c', '1'});
+
+        // HashMap (constructed via (int, float) to exercise rt_Map_init_IF reserve)
+        Map<Object, String> hm = new HashMap<Object, String>(16, 0.75f);
+        check(def == hm.getOrDefault("missing", def), "hm empty god");
+        check(hm.getOrDefault("missing", null) == null, "hm empty god null def");
+        check(def == hm.getOrDefault(null, def), "hm empty god null key");
+        hm.put("alpha", "A");
+        hm.put("beta", null);
+        hm.put(null, "NIL");
+        check("A".equals(hm.getOrDefault("alpha", def)), "hm str id hit");
+        check("A".equals(hm.getOrDefault(alphaDup, def)), "hm str dup hit");
+        check(hm.getOrDefault("beta", def) == null, "hm str id null val");
+        check(hm.getOrDefault(betaDup, def) == null, "hm str dup null val");
+        check(def == hm.getOrDefault(uncached, def), "hm str uncached miss");
+        check("NIL".equals(hm.getOrDefault(null, def)), "hm null key hit");
+        hm.put(null, null);
+        check(hm.getOrDefault(null, def) == null, "hm null key null val");
+
+        // Hash collision with non-String key preceding real String & null value
+        Map<Object, String> coll = new HashMap<Object, String>();
+        CollidingKey ck = new CollidingKey("alpha");
+        coll.put(ck, "COLL");
+        check(def == coll.getOrDefault(alphaDup, def), "coll god str miss");
+        coll.put("alpha", null);
+        check(coll.getOrDefault(alphaDup, def) == null, "coll god str null val");
+        check("COLL".equals(coll.getOrDefault(new CollidingKey("alpha"), def)), "coll god obj hit");
+
+        // Re-entrant hashCode() clearing map
+        Map<Object, String> reent = new HashMap<Object, String>();
+        MutatingHashKey mk = new MutatingHashKey(reent, 77);
+        reent.put(mk, "V");
+        mk.clearOnHash = true;
+        check(def == reent.getOrDefault(mk, def), "reentrant god after clear");
+
+        // LinkedHashMap: insertion-order & access-order
+        LinkedHashMap<String, String> lhm = new LinkedHashMap<String, String>(8, 0.75f);
+        lhm.put("k1", "v1");
+        lhm.put("k2", null);
+        check("v1".equals(lhm.getOrDefault("k1", def)), "lhm hit");
+        check(lhm.getOrDefault("k2", def) == null, "lhm null val");
+        check(def == lhm.getOrDefault("k3", def), "lhm miss");
+
+        LinkedHashMap<String, String> lru = new LinkedHashMap<String, String>(8, 0.75f, true);
+        lru.put("a", "1");
+        lru.put("b", "2");
+        lru.put("c", null);
+        check(def == lru.getOrDefault("absent", def), "lru god miss");
+        check(Arrays.asList("a", "b", "c").equals(new ArrayList<String>(lru.keySet())), "lru miss keeps order");
+        check("1".equals(lru.getOrDefault("a", def)), "lru god hit");
+        check(Arrays.asList("b", "c", "a").equals(new ArrayList<String>(lru.keySet())), "lru hit moves to tail");
+        check(lru.getOrDefault("c", def) == null, "lru god null val");
+        check(Arrays.asList("b", "a", "c").equals(new ArrayList<String>(lru.keySet())), "lru null val moves to tail");
+
+        // IdentityHashMap: hit, identity miss, present null val, null key
+        Map<Object, String> ihm = new IdentityHashMap<Object, String>();
+        String i1 = new String(new char[]{'i', 'd'});
+        String i2 = new String(new char[]{'i', 'd'});
+        check(def == ihm.getOrDefault(i1, def), "ihm empty god");
+        ihm.put(i1, "I1");
+        ihm.put(i2, null);
+        ihm.put(null, "INIL");
+        check("I1".equals(ihm.getOrDefault(i1, def)), "ihm god hit");
+        check(ihm.getOrDefault(i2, def) == null, "ihm god null val");
+        check(def == ihm.getOrDefault(new String(new char[]{'i', 'd'}), def), "ihm god identity miss");
+        check("INIL".equals(ihm.getOrDefault(null, def)), "ihm god null key");
+        ihm.put(null, null);
+        check(ihm.getOrDefault(null, def) == null, "ihm god null key null val");
+
+        // ConcurrentHashMap: empty, identity hit, dup hit, collision, miss, null key NPE
+        ConcurrentHashMap<Object, String> chm = new ConcurrentHashMap<Object, String>();
+        check(def == chm.getOrDefault("x", def), "chm empty god");
+        boolean threw = false;
+        try { chm.getOrDefault(null, def); } catch (NullPointerException e) { threw = true; }
+        check(threw, "chm empty god null NPE");
+        chm.put("alpha", "CA");
+        chm.put(new CollidingKey("alpha"), "CC");
+        check("CA".equals(chm.getOrDefault("alpha", def)), "chm god str id");
+        check("CA".equals(chm.getOrDefault(alphaDup, def)), "chm god str dup");
+        check("CC".equals(chm.getOrDefault(new CollidingKey("alpha"), def)), "chm god coll dup");
+        check(def == chm.getOrDefault("missing", def), "chm god miss");
+        check(def == chm.getOrDefault(new CollidingKey("other"), def), "chm god obj miss");
+        threw = false;
+        try { chm.getOrDefault(null, def); } catch (NullPointerException e) { threw = true; }
+        check(threw, "chm god null NPE");
+
+        // TreeMap & synchronizedMap
+        Map<String, String> tm = new TreeMap<String, String>();
+        tm.put("t1", "T1");
+        tm.put("t2", null);
+        check("T1".equals(tm.getOrDefault("t1", def)), "tm god hit");
+        check(tm.getOrDefault("t2", def) == null, "tm god null val");
+        check(def == tm.getOrDefault("t3", def), "tm god miss");
+
+        Map<String, String> sm = Collections.synchronizedMap(new HashMap<String, String>());
+        sm.put("s1", "S1");
+        sm.put("s2", null);
+        check("S1".equals(sm.getOrDefault("s1", def)), "sm god hit");
+        check(sm.getOrDefault("s2", def) == null, "sm god null val");
+        check(def == sm.getOrDefault("s3", def), "sm god miss");
+
+        // Copy constructors & putAll into empty map/set (exercises pre-size path)
+        HashMap<String, Integer> big = new HashMap<String, Integer>();
+        for (int i = 0; i < 300; i++) big.put("bk" + i, i);
+        HashMap<String, Integer> bigCopy = new HashMap<String, Integer>(big);
+        check(bigCopy.size() == 300 && Integer.valueOf(299).equals(bigCopy.get("bk299")), "hm copy ctor");
+        ConcurrentHashMap<String, Integer> bigChm = new ConcurrentHashMap<String, Integer>(big);
+        HashMap<String, Integer> fromChm = new HashMap<String, Integer>(bigChm);
+        check(fromChm.size() == 300 && Integer.valueOf(42).equals(fromChm.get("bk42")), "hm from chm");
+        HashSet<String> hsSrc = new HashSet<String>(big.keySet());
+        HashSet<String> hsCopy = new HashSet<String>(hsSrc);
+        check(hsCopy.size() == 300 && hsCopy.contains("bk150"), "hs copy ctor");
+
+        // Invalid (cap, lf) arguments still throw IAE
+        threw = false;
+        try { new HashMap<String, String>(-1, 0.75f); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "hm neg cap IAE");
+        threw = false;
+        try { new HashMap<String, String>(16, Float.NaN); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "hm nan lf IAE");
+    }
+
     public static void main(String[] args) throws Exception {
         testListAndSequencedFastPaths();
         testCollectionAddSizeAndFastIter();
         testMapAndChmFastPaths();
         testIdentityAndKeySetFastPaths();
+        testGetOrDefaultAndPreSize();
         testGcPinningSites();
         System.out.println("COL_FAST_PATH_OK");
     }
