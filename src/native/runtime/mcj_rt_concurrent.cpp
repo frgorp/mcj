@@ -481,6 +481,55 @@ int32_t rt_Thread_holdsLock(McjObj* obj) {
     return mcj_monitor_is_held_by_current_thread(obj) ? 1 : 0;
 }
 
+namespace {
+std::atomic<bool> g_has_custom_ccl{false};
+std::mutex& ccl_mu() {
+    static std::mutex mu;
+    return mu;
+}
+std::unordered_map<int64_t, McjObj*>& ccl_map() {
+    static std::unordered_map<int64_t, McjObj*> m;
+    return m;
+}
+} // namespace
+
+McjObj* rt_Thread_getContextClassLoader(McjObj* self) {
+    mcj_check_null(self);
+    if (!g_has_custom_ccl.load(std::memory_order_acquire)) {
+        return rt_ClassLoader_getSystemClassLoader();
+    }
+    int64_t tid = rt_Thread_getId(self);
+    {
+        McjGcDeferGuard _gd;
+        std::lock_guard<std::mutex> lk(ccl_mu());
+        auto& m = ccl_map();
+        auto it = m.find(tid);
+        if (it != m.end()) return it->second; // preserves explicit null
+    }
+    return rt_ClassLoader_getSystemClassLoader();
+}
+
+void rt_Thread_setContextClassLoader(McjObj* self, McjObj* cl) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self), _kc(cl);
+    McjObj* sys = rt_ClassLoader_getSystemClassLoader();
+    int64_t tid = rt_Thread_getId(self);
+    if (cl == sys) {
+        if (!g_has_custom_ccl.load(std::memory_order_acquire)) return;
+        McjGcDeferGuard _gd;
+        std::lock_guard<std::mutex> lk(ccl_mu());
+        ccl_map().erase(tid);
+        return;
+    }
+    if (cl) mcj_gc_pin_object(cl);
+    {
+        McjGcDeferGuard _gd;
+        std::lock_guard<std::mutex> lk(ccl_mu());
+        ccl_map()[tid] = cl;
+        g_has_custom_ccl.store(true, std::memory_order_release);
+    }
+}
+
 // ===========================================================================
 // 2. java.lang.ThreadLocal
 // ===========================================================================

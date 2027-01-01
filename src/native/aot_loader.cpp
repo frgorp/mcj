@@ -329,6 +329,9 @@ struct JmodIndex {
             bool is_java_base = ends_with(archive_paths[i], "/java.base.jmod") ||
                                 ends_with(archive_paths[i], "\\java.base.jmod") ||
                                 archive_paths[i] == "java.base.jmod";
+            bool is_java_xml = ends_with(archive_paths[i], "/java.xml.jmod") ||
+                               ends_with(archive_paths[i], "\\java.xml.jmod") ||
+                               archive_paths[i] == "java.xml.jmod";
             const auto& ents = archives[i].entries();
             for (size_t ei = 0; ei < ents.size(); ++ei) {
                 const auto& e = ents[ei];
@@ -342,6 +345,17 @@ struct JmodIndex {
                         size_t sl = sv.rfind('/');
                         std::string pkg = (sl == std::string_view::npos) ? std::string() : std::string(sv.substr(0, sl));
                         pkg_resources[std::move(pkg)].emplace_back(std::string(sv), EntryRef{i, ei});
+                    } else if (is_java_xml && !starts_with(sv, "META-INF/")) {
+                        if (starts_with(sv, "jdk/xml/internal/jdkcatalog/")) {
+                            pkg_resources["jdk/xml/internal/jdkcatalog"].emplace_back(std::string(sv), EntryRef{i, ei});
+                        } else if (ends_with(sv, ".properties")) {
+                            size_t sl = sv.rfind('/');
+                            std::string_view base = (sl == std::string_view::npos) ? sv : sv.substr(sl + 1);
+                            if (base.find('_') == std::string_view::npos) {
+                                std::string pkg = (sl == std::string_view::npos) ? std::string() : std::string(sv.substr(0, sl));
+                                pkg_resources[std::move(pkg)].emplace_back(std::string(sv), EntryRef{i, ei});
+                            }
+                        }
                     }
                     continue;
                 }
@@ -552,22 +566,23 @@ struct LoaderState {
         size_t idx = loaded_classes.size();
         class_index.emplace(pc.name, idx);
         if (opts.embed_resources && !jmod_index->pkg_resources.empty()) {
-            size_t sl = pc.name.rfind('/');
-            std::string pkg = (sl == std::string::npos) ? std::string() : pc.name.substr(0, sl);
-            if (jmod_res_pkgs.insert(pkg).second) {
+            auto emit_pkg_res = [&](const std::string& pkg) {
+                if (!jmod_res_pkgs.insert(pkg).second) return;
                 auto rit = jmod_index->pkg_resources.find(pkg);
-                if (rit != jmod_index->pkg_resources.end()) {
-                    for (const auto& [rpath, ref] : rit->second) {
-                        if (seen_resources.count(rpath)) continue;
-                        const auto& za = jmod_index->archives[ref.archive_idx];
-                        std::vector<uint8_t> raw;
-                        if (za.extract_entry(za.entries()[ref.entry_idx], raw) &&
-                            seen_resources.insert(rpath).second) {
-                            out.resources.push_back({rpath, std::move(raw)});
-                        }
+                if (rit == jmod_index->pkg_resources.end()) return;
+                for (const auto& [rpath, ref] : rit->second) {
+                    if (seen_resources.count(rpath)) continue;
+                    const auto& za = jmod_index->archives[ref.archive_idx];
+                    std::vector<uint8_t> raw;
+                    if (za.extract_entry(za.entries()[ref.entry_idx], raw) &&
+                        seen_resources.insert(rpath).second) {
+                        out.resources.push_back({rpath, std::move(raw)});
                     }
                 }
-            }
+            };
+            size_t sl = pc.name.rfind('/');
+            emit_pkg_res((sl == std::string::npos) ? std::string() : pc.name.substr(0, sl));
+            if (pc.name == "jdk/xml/internal/JdkCatalog") emit_pkg_res("jdk/xml/internal/jdkcatalog");
         }
         loaded_classes.push_back({std::move(pc), /*is_primary=*/false, /*from_jmod=*/true});
         return &loaded_classes[idx].cls;

@@ -3689,7 +3689,9 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_OptionalLong, MCJ_CID_OPTIONAL_LONG, "ja
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_OptionalDouble, MCJ_CID_OPTIONAL_DOUBLE, "java/util/OptionalDouble", "java.util.OptionalDouble", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Random, MCJ_CID_RANDOM, "java/util/Random", "java.util.Random", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjRandom), nullptr, mcj_new_Random);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_BitSet, MCJ_CID_BITSET, "java/util/BitSet", "java.util.BitSet", MCJ_ACC_PUBLIC | MCJ_CLS_CLONEABLE, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_BitSet);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_StringTokenizer, MCJ_CID_STRING_TOKENIZER, "java/util/StringTokenizer", "java.util.StringTokenizer", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_StringTokenizer);
+extern const McjClassInfo MCJ_CLS_java_util_Enumeration;
+static const McjClassInfo* const kIfEnumeration[] = { &MCJ_CLS_java_util_Enumeration };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_StringTokenizer, MCJ_CID_STRING_TOKENIZER, "java/util/StringTokenizer", "java.util.StringTokenizer", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfEnumeration, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_StringTokenizer);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_StringJoiner, MCJ_CID_STRING_JOINER, "java/util/StringJoiner", "java.util.StringJoiner", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_StringJoiner);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_UUID, MCJ_CID_UUID, "java/util/UUID", "java.util.UUID", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_UUID);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Base64, MCJ_CID_BASE64, "java/util/Base64", "java.util.Base64", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
@@ -3716,6 +3718,7 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_function_BinaryOperator, MCJ_CID_BINARY_
 
 // I/O & NIO
 static const McjClassInfo* const kIfCloseable[] = { &MCJ_CLS_java_io_Closeable };
+static const McjClassInfo* const kIfReader[] = { &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_lang_Readable };
 static const McjClassInfo* const kIfOS[] = { &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_io_Flushable };
 static const McjClassInfo* const kIfWriter[] = { &MCJ_CLS_java_io_Closeable, &MCJ_CLS_java_io_Flushable, &MCJ_CLS_java_lang_Appendable };
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_InputStream, MCJ_CID_INPUTSTREAM, "java/io/InputStream", "java.io.InputStream", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCloseable, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjInputStream), nullptr, nullptr);
@@ -3731,7 +3734,7 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_BufferedOutputStream, MCJ_CID_BUFFERED_OUT
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_DataInputStream, MCJ_CID_DATA_INPUTSTREAM, "java/io/DataInputStream", "java.io.DataInputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterInputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterInputStream), nullptr, mcj_new_DataInputStream);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_DataOutputStream, MCJ_CID_DATA_OUTPUTSTREAM, "java/io/DataOutputStream", "java.io.DataOutputStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterOutputStream, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFilterOutputStream), nullptr, mcj_new_DataOutputStream);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_PrintStream, MCJ_CID_PRINTSTREAM, "java/io/PrintStream", "java.io.PrintStream", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_FilterOutputStream, kIfWriter, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjPrintStream), nullptr, mcj_new_PrintStream);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Reader, MCJ_CID_READER, "java/io/Reader", "java.io.Reader", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCloseable, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Reader, MCJ_CID_READER, "java/io/Reader", "java.io.Reader", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfReader, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_Writer, MCJ_CID_WRITER, "java/io/Writer", "java.io.Writer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfWriter, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjWriter), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_InputStreamReader, MCJ_CID_INPUTSTREAM_READER, "java/io/InputStreamReader", "java.io.InputStreamReader", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Reader, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjReader), nullptr, mcj_new_InputStreamReader);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_OutputStreamWriter, MCJ_CID_OUTPUTSTREAM_WRITER, "java/io/OutputStreamWriter", "java.io.OutputStreamWriter", MCJ_ACC_PUBLIC, &MCJ_CLS_java_io_Writer, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjWriter), nullptr, mcj_new_OutputStreamWriter);
@@ -4341,6 +4344,10 @@ struct ClassRegistry {
             &MCJ_CLS_javax_tools_ToolProvider,
             &MCJ_CLS_java_util_jar_JarFile,
             &MCJ_CLS_java_lang_reflect_TypeVariable,
+            // cls_ids 635..637 defined in mcj_rt_io.cpp
+            &MCJ_CLS_java_net_URLConnection,
+            &MCJ_CLS_java_net_HttpURLConnection,
+            &MCJ_CLS_java_lang_Readable,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }

@@ -3375,14 +3375,27 @@ McjObj* make_resource_url(const std::string& resource_path) {
 McjObj* make_stream_from_list(McjObj* list);
 } // namespace mcj_rt_internal
 
+static std::string file_uri_to_path(const std::string& spec);
+static std::string url_resource_path_from_spec(const std::string& spec) {
+    if (spec.rfind("mcj-resource:/", 0) == 0) return spec.substr(14);
+    return "";
+}
+
 McjObj* rt_URL_openStream(McjObj* self) {
     auto* u = static_cast<McjUrlObj*>(mcj_check_null(self));
-    if (!u->resource_path.empty()) {
-        if (McjObj* is = rt_ClassLoader_getSystemResourceAsStream(mcj_str_from_utf8(u->resource_path))) return is;
+    std::string rp = !u->resource_path.empty() ? u->resource_path : url_resource_path_from_spec(u->spec);
+    if (!rp.empty()) {
+        if (McjObj* is = rt_ClassLoader_getSystemResourceAsStream(mcj_str_from_utf8(rp))) return is;
+        mcj_throw_fnfe(u->spec.c_str());
     }
-    if (u->spec.rfind("file://", 0) == 0) {
+    if (u->spec.rfind("mcj-resource:", 0) == 0) {
+        mcj_throw_fnfe(u->spec.c_str());
+    }
+    std::string fp = file_uri_to_path(u->spec);
+    if (!fp.empty()) {
         McjObj* fis = mcj_new_FileInputStream();
-        rt_FIS_init_S(fis, mcj_str_from_utf8(u->spec.substr(7)));
+        McjGcKeep _kfis(fis);
+        rt_FIS_init_S(fis, mcj_str_from_utf8(fp));
         return fis;
     }
     mcj_throw_fnfe(u->spec.c_str());
@@ -4649,9 +4662,73 @@ McjObj* rt_Path_of_URI(McjObj* uri_obj) {
 McjObj* rt_URI_create(McjObj* s) {
     return mcj_alloc<McjUriObj>(static_cast<McjString*>(mcj_check_null(s))->to_utf8());
 }
+[[noreturn]] static void throw_malformed_url(const std::string& msg) {
+    if (const McjClassInfo* ci = mcj_find_class_info("java/net/MalformedURLException")) {
+        if (ci->new_instance_fn) {
+            McjString* ms = mcj_str_from_utf8(msg);
+            McjGcKeep _km(ms);
+            McjObj* ex = ci->new_instance_fn();
+            McjGcKeep _ke(ex);
+            rt_Throwable_init_S(ex, ms);
+            mcj_throw(ex);
+        }
+    }
+    mcj_throw_ioe(msg.c_str());
+}
+static std::string resolve_uri_spec(const std::string& base, const std::string& rel) {
+    if (rel.empty()) return base;
+    if (uri_scheme_colon(rel) != std::string::npos) return rel;
+    size_t bc = uri_scheme_colon(base);
+    if (bc == std::string::npos) return rel;
+    if (rel[0] == '/') {
+        size_t after = bc + 1;
+        if (base.compare(after, 2, "//") == 0) {
+            size_t ps = base.find('/', after + 2);
+            return (ps == std::string::npos ? base : base.substr(0, ps)) + rel;
+        }
+        return base.substr(0, after) + rel;
+    }
+    size_t qf = base.find_first_of("?#");
+    std::string bno = (qf == std::string::npos) ? base : base.substr(0, qf);
+    size_t sl = bno.rfind('/');
+    if (sl == std::string::npos || sl < bc) return base.substr(0, bc + 1) + rel;
+    return bno.substr(0, sl + 1) + rel;
+}
+static void url_validate_and_set(McjUrlObj* u, const std::string& sp) {
+    size_t c = uri_scheme_colon(sp);
+    if (c == std::string::npos) throw_malformed_url("no protocol: " + sp);
+    std::string proto = sp.substr(0, c);
+    for (char& ch : proto) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (proto != "mcj-resource" && proto != "file" && proto != "jar" &&
+        proto != "jrt" && proto != "http" && proto != "https") {
+        throw_malformed_url("unknown protocol: " + proto);
+    }
+    u->spec = sp;
+    u->resource_path = url_resource_path_from_spec(sp);
+}
+McjObj* mcj_new_URL() { return mcj_alloc<McjUrlObj>("", ""); }
+void rt_URL_init_S(McjObj* self, McjObj* s) {
+    auto* u = static_cast<McjUrlObj*>(mcj_check_null(self));
+    if (!s) throw_malformed_url("null");
+    url_validate_and_set(u, static_cast<McjString*>(s)->to_utf8());
+}
+void rt_URL_init_US(McjObj* self, McjObj* ctx, McjObj* s) {
+    auto* u = static_cast<McjUrlObj*>(mcj_check_null(self));
+    if (!s) throw_malformed_url("null");
+    std::string sp = static_cast<McjString*>(s)->to_utf8();
+    if (ctx && uri_scheme_colon(sp) == std::string::npos) {
+        sp = resolve_uri_spec(static_cast<McjUrlObj*>(ctx)->spec, sp);
+    }
+    url_validate_and_set(u, sp);
+}
+McjObj* rt_URI_resolve_U(McjObj* self, McjObj* other) {
+    auto* u = static_cast<McjUriObj*>(mcj_check_null(self));
+    auto* o = static_cast<McjUriObj*>(mcj_check_null(other));
+    return mcj_alloc<McjUriObj>(resolve_uri_spec(u->spec, o->spec));
+}
 McjObj* rt_URI_toURL(McjObj* self) {
     auto* u = static_cast<McjUriObj*>(mcj_check_null(self));
-    return mcj_alloc<McjUrlObj>(u->spec, "");
+    return mcj_alloc<McjUrlObj>(u->spec, url_resource_path_from_spec(u->spec));
 }
 McjObj* rt_URI_getPath(McjObj* self) {
     auto* u = static_cast<McjUriObj*>(mcj_check_null(self));
@@ -5979,3 +6056,109 @@ const McjClassInfo MCJ_CLS_sun_nio_fs_DefaultFileSystemProvider = {
     nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
     sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
 };
+
+namespace {
+struct McjUrlConnObj : McjObj {
+    McjUrlObj* url = nullptr;
+    explicit McjUrlConnObj(McjUrlObj* u) : McjObj(&MCJ_CLS_java_net_URLConnection), url(u) {}
+    void mcj_trace(McjGcVisitor& v) override { v.visit(url); }
+};
+McjUrlConnObj* as_url_conn(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass != &MCJ_CLS_java_net_URLConnection) {
+        mcj_throw_uoe("Unsupported URLConnection subclass");
+    }
+    return static_cast<McjUrlConnObj*>(self);
+}
+} // namespace
+
+const McjClassInfo MCJ_CLS_java_net_URLConnection = {
+    635, "java/net/URLConnection", "java.net.URLConnection",
+    MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjUrlConnObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_java_net_HttpURLConnection = {
+    636, "java/net/HttpURLConnection", "java.net.HttpURLConnection",
+    MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_net_URLConnection,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjUrlConnObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_java_lang_Readable = {
+    637, "java/lang/Readable", "java.lang.Readable",
+    MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    0, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+
+McjObj* rt_URL_getHost(McjObj* self) {
+    auto* u = static_cast<McjUrlObj*>(mcj_check_null(self));
+    size_t c = uri_scheme_colon(u->spec);
+    if (c == std::string::npos || u->spec.compare(c + 1, 2, "//") != 0) return mcj_str_from_utf8("");
+    size_t start = c + 3;
+    size_t end = u->spec.find_first_of(":/?#", start);
+    if (end == std::string::npos) end = u->spec.size();
+    return mcj_str_from_utf8(u->spec.substr(start, end - start));
+}
+McjObj* rt_URL_openConnection(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass != &MCJ_CLS_java_net_URL) mcj_throw_uoe("Unsupported URL subclass");
+    McjGcKeep _ks(self);
+    return mcj_alloc<McjUrlConnObj>(static_cast<McjUrlObj*>(self));
+}
+McjObj* rt_URLConnection_getURL(McjObj* self) { return as_url_conn(self)->url; }
+McjObj* rt_URLConnection_getInputStream(McjObj* self) {
+    return rt_URL_openStream(as_url_conn(self)->url);
+}
+McjObj* rt_URLConnection_getOutputStream(McjObj* self) {
+    as_url_conn(self);
+    mcj_throw_ioe("protocol doesn't support output");
+}
+void rt_URLConnection_connect(McjObj* self) { as_url_conn(self); }
+void rt_URLConnection_setDoInput(McjObj* self, int32_t) { as_url_conn(self); }
+void rt_URLConnection_setDoOutput(McjObj* self, int32_t) { as_url_conn(self); }
+void rt_URLConnection_setUseCaches(McjObj* self, int32_t) { as_url_conn(self); }
+void rt_URLConnection_setRequestProperty(McjObj* self, McjObj*, McjObj*) { as_url_conn(self); }
+McjObj* rt_URLConnection_getContentType(McjObj* self) { as_url_conn(self); return nullptr; }
+McjObj* rt_URLConnection_getContentEncoding(McjObj* self) { as_url_conn(self); return nullptr; }
+int32_t rt_URLConnection_getContentLength(McjObj* self) { as_url_conn(self); return -1; }
+McjObj* rt_URLConnection_getHeaderField_S(McjObj* self, McjObj*) { as_url_conn(self); return nullptr; }
+void rt_HttpURLConnection_setRequestMethod(McjObj* self, McjObj*) { as_url_conn(self); }
+void rt_HttpURLConnection_setInstanceFollowRedirects(McjObj* self, int32_t) { as_url_conn(self); }
+int32_t rt_HttpURLConnection_getResponseCode(McjObj* self) {
+    as_url_conn(self);
+    mcj_throw_ioe("HTTP URLConnection unsupported in standalone AOT");
+}
+
+namespace {
+struct McjObjectStreamFieldObj : McjObj {
+    McjObj* name = nullptr;
+    McjObj* type = nullptr;
+    bool unshared = false;
+    McjObjectStreamFieldObj() : McjObj(&MCJ_CLS_java_io_ObjectStreamField) {}
+    void mcj_trace(McjGcVisitor& v) override { v.visit(name); v.visit(type); }
+};
+McjObjectStreamFieldObj* as_osf(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass != &MCJ_CLS_java_io_ObjectStreamField) {
+        mcj_throw_uoe("Unsupported ObjectStreamField subclass");
+    }
+    return static_cast<McjObjectStreamFieldObj*>(self);
+}
+} // namespace
+
+McjObj* mcj_new_ObjectStreamField() { return mcj_alloc<McjObjectStreamFieldObj>(); }
+void rt_ObjectStreamField_init_SCZ(McjObj* self, McjObj* name, McjObj* type, int32_t unshared) {
+    auto* f = as_osf(self);
+    mcj_check_null(name);
+    mcj_check_null(type);
+    f->name = name;
+    f->type = type;
+    f->unshared = (unshared != 0);
+}
+void rt_ObjectStreamField_init_SC(McjObj* self, McjObj* name, McjObj* type) {
+    rt_ObjectStreamField_init_SCZ(self, name, type, 0);
+}
+McjObj* rt_ObjectStreamField_getName(McjObj* self) { return as_osf(self)->name; }
+McjObj* rt_ObjectStreamField_getType(McjObj* self) { return as_osf(self)->type; }
+int32_t rt_ObjectStreamField_isUnshared(McjObj* self) { return as_osf(self)->unshared ? 1 : 0; }

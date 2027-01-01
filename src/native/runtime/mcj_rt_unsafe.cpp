@@ -2606,6 +2606,19 @@ struct McjEqualPredicateObj : McjObj {
     void mcj_trace(McjGcVisitor& v) override { v.visit(target); }
 };
 
+struct McjNullsComparatorObj : McjObj {
+    McjObj* real = nullptr;
+    bool null_first = true;
+    McjNullsComparatorObj(McjObj* r, bool nf)
+        : McjObj(&MCJ_CLS_java_util_Comparator), real(r), null_first(nf) {}
+    int32_t j_compare(McjObj* a, McjObj* b) override {
+        if (a == nullptr) return (b == nullptr) ? 0 : (null_first ? -1 : 1);
+        if (b == nullptr) return null_first ? 1 : -1;
+        return real ? real->j_compare(a, b) : 0;
+    }
+    void mcj_trace(McjGcVisitor& v) override { v.visit(real); }
+};
+
 struct McjPatternPredicateObj : McjObj {
     McjObj* pat = nullptr;
     bool full_match = false;
@@ -2706,6 +2719,14 @@ extern "C" {
 McjObj* rt_Predicate_isEqual(McjObj* target) {
     McjGcKeep _kt(target);
     return mcj_alloc<McjEqualPredicateObj>(target);
+}
+McjObj* rt_Comparator_nullsFirst(McjObj* cmp) {
+    McjGcKeep _kc(cmp);
+    return mcj_alloc<McjNullsComparatorObj>(cmp, true);
+}
+McjObj* rt_Comparator_nullsLast(McjObj* cmp) {
+    McjGcKeep _kc(cmp);
+    return mcj_alloc<McjNullsComparatorObj>(cmp, false);
 }
 McjObj* rt_Pattern_asPredicate(McjObj* self) {
     mcj_check_null(self); McjGcKeep _ks(self);

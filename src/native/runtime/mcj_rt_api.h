@@ -3553,6 +3553,37 @@ McjObj* rt_Pattern_asMatchPredicate(McjObj* self);
 McjObj* rt_Pattern_splitAsStream(McjObj* self, McjObj* input);
 int64_t rt_Spliterator_getExactSizeIfKnown(McjObj* self);
 McjObj* rt_Spliterator_getComparator(McjObj* self);
+McjObj* rt_Thread_getContextClassLoader(McjObj* self);
+void rt_Thread_setContextClassLoader(McjObj* self, McjObj* cl);
+McjObj* mcj_new_URL();
+void rt_URL_init_S(McjObj* self, McjObj* s);
+void rt_URL_init_US(McjObj* self, McjObj* ctx, McjObj* s);
+McjObj* rt_URI_resolve_U(McjObj* self, McjObj* other);
+McjObj* rt_URL_getHost(McjObj* self);
+McjObj* rt_URL_openConnection(McjObj* self);
+McjObj* rt_URLConnection_getURL(McjObj* self);
+McjObj* rt_URLConnection_getInputStream(McjObj* self);
+McjObj* rt_URLConnection_getOutputStream(McjObj* self);
+void rt_URLConnection_connect(McjObj* self);
+void rt_URLConnection_setDoInput(McjObj* self, int32_t v);
+void rt_URLConnection_setDoOutput(McjObj* self, int32_t v);
+void rt_URLConnection_setUseCaches(McjObj* self, int32_t v);
+void rt_URLConnection_setRequestProperty(McjObj* self, McjObj* k, McjObj* v);
+McjObj* rt_URLConnection_getContentType(McjObj* self);
+McjObj* rt_URLConnection_getContentEncoding(McjObj* self);
+int32_t rt_URLConnection_getContentLength(McjObj* self);
+McjObj* rt_URLConnection_getHeaderField_S(McjObj* self, McjObj* name);
+void rt_HttpURLConnection_setRequestMethod(McjObj* self, McjObj* m);
+void rt_HttpURLConnection_setInstanceFollowRedirects(McjObj* self, int32_t v);
+int32_t rt_HttpURLConnection_getResponseCode(McjObj* self);
+McjObj* mcj_new_ObjectStreamField();
+void rt_ObjectStreamField_init_SC(McjObj* self, McjObj* name, McjObj* type);
+void rt_ObjectStreamField_init_SCZ(McjObj* self, McjObj* name, McjObj* type, int32_t unshared);
+McjObj* rt_ObjectStreamField_getName(McjObj* self);
+McjObj* rt_ObjectStreamField_getType(McjObj* self);
+int32_t rt_ObjectStreamField_isUnshared(McjObj* self);
+McjObj* rt_Comparator_nullsFirst(McjObj* cmp);
+McjObj* rt_Comparator_nullsLast(McjObj* cmp);
 
 #ifdef __cplusplus
 } // extern "C"
@@ -3615,4 +3646,7 @@ extern const McjClassInfo MCJ_CLS_jdk_internal_misc_UnsafeConstants;
 extern const McjClassInfo MCJ_CLS_javax_tools_ToolProvider;
 extern const McjClassInfo MCJ_CLS_java_util_jar_JarFile;
 extern const McjClassInfo MCJ_CLS_java_lang_reflect_TypeVariable;
+extern const McjClassInfo MCJ_CLS_java_net_URLConnection;
+extern const McjClassInfo MCJ_CLS_java_net_HttpURLConnection;
+extern const McjClassInfo MCJ_CLS_java_lang_Readable;
 #endif
