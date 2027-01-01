@@ -497,6 +497,51 @@ void vh_check_slot(const McjVarHandleObj* vh, VhSlot slot) {
     if (!ok) throw_wrong_method_type("VarHandle access mode type mismatch");
 }
 
+// Widening checks for @PolymorphicSignature VarHandle access modes (JLS 5.1.2 /
+// MethodHandle.asType). Note: mcj_rt_builtins.def collapses Z/B/C/S/I call-site
+// descriptors onto the same int32_t entry points (B/S sign-extended, C zero-extended
+// per JVMS), so static_cast<int64_t>(x) preserves numeric values; rejecting boolean-to-
+// numeric or sub-word narrowing at those sites requires splitting the builtin entries.
+void vh_check_store_i32(const McjVarHandleObj* vh) {
+    switch (vh->prim_kind) {
+        case MCJ_PRIM_BOOL:
+        case MCJ_PRIM_BYTE:
+        case MCJ_PRIM_CHAR:
+        case MCJ_PRIM_SHORT:
+        case MCJ_PRIM_INT:
+        case MCJ_PRIM_LONG:
+        case MCJ_PRIM_FLOAT:
+        case MCJ_PRIM_DOUBLE:
+            return;
+        default:
+            throw_wrong_method_type("VarHandle access mode type mismatch");
+    }
+}
+
+void vh_check_store_i64(const McjVarHandleObj* vh) {
+    switch (vh->prim_kind) {
+        case MCJ_PRIM_LONG:
+        case MCJ_PRIM_FLOAT:
+        case MCJ_PRIM_DOUBLE:
+            return;
+        default:
+            throw_wrong_method_type("VarHandle access mode type mismatch");
+    }
+}
+
+void vh_check_load_as_i64(const McjVarHandleObj* vh) {
+    switch (vh->prim_kind) {
+        case MCJ_PRIM_BYTE:
+        case MCJ_PRIM_CHAR:
+        case MCJ_PRIM_SHORT:
+        case MCJ_PRIM_INT:
+        case MCJ_PRIM_LONG:
+            return;
+        default:
+            throw_wrong_method_type("VarHandle access mode type mismatch");
+    }
+}
+
 void vh_check_prim(const McjVarHandleObj* vh, uint8_t expected, const char* msg) {
     if (vh->prim_kind != expected) throw_wrong_method_type(msg);
 }
@@ -692,13 +737,58 @@ void vh_store_i64(McjVarHandleObj* vh, uint8_t* p, int64_t v, int mo) {
     __atomic_store_n(reinterpret_cast<int64_t*>(p), v, mo);
 }
 
+void vh_store_from_i32(McjVarHandleObj* vh, uint8_t* p, int32_t v, int mo) {
+    if (vh->prim_kind == MCJ_PRIM_LONG) {
+        vh_store_i64(vh, p, static_cast<int64_t>(v), mo);
+        return;
+    }
+    if (vh->prim_kind == MCJ_PRIM_FLOAT) {
+        float f = static_cast<float>(v);
+        int32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        vh_store_i32(vh, p, bits, mo);
+        return;
+    }
+    if (vh->prim_kind == MCJ_PRIM_DOUBLE) {
+        double d = static_cast<double>(v);
+        int64_t bits = 0;
+        std::memcpy(&bits, &d, sizeof(bits));
+        vh_store_i64(vh, p, bits, mo);
+        return;
+    }
+    vh_store_i32(vh, p, v, mo);
+}
+
+void vh_store_from_i64(McjVarHandleObj* vh, uint8_t* p, int64_t v, int mo) {
+    if (vh->prim_kind == MCJ_PRIM_FLOAT) {
+        float f = static_cast<float>(v);
+        int32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        vh_store_i32(vh, p, bits, mo);
+        return;
+    }
+    if (vh->prim_kind == MCJ_PRIM_DOUBLE) {
+        double d = static_cast<double>(v);
+        int64_t bits = 0;
+        std::memcpy(&bits, &d, sizeof(bits));
+        vh_store_i64(vh, p, bits, mo);
+        return;
+    }
+    vh_store_i64(vh, p, v, mo);
+}
+
+int64_t vh_load_as_i64(McjVarHandleObj* vh, uint8_t* p, int mo) {
+    if (vh->prim_kind == MCJ_PRIM_LONG) return vh_load_i64(vh, p, mo);
+    return static_cast<int64_t>(vh_load_i32(vh, p, mo));
+}
+
 void vh_check_array_store(McjVarHandleObj* vh, McjObj* arr, McjObj* val) {
     if (!val || !arr->klass || arr->klass->array_dims == 0) return;
     if (vh->value_type && vh->value_type != &MCJ_CLS_java_lang_Object &&
         !mcj_instanceof(val, vh->value_type)) {
         mcj_throw_class_cast(val->klass, vh->value_type);
     }
-    if (arr->klass->array_dims == 1 && arr->klass->component_type &&
+    if (arr->klass->component_type &&
         arr->klass->component_type != &MCJ_CLS_java_lang_Object) {
         if (!mcj_instanceof(val, arr->klass->component_type)) {
             mcj_throw_array_store(val->klass, arr->klass->component_type);
@@ -1314,7 +1404,7 @@ McjObj* rt_MethodHandles_arrayElementVarHandle(McjObj* arr_cls_obj) {
     vh->prim_kind = comp ? comp->prim_kind : MCJ_PRIM_REF;
     vh->scale = prim_scale(vh->prim_kind);
     vh->owner = ci;
-    vh->value_type = comp;
+    vh->value_type = ci->component_type ? ci->component_type : &MCJ_CLS_java_lang_Object;
     return vh;
 }
 
@@ -1512,22 +1602,22 @@ void rt_VarHandle_releaseFence() { __atomic_thread_fence(__ATOMIC_RELEASE); }
 
 #define DEF_VH_GET_SET(suffix, mo_load, mo_store)                                                              \
     int32_t rt_VH_get_##suffix##_I0(McjObj* s) { auto* v = as_vh(s); McjGcKeep _ks(s); vh_check_slot(v, VhSlot::INT); return vh_load_i32(v, vh_static_ptr(v), mo_load); } \
-    int64_t rt_VH_get_##suffix##_J0(McjObj* s) { auto* v = as_vh(s); McjGcKeep _ks(s); vh_check_slot(v, VhSlot::LONG); return vh_load_i64(v, vh_static_ptr(v), mo_load); } \
+    int64_t rt_VH_get_##suffix##_J0(McjObj* s) { auto* v = as_vh(s); McjGcKeep _ks(s); vh_check_load_as_i64(v); return vh_load_as_i64(v, vh_static_ptr(v), mo_load); } \
     McjObj* rt_VH_get_##suffix##_L0(McjObj* s) { auto* v = as_vh(s); McjGcKeep _ks(s); vh_check_slot(v, VhSlot::REF); return reinterpret_cast<McjObj*>(__atomic_load_n(reinterpret_cast<uintptr_t*>(vh_static_ptr(v)), mo_load)); } \
     int32_t rt_VH_get_##suffix##_LI(McjObj* s, McjObj* o) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::INT); return vh_load_i32(v, vh_instance_ptr(v, o), mo_load); } \
-    int64_t rt_VH_get_##suffix##_LJ(McjObj* s, McjObj* o) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::LONG); return vh_load_i64(v, vh_instance_ptr(v, o), mo_load); } \
+    int64_t rt_VH_get_##suffix##_LJ(McjObj* s, McjObj* o) { auto* v = as_vh(s); vh_check_load_as_i64(v); return vh_load_as_i64(v, vh_instance_ptr(v, o), mo_load); } \
     McjObj* rt_VH_get_##suffix##_LL(McjObj* s, McjObj* o) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::REF); return reinterpret_cast<McjObj*>(__atomic_load_n(reinterpret_cast<uintptr_t*>(vh_instance_ptr(v, o)), mo_load)); } \
     int32_t rt_VH_get_##suffix##_LII(McjObj* s, McjObj* a, int32_t i) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::INT); return vh_load_i32(v, vh_array_ptr(v, a, i), mo_load); } \
-    int64_t rt_VH_get_##suffix##_LIJ(McjObj* s, McjObj* a, int32_t i) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::LONG); return vh_load_i64(v, vh_array_ptr(v, a, i), mo_load); } \
+    int64_t rt_VH_get_##suffix##_LIJ(McjObj* s, McjObj* a, int32_t i) { auto* v = as_vh(s); vh_check_load_as_i64(v); return vh_load_as_i64(v, vh_array_ptr(v, a, i), mo_load); } \
     McjObj* rt_VH_get_##suffix##_LIL(McjObj* s, McjObj* a, int32_t i) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::REF); return reinterpret_cast<McjObj*>(__atomic_load_n(reinterpret_cast<uintptr_t*>(vh_array_ptr(v, a, i)), mo_load)); } \
-    void rt_VH_set_##suffix##_I0(McjObj* s, int32_t x) { auto* v = as_vh(s); McjGcKeep _ks(s); vh_check_slot(v, VhSlot::INT); vh_check_writable(v); vh_store_i32(v, vh_static_ptr(v), x, mo_store); } \
-    void rt_VH_set_##suffix##_J0(McjObj* s, int64_t x) { auto* v = as_vh(s); McjGcKeep _ks(s); vh_check_slot(v, VhSlot::LONG); vh_check_writable(v); vh_store_i64(v, vh_static_ptr(v), x, mo_store); } \
+    void rt_VH_set_##suffix##_I0(McjObj* s, int32_t x) { auto* v = as_vh(s); McjGcKeep _ks(s); vh_check_store_i32(v); vh_check_writable(v); vh_store_from_i32(v, vh_static_ptr(v), x, mo_store); } \
+    void rt_VH_set_##suffix##_J0(McjObj* s, int64_t x) { auto* v = as_vh(s); McjGcKeep _ks(s); vh_check_store_i64(v); vh_check_writable(v); vh_store_from_i64(v, vh_static_ptr(v), x, mo_store); } \
     void rt_VH_set_##suffix##_L0(McjObj* s, McjObj* x) { auto* v = as_vh(s); McjGcKeep _ks(s), _kx(x); vh_check_slot(v, VhSlot::REF); vh_check_writable(v); vh_check_field_store(v, x); __atomic_store_n(reinterpret_cast<uintptr_t*>(vh_static_ptr(v)), reinterpret_cast<uintptr_t>(x), mo_store); } \
-    void rt_VH_set_##suffix##_LI(McjObj* s, McjObj* o, int32_t x) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::INT); vh_check_writable(v); vh_store_i32(v, vh_instance_ptr(v, o), x, mo_store); } \
-    void rt_VH_set_##suffix##_LJ(McjObj* s, McjObj* o, int64_t x) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::LONG); vh_check_writable(v); vh_store_i64(v, vh_instance_ptr(v, o), x, mo_store); } \
+    void rt_VH_set_##suffix##_LI(McjObj* s, McjObj* o, int32_t x) { auto* v = as_vh(s); vh_check_store_i32(v); vh_check_writable(v); vh_store_from_i32(v, vh_instance_ptr(v, o), x, mo_store); } \
+    void rt_VH_set_##suffix##_LJ(McjObj* s, McjObj* o, int64_t x) { auto* v = as_vh(s); vh_check_store_i64(v); vh_check_writable(v); vh_store_from_i64(v, vh_instance_ptr(v, o), x, mo_store); } \
     void rt_VH_set_##suffix##_LL(McjObj* s, McjObj* o, McjObj* x) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::REF); vh_check_writable(v); uint8_t* p = vh_instance_ptr(v, o); vh_check_field_store(v, x); __atomic_store_n(reinterpret_cast<uintptr_t*>(p), reinterpret_cast<uintptr_t>(x), mo_store); } \
-    void rt_VH_set_##suffix##_LII(McjObj* s, McjObj* a, int32_t i, int32_t x) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::INT); vh_store_i32(v, vh_array_ptr(v, a, i), x, mo_store); } \
-    void rt_VH_set_##suffix##_LIJ(McjObj* s, McjObj* a, int32_t i, int64_t x) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::LONG); vh_store_i64(v, vh_array_ptr(v, a, i), x, mo_store); } \
+    void rt_VH_set_##suffix##_LII(McjObj* s, McjObj* a, int32_t i, int32_t x) { auto* v = as_vh(s); vh_check_store_i32(v); vh_store_from_i32(v, vh_array_ptr(v, a, i), x, mo_store); } \
+    void rt_VH_set_##suffix##_LIJ(McjObj* s, McjObj* a, int32_t i, int64_t x) { auto* v = as_vh(s); vh_check_store_i64(v); vh_store_from_i64(v, vh_array_ptr(v, a, i), x, mo_store); } \
     void rt_VH_set_##suffix##_LIL(McjObj* s, McjObj* a, int32_t i, McjObj* x) { auto* v = as_vh(s); vh_check_slot(v, VhSlot::REF); uint8_t* p = vh_array_ptr(v, a, i); vh_check_array_store(v, a, x); __atomic_store_n(reinterpret_cast<uintptr_t*>(p), reinterpret_cast<uintptr_t>(x), mo_store); }
 
 DEF_VH_GET_SET(plain, __ATOMIC_RELAXED, __ATOMIC_RELAXED)
@@ -1537,6 +1627,13 @@ DEF_VH_GET_SET(vol, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
 
 int32_t rt_VH_cas_II(McjObj* s, int32_t e, int32_t x) {
     auto* v = as_vh(s); McjGcKeep _ks(s);
+    if (v->prim_kind == MCJ_PRIM_LONG) {
+        vh_check_writable(v);
+        int64_t el = static_cast<int64_t>(e);
+        return __atomic_compare_exchange_n(reinterpret_cast<int64_t*>(vh_static_ptr(v)), &el,
+                                           static_cast<int64_t>(x),
+                                           false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+    }
     vh_check_int_or_bool(v); vh_check_writable(v);
     if (v->prim_kind == MCJ_PRIM_BOOL) { e = e != 0 ? 1 : 0; x = x != 0 ? 1 : 0; }
     return __atomic_compare_exchange_n(reinterpret_cast<int32_t*>(vh_static_ptr(v)), &e, x,
@@ -1551,6 +1648,7 @@ int32_t rt_VH_cas_JJ(McjObj* s, int64_t e, int64_t x) {
 int32_t rt_VH_cas_LL(McjObj* s, McjObj* e, McjObj* x) {
     auto* v = as_vh(s); McjGcKeep _ks(s), _ke(e), _kx(x);
     vh_check_slot(v, VhSlot::REF); vh_check_writable(v);
+    vh_check_field_store(v, e);
     vh_check_field_store(v, x);
     uintptr_t eu = reinterpret_cast<uintptr_t>(e);
     return __atomic_compare_exchange_n(reinterpret_cast<uintptr_t*>(vh_static_ptr(v)), &eu,
@@ -1559,6 +1657,13 @@ int32_t rt_VH_cas_LL(McjObj* s, McjObj* e, McjObj* x) {
 }
 int32_t rt_VH_cas_LII(McjObj* s, McjObj* o, int32_t e, int32_t x) {
     auto* v = as_vh(s);
+    if (v->prim_kind == MCJ_PRIM_LONG) {
+        vh_check_writable(v);
+        int64_t el = static_cast<int64_t>(e);
+        return __atomic_compare_exchange_n(reinterpret_cast<int64_t*>(vh_instance_ptr(v, o)), &el,
+                                           static_cast<int64_t>(x),
+                                           false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+    }
     vh_check_int_or_bool(v); vh_check_writable(v);
     if (v->prim_kind == MCJ_PRIM_BOOL) { e = e != 0 ? 1 : 0; x = x != 0 ? 1 : 0; }
     return __atomic_compare_exchange_n(reinterpret_cast<int32_t*>(vh_instance_ptr(v, o)), &e, x,
@@ -1574,6 +1679,7 @@ int32_t rt_VH_cas_LLL(McjObj* s, McjObj* o, McjObj* e, McjObj* x) {
     auto* v = as_vh(s);
     vh_check_slot(v, VhSlot::REF); vh_check_writable(v);
     uint8_t* p = vh_instance_ptr(v, o);
+    vh_check_field_store(v, e);
     vh_check_field_store(v, x);
     uintptr_t eu = reinterpret_cast<uintptr_t>(e);
     return __atomic_compare_exchange_n(reinterpret_cast<uintptr_t*>(p), &eu,
@@ -1584,6 +1690,13 @@ int32_t rt_VH_cas_LIII(McjObj* s, McjObj* a, int32_t i, int32_t e, int32_t x) {
     auto* v = as_vh(s);
     if (v->kind == McjVarHandleObj::Kind::BYTE_ARRAY_VIEW) {
         mcj_throw_uoe("compareAndSet");
+    }
+    if (v->prim_kind == MCJ_PRIM_LONG) {
+        uint8_t* p = vh_array_ptr(v, a, i);
+        int64_t el = static_cast<int64_t>(e);
+        return __atomic_compare_exchange_n(reinterpret_cast<int64_t*>(p), &el,
+                                           static_cast<int64_t>(x),
+                                           false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
     }
     vh_check_prim(v, MCJ_PRIM_INT, "VarHandle atomic array CAS requires int handle");
     uint8_t* p = vh_array_ptr(v, a, i);
@@ -1604,6 +1717,7 @@ int32_t rt_VH_cas_LILL(McjObj* s, McjObj* a, int32_t i, McjObj* e, McjObj* x) {
     auto* v = as_vh(s);
     vh_check_slot(v, VhSlot::REF);
     uint8_t* p = vh_array_ptr(v, a, i);
+    vh_check_field_store(v, e);
     vh_check_array_store(v, a, x);
     uintptr_t eu = reinterpret_cast<uintptr_t>(e);
     return __atomic_compare_exchange_n(reinterpret_cast<uintptr_t*>(p), &eu,
@@ -1629,6 +1743,7 @@ McjObj* rt_VH_cae_LLL(McjObj* s, McjObj* o, McjObj* e, McjObj* x) {
     auto* v = as_vh(s);
     vh_check_slot(v, VhSlot::REF); vh_check_writable(v);
     uint8_t* p = vh_instance_ptr(v, o);
+    vh_check_field_store(v, e);
     vh_check_field_store(v, x);
     uintptr_t eu = reinterpret_cast<uintptr_t>(e);
     __atomic_compare_exchange_n(reinterpret_cast<uintptr_t*>(p), &eu,
