@@ -10,6 +10,7 @@ import java.util.ConcurrentModificationException;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -355,10 +356,90 @@ public final class ColFastPathTest {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private static void testIdentityAndKeySetFastPaths() {
+        // IdentityHashMap get/containsKey/put incl. null key & value
+        Map<Object, String> ihm = new IdentityHashMap<Object, String>();
+        String s1 = new String(new char[]{'x', 'y'});
+        String s2 = new String(new char[]{'x', 'y'});
+        check(ihm.get(s1) == null && !ihm.containsKey(s1), "ihm empty");
+        ihm.put(s1, "one");
+        ihm.put(null, "nil");
+        check("one".equals(ihm.get(s1)) && ihm.containsKey(s1), "ihm hit");
+        check(ihm.get(s2) == null && !ihm.containsKey(s2), "ihm identity miss");
+        check("nil".equals(ihm.get(null)) && ihm.containsKey(null), "ihm null key");
+        ihm.put(s2, null);
+        check(ihm.get(s2) == null && ihm.containsKey(s2), "ihm null val");
+
+        // Collections.newSetFromMap(IdentityHashMap): hit/miss/null/tombstone/underlying null val/unmod
+        IdentityHashMap<Object, Boolean> backing = new IdentityHashMap<Object, Boolean>();
+        Set<Object> iset = Collections.newSetFromMap(backing);
+        Object[] objs = new Object[128];
+        for (int i = 0; i < objs.length; i++) objs[i] = new Object();
+        for (int i = 0; i < objs.length; i++) {
+            check(iset.add(objs[i]), "iset add new " + i);
+            check(!iset.add(objs[i]), "iset add dup " + i);
+        }
+        check(iset.add(null) && !iset.add(null), "iset null");
+        for (int i = 0; i < 64; i++) check(iset.remove(objs[i]), "iset remove " + i);
+        for (int i = 0; i < 64; i++) check(iset.add(objs[i]), "iset tomb reuse " + i);
+        Object nullValKey = new Object();
+        backing.put(nullValKey, null);
+        check(iset.add(nullValKey), "iset overwrite null val returns true");
+        check(Boolean.TRUE.equals(backing.get(nullValKey)), "iset stored TRUE");
+        check(!iset.add(nullValKey), "iset dup after TRUE");
+
+        Set<Object> uiset = Collections.unmodifiableSet(iset);
+        boolean threw = false;
+        try { uiset.add(new Object()); } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "unmod iset UOE");
+
+        // CHM.newKeySet() hit/miss/tombstone/null NPE
+        Set<String> cks = ConcurrentHashMap.newKeySet();
+        for (int i = 0; i < 200; i++) {
+            String k = "ck" + i;
+            check(cks.add(k), "cks add new " + i);
+            check(!cks.add(k), "cks add dup " + i);
+        }
+        for (int i = 0; i < 100; i++) check(cks.remove("ck" + i), "cks remove " + i);
+        for (int i = 0; i < 100; i++) check(cks.add("ck" + i), "cks tomb reuse " + i);
+        threw = false;
+        try { cks.add(null); } catch (NullPointerException e) { threw = true; }
+        check(threw, "cks null NPE");
+
+        // newSetFromMap(ConcurrentHashMap)
+        ConcurrentHashMap<String, Boolean> cback = new ConcurrentHashMap<String, Boolean>();
+        Set<String> cset = Collections.newSetFromMap(cback);
+        check(cset.add("a") && !cset.add("a"), "cset add");
+        cback.put("b", Boolean.FALSE);
+        check(!cset.add("b") && Boolean.TRUE.equals(cback.get("b")), "cset put overwrites FALSE");
+
+        // synchronizedSet
+        Set<String> sset = Collections.synchronizedSet(new HashSet<String>());
+        check(sset.add("p") && !sset.add("p") && sset.size() == 1, "sset");
+
+        // Map keySet/entrySet and CHM.keySet() share MCJ_CID_SET / MCJ_CID_CHM_KEY_SET_VIEW and must throw UOE on add
+        HashMap<String, String> hm = new HashMap<String, String>();
+        threw = false;
+        try { hm.keySet().add("k"); } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "keySet add UOE");
+        threw = false;
+        try { ((Collection<Object>) (Collection<?>) hm.entrySet()).add("e"); } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "entrySet add UOE");
+        ConcurrentHashMap<String, String> chmView = new ConcurrentHashMap<String, String>();
+        threw = false;
+        try { chmView.keySet().add("bad"); } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw && !chmView.containsKey("bad"), "chm keySet add UOE");
+        threw = false;
+        try { Collections.synchronizedSet(chmView.keySet()).add("bad2"); } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw && !chmView.containsKey("bad2"), "sync chm keySet add UOE");
+    }
+
     public static void main(String[] args) throws Exception {
         testListAndSequencedFastPaths();
         testCollectionAddSizeAndFastIter();
         testMapAndChmFastPaths();
+        testIdentityAndKeySetFastPaths();
         testGcPinningSites();
         System.out.println("COL_FAST_PATH_OK");
     }
