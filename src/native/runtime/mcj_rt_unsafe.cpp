@@ -3085,4 +3085,17 @@ void rt_MH_invoke_LLV(McjObj* s, McjObj* a0, McjObj* a1) { (void)rt_MH_invoke_LL
 void rt_MH_invoke_LLLV(McjObj* s, McjObj* a0, McjObj* a1, McjObj* a2) { (void)rt_MH_invoke_LLL(s, a0, a1, a2); }
 void rt_MH_invoke_LLLLV(McjObj* s, McjObj* a0, McjObj* a1, McjObj* a2, McjObj* a3) { (void)rt_MH_invoke_LLLL(s, a0, a1, a2, a3); }
 
+int32_t rt_Executable_getParameterCount(McjObj* self) {
+    mcj_check_null(self);
+    McjObj* arr = nullptr;
+    if (self->klass == &MCJ_CLS_java_lang_reflect_Constructor) {
+        arr = rt_Constructor_getParameterTypes(self);
+    } else if (self->klass == &MCJ_CLS_java_lang_reflect_Method) {
+        arr = rt_Method_getParameterTypes(self);
+    } else {
+        mcj_throw_class_cast(self->klass, &MCJ_CLS_java_lang_reflect_Method);
+    }
+    return static_cast<McjArrayBase*>(arr)->length;
+}
+
 } // extern "C"

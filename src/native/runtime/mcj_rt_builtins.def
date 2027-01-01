@@ -1913,6 +1913,8 @@ MCJ_BUILTIN_METHOD("java/io/FileReader", "<init>", "(Ljava/io/File;)V", "rt_File
 
 MCJ_WR_METHODS("java/io/Writer")
 MCJ_BUILTIN_METHOD("java/io/Writer", "<init>", "()V", "rt_Writer_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/io/Writer", "<init>", "(Ljava/lang/Object;)V", "rt_Writer_init_L", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/io/Writer", "<init>", "(Ljava/io/Writer;)V", "rt_Writer_init_L", MCJ_BM_CTOR)
 MCJ_WR_METHODS("java/io/OutputStreamWriter")
 MCJ_BUILTIN_METHOD("java/io/OutputStreamWriter", "<init>", "(Ljava/io/OutputStream;)V", "rt_OSW_init_OS", MCJ_BM_CTOR)
 MCJ_BUILTIN_METHOD("java/io/OutputStreamWriter", "<init>", "(Ljava/io/OutputStream;Ljava/nio/charset/Charset;)V", "rt_OSW_init_OSCs", MCJ_BM_CTOR)
@@ -2498,6 +2500,9 @@ MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getName", "()Ljava/lang/String;"
 MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getModifiers", "()I", "rt_Method_getModifiers", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getReturnType", "()Ljava/lang/Class;", "rt_Method_getReturnType", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getParameterTypes", "()[Ljava/lang/Class;", "rt_Method_getParameterTypes", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getParameterCount", "()I", "rt_Executable_getParameterCount", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getParameterCount", "()I", "rt_Executable_getParameterCount", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/Executable", "getParameterCount", "()I", "rt_Executable_getParameterCount", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Method", "getParameters", "()[Ljava/lang/reflect/Parameter;", "rt_Executable_getParameters", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Constructor", "getParameters", "()[Ljava/lang/reflect/Parameter;", "rt_Executable_getParameters", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/reflect/Executable", "getParameters", "()[Ljava/lang/reflect/Parameter;", "rt_Executable_getParameters", MCJ_BM_VIRTUAL)

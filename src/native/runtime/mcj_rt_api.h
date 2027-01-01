@@ -1372,6 +1372,7 @@ void rt_FileReader_init_S(McjObj* self, McjObj* path);
 void rt_FileReader_init_File(McjObj* self, McjObj* file);
 
 void rt_Writer_init(McjObj* self);
+void rt_Writer_init_L(McjObj* self, McjObj* lock);
 void rt_Writer_write_I(McjObj* self, int32_t c);
 void rt_Writer_write_C(McjObj* self, McjObj* cbuf);
 void rt_Writer_write_CII(McjObj* self, McjObj* cbuf, int32_t off, int32_t len);
@@ -1928,6 +1929,7 @@ McjObj* rt_Method_getName(McjObj* self);
 int32_t rt_Method_getModifiers(McjObj* self);
 McjObj* rt_Method_getReturnType(McjObj* self);
 McjObj* rt_Method_getParameterTypes(McjObj* self);
+int32_t rt_Executable_getParameterCount(McjObj* self);
 McjObj* rt_Executable_getParameters(McjObj* self);
 McjObj* rt_Parameter_getType(McjObj* self);
 McjObj* rt_Parameter_getName(McjObj* self);

@@ -1561,6 +1561,7 @@ void rt_FileReader_init_S(McjObj* self, McjObj* path) {
 void rt_FileReader_init_File(McjObj* self, McjObj* file) { rt_FileReader_init_S(self, rt_File_getPath(file)); }
 
 void rt_Writer_init(McjObj* self) { mcj_check_null(self); }
+void rt_Writer_init_L(McjObj* self, McjObj* lock) { mcj_check_null(self); mcj_check_null(lock); }
 void rt_Writer_write_I(McjObj* self, int32_t c) { static_cast<McjWriter*>(mcj_check_null(self))->wr_write_char(c); }
 void rt_Writer_write_C(McjObj* self, McjObj* cb) {
     auto* arr = static_cast<McjCharArray*>(mcj_check_null(cb));
