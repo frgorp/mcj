@@ -3264,9 +3264,13 @@ struct McjObjectOS : McjDataOutputStream {
     void drain() {
         if (pos == 0) return;
         McjGcKeep _kself(this);
-        write_block_header(pos);
-        write_raw(buf, pos);
-        pos = 0;
+        int32_t n = pos;
+        struct ResetPos {
+            int32_t& p;
+            ~ResetPos() { p = 0; }
+        } reset_pos{pos};
+        write_block_header(n);
+        write_raw(buf, n);
     }
 
     void os_write(int32_t b) override {
@@ -3301,10 +3305,22 @@ struct McjObjectOS : McjDataOutputStream {
 
     void os_close() override {
         McjGcKeep _kself(this);
+        McjOutputStream* inner = out;
+        McjGcKeep _kout(inner);
+        struct CloseGuard {
+            McjOutputStream* o;
+            bool closed = false;
+            ~CloseGuard() {
+                if (o && !closed) {
+                    try { o->os_close(); } catch (...) {}
+                }
+            }
+        } guard{inner};
         drain();
-        if (out) {
-            out->os_flush();
-            out->os_close();
+        if (inner) {
+            inner->os_flush();
+            guard.closed = true;
+            inner->os_close();
         }
     }
 };
@@ -3316,7 +3332,11 @@ McjObj* mcj_new_ObjectOutputStream() {
     return mcj_alloc<McjObjectOS>();
 }
 void rt_OOS_init(McjObj* self, McjObj* out) {
-    auto* oos = static_cast<McjObjectOS*>(mcj_check_null(self));
+    mcj_check_null(self);
+    if (self->klass != &MCJ_CLS_java_io_ObjectOutputStream) {
+        mcj_throw_uoe("ObjectOutputStream subclassing not supported");
+    }
+    auto* oos = static_cast<McjObjectOS*>(self);
     auto* inner = static_cast<McjOutputStream*>(mcj_check_null(out));
     McjGcKeep _kself(oos), _kout(inner);
     oos->out = inner;
