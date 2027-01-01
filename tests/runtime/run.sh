@@ -51,6 +51,7 @@ run_case GcLargeAndLazySlabTest GC_LARGE_LAZY_SLAB_OK
 run_case TurbineStdlibTest TURBINE_STDLIB_OK
 run_case MapFastPathTest MAP_FAST_PATH_OK
 run_case ListGcDtorTest LIST_GC_DTOR_OK
+run_case ListVecGcTest LIST_VEC_GC_OK
 
 # TurbineStdlibJdk21Test, LinkedHashMapFlatTest, and JdkStubsTest use JDK 19–21
 # APIs (SequencedSet, StringBuilder.repeat, Duration.isPositive, MatchException,
