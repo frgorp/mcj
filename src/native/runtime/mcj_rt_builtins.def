@@ -684,6 +684,7 @@ MCJ_BUILTIN_METHOD("java/lang/String", "trim", "()Ljava/lang/String;", "rt_Strin
 MCJ_BUILTIN_METHOD("java/lang/String", "strip", "()Ljava/lang/String;", "rt_String_strip", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/String", "stripLeading", "()Ljava/lang/String;", "rt_String_stripLeading", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/String", "stripTrailing", "()Ljava/lang/String;", "rt_String_stripTrailing", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/String", "stripIndent", "()Ljava/lang/String;", "rt_String_stripIndent", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/String", "repeat", "(I)Ljava/lang/String;", "rt_String_repeat", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/String", "toCharArray", "()[C", "rt_String_toCharArray", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/String", "intern", "()Ljava/lang/String;", "rt_String_intern", MCJ_BM_VIRTUAL)

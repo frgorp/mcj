@@ -1551,6 +1551,88 @@ McjObj* rt_String_stripTrailing(McjObj* self) {
     McjGcKeep _ks(s);
     return mcj_str_from_u16_copy(s->data.data(), b);
 }
+McjObj* rt_String_stripIndent(McjObj* self) {
+    auto* s = static_cast<McjString*>(mcj_check_null(self));
+    const char16_t* p = s->data.data();
+    const size_t n = s->data.size();
+    if (n == 0) return self;
+
+    const bool opt_out = (p[n - 1] == u'\n' || p[n - 1] == u'\r');
+    size_t outdent = 0;
+    if (!opt_out) {
+        outdent = SIZE_MAX;
+        size_t last_len = 0;
+        bool last_blank = false;
+        size_t i = 0;
+        while (i < n) {
+            const size_t start = i;
+            while (i < n && p[i] != u'\n' && p[i] != u'\r') ++i;
+            const size_t end = i;
+            size_t first = start;
+            while (first < end && rt_Character_isWhitespace(static_cast<uint16_t>(p[first]))) ++first;
+            if (first < end) {
+                const size_t lead = first - start;
+                if (lead < outdent) outdent = lead;
+                last_blank = false;
+            } else {
+                last_blank = true;
+                last_len = end - start;
+            }
+            if (i < n) {
+                if (p[i] == u'\r' && i + 1 < n && p[i + 1] == u'\n') i += 2;
+                else ++i;
+            }
+        }
+        if (last_blank && last_len < outdent) outdent = last_len;
+    }
+
+    McjGcKeep _ks(s);
+    char16_t stack_buf[256];
+    std::vector<char16_t> heap_buf;
+    char16_t* dst = stack_buf;
+    if (n > sizeof(stack_buf) / sizeof(stack_buf[0])) {
+        heap_buf.resize(n);
+        dst = heap_buf.data();
+    }
+
+    size_t out_len = 0;
+    bool changed = false;
+    bool need_nl = false;
+    size_t i = 0;
+    while (i < n) {
+        if (need_nl) dst[out_len++] = u'\n';
+        need_nl = true;
+        const size_t start = i;
+        while (i < n && p[i] != u'\n' && p[i] != u'\r') ++i;
+        const size_t end = i;
+        if (i < n) {
+            if (p[i] == u'\r') {
+                changed = true;
+                if (i + 1 < n && p[i + 1] == u'\n') i += 2;
+                else ++i;
+            } else {
+                ++i;
+            }
+        }
+        size_t first = start;
+        while (first < end && rt_Character_isWhitespace(static_cast<uint16_t>(p[first]))) ++first;
+        if (first < end) {
+            size_t last = end;
+            while (last > first && rt_Character_isWhitespace(static_cast<uint16_t>(p[last - 1]))) --last;
+            const size_t keep_start = start + std::min(outdent, first - start);
+            if (keep_start > start || last < end) changed = true;
+            const size_t len = last - keep_start;
+            std::memcpy(dst + out_len, p + keep_start, len * sizeof(char16_t));
+            out_len += len;
+        } else if (start < end) {
+            changed = true;
+        }
+    }
+    if (opt_out) dst[out_len++] = u'\n';
+    if (out_len == 0) return empty_str_singleton();
+    if (!changed) return self;
+    return mcj_str_from_u16_copy(dst, out_len);
+}
 McjObj* rt_String_repeat(McjObj* self, int32_t count) {
     auto* s = static_cast<McjString*>(mcj_check_null(self));
     if (count < 0) mcj_throw_iae(("count is negative: " + std::to_string(count)).c_str());

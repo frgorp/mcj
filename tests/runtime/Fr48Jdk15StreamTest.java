@@ -319,8 +319,83 @@ public class Fr48Jdk15StreamTest {
         checkThrows(IllegalStateException.class, ls::count, "long double consume ISE");
     }
 
+    private static void testStripIndent() {
+        // Empty string identity fast path.
+        String empty = "";
+        check(empty.stripIndent() == empty, "stripIndent empty identity");
+
+        // Single-line and plain inputs.
+        checkEq("abc".stripIndent(), "abc", "single plain");
+        checkEq("   abc".stripIndent(), "abc", "single leading");
+        checkEq("abc   ".stripIndent(), "abc", "single trailing");
+        checkEq("  abc  ".stripIndent(), "abc", "single both");
+        checkEq("   ".stripIndent(), "", "single blank");
+        checkEq("\t \u000B\f".stripIndent(), "", "single mixed blank");
+
+        // optOut when ending with LF or CR (including CRLF).
+        checkEq("\n".stripIndent(), "\n", "only LF");
+        checkEq("\r".stripIndent(), "\n", "only CR");
+        checkEq("\r\n".stripIndent(), "\n", "only CRLF");
+        checkEq("\n\n".stripIndent(), "\n\n", "double LF");
+        checkEq("\r\n\r".stripIndent(), "\n\n", "CRLF CR");
+        checkEq("\r\n\n".stripIndent(), "\n\n", "CRLF LF");
+        checkEq("\n\r".stripIndent(), "\n\n", "LF CR");
+        checkEq("  a\n".stripIndent(), "  a\n", "optOut preserves leading");
+        checkEq("  a  \n".stripIndent(), "  a\n", "optOut strips trailing");
+        checkEq("  a  \r\n".stripIndent(), "  a\n", "optOut CRLF normalized");
+        checkEq("  a  \r".stripIndent(), "  a\n", "optOut CR normalized");
+        checkEq("   \n  a  \n   \n".stripIndent(), "\n  a\n\n", "optOut blank lines cleared");
+        checkEq("   \r\n\t\r\n".stripIndent(), "\n\n", "optOut all blank");
+
+        // outdent across non-blank lines + last line when blank.
+        checkEq("    a\n      b\n  ".stripIndent(), "  a\n    b\n", "last blank sets smaller outdent");
+        checkEq("    a\n      b\n    ".stripIndent(), "a\n  b\n", "last blank matches outdent");
+        checkEq("    a\n      b\n        ".stripIndent(), "a\n  b\n", "last blank larger than outdent");
+        checkEq("    a\n  \n      b".stripIndent(), "a\n\n  b", "middle blank ignored for outdent");
+        checkEq("    a\n\n      b".stripIndent(), "a\n\n  b", "middle empty ignored for outdent");
+        checkEq("a\n    b\n    ".stripIndent(), "a\n    b\n", "zero outdent from first line");
+        checkEq("    a\nb\n    ".stripIndent(), "    a\nb\n", "zero outdent from middle line");
+        checkEq("    a\n    b".stripIndent(), "a\nb", "equal indent no trailing blank");
+        checkEq("   \n   ".stripIndent(), "\n", "all blank two lines");
+        checkEq("   \n\n  ".stripIndent(), "\n\n", "all blank three lines");
+        checkEq("  a  \r\n    b\t\r  c  ".stripIndent(), "a\n  b\nc", "mixed CRLF CR and trailing ws");
+        checkEq("a\r\rb".stripIndent(), "a\n\nb", "double CR");
+
+        // Tabs count as 1 whitespace char (no tab-stop expansion).
+        checkEq("\ta\n  b".stripIndent(), "a\n b", "tab vs spaces");
+        checkEq(" \ta\n\t b".stripIndent(), "a\nb", "space-tab vs tab-space");
+
+        // Unicode whitespace vs NBSP exclusions (U+00A0, U+2007, U+202F).
+        checkEq("\u00A0a\n  b".stripIndent(), "\u00A0a\n  b", "NBSP not whitespace leading");
+        checkEq("\u2007a\n  b".stripIndent(), "\u2007a\n  b", "figure space not whitespace");
+        checkEq("\u202Fa\n  b".stripIndent(), "\u202Fa\n  b", "narrow NBSP not whitespace");
+        checkEq("  a\u00A0  \n  b".stripIndent(), "a\u00A0\nb", "NBSP kept at end after stripping spaces");
+        checkEq("  a\u2007 \n  b".stripIndent(), "a\u2007\nb", "figure space kept at end");
+        checkEq("  a\u202F \n  b".stripIndent(), "a\u202F\nb", "narrow NBSP kept at end");
+        checkEq("\u1680\u2000a\u200A\n  b\u205F\u3000".stripIndent(), "a\nb", "unicode space separators");
+        checkEq("\u2028a\u2029\n b".stripIndent(), "a\nb", "line/para separators are whitespace not newlines");
+        checkEq("\u000B\fa\u001C\u001D\n  b\u001E\u001F".stripIndent(), "a\nb", "ASCII control whitespace");
+
+        // Embedded NUL, surrogate pairs, unchanged multi-line fast path, and long string (>256).
+        checkEq("  \uD83D\uDE00\u0000  \n  x".stripIndent(), "\uD83D\uDE00\u0000\nx", "surrogates and nul");
+        checkEq("line1\nline2".stripIndent(), "line1\nline2", "unchanged multiline");
+        StringBuilder sb = new StringBuilder();
+        StringBuilder exp = new StringBuilder();
+        for (int i = 0; i < 60; i++) {
+            sb.append("    row").append(i).append("  \r\n");
+            exp.append("  row").append(i).append('\n');
+        }
+        sb.append("  ");
+        checkEq(sb.toString().stripIndent(), exp.toString(), "long multiline heap buffer");
+
+        // Text-block pipeline: stripIndent() then translateEscapes().
+        String rawBlock = "    hello\\s  \n      world\\n  \n    ";
+        checkEq(rawBlock.stripIndent().translateEscapes(), "hello \n  world\n\n", "stripIndent then translateEscapes");
+    }
+
     public static void main(String[] args) {
         testTranslateEscapes();
+        testStripIndent();
         testIntStreamIterate();
         testLongStreamIterate();
         System.out.println("FR48_JDK15_STREAM_OK");

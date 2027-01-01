@@ -3326,6 +3326,7 @@ McjObj* mcjc_obj_base_clone(McjObj* o);
 extern const McjClassInfo MCJ_CLS_java_util_PrimitiveIterator;
 extern const McjClassInfo MCJ_CLS_java_util_PrimitiveIterator_OfInt;
 extern const McjClassInfo MCJ_CLS_java_util_PrimitiveIterator_OfLong;
+McjObj* rt_String_stripIndent(McjObj* self);
 McjObj* rt_String_translateEscapes(McjObj* self);
 McjObj* rt_IntStream_empty();
 McjObj* rt_IntStream_of_1(int32_t v);
