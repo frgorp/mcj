@@ -7850,6 +7850,12 @@ McjObj* rt_Instant_now() {
     return mcj_alloc<McjInstantObj>(secs.count(), static_cast<int32_t>(nanos.count()));
 }
 McjObj* rt_Instant_ofEpochSecond(int64_t sec) { return mcj_alloc<McjInstantObj>(sec, 0); }
+McjObj* rt_Instant_ofEpochSecond_JJ(int64_t sec, int64_t nano_adj) {
+    int64_t q = nano_adj / 1000000000LL;
+    int64_t r = nano_adj % 1000000000LL;
+    if (r < 0) { r += 1000000000LL; --q; }
+    return mcj_alloc<McjInstantObj>(sec + q, static_cast<int32_t>(r));
+}
 McjObj* rt_Instant_ofEpochMilli(int64_t ms) {
     int64_t sec = ms / 1000;
     int64_t rem = ms % 1000;
@@ -8481,6 +8487,12 @@ void rt_List_replaceAll(McjObj* self, McjObj* op) {
     while (it->j_hasNext()) {
         rt_ListIterator_set(it, op->j_apply(it->j_next()));
     }
+}
+int32_t rt_AbstractList_get_modCount(McjObj* self) {
+    return static_cast<int32_t>(static_cast<McjListBase*>(mcj_check_null(self))->mod_count);
+}
+void rt_AbstractList_set_modCount(McjObj* self, int32_t v) {
+    static_cast<McjListBase*>(mcj_check_null(self))->mod_count = static_cast<uint32_t>(v);
 }
 int32_t rt_AbstractList_add(McjObj* self, McjObj* e) {
     mcj_check_null(self);

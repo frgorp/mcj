@@ -78,12 +78,14 @@ struct McjStdInStream : McjInputStream {
     McjStdInStream() : McjInputStream(&MCJ_CLS_java_io_InputStream) {}
     int32_t is_read() override {
         unsigned char c = 0;
-        ssize_t n = ::read(STDIN_FILENO, &c, 1);
+        ssize_t n;
+        do { n = ::read(STDIN_FILENO, &c, 1); } while (n < 0 && errno == EINTR);
         return n == 1 ? int32_t(c) : -1;
     }
     int32_t is_read_buf(McjByteArray* b, int32_t off, int32_t len) override {
         if (len == 0) return 0;
-        ssize_t n = ::read(STDIN_FILENO, b->elems.data() + off, static_cast<size_t>(len));
+        ssize_t n;
+        do { n = ::read(STDIN_FILENO, b->elems.data() + off, static_cast<size_t>(len)); } while (n < 0 && errno == EINTR);
         return n > 0 ? static_cast<int32_t>(n) : -1;
     }
 };
@@ -3710,14 +3712,43 @@ struct McjDirectoryStreamObj : McjObj {
     void mcj_trace(McjGcVisitor& v) override { v.visit(list); }
 };
 
+struct McjFileTimeObj : McjObj {
+    int64_t seconds = 0;
+    int32_t nanos = 0;
+    McjFileTimeObj(int64_t s, int32_t n)
+        : McjObj(&MCJ_CLS_java_nio_file_attribute_FileTime), seconds(s), nanos(n) {}
+    bool j_equals(McjObj* o) override {
+        auto* other = dynamic_cast<McjFileTimeObj*>(o);
+        return other && other->seconds == seconds && other->nanos == nanos;
+    }
+    int32_t j_hashCode() override {
+        uint64_t s = static_cast<uint64_t>(seconds);
+        return static_cast<int32_t>(s ^ (s >> 32)) + 51 * nanos;
+    }
+    McjString* j_toString() override {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%lld.%09ds",
+                      static_cast<long long>(seconds), static_cast<int>(nanos));
+        return mcj_str_from_utf8(buf);
+    }
+};
+
 struct McjBasicFileAttrsObj : McjObj {
     bool is_reg = false;
     bool is_dir = false;
     bool is_sym = false;
+    bool has_file_key = false;
     int64_t size = 0;
-    McjBasicFileAttrsObj(bool r, bool d, bool s, int64_t sz)
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    int64_t mtime_sec = 0;
+    int32_t mtime_nsec = 0;
+    McjBasicFileAttrsObj(bool r, bool d, bool s, int64_t sz,
+                         bool fk = false, uint64_t dv = 0, uint64_t in = 0,
+                         int64_t ms = 0, int32_t mns = 0)
         : McjObj(&MCJ_CLS_java_nio_file_attribute_BasicFileAttributes),
-          is_reg(r), is_dir(d), is_sym(s), size(sz) {}
+          is_reg(r), is_dir(d), is_sym(s), has_file_key(fk), size(sz),
+          dev(dv), ino(in), mtime_sec(ms), mtime_nsec(mns) {}
 };
 
 struct McjFileSystemObj : McjObj {
@@ -5063,8 +5094,17 @@ McjObj* rt_Files_readAttributes(McjObj* path_obj, McjObj* /*type*/, McjObj* /*op
         if (errno == ENOENT) throw_no_such_file(p->path);
         mcj_throw_ioe(std::strerror(errno));
     }
+#if defined(__APPLE__)
+    int64_t m_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+    int32_t m_nsec = static_cast<int32_t>(st.st_mtimespec.tv_nsec);
+#else
+    int64_t m_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    int32_t m_nsec = static_cast<int32_t>(st.st_mtim.tv_nsec);
+#endif
     return mcj_alloc<McjBasicFileAttrsObj>(S_ISREG(st.st_mode), S_ISDIR(st.st_mode), S_ISLNK(st.st_mode),
-                                           static_cast<int64_t>(st.st_size));
+                                           static_cast<int64_t>(st.st_size), true,
+                                           static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                                           m_sec, m_nsec);
 }
 int32_t rt_BasicFileAttributes_isRegularFile(McjObj* self) {
     return static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self))->is_reg ? 1 : 0;
@@ -5083,8 +5123,57 @@ int64_t rt_BasicFileAttributes_size(McjObj* self) {
     return static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self))->size;
 }
 McjObj* rt_BasicFileAttributes_fileKey(McjObj* self) {
-    mcj_check_null(self);
-    return nullptr;
+    auto* a = static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self));
+    if (!a->has_file_key) return nullptr;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "(dev=%llx,ino=%llu)",
+                  static_cast<unsigned long long>(a->dev),
+                  static_cast<unsigned long long>(a->ino));
+    return mcj_str_from_utf8(buf);
+}
+McjObj* rt_BasicFileAttributes_lastModifiedTime(McjObj* self) {
+    auto* a = static_cast<McjBasicFileAttrsObj*>(mcj_check_null(self));
+    return mcj_alloc<McjFileTimeObj>(a->mtime_sec, a->mtime_nsec);
+}
+McjObj* rt_Files_getLastModifiedTime(McjObj* path_obj, McjObj* opts) {
+    McjObj* attrs = rt_Files_readAttributes(path_obj, nullptr, opts);
+    return rt_BasicFileAttributes_lastModifiedTime(attrs);
+}
+McjObj* rt_Path_toRealPath(McjObj* self, McjObj* /*opts*/) {
+    auto* p = static_cast<McjPathObj*>(mcj_check_null(self));
+    if (path_is_jrt(p)) return mcj_alloc<McjPathObj>(jrt_abs_path(p->path), p->fs_obj);
+    std::error_code ec;
+    fs::path real = fs::canonical(p->path, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) throw_no_such_file(p->path);
+        mcj_throw_ioe(ec.message().c_str());
+    }
+    return mcj_alloc<McjPathObj>(real.string(), p->fs_obj);
+}
+McjObj* rt_FileTime_from_Instant(McjObj* inst) {
+    mcj_check_null(inst);
+    return mcj_alloc<McjFileTimeObj>(rt_Instant_getEpochSecond(inst), rt_Instant_getNano(inst));
+}
+McjObj* rt_FileTime_fromMillis(int64_t ms) {
+    int64_t sec = ms / 1000;
+    int64_t rem = ms % 1000;
+    if (rem < 0) { rem += 1000; --sec; }
+    return mcj_alloc<McjFileTimeObj>(sec, static_cast<int32_t>(rem * 1000000LL));
+}
+McjObj* rt_FileTime_toInstant(McjObj* self) {
+    auto* ft = static_cast<McjFileTimeObj*>(mcj_check_null(self));
+    return rt_Instant_ofEpochSecond_JJ(ft->seconds, ft->nanos);
+}
+int64_t rt_FileTime_toMillis(McjObj* self) {
+    auto* ft = static_cast<McjFileTimeObj*>(mcj_check_null(self));
+    return ft->seconds * 1000LL + ft->nanos / 1000000LL;
+}
+int32_t rt_FileTime_compareTo(McjObj* self, McjObj* other_obj) {
+    auto* a = static_cast<McjFileTimeObj*>(mcj_check_null(self));
+    auto* b = static_cast<McjFileTimeObj*>(mcj_check_null(other_obj));
+    if (a->seconds != b->seconds) return a->seconds < b->seconds ? -1 : 1;
+    if (a->nanos != b->nanos) return a->nanos < b->nanos ? -1 : 1;
+    return 0;
 }
 McjObj* rt_Path_relativize(McjObj* self, McjObj* other) {
     auto* a = static_cast<McjPathObj*>(mcj_check_null(self));

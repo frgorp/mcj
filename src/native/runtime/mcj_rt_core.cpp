@@ -3728,6 +3728,7 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_ReadableByteChannel, 600, "java/
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_WritableByteChannel, 601, "java/nio/channels/WritableByteChannel", "java.nio.channels.WritableByteChannel", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfChannel, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_channels_Channel, 602, "java/nio/channels/Channel", "java.nio.channels.Channel", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfCloseablePA, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Runtime_Version, 603, "java/lang/Runtime$Version", "java.lang.Runtime$Version", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_attribute_FileTime, 604, "java/nio/file/attribute/FileTime", "java.nio.file.attribute.FileTime", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 #undef MCJ_DEF_EX
 
 #undef MCJ_DEFINE_CLASS_INFO
@@ -3990,6 +3991,7 @@ struct ClassRegistry {
             &MCJ_CLS_java_nio_channels_WritableByteChannel,
             &MCJ_CLS_java_nio_channels_Channel,
             &MCJ_CLS_java_lang_Runtime_Version,
+            &MCJ_CLS_java_nio_file_attribute_FileTime,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }
