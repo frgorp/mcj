@@ -148,6 +148,14 @@ public:
                fn_decls_.count("mcjc_jni_load_library");
     }
     bool is_x86_64() const { return triple_.starts_with("x86_64"); }
+    bool supports_inline_stack_check() const {
+        return (triple_.starts_with("x86_64") || triple_.starts_with("aarch64")) &&
+               triple_.find("android") == std::string::npos;
+    }
+
+    // Emit an entry stack-overflow guard (inline TLS compare + preserve_mostcc slow
+    // path on supported targets when inline_fast_ops is enabled; else mcjc_stack_check).
+    void emit_stack_check();
 
     // Request emission of internal JVMS div/rem helpers in this TU (only emitted if used).
     void need_idiv() { need_idiv_ = true; }
@@ -206,6 +214,7 @@ private:
     bool need_irem_ = false;
     bool need_ldiv_ = false;
     bool need_lrem_ = false;
+    bool need_stack_check_pm_ = false;
 
     std::string lazy_meta_sym_;
     size_t lazy_pc_ = 0;

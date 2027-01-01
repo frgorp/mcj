@@ -133,8 +133,8 @@ std::string indy_site_key(const std::string& owner, const std::string& mname,
 }
 
 // Emit a null check on `ptr_reg`; throws NullPointerException via `unwind_lpad` if null.
-void emit_null_check(LlvmTuEmitter& em, const std::string& ptr_reg,
-                     const std::string& msg, const std::string& unwind_lpad) {
+void emit_null_check_impl(LlvmTuEmitter& em, const std::string& ptr_reg,
+                          const std::string& msg_ir, const std::string& unwind_lpad) {
     std::string is_null = em.next_reg();
     std::string id = std::to_string(em.next_tu_id());
     std::string bb_npe = "npe_" + id;
@@ -142,10 +142,19 @@ void emit_null_check(LlvmTuEmitter& em, const std::string& ptr_reg,
     em.body() << "  " << is_null << " = icmp eq ptr " << ptr_reg << ", null\n"
               << "  br i1 " << is_null << ", label %" << bb_npe << ", label %" << bb_ok << em.cold_edge(true) << "\n"
               << bb_npe << ":\n";
-    std::string mstr = em.intern_cstr(msg);
     em.decl_fn("mcjc_throw_npe", "void", "ptr", false, true, false);
-    llvm_emit_call(em, "void", "mcjc_throw_npe", "ptr " + mstr, unwind_lpad, /*is_noreturn=*/true, false);
+    llvm_emit_call(em, "void", "mcjc_throw_npe", "ptr " + msg_ir, unwind_lpad, /*is_noreturn=*/true, false);
     em.body() << bb_ok << ":\n";
+}
+
+void emit_null_check(LlvmTuEmitter& em, const std::string& ptr_reg,
+                     const std::string& msg, const std::string& unwind_lpad) {
+    emit_null_check_impl(em, ptr_reg, em.intern_cstr(msg), unwind_lpad);
+}
+
+void emit_null_check_nomsg(LlvmTuEmitter& em, const std::string& ptr_reg,
+                           const std::string& unwind_lpad) {
+    emit_null_check_impl(em, ptr_reg, "null", unwind_lpad);
 }
 
 // Load a slot value from %S_<idx> or %L_<idx>
@@ -837,6 +846,28 @@ void LlvmTuEmitter::decl_global(const std::string& name, const std::string& ll_t
     global_decls_[name] = {ll_ty, is_const};
 }
 
+void LlvmTuEmitter::emit_stack_check() {
+    decl_fn("llvm.stacksave.p0", "ptr", "", false, false, true);
+    std::string sp_reg = next_reg();
+    body_ << "  " << sp_reg << " = call ptr @llvm.stacksave.p0()\n";
+    if (ctx_.opts.inline_fast_ops && !ctx_.open_world && supports_inline_stack_check()) {
+        need_stack_check_pm_ = true;
+        std::string id = std::to_string(next_tu_id());
+        std::string spi = next_reg(), lim = next_reg(), bad = next_reg();
+        body_ << "  " << spi << " = ptrtoint ptr " << sp_reg << " to i64\n"
+              << "  " << lim << " = load i64, ptr @mcj_tl_stack_limit, align 8\n"
+              << "  " << bad << " = icmp ult i64 " << spi << ", " << lim << "\n"
+              << "  br i1 " << bad << ", label %sc_s_" << id << ", label %sc_ok_" << id << cold_edge(true) << "\n"
+              << "sc_s_" << id << ":\n"
+              << "  call preserve_mostcc void @mcj_stack_check_slow_pm()\n"
+              << "  br label %sc_ok_" << id << "\n"
+              << "sc_ok_" << id << ":\n";
+        return;
+    }
+    decl_fn("mcjc_stack_check", "void", "ptr");
+    body_ << "  call void @mcjc_stack_check(ptr " << sp_reg << ")\n";
+}
+
 std::string LlvmTuEmitter::finish() const {
     std::ostringstream out;
     out << "; mcj AOT LLVM IR (opaque pointers)\n";
@@ -883,9 +914,16 @@ std::string LlvmTuEmitter::finish() const {
         if (defined_globals_.count(name)) continue;
         out << "@" << name << " = external " << (gd.is_const ? "constant " : "global ") << gd.ll_ty << "\n";
     }
-    if (!global_decls_.empty()) out << "\n";
+    if (need_stack_check_pm_) {
+        out << "@mcj_tl_stack_limit = external thread_local global i64\n";
+    }
+    if (!global_decls_.empty() || need_stack_check_pm_) out << "\n";
 
     // External function declarations (skip anything defined in this TU)
+    if (need_stack_check_pm_) {
+        out << "declare preserve_mostcc void @mcj_stack_check_slow_pm()"
+            << (ctx_.opts.ir_meta ? " cold" : "") << "\n";
+    }
     bool need_throw_arith = (need_idiv_ || need_irem_ || need_ldiv_ || need_lrem_) && !fn_decls_.count("mcjc_throw_arith");
     if (need_throw_arith) {
         out << "declare void @mcjc_throw_arith(ptr) noreturn" << (ctx_.opts.ir_meta ? " cold" : "") << "\n";
@@ -1087,11 +1125,16 @@ bool emit_class_test_at(LlvmTuEmitter& em, const AotContext& ctx,
                   << "  " << match << " = icmp ne i8 " << bit << ", 0\n";
     }
     if (cast) {
-        // The original runtime constructs and throws ClassCastException.
+        // In a sealed world, a nonempty preorder interval covers every possible
+        // subtype of `name`, so a non-null miss always throws ClassCastException.
+        const bool exact_miss = !ctx.open_world && range.count > 0;
         em.body() << "  br i1 " << match << ", label %" << done << ", label %" << miss
                   << em.cold_edge(false) << "\n" << miss << ":\n";
         em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
-        llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
+        llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp, exact_miss, false);
+        if (!exact_miss) em.body() << "  br label %" << done << "\n";
+        em.body() << done << ":\n";
+        return true;
     } else {
         auto result = em.next_reg();
         em.body() << "  " << result << " = zext i1 " << match << " to i32\n";
@@ -1221,8 +1264,8 @@ bool emit_array_class_test_at(LlvmTuEmitter& em, const AotContext& ctx,
                       << em.cold_edge(false) << "\n" << bb_miss << ":\n";
             std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
             em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
-            llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
-            em.body() << "  br label %" << bb_done << "\n" << bb_done << ":\n";
+            llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp, true, false);
+            em.body() << bb_done << ":\n";
         } else {
             std::string r = em.next_reg();
             em.body() << "  " << r << " = zext i1 " << is_ref << " to i32\n";
@@ -1234,15 +1277,18 @@ bool emit_array_class_test_at(LlvmTuEmitter& em, const AotContext& ctx,
     em.decl_global(elem_sym, "%McjClassInfo", !ctx.find_class(elem));
     std::string eq = em.next_reg();
     em.body() << "  " << eq << " = icmp eq ptr " << comp << ", @" << elem_sym << "\n";
+    const bool exact = (!ctx.open_world && ctx.class_range(elem).count == 1) ||
+                       ctx.is_final_builtin_class(elem);
     if (cast) {
         em.body() << "  br i1 " << eq << ", label %" << bb_done << ", label %" << bb_miss
                   << em.cold_edge(false) << "\n" << bb_miss << ":\n";
         std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
         em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
-        llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
+        llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp, exact, false);
+        if (!exact) em.body() << "  br label %" << bb_done << "\n";
+        em.body() << bb_done << ":\n";
+        return true;
     } else {
-        const bool exact = (!ctx.open_world && ctx.class_range(elem).count == 1) ||
-                           ctx.is_final_builtin_class(elem);
         if (exact) {
             std::string r = em.next_reg();
             em.body() << "  " << r << " = zext i1 " << eq << " to i32\n";
@@ -1273,9 +1319,13 @@ void emit_direct_checkcast(LlvmTuEmitter& em, const AotContext& ctx,
     em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
               << "  br i1 " << is_null << ", label %" << bb_done << ", label %" << bb_chk << "\n"
               << bb_chk << ":\n";
+    const bool is_final = ctx.is_final_builtin_class(cn) || (cn.size() == 2 && cn[0] == '[') ||
+                          cn == "[Ljava/lang/String;";
     int32_t base = 0, extra1 = -1, extra2 = -1;
     uint64_t mask = 0;
-    if (!ctx.is_plugin() && builtin_iface_cid_set(cn, base, mask, extra1, extra2)) {
+    bool used_bitset = false;
+    if (!is_final && !ctx.is_plugin() && builtin_iface_cid_set(cn, base, mask, extra1, extra2)) {
+        used_bitset = true;
         std::string cid = emit_class_id_at(em, off_obj_klass, off_ci_cls_id, obj);
         std::string hit = emit_cid_set_match(em, cid, base, mask, extra1, extra2);
         em.body() << "  br i1 " << hit << ", label %" << bb_done << ", label %" << bb_miss << "\n"
@@ -1289,10 +1339,11 @@ void emit_direct_checkcast(LlvmTuEmitter& em, const AotContext& ctx,
                   << em.cold_edge(false) << "\n"
                   << bb_miss << ":\n";
     }
+    const bool exact_miss = !used_bitset && !ctx.is_plugin() && !ctx.open_world && is_final;
     em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
-    llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
-    em.body() << "  br label %" << bb_done << "\n"
-              << bb_done << ":\n";
+    llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp, exact_miss, false);
+    if (!exact_miss) em.body() << "  br label %" << bb_done << "\n";
+    em.body() << bb_done << ":\n";
 }
 
 void emit_direct_instanceof(LlvmTuEmitter& em, const AotContext& ctx,
@@ -3602,11 +3653,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         em.body() << "  store i32 0, ptr %__pc, align 4\n";
     }
     if (need_guard) {
-        em.decl_fn("llvm.stacksave.p0", "ptr", "", false, false, true);
-        em.decl_fn("mcjc_stack_check", "void", "ptr");
-        std::string sp_reg = em.next_reg();
-        em.body() << "  " << sp_reg << " = call ptr @llvm.stacksave.p0()\n"
-                  << "  call void @mcjc_stack_check(ptr " << sp_reg << ")\n";
+        em.emit_stack_check();
         ctx.stats.unwind_guards.fetch_add(1, std::memory_order_relaxed);
     }
     if (is_sync) {
@@ -4336,6 +4383,24 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             // Invocations
             case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
+                if (inline_ops && op == 0xB6 && len == 3 && sp >= 1 &&
+                    n == "getClass" && dc == "()Ljava/lang/Class;" && !o.empty() &&
+                    pc + 3 < bc.size() && bc[pc + 3] == 0x57 && !label_pcs.count(pc + 3)) {
+                    // Object.getClass() is final native; when immediately popped its only
+                    // observable effect is throwing NullPointerException on a null receiver.
+                    std::string recv = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
+                    emit_null_check_nomsg(em, recv, lp);
+                    len = 4;
+                    break;
+                }
+                if (inline_ops && op == 0xB8 && sp >= 1 &&
+                    o == "java/util/Objects" && n == "requireNonNull" &&
+                    dc == "(Ljava/lang/Object;)Ljava/lang/Object;") {
+                    std::string arg = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
+                    emit_null_check_nomsg(em, arg, lp);
+                    store_slot(em, S(sp - 1), "Ljava/lang/Object;", arg);
+                    break;
+                }
                 NotailCallScope nt_scope(stack_sensitive || is_reflective);
                 if (emit_llvm_invoke_op(em, ctx, lay, cls, op, sp, o, n, dc, lp, is_static, is_iface)) block_terminated = true;
                 break;

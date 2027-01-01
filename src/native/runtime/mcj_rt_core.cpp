@@ -4438,6 +4438,12 @@ void mcj_stack_check_slow(const void* sp) {
     }
 }
 
+#if defined(__clang__) && (defined(__x86_64__) || (defined(__aarch64__) && !defined(__ANDROID__)))
+extern "C" [[gnu::noinline, gnu::cold, clang::preserve_most]] void mcj_stack_check_slow_pm() {
+    mcj_stack_check_slow(__builtin_frame_address(0));
+}
+#endif
+
 // ===========================================================================
 // 5. McjObj Default Methods
 // ===========================================================================
@@ -4464,31 +4470,88 @@ McjString* McjObj::j_toString() {
     return mcj_str_from_utf8(buf);
 }
 
-bool McjObj::j_equals(McjObj* other) {
-    if (klass && klass->hooks && klass->hooks->j_equals) {
-        return klass->hooks->j_equals(this, other) != 0;
+namespace {
+constexpr uint32_t kAbsCollCacheBits = 8u;
+constexpr uint32_t kAbsCollCacheSize = 1u << kAbsCollCacheBits; // 1 KiB per thread
+thread_local uint32_t g_abs_coll_cache[kAbsCollCacheSize];
+
+enum : uint32_t {
+    kAbsCollPlain = 1u,
+    kAbsCollSet   = 2u,
+    kAbsCollMap   = 3u,
+};
+
+[[gnu::noinline, gnu::cold]] uint32_t classify_abs_coll_slow(const McjClassInfo* k) {
+    uint32_t kind = kAbsCollPlain;
+    if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractSet, k)) {
+        kind = kAbsCollSet;
+    } else if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractMap, k)) {
+        kind = kAbsCollMap;
     }
-    if (klass && klass->super_class && klass->super_class != &MCJ_CLS_java_lang_Object) {
-        if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractSet, klass)) {
-            return rt_AbstractSet_equals(this, other) != 0;
+    int32_t scid = k->cls_id;
+    if (scid > 0 && static_cast<uint32_t>(scid) < (1u << 30)) {
+        uint32_t us = static_cast<uint32_t>(scid);
+        g_abs_coll_cache[(us * 2654435761u) >> (32u - kAbsCollCacheBits)] = (us << 2) | kind;
+    }
+    return kind;
+}
+
+[[gnu::always_inline]] inline uint32_t lookup_abs_coll_cached(const McjClassInfo* k) noexcept {
+    int32_t scid = k->cls_id;
+    if (__builtin_expect(scid > 0 && static_cast<uint32_t>(scid) < (1u << 30), 1)) {
+        uint32_t us = static_cast<uint32_t>(scid);
+        uint32_t entry = g_abs_coll_cache[(us * 2654435761u) >> (32u - kAbsCollCacheBits)];
+        if (__builtin_expect((entry >> 2) == us, 1)) return entry & 3u;
+    }
+    return 0u;
+}
+
+[[gnu::noinline, gnu::cold]] bool obj_equals_abs_slow(McjObj* self, McjObj* other, const McjClassInfo* k) {
+    uint32_t kind = classify_abs_coll_slow(k);
+    if (kind == kAbsCollSet) return rt_AbstractSet_equals(self, other) != 0;
+    if (kind == kAbsCollMap) return rt_AbstractMap_equals(self, other) != 0;
+    return self == other;
+}
+
+[[gnu::noinline, gnu::cold]] int32_t obj_hashcode_abs_slow(McjObj* self, const McjClassInfo* k) {
+    uint32_t kind = classify_abs_coll_slow(k);
+    if (kind == kAbsCollSet) return rt_AbstractSet_hashCode(self);
+    if (kind == kAbsCollMap) return rt_AbstractMap_hashCode(self);
+    return static_cast<int32_t>(compute_identity_hash(self));
+}
+} // namespace
+
+bool McjObj::j_equals(McjObj* other) {
+    const McjClassInfo* k = klass;
+    if (__builtin_expect(k != nullptr, 1)) {
+        if (const McjObjHooks* h = k->hooks; h && h->j_equals) {
+            return h->j_equals(this, other) != 0;
         }
-        if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractMap, klass)) {
-            return rt_AbstractMap_equals(this, other) != 0;
+        if (k->super_class && k->super_class != &MCJ_CLS_java_lang_Object) {
+            uint32_t kind = lookup_abs_coll_cached(k);
+            if (__builtin_expect(kind != kAbsCollPlain, 0)) {
+                if (kind == kAbsCollSet) return rt_AbstractSet_equals(this, other) != 0;
+                if (kind == kAbsCollMap) return rt_AbstractMap_equals(this, other) != 0;
+                return obj_equals_abs_slow(this, other, k);
+            }
         }
     }
     return this == other;
 }
 
 int32_t McjObj::j_hashCode() {
-    if (klass && klass->hooks && klass->hooks->j_hashCode) {
-        return klass->hooks->j_hashCode(this);
-    }
-    if (klass && klass->super_class && klass->super_class != &MCJ_CLS_java_lang_Object) {
-        if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractSet, klass)) {
-            return rt_AbstractSet_hashCode(this);
+    const McjClassInfo* k = klass;
+    if (__builtin_expect(k != nullptr, 1)) {
+        if (const McjObjHooks* h = k->hooks; h && h->j_hashCode) {
+            return h->j_hashCode(this);
         }
-        if (mcj_is_assignable_from(&MCJ_CLS_java_util_AbstractMap, klass)) {
-            return rt_AbstractMap_hashCode(this);
+        if (k->super_class && k->super_class != &MCJ_CLS_java_lang_Object) {
+            uint32_t kind = lookup_abs_coll_cached(k);
+            if (__builtin_expect(kind != kAbsCollPlain, 0)) {
+                if (kind == kAbsCollSet) return rt_AbstractSet_hashCode(this);
+                if (kind == kAbsCollMap) return rt_AbstractMap_hashCode(this);
+                return obj_hashcode_abs_slow(this, k);
+            }
         }
     }
     return static_cast<int32_t>(compute_identity_hash(this));

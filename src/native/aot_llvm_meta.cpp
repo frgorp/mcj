@@ -765,11 +765,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             }
             em.body() << ") " << (!ctx.open_world ? "local_unnamed_addr " : "") << "uwtable {\nentry:\n";
             if (guard_sam) {
-                em.decl_fn("llvm.stacksave.p0", "ptr", "", false, false, true);
-                em.decl_fn("mcjc_stack_check", "void", "ptr");
-                std::string sp_reg = em.next_reg();
-                em.body() << "  " << sp_reg << " = call ptr @llvm.stacksave.p0()\n"
-                          << "  call void @mcjc_stack_check(ptr " << sp_reg << ")\n";
+                em.emit_stack_check();
                 ctx.stats.unwind_guards.fetch_add(1, std::memory_order_relaxed);
             }
 
@@ -1273,11 +1269,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                   << "  unreachable\n"
                   << "disp:\n";
         if (guard_vd) {
-            em.decl_fn("llvm.stacksave.p0", "ptr", "", false, false, true);
-            em.decl_fn("mcjc_stack_check", "void", "ptr");
-            std::string sp_reg = em.next_reg();
-            em.body() << "  " << sp_reg << " = call ptr @llvm.stacksave.p0()\n"
-                      << "  call void @mcjc_stack_check(ptr " << sp_reg << ")\n";
+            em.emit_stack_check();
             ctx.stats.unwind_vdisp_guards.fetch_add(1, std::memory_order_relaxed);
         }
         em.body() << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
