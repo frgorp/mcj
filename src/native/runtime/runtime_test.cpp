@@ -2693,6 +2693,199 @@ void test_phase_b5() {
     }
 }
 
+McjSlot custom_entry_get_key(McjObj*, const McjSlot*, int32_t) { McjSlot r{}; r.r = mcj_str_from_utf8("ck"); return r; }
+McjSlot custom_entry_get_val(McjObj*, const McjSlot*, int32_t) { McjSlot r{}; r.r = mcj_str_from_utf8("cv"); return r; }
+McjSlot custom_map_get(McjObj*, const McjSlot*, int32_t) { McjSlot r{}; r.r = mcj_str_from_utf8("cmv"); return r; }
+McjSlot custom_map_contains(McjObj*, const McjSlot*, int32_t) { McjSlot r{}; r.i = 1; return r; }
+McjSlot custom_map_size(McjObj*, const McjSlot*, int32_t) { McjSlot r{}; r.i = 7; return r; }
+
+void test_util_vptr_and_map_fastpaths() {
+    auto S = [](const char* s) -> McjObj* { return mcj_str_from_utf8(s); };
+    // 1. Plain-McjObj user Map$Entry & Map (hooks == nullptr) must NOT be mis-cast via vptr.
+    static const McjClassInfo* const kEntryIf[] = { &MCJ_CLS_java_util_Map_Entry };
+    static const McjMethodInfo kEntryMethods[] = {
+        { "getKey", "()Ljava/lang/Object;", MCJ_ACC_PUBLIC, custom_entry_get_key },
+        { "getValue", "()Ljava/lang/Object;", MCJ_ACC_PUBLIC, custom_entry_get_val },
+    };
+    static McjClassInfo ci_entry = {
+        9951, "test/CustomEntry", "test.CustomEntry", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_lang_Object, kEntryIf, 1, nullptr, nullptr, 0, MCJ_PRIM_REF,
+        sizeof(McjObj), nullptr, nullptr, nullptr, 0, kEntryMethods, 2, nullptr, nullptr
+    };
+    McjObj* ce = mcjc_new_subobj(&ci_entry, MCJ_BASE_OBJ, sizeof(McjObj));
+    McjGcKeep _kce(ce);
+    CHECK_EQ_STR(rt_MapEntry_getKey(ce), "ck");
+    CHECK_EQ_STR(rt_MapEntry_getValue(ce), "cv");
+
+    McjObj* se = mcj_new_SimpleEntry();
+    McjGcKeep _kse(se);
+    rt_SimpleEntry_init(se, S("sk"), S("sv"));
+    CHECK_EQ_STR(rt_MapEntry_getKey(se), "sk");
+    CHECK_EQ_STR(rt_MapEntry_getValue(se), "sv");
+    CHECK_EQ_STR(rt_MapEntry_setValue(se, S("sv2")), "sv");
+    CHECK_EQ_STR(rt_MapEntry_getValue(se), "sv2");
+
+    static const McjClassInfo* const kMapIf[] = { &MCJ_CLS_java_util_Map };
+    static const McjMethodInfo kMapMethods[] = {
+        { "get", "(Ljava/lang/Object;)Ljava/lang/Object;", MCJ_ACC_PUBLIC, custom_map_get },
+        { "containsKey", "(Ljava/lang/Object;)Z", MCJ_ACC_PUBLIC, custom_map_contains },
+        { "size", "()I", MCJ_ACC_PUBLIC, custom_map_size },
+    };
+    static McjClassInfo ci_map = {
+        9952, "test/CustomMap", "test.CustomMap", MCJ_ACC_PUBLIC,
+        &MCJ_CLS_java_lang_Object, kMapIf, 1, nullptr, nullptr, 0, MCJ_PRIM_REF,
+        sizeof(McjObj), nullptr, nullptr, nullptr, 0, kMapMethods, 3, nullptr, nullptr
+    };
+    McjObj* cm = mcjc_new_subobj(&ci_map, MCJ_BASE_OBJ, sizeof(McjObj));
+    McjGcKeep _kcm(cm);
+    CHECK_EQ_STR(rt_Map_get(cm, S("x")), "cmv");
+    CHECK(rt_Map_containsKey(cm, S("x")) == 1);
+    CHECK(rt_Map_size(cm) == 7);
+    CHECK(rt_Map_isEmpty(cm) == 0);
+
+    // 2. Views (newSetFromMap, synchronizedSet, keySet, entrySet, values, asLifoQueue).
+    McjObj* ihm = mcj_new_IdentityHashMap();
+    McjObj* id_set = rt_Collections_newSetFromMap(ihm);
+    McjObj* id_a = S("dup");
+    McjObj* id_b = S("dup");
+    McjGcKeep _kihm(ihm), _kids(id_set), _kida(id_a), _kidb(id_b);
+    CHECK(rt_Collection_contains(id_set, id_a) == 0);
+    CHECK(rt_Collection_add(id_set, id_a) == 1);
+    CHECK(rt_Collection_add(id_set, id_a) == 0);
+    CHECK(rt_Collection_contains(id_set, id_a) == 1);
+    CHECK(rt_Collection_contains(id_set, id_b) == 0);
+    McjObj* sync_id_set = rt_Collections_synchronizedSet(id_set);
+    McjGcKeep _ksids(sync_id_set);
+    CHECK(rt_Collection_contains(sync_id_set, id_a) == 1);
+    CHECK(rt_Collection_contains(sync_id_set, id_b) == 0);
+    CHECK(rt_Collection_remove_Obj(sync_id_set, id_a) == 1);
+    CHECK(rt_Collection_contains(sync_id_set, id_a) == 0);
+
+    McjObj* hm = mcj_new_HashMap();
+    McjGcKeep _khm(hm);
+    // Empty HashMap must not invoke key.hashCode() on get/containsKey.
+    struct ThrowHashKey : McjObj {
+        int calls = 0;
+        ThrowHashKey() : McjObj(&MCJ_CLS_java_lang_Object) {}
+        int32_t j_hashCode() override { ++calls; return 42; }
+    };
+    auto* thk = mcj_alloc<ThrowHashKey>();
+    McjGcKeep _kthk(thk);
+    CHECK(rt_Map_get(hm, thk) == nullptr);
+    CHECK(rt_Map_containsKey(hm, thk) == 0);
+    CHECK_EQ_STR(rt_Map_getOrDefault(hm, thk, S("d")), "d");
+    CHECK(thk->calls == 0);
+    // String fast path with both uncached and cached hashes, plus null value / zero-hash string.
+    McjObj* z1 = S("pollinating sandboxes");
+    McjObj* z2 = S("pollinating sandboxes");
+    McjGcKeep _kz1(z1), _kz2(z2);
+    CHECK(z1->j_hashCode() == 0);
+    rt_Map_put(hm, z1, nullptr);
+    CHECK(rt_Map_containsKey(hm, z2) == 1);
+    CHECK(rt_Map_getOrDefault(hm, z2, S("def")) == nullptr);
+    rt_Map_put(hm, S("alpha"), S("one"));
+    CHECK_EQ_STR(rt_Map_get(hm, S("alpha")), "one");
+    McjObj* ks = rt_Map_keySet(hm);
+    McjObj* es = rt_Map_entrySet(hm);
+    McjObj* vs = rt_Map_values(hm);
+    McjGcKeep _kks(ks), _kes(es), _kvs(vs);
+    CHECK(rt_Collection_contains(ks, S("alpha")) == 1);
+    CHECK(rt_Collection_contains(vs, S("one")) == 1);
+    bool threw_uoe = false;
+    try { rt_Collection_add(ks, S("nope")); } catch (McjObj*) { threw_uoe = true; }
+    CHECK(threw_uoe);
+    CHECK(rt_Collection_containsAll(ks, ks) == 1);
+    CHECK(rt_Collection_contains(es, ce) == 0);
+    CHECK(!hm->j_equals(cm));
+    CHECK(rt_Collection_size(rt_Collections_asLifoQueue(mcj_new_ArrayDeque())) == 0);
+
+    // 3. Final-class j_equals / j_compareTo vptr checks.
+    McjObj* oi1 = rt_OptionalInt_of(7);
+    McjObj* oi2 = rt_OptionalInt_of(7);
+    McjObj* ol1 = rt_OptionalLong_of(7);
+    McjObj* ins1 = rt_Instant_ofEpochSecond(100);
+    McjObj* ins2 = rt_Instant_ofEpochSecond(100);
+    McjObj* dur1 = rt_Duration_ofSeconds(5);
+    McjObj* ldt1 = rt_LocalDateTime_of_6(2025, 1, 2, 3, 4, 5);
+    McjObj* ldt2 = rt_LocalDateTime_of_6(2025, 1, 2, 3, 4, 6);
+    McjGcKeep _koi1(oi1), _koi2(oi2), _kol1(ol1), _kins1(ins1), _kins2(ins2), _kdur1(dur1), _kldt1(ldt1), _kldt2(ldt2);
+    CHECK(oi1->j_equals(oi2) && !oi1->j_equals(ol1) && !oi1->j_equals(nullptr));
+    CHECK(ol1->j_equals(rt_OptionalLong_of(7)) && !ol1->j_equals(oi1));
+    CHECK(ins1->j_equals(ins2) && !ins1->j_equals(dur1) && !ins1->j_equals(nullptr));
+    CHECK(dur1->j_equals(rt_Duration_ofSeconds(5)) && !dur1->j_equals(ins1));
+    CHECK(!ldt1->j_equals(ldt2) && ldt1->j_compareTo(ldt2) < 0);
+
+    // 4. List/Map fast iterators across ArrayList, ArrayDeque, LinkedList, subList, emptyList.
+    McjObj* al = mcj_new_ArrayList();
+    McjGcKeep _kal(al);
+    for (int i = 0; i < 4; ++i) rt_Collection_add(al, rt_Integer_valueOf_I(i));
+    McjObj* it = al->j_iterator();
+    McjGcKeep _kit(it);
+    int sum = 0;
+    while (it->j_hasNext()) sum += rt_Number_intValue(it->j_next());
+    CHECK(sum == 6);
+    McjObj* sub = rt_List_subList(al, 1, 3);
+    McjGcKeep _ksub(sub);
+    McjObj* sit = sub->j_iterator();
+    McjGcKeep _ksit(sit);
+    int ssum = 0;
+    while (sit->j_hasNext()) ssum += rt_Number_intValue(sit->j_next());
+    CHECK(ssum == 3);
+    CHECK(!rt_Collections_emptyList()->j_iterator()->j_hasNext());
+    McjObj* lit = rt_List_listIterator(al);
+    McjGcKeep _klit(lit);
+    CHECK(rt_ListIterator_nextIndex(lit) == 0);
+    CHECK(rt_Number_intValue(lit->j_next()) == 0);
+    CHECK(rt_ListIterator_hasPrevious(lit) == 1);
+    CHECK(rt_Number_intValue(rt_ListIterator_previous(lit)) == 0);
+
+    // 5. TreeMap small -> promoted put_tree boundary & IdentityHashMap concurrent rehash under STW GC.
+    McjObj* tm = mcj_new_TreeMap();
+    McjGcKeep _ktm(tm);
+    for (int i = 0; i < 80; ++i) rt_Map_put(tm, rt_Integer_valueOf_I(79 - i), rt_Integer_valueOf_I(i));
+    CHECK(rt_Map_size(tm) == 80);
+    CHECK(rt_Number_intValue(rt_Map_get(tm, rt_Integer_valueOf_I(0))) == 79);
+
+    constexpr int kN = 1024;
+    McjObj* rmap = mcj_new_IdentityHashMap();
+    auto* rkeys = mcj_alloc<McjObjArray>(&MCJ_CLS_ARR_OBJECT, kN);
+    auto* rvals = mcj_alloc<McjObjArray>(&MCJ_CLS_ARR_OBJECT, kN);
+    McjGcKeep _krm(rmap), _krk(rkeys), _krv(rvals);
+    for (int i = 0; i < kN; ++i) {
+        rkeys->elems[static_cast<size_t>(i)] = mcj_str_from_utf8("rk-" + std::to_string(i));
+        rvals->elems[static_cast<size_t>(i)] = rt_Integer_valueOf_I(i + 1);
+    }
+    std::atomic<bool> done{false};
+    std::atomic<int> rerr{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t]() {
+#if MCJ_GC_MODE != 0
+            mcj_gc_register_current_thread();
+            struct Unreg { ~Unreg() { mcj_gc_unregister_current_thread(); } } _unreg;
+#endif
+            uint32_t idx = static_cast<uint32_t>(t);
+            while (!done.load(std::memory_order_acquire)) {
+                size_t i = (idx += 13u) & (kN - 1u);
+                McjObj* got = rt_Map_get(rmap, rkeys->elems[i]);
+                if (got && got != rvals->elems[i]) rerr.fetch_add(1);
+                if (rt_Map_containsKey(rmap, rkeys->elems[i]) < 0) rerr.fetch_add(1);
+            }
+        });
+    }
+    for (int round = 0; round < 3; ++round) {
+        for (int i = 0; i < kN; ++i) {
+            rt_Map_put(rmap, rkeys->elems[static_cast<size_t>(i)], rvals->elems[static_cast<size_t>(i)]);
+            if ((i & 255) == 255) rt_System_gc();
+        }
+        rt_Map_clear(rmap);
+        rt_System_gc();
+    }
+    done.store(true, std::memory_order_release);
+    for (auto& th : readers) th.join();
+    CHECK(rerr.load() == 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2716,6 +2909,7 @@ int main(int argc, char** argv) {
         test_phase_b3_gc();
         test_phase_b4();
         test_phase_b5();
+        test_util_vptr_and_map_fastpaths();
     } catch (McjObj* ex) {
         mcj_print_uncaught_exception(ex);
         return 2;
