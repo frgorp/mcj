@@ -168,6 +168,8 @@ constexpr size_t kDefaultGcArenaSize = 100ULL * 1024ULL * 1024ULL; // 100 MiB de
 constexpr size_t kMinGcArenaSize = 64ULL * 1024ULL;
 constexpr size_t kMaxGcArenaSize = 64ULL * 1024ULL * 1024ULL * 1024ULL;
 std::atomic<size_t> g_configured_arena_size{kDefaultGcArenaSize};
+std::atomic<size_t> g_configured_max_heap{0};
+std::atomic<bool> g_configured_trim{false};
 int g_init_argc = 0;
 char** g_init_argv = nullptr;
 bool g_filtered_args_valid = false;
@@ -246,6 +248,33 @@ void parse_mcj_rt_args(int argc, char** argv) {
                     std::exit(2);
                 }
                 g_configured_arena_size.store(sz, std::memory_order_release);
+                continue;
+            }
+            if (std::strcmp(a, "--mcj-gc-trim") == 0) {
+                g_configured_trim.store(true, std::memory_order_release);
+                continue;
+            }
+            if (std::strncmp(a, "--mcj-gc-max-heap=", 18) == 0) {
+                size_t sz = 0;
+                if (!parse_gc_size_arg(a + 18, sz)) {
+                    std::fprintf(stderr, "mcj: invalid --mcj-gc-max-heap size '%s' (expected 64K..64G, e.g. 256M, 2G)\n", a + 18);
+                    std::exit(2);
+                }
+                g_configured_max_heap.store(sz, std::memory_order_release);
+                continue;
+            }
+            if (std::strcmp(a, "--mcj-gc-max-heap") == 0) {
+                if (i + 1 >= argc || !argv[i + 1]) {
+                    std::fprintf(stderr, "mcj: --mcj-gc-max-heap requires a size argument (e.g. 256M, 2G)\n");
+                    std::exit(2);
+                }
+                const char* val = argv[++i];
+                size_t sz = 0;
+                if (!parse_gc_size_arg(val, sz)) {
+                    std::fprintf(stderr, "mcj: invalid --mcj-gc-max-heap size '%s' (expected 64K..64G, e.g. 256M, 2G)\n", val);
+                    std::exit(2);
+                }
+                g_configured_max_heap.store(sz, std::memory_order_release);
                 continue;
             }
         }
@@ -457,6 +486,17 @@ struct MmapVec {
     bool empty() const noexcept { return len == 0; }
     T pop_back() noexcept { return data[--len]; }
 
+    void release_if_over(size_t max_keep_bytes) noexcept {
+        len = 0;
+        if (!data) return;
+        size_t bytes = (cap * sizeof(T) + 4095u) & ~size_t(4095u);
+        if (bytes > max_keep_bytes) {
+            ::munmap(data, bytes);
+            data = nullptr;
+            cap = 0;
+        }
+    }
+
     [[gnu::noinline, gnu::cold]] void grow() {
         size_t new_cap = (cap == 0) ? (65536u / sizeof(T) > 64u ? 65536u / sizeof(T) : 64u) : cap * 2u;
         if (new_cap < cap || new_cap > SIZE_MAX / sizeof(T)) gc_throw_oom();
@@ -489,9 +529,13 @@ struct MmapVec {
 struct GcArena {
     uint8_t* base = nullptr;
     size_t bytes = 0;
+    // Lazily allocated 1-bit-per-slab map for slabs returned via MADV_DONTNEED.
+    uint64_t* decommitted_bits = nullptr;
     uint32_t num_slabs = 0;
     uint32_t next_virgin = 0;
     uint32_t free_count = 0;
+    uint32_t decommitted_count = 0;
+    uint32_t decommit_hint_word = 0;
     bool is_primary = false;
     bool active = false;
 };
@@ -740,8 +784,10 @@ struct GcGlobal {
     bool stats_enabled = false;
     std::atomic<bool> shutting_down{false};
     bool threshold_pinned_by_env = false;
+    bool trim_enabled = false;
 
     size_t arena_size = kDefaultGcArenaSize;
+    size_t max_heap_bytes = 0;
     size_t base_threshold = (kDefaultGcArenaSize * 3ULL) / 4ULL;
     std::atomic<size_t> gc_threshold{(kDefaultGcArenaSize * 3ULL) / 4ULL};
     std::atomic<size_t> gc_soft_threshold{(kDefaultGcArenaSize * 3ULL) / 4ULL};
@@ -752,6 +798,10 @@ struct GcGlobal {
     std::atomic<size_t> arena_count{0};
     std::atomic<size_t> total_mmap_arenas{0};
     std::atomic<size_t> munmap_arenas{0};
+    std::atomic<size_t> committed_slabs{0};
+    std::atomic<size_t> decommit_slabs{0};
+    std::atomic<size_t> large_bytes_stat{0};
+    std::atomic<size_t> large_cache_bytes_stat{0};
     std::atomic<size_t> cycle_count{0};
     std::atomic<size_t> forced_cycles{0};
     std::atomic<size_t> abort_count{0};
@@ -1034,6 +1084,7 @@ GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
         uint64_t m = g.large_cache_mask;
         g.large_cache_mask = 0;
         g.large_cache_bytes = 0;
+        g.large_cache_bytes_stat.store(0, std::memory_order_relaxed);
         while (m) {
             uint32_t b = static_cast<uint32_t>(__builtin_ctzll(m));
             m &= m - 1ULL;
@@ -1061,9 +1112,12 @@ GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
     GcArena& a = g.arenas[idx];
     a.base = reinterpret_cast<uint8_t*>(aligned);
     a.bytes = sz;
+    a.decommitted_bits = nullptr;
     a.num_slabs = static_cast<uint32_t>(sz / kMcjGcSlabSize);
     a.next_virgin = 0;
     a.free_count = 0;
+    a.decommitted_count = 0;
+    a.decommit_hint_word = 0;
     a.is_primary = is_primary;
     a.active = true;
     if (idx + 1u > g.arena_hwm) g.arena_hwm = idx + 1u;
@@ -1091,18 +1145,39 @@ void gc_init_slab_for_class(GcSlab* s, uint32_t sc) noexcept {
 GcSlab* gc_carve_virgin_slab_locked(GcGlobal& g) {
     for (uint32_t i = 0; i < g.arena_hwm; ++i) {
         GcArena& a = g.arenas[i];
-        if (a.active && a.next_virgin < a.num_slabs) {
-            uint32_t sidx = a.next_virgin++;
-            auto* s = reinterpret_cast<GcSlab*>(a.base + static_cast<size_t>(sidx) * kMcjGcSlabSize);
-            s->magic = kSlabMagic;
-            s->arena = &a;
-            s->list_prev = nullptr;
-            s->list_next = nullptr;
-            s->all_next = g.all_slabs;
-            g.all_slabs = s;
-            g.radix.set(reinterpret_cast<uintptr_t>(s));
-            return s;
+        if (!a.active) continue;
+        uint32_t sidx = UINT32_MAX;
+        if (a.decommitted_count != 0u) [[unlikely]] {
+            uint32_t nwords = (a.num_slabs + 63u) >> 6;
+            uint32_t start = (a.decommit_hint_word < nwords) ? a.decommit_hint_word : 0u;
+            for (uint32_t off = 0; off < nwords; ++off) {
+                uint32_t wi = start + off;
+                if (wi >= nwords) wi -= nwords;
+                uint64_t w = a.decommitted_bits[wi];
+                if (w != 0ULL) {
+                    uint32_t b = static_cast<uint32_t>(__builtin_ctzll(w));
+                    sidx = (wi << 6) | b;
+                    a.decommitted_bits[wi] = w & (w - 1ULL);
+                    --a.decommitted_count;
+                    a.decommit_hint_word = wi;
+                    break;
+                }
+            }
         }
+        if (sidx == UINT32_MAX) {
+            if (a.next_virgin >= a.num_slabs) continue;
+            sidx = a.next_virgin++;
+        }
+        auto* s = reinterpret_cast<GcSlab*>(a.base + static_cast<size_t>(sidx) * kMcjGcSlabSize);
+        s->magic = kSlabMagic;
+        s->arena = &a;
+        s->list_prev = nullptr;
+        s->list_next = nullptr;
+        s->all_next = g.all_slabs;
+        g.all_slabs = s;
+        g.radix.set(reinterpret_cast<uintptr_t>(s));
+        g.committed_slabs.fetch_add(1u, std::memory_order_relaxed);
+        return s;
     }
     return nullptr;
 }
@@ -1803,7 +1878,9 @@ void gc_run_sweep_worker(GcGlobal& g, GcMarkWorker& w) {
             uint32_t sidx = lo - base_off;
             uint32_t send = seg_end - base_off;
             uint32_t freed_in_seg = 0u;
+            const uint64_t* dbits = (a.decommitted_count != 0u) ? a.decommitted_bits : nullptr;
             for (; sidx < send; ++sidx) {
+                if (dbits && ((dbits[sidx >> 6] >> (sidx & 63u)) & 1ULL) != 0ULL) continue;
                 if (sidx + 4u < send) {
                     const uint8_t* ns = a.base + static_cast<size_t>(sidx + 4u) * kMcjGcSlabSize;
                     __builtin_prefetch(ns, 0, 1);
@@ -1974,6 +2051,7 @@ size_t gc_flush_large_cache(GcGlobal& g) noexcept {
         if (mask == 0) return 0;
         g.large_cache_mask = 0;
         g.large_cache_bytes = 0;
+        g.large_cache_bytes_stat.store(0, std::memory_order_relaxed);
         uint64_t m = mask;
         while (m) {
             uint32_t b = static_cast<uint32_t>(__builtin_ctzll(m));
@@ -2021,20 +2099,23 @@ void gc_scan_stack_range(MarkVisitor& visitor, uintptr_t low, uintptr_t stack_hi
 #endif
 }
 
-void gc_release_excess_arenas_locked(GcGlobal& g, size_t live_bytes) {
-    if (g.arena_count.load(std::memory_order_relaxed) <= 1) return;
-    size_t retain = live_bytes * 2u;
-    if (retain < g.arena_size) retain = g.arena_size;
-    size_t hysteresis = g.arena_size;
+// Release excess fully-empty secondary arenas (including arenas whose carved
+// slabs are a mix of SLAB_FREE and already-decommitted slabs).
+size_t gc_release_excess_arenas_locked(GcGlobal& g, size_t live_bytes,
+                                       bool aggressive, size_t keep_free_bytes) {
+    if (g.arena_count.load(std::memory_order_relaxed) <= 1) return 0u;
+    size_t retain = aggressive ? keep_free_bytes : std::max(live_bytes * 2u, g.arena_size);
+    size_t hysteresis = aggressive ? 0u : g.arena_size;
     size_t free_bytes = g.free_slabs.count * kMcjGcSlabSize;
-    if (free_bytes <= retain + hysteresis) return;
+    if (!aggressive && free_bytes <= retain + hysteresis) return 0u;
 
-    for (uint32_t i = 0; i < g.arena_hwm; ++i) {
-        GcArena& a = g.arenas[i];
+    size_t released_committed = 0u;
+    for (uint32_t ri = g.arena_hwm; ri > 0u; --ri) {
+        GcArena& a = g.arenas[ri - 1u];
         if (!a.active || a.is_primary) continue;
-        if (a.free_count != a.next_virgin) continue;
+        if (a.free_count + a.decommitted_count != a.next_virgin) continue;
         size_t a_free = static_cast<size_t>(a.free_count) * kMcjGcSlabSize;
-        if (free_bytes < retain + hysteresis + a_free) break;
+        if (!(aggressive && a.free_count == 0u) && free_bytes < retain + hysteresis + a_free) continue;
         // Remove all carved slabs of this arena from free_slabs & all_slabs.
         uintptr_t alo = reinterpret_cast<uintptr_t>(a.base);
         uintptr_t ahi = alo + a.bytes;
@@ -2051,19 +2132,140 @@ void gc_release_excess_arenas_locked(GcGlobal& g, size_t live_bytes) {
             }
         }
         ::munmap(a.base, a.bytes);
+        if (a.decommitted_bits) {
+            std::free(a.decommitted_bits);
+            a.decommitted_bits = nullptr;
+        }
+        if (a.free_count > 0u) {
+            g.committed_slabs.fetch_sub(a.free_count, std::memory_order_relaxed);
+            released_committed += a_free;
+        }
         a.base = nullptr;
         a.bytes = 0;
         a.num_slabs = 0;
         a.next_virgin = 0;
         a.free_count = 0;
+        a.decommitted_count = 0;
+        a.decommit_hint_word = 0;
         a.active = false;
         free_bytes -= a_free;
         g.arena_count.fetch_sub(1, std::memory_order_relaxed);
         g.munmap_arenas.fetch_add(1, std::memory_order_relaxed);
     }
+    return released_committed;
 }
 
-void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, bool soft_limit = false) {
+// Decommit SLAB_FREE slabs above keep_free_bytes via coalesced MADV_DONTNEED so
+// partially-pinned arenas (a single live object holding a 100 MiB arena mapped)
+// still return empty 64 KiB slabs to the OS. Scans highest-index arenas first so
+// any retained warm free slabs stay packed in the lowest-index/primary arenas.
+// Caller holds stw_mu and heap_mu (outside STW).
+size_t gc_trim_free_slabs_locked(GcGlobal& g, size_t keep_free_bytes) {
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+    static const size_t kPage = []() noexcept -> size_t {
+        long p = ::sysconf(_SC_PAGESIZE);
+        return p > 0 ? static_cast<size_t>(p) : 4096u;
+    }();
+    if (kMcjGcSlabSize < kPage || (kMcjGcSlabSize % kPage) != 0u) return 0u;
+    size_t keep_slabs = keep_free_bytes / kMcjGcSlabSize;
+    if (g.free_slabs.count <= keep_slabs) return 0u;
+    size_t to_free = g.free_slabs.count - keep_slabs;
+
+    struct DecommitRun {
+        uint8_t* addr;
+        size_t len;
+    };
+    std::vector<DecommitRun> runs;
+    size_t trimmed_slabs = 0u;
+
+    for (uint32_t ri = g.arena_hwm; ri > 0u && to_free > 0u; --ri) {
+        GcArena& a = g.arenas[ri - 1u];
+        if (!a.active || a.free_count == 0u || a.next_virgin == 0u) continue;
+        if (!a.decommitted_bits) {
+            uint32_t nwords = (a.num_slabs + 63u) >> 6;
+            a.decommitted_bits = static_cast<uint64_t*>(std::calloc(nwords, sizeof(uint64_t)));
+            if (!a.decommitted_bits) continue;
+        }
+        uint32_t sidx = 0u;
+        uint32_t limit = a.next_virgin;
+        while (sidx < limit && to_free > 0u && a.free_count > 0u) {
+            if (((a.decommitted_bits[sidx >> 6] >> (sidx & 63u)) & 1ULL) != 0ULL) {
+                ++sidx;
+                continue;
+            }
+            auto* s = reinterpret_cast<GcSlab*>(a.base + static_cast<size_t>(sidx) * kMcjGcSlabSize);
+            if (s->load_state_relaxed() != SLAB_FREE) {
+                ++sidx;
+                continue;
+            }
+            if (runs.size() == runs.capacity()) {
+                try {
+                    runs.reserve(runs.empty() ? 64u : runs.capacity() * 2u);
+                } catch (...) {
+                    to_free = 0u;
+                    break;
+                }
+            }
+            uint32_t run_lo = sidx;
+            while (sidx < limit && to_free > 0u && a.free_count > 0u) {
+                if (((a.decommitted_bits[sidx >> 6] >> (sidx & 63u)) & 1ULL) != 0ULL) break;
+                auto* cur = reinterpret_cast<GcSlab*>(a.base + static_cast<size_t>(sidx) * kMcjGcSlabSize);
+                if (cur->load_state_relaxed() != SLAB_FREE) break;
+                g.free_slabs.remove(cur);
+                g.radix.clear(reinterpret_cast<uintptr_t>(cur));
+                a.decommitted_bits[sidx >> 6] |= (1ULL << (sidx & 63u));
+                --a.free_count;
+                ++a.decommitted_count;
+                --to_free;
+                ++trimmed_slabs;
+                ++sidx;
+            }
+            runs.push_back(DecommitRun{
+                a.base + static_cast<size_t>(run_lo) * kMcjGcSlabSize,
+                static_cast<size_t>(sidx - run_lo) * kMcjGcSlabSize,
+            });
+        }
+        // Reclaim trailing decommitted slabs back into the arena's virgin tail.
+        while (a.next_virgin > 0u) {
+            uint32_t last = a.next_virgin - 1u;
+            if (((a.decommitted_bits[last >> 6] >> (last & 63u)) & 1ULL) == 0ULL) break;
+            a.decommitted_bits[last >> 6] &= ~(1ULL << (last & 63u));
+            --a.decommitted_count;
+            --a.next_virgin;
+        }
+        a.decommit_hint_word = 0u;
+    }
+
+    if (trimmed_slabs == 0u) return 0u;
+
+    // Splice all cleared slabs out of g.all_slabs BEFORE madvise wipes s->all_next.
+    GcSlab** pp = &g.all_slabs;
+    while (*pp) {
+        if (!g.radix.test_stw(reinterpret_cast<uintptr_t>(*pp))) {
+            *pp = (*pp)->all_next;
+        } else {
+            pp = &(*pp)->all_next;
+        }
+    }
+
+    for (const auto& r : runs) {
+        if (::madvise(r.addr, r.len, MADV_DONTNEED) != 0) {
+            std::memset(r.addr, 0, r.len);
+        }
+    }
+
+    g.committed_slabs.fetch_sub(trimmed_slabs, std::memory_order_relaxed);
+    g.decommit_slabs.fetch_add(trimmed_slabs, std::memory_order_relaxed);
+    return trimmed_slabs * kMcjGcSlabSize;
+#else
+    (void)g;
+    (void)keep_free_bytes;
+    return 0u;
+#endif
+}
+
+void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
+                     bool soft_limit = false, bool trim = false) {
     GcGlobal& g = gc_global();
     if (!g.enabled || g.shutting_down.load(std::memory_order_acquire)) return;
     if (std::uncaught_exceptions() > 0) return;
@@ -2573,6 +2775,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
             lo->draining = 1;
             if (g.large_count > 0) --g.large_count;
             g.large_bytes = (g.large_bytes > lo->obj_size) ? (g.large_bytes - lo->obj_size) : 0;
+            g.large_bytes_stat.store(g.large_bytes, std::memory_order_relaxed);
             g.pending_large_dtors.push(lo);
         }
         lo = nxt;
@@ -2585,6 +2788,18 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
 
     size_t next_thresh = live_bytes + (live_bytes / 2u);
     if (next_thresh < g.base_threshold) next_thresh = g.base_threshold;
+    if (g.max_heap_bytes > 0u && !g.threshold_pinned_by_env) {
+        size_t floor_t = std::max<size_t>(4ULL * 1024ULL * 1024ULL, g.max_heap_bytes / 16u);
+        if (floor_t > g.max_heap_bytes) floor_t = g.max_heap_bytes;
+        if (live_bytes < g.max_heap_bytes) {
+            size_t cap_t = std::max(floor_t, g.max_heap_bytes - live_bytes);
+            if (next_thresh > cap_t) next_thresh = cap_t;
+        } else {
+            size_t cap_t = std::max<size_t>(live_bytes / 2u, g.max_heap_bytes / 4u);
+            if (cap_t < floor_t) cap_t = floor_t;
+            if (next_thresh > cap_t) next_thresh = cap_t;
+        }
+    }
     g.gc_soft_threshold.store(next_thresh, std::memory_order_release);
     g.gc_threshold.store(next_thresh, std::memory_order_release);
     g.cycle_count.fetch_add(1, std::memory_order_release);
@@ -2708,6 +2923,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
                     g.large_cache_bins[bin] = dead_lo;
                     g.large_cache_mask |= (1ULL << bin);
                     g.large_cache_bytes += msz;
+                    g.large_cache_bytes_stat.store(g.large_cache_bytes, std::memory_order_relaxed);
                     cached = true;
                 }
             }
@@ -2731,27 +2947,72 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
 
     // 12. Recycle drained slabs, grow if post-GC free headroom is tight, & release excess arenas.
     bool flush_large_cache = false;
+    bool shrink_scratch = false;
+    bool do_malloc_trim = false;
     {
         std::lock_guard<std::mutex> hlk(g.heap_mu);
         while (GcSlab* s = g.draining_slabs.pop_front()) {
             recycle_drained_slab_locked(s);
         }
-        size_t virgin_slabs = 0;
-        for (uint32_t i = 0; i < g.arena_hwm; ++i) {
-            if (g.arenas[i].active) {
-                virgin_slabs += (g.arenas[i].num_slabs - g.arenas[i].next_virgin);
+        size_t committed_now = g.committed_slabs.load(std::memory_order_relaxed) * kMcjGcSlabSize +
+                               g.large_bytes + g.large_cache_bytes;
+        bool over_max = (g.max_heap_bytes > 0u && committed_now > g.max_heap_bytes);
+        bool aggressive_trim = trim || g.trim_enabled || over_max;
+
+        if (!aggressive_trim) {
+            size_t virgin_slabs = 0;
+            for (uint32_t i = 0; i < g.arena_hwm; ++i) {
+                if (g.arenas[i].active) {
+                    virgin_slabs += (g.arenas[i].num_slabs - g.arenas[i].next_virgin) +
+                                    g.arenas[i].decommitted_count;
+                }
+            }
+            size_t free_headroom = (g.free_slabs.count + virgin_slabs) * kMcjGcSlabSize;
+            size_t want_headroom = std::max(g.arena_size / 2u, live_bytes);
+            if (g.max_heap_bytes > 0u) {
+                size_t mapped_va = g.arena_count.load(std::memory_order_relaxed) * g.arena_size;
+                want_headroom = (mapped_va < g.max_heap_bytes)
+                                    ? std::min(want_headroom, g.max_heap_bytes - mapped_va)
+                                    : 0u;
+            }
+            while (free_headroom < want_headroom && g.arena_count.load(std::memory_order_relaxed) < kMaxArenas) {
+                gc_map_arena_locked(g, /*is_primary=*/false);
+                free_headroom += g.arena_size;
             }
         }
-        size_t free_headroom = (g.free_slabs.count + virgin_slabs) * kMcjGcSlabSize;
-        size_t want_headroom = std::max(g.arena_size / 2u, live_bytes);
-        while (free_headroom < want_headroom && g.arena_count.load(std::memory_order_relaxed) < kMaxArenas) {
-            gc_map_arena_locked(g, /*is_primary=*/false);
-            free_headroom += g.arena_size;
+
+        size_t keep_free = 0u;
+        if (trim) {
+            keep_free = 0u;
+        } else if (over_max) {
+            keep_free = (live_bytes < g.max_heap_bytes)
+                            ? std::min(g.arena_size / 4u, (g.max_heap_bytes - live_bytes) / 2u)
+                            : 0u;
+        } else if (g.trim_enabled) {
+            keep_free = std::min(g.arena_size / 4u,
+                                 std::max<size_t>(live_bytes / 4u, 8ULL * 1024ULL * 1024ULL));
+        } else {
+            keep_free = std::max(live_bytes * 2u, g.arena_size);
         }
-        size_t prev_munmap = g.munmap_arenas.load(std::memory_order_relaxed);
-        gc_release_excess_arenas_locked(g, live_bytes);
-        flush_large_cache = (g.munmap_arenas.load(std::memory_order_relaxed) != prev_munmap);
-        if (!g.threshold_pinned_by_env && !forced) {
+
+        size_t unmapped_bytes = gc_release_excess_arenas_locked(g, live_bytes, aggressive_trim, keep_free);
+        size_t trimmed_bytes = 0u;
+        if (aggressive_trim) {
+            trimmed_bytes = gc_trim_free_slabs_locked(g, keep_free);
+            flush_large_cache = trim || over_max || (unmapped_bytes + trimmed_bytes > 0u);
+            shrink_scratch = trim || over_max;
+            do_malloc_trim = trim || over_max || (unmapped_bytes + trimmed_bytes > 0u);
+        } else {
+            size_t hysteresis = g.arena_size;
+            if (g.free_slabs.count * kMcjGcSlabSize > keep_free + hysteresis) {
+                // Excess free slabs trapped in partially-pinned secondary arenas.
+                trimmed_bytes = gc_trim_free_slabs_locked(g, keep_free);
+            }
+            flush_large_cache = (unmapped_bytes > 0u || trimmed_bytes > 0u);
+            do_malloc_trim = (trimmed_bytes > 0u);
+        }
+
+        if (!g.threshold_pinned_by_env && !forced && !g.trim_enabled && g.max_heap_bytes == 0u) {
             // Reuse already-faulted free slabs plus free-slot slack inside partial slabs
             // (post-drain, post-release) before triggering another STW cycle. Because
             // partial_slabs hold all live non-full/non-large objects (plus a conservative
@@ -2780,16 +3041,41 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
         }
     }
     if (flush_large_cache) gc_flush_large_cache(g);
+    if (shrink_scratch) {
+        constexpr size_t kKeepScratch = 256u * 1024u;
+        g.mark_stack.release_if_over(kKeepScratch);
+        g.marked_unmanaged.release_if_over(kKeepScratch);
+        g.marked_weaks.release_if_over(kKeepScratch);
+        g.pending_enqueues.release_if_over(kKeepScratch);
+        g.pending_dtors.release_if_over(kKeepScratch);
+        g.pending_large_dtors.release_if_over(kKeepScratch);
+        g.large_ranges.release_if_over(kKeepScratch);
+#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
+        if (g.mark_pool_inited) {
+            for (uint32_t i = 0u; i <= g.mark_helper_count; ++i) {
+                g.mark_workers[i].local_stack.release_if_over(kKeepScratch);
+                g.mark_workers[i].local_unmanaged.release_if_over(kKeepScratch);
+                g.mark_workers[i].local_weaks.release_if_over(kKeepScratch);
+            }
+        }
+#endif
+    }
     // Wait for all resumed threads to exit gc_suspend_handler before releasing stw_mu.
     for (size_t i = 0; i < n_targets; ++i) {
         while (targets[i]->state.load(std::memory_order_acquire) == 2) {
             std::this_thread::yield();
         }
     }
+    stw_lk.unlock();
+#if defined(__GLIBC__) && !MCJ_RT_SANITIZER
+    if (do_malloc_trim) (void)::malloc_trim(0);
+#else
+    (void)do_malloc_trim;
+#endif
 }
 
 __attribute__((noinline))
-void gc_collect_trampoline(bool forced, size_t expected_cycle, bool soft_limit) {
+void gc_collect_trampoline(bool forced, size_t expected_cycle, bool soft_limit, bool trim) {
     jmp_buf regs;
     std::memset(&regs, 0, sizeof(regs));
     (void)setjmp(regs);
@@ -2797,25 +3083,34 @@ void gc_collect_trampoline(bool forced, size_t expected_cycle, bool soft_limit) 
     uintptr_t rlo = reinterpret_cast<uintptr_t>(&regs);
     uintptr_t slo = reinterpret_cast<uintptr_t>(&sp_probe);
     uintptr_t low = (rlo < slo) ? rlo : slo;
-    gc_collect_impl(low, forced, expected_cycle, soft_limit);
+    gc_collect_impl(low, forced, expected_cycle, soft_limit, trim);
 }
 
 __attribute__((noinline))
-void gc_collect_internal(bool forced, size_t expected_cycle = SIZE_MAX, bool soft_limit = false) {
+void gc_collect_internal(bool forced, size_t expected_cycle = SIZE_MAX,
+                         bool soft_limit = false, bool trim = false) {
     if (!gc_global().enabled) return;
     volatile uint64_t pad = 0;
     (void)pad;
     gc_scrub_below_frame();
-    gc_collect_trampoline(forced, expected_cycle, soft_limit);
+    gc_collect_trampoline(forced, expected_cycle, soft_limit, trim);
 }
 
 void gc_init_stack_bounds() {
     GcGlobal& g = gc_global();
     size_t asz = g_configured_arena_size.load(std::memory_order_acquire);
     g.arena_size = asz;
+    g.trim_enabled = g_configured_trim.load(std::memory_order_acquire);
+    g.max_heap_bytes = g_configured_max_heap.load(std::memory_order_acquire);
     g.base_threshold = (asz * 3ULL) / 4ULL;
     if (g.base_threshold < 32ULL * 1024ULL * 1024ULL && asz >= 32ULL * 1024ULL * 1024ULL) {
         g.base_threshold = 32ULL * 1024ULL * 1024ULL;
+    }
+    if (g.max_heap_bytes > 0u) {
+        size_t mh_base = g.max_heap_bytes / 2u;
+        size_t min_mh = std::min<size_t>(g.max_heap_bytes, 4ULL * 1024ULL * 1024ULL);
+        if (mh_base < min_mh) mh_base = min_mh;
+        if (g.base_threshold > mh_base) g.base_threshold = mh_base;
     }
     if (const char* env = std::getenv("MCJ_GC_THRESHOLD_MB")) {
         long mb = std::strtol(env, nullptr, 10);
@@ -2853,22 +3148,49 @@ void gc_print_stats_if_enabled() {
     double mark_ms = static_cast<double>(g.total_mark_us.load(std::memory_order_relaxed)) / 1000.0;
     double sweep_ms = static_cast<double>(g.total_sweep_us.load(std::memory_order_relaxed)) / 1000.0;
     double dtor_ms = static_cast<double>(g.total_dtor_us.load(std::memory_order_relaxed)) / 1000.0;
-    std::fprintf(stderr,
-                 "[mcj-gc] cycles=%zu (forced=%zu) aborts=%zu pause_ms=%.2f (stw=%.1f mark=%.1f sweep=%.1f) dtor_ms=%.1f alloc_MB=%.1f live_MB=%.1f arenas=%zu (mmap=%zu munmap=%zu) arena_MB=%.0f\n",
-                 g.cycle_count.load(std::memory_order_relaxed),
-                 g.forced_cycles.load(std::memory_order_relaxed),
-                 g.abort_count.load(std::memory_order_relaxed),
-                 pause_ms,
-                 stw_ms,
-                 mark_ms,
-                 sweep_ms,
-                 dtor_ms,
-                 alloc_mb,
-                 live_mb,
-                 g.arena_count.load(std::memory_order_relaxed),
-                 g.total_mmap_arenas.load(std::memory_order_relaxed),
-                 g.munmap_arenas.load(std::memory_order_relaxed),
-                 static_cast<double>(g.arena_size) / (1024.0 * 1024.0));
+    size_t d_slabs = g.decommit_slabs.load(std::memory_order_relaxed);
+    if (d_slabs > 0u) {
+        double decommit_mb = static_cast<double>(d_slabs * kMcjGcSlabSize) / (1024.0 * 1024.0);
+        double committed_mb = static_cast<double>(g.committed_slabs.load(std::memory_order_relaxed) * kMcjGcSlabSize +
+                                                  g.large_bytes_stat.load(std::memory_order_relaxed) +
+                                                  g.large_cache_bytes_stat.load(std::memory_order_relaxed)) /
+                              (1024.0 * 1024.0);
+        std::fprintf(stderr,
+                     "[mcj-gc] cycles=%zu (forced=%zu) aborts=%zu pause_ms=%.2f (stw=%.1f mark=%.1f sweep=%.1f) dtor_ms=%.1f alloc_MB=%.1f live_MB=%.1f arenas=%zu (mmap=%zu munmap=%zu) arena_MB=%.0f committed_MB=%.1f decommit_MB=%.1f\n",
+                     g.cycle_count.load(std::memory_order_relaxed),
+                     g.forced_cycles.load(std::memory_order_relaxed),
+                     g.abort_count.load(std::memory_order_relaxed),
+                     pause_ms,
+                     stw_ms,
+                     mark_ms,
+                     sweep_ms,
+                     dtor_ms,
+                     alloc_mb,
+                     live_mb,
+                     g.arena_count.load(std::memory_order_relaxed),
+                     g.total_mmap_arenas.load(std::memory_order_relaxed),
+                     g.munmap_arenas.load(std::memory_order_relaxed),
+                     static_cast<double>(g.arena_size) / (1024.0 * 1024.0),
+                     committed_mb,
+                     decommit_mb);
+    } else {
+        std::fprintf(stderr,
+                     "[mcj-gc] cycles=%zu (forced=%zu) aborts=%zu pause_ms=%.2f (stw=%.1f mark=%.1f sweep=%.1f) dtor_ms=%.1f alloc_MB=%.1f live_MB=%.1f arenas=%zu (mmap=%zu munmap=%zu) arena_MB=%.0f\n",
+                     g.cycle_count.load(std::memory_order_relaxed),
+                     g.forced_cycles.load(std::memory_order_relaxed),
+                     g.abort_count.load(std::memory_order_relaxed),
+                     pause_ms,
+                     stw_ms,
+                     mark_ms,
+                     sweep_ms,
+                     dtor_ms,
+                     alloc_mb,
+                     live_mb,
+                     g.arena_count.load(std::memory_order_relaxed),
+                     g.total_mmap_arenas.load(std::memory_order_relaxed),
+                     g.munmap_arenas.load(std::memory_order_relaxed),
+                     static_cast<double>(g.arena_size) / (1024.0 * 1024.0));
+    }
 }
 
 } // namespace
@@ -3022,6 +3344,7 @@ void mcj_gc_unregister_current_thread() {
                     g.large_cache_mask &= ~(1ULL << best_bin);
                 }
                 g.large_cache_bytes = (g.large_cache_bytes >= best_sz) ? (g.large_cache_bytes - best_sz) : 0;
+                g.large_cache_bytes_stat.store(g.large_cache_bytes, std::memory_order_relaxed);
                 p = hit;
                 map_sz = best_sz;
             }
@@ -3037,7 +3360,7 @@ void mcj_gc_unregister_current_thread() {
                 std::atomic_signal_fence(std::memory_order_seq_cst);
                 __atomic_store_n(&g_mcj_gc_tls.defer_depth, 0u, __ATOMIC_RELAXED);
             }
-            gc_collect_internal(/*forced=*/true);
+            gc_collect_internal(/*forced=*/true, SIZE_MAX, false, /*trim=*/true);
             if (cur_d == 1u) {
                 __atomic_store_n(&g_mcj_gc_tls.defer_depth, 1u, __ATOMIC_RELAXED);
                 std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -3062,6 +3385,7 @@ void mcj_gc_unregister_current_thread() {
             g.large_head = lo;
             ++g.large_count;
             g.large_bytes += size;
+            g.large_bytes_stat.store(g.large_bytes, std::memory_order_relaxed);
             uintptr_t oa = reinterpret_cast<uintptr_t>(lo) + sizeof(GcLargeObj);
             if (oa < g.large_min) g.large_min = oa;
             if (oa + size > g.large_max) g.large_max = oa + size;
@@ -3110,7 +3434,7 @@ void mcj_gc_unregister_current_thread() {
                 // then drain per-class partial_slabs[sc], then draw down the remaining
                 // free_slabs reserve for skewed size classes before carving virgin pages.
                 const size_t free_reserve = g.arena_size / (4u * kMcjGcSlabSize);
-                if (g.free_slabs.count > free_reserve) {
+                if (!g.trim_enabled && g.max_heap_bytes == 0u && g.free_slabs.count > free_reserve) {
                     s = g.free_slabs.pop_front();
                 }
                 if (s) {
@@ -3285,6 +3609,7 @@ void mcj_gc_abort_raw(void* mem, size_t size) {
             if (lo->next) lo->next->prev = lo->prev;
             if (g.large_count > 0) --g.large_count;
             g.large_bytes = (g.large_bytes > lo->obj_size) ? (g.large_bytes - lo->obj_size) : 0;
+            g.large_bytes_stat.store(g.large_bytes, std::memory_order_relaxed);
         }
         ::munmap(lo, lo->map_size);
         return;
@@ -3358,7 +3683,7 @@ void mcj_register_static_root(McjObj** root_ptr) {
 
 __attribute__((noinline))
 void mcj_gc_collect() {
-    gc_collect_internal(/*forced=*/true);
+    gc_collect_internal(/*forced=*/true, SIZE_MAX, false, /*trim=*/true);
 }
 
 size_t mcj_gc_live_object_count() {
@@ -6860,9 +7185,11 @@ int64_t rt_Runtime_totalMemory(McjObj* self) {
     return static_cast<int64_t>(tot > 0 ? tot : 64u * 1024u);
 #else
     auto& g = gc_global();
-    size_t mapped = g.arena_count.load(std::memory_order_relaxed) * g.arena_size;
+    size_t committed = g.committed_slabs.load(std::memory_order_relaxed) * kMcjGcSlabSize +
+                       g.large_bytes_stat.load(std::memory_order_relaxed) +
+                       g.large_cache_bytes_stat.load(std::memory_order_relaxed);
     size_t live = g.live_bytes.load(std::memory_order_relaxed);
-    size_t tot = (mapped > live) ? mapped : live;
+    size_t tot = (committed > live) ? committed : live;
     return static_cast<int64_t>(tot > 0 ? tot : g.arena_size);
 #endif
 }
@@ -6874,15 +7201,20 @@ int64_t rt_Runtime_freeMemory(McjObj* self) {
     return (slab > used) ? static_cast<int64_t>(slab - used) : 0LL;
 #else
     auto& g = gc_global();
-    size_t mapped = g.arena_count.load(std::memory_order_relaxed) * g.arena_size;
+    size_t committed = g.committed_slabs.load(std::memory_order_relaxed) * kMcjGcSlabSize +
+                       g.large_bytes_stat.load(std::memory_order_relaxed) +
+                       g.large_cache_bytes_stat.load(std::memory_order_relaxed);
     size_t live = g.live_bytes.load(std::memory_order_relaxed);
-    return (mapped > live) ? static_cast<int64_t>(mapped - live) : 0LL;
+    size_t tot = (committed > live) ? committed : live;
+    if (tot == 0) tot = g.arena_size;
+    return (tot > live) ? static_cast<int64_t>(tot - live) : 0LL;
 #endif
 }
 int64_t rt_Runtime_maxMemory(McjObj* self) {
     mcj_check_null(self);
     int64_t tot = rt_Runtime_totalMemory(self);
-    int64_t cap = 2048LL * 1024LL * 1024LL;
+    size_t cfg_max = g_configured_max_heap.load(std::memory_order_acquire);
+    int64_t cap = (cfg_max > 0u) ? static_cast<int64_t>(cfg_max) : (2048LL * 1024LL * 1024LL);
     return (tot > cap) ? tot : cap;
 }
 void rt_Runtime_gc(McjObj* self) { mcj_check_null(self); mcj_gc_collect(); }
