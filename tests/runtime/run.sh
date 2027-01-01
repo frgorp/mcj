@@ -50,29 +50,55 @@ run_case ObjectOutputStreamTest OBJECT_OUTPUT_STREAM_OK
 run_case GcLargeAndLazySlabTest GC_LARGE_LAZY_SLAB_OK
 run_case TurbineStdlibTest TURBINE_STDLIB_OK
 
-# TurbineStdlibJdk21Test and LinkedHashMapFlatTest use JDK 21 APIs (SequencedSet,
-# StringBuilder.repeat, Duration.isPositive, MatchException); gate on JDK >= 21.
+# TurbineStdlibJdk21Test, LinkedHashMapFlatTest, and JdkStubsTest use JDK 19–21
+# APIs (SequencedSet, StringBuilder.repeat, Duration.isPositive, MatchException,
+# HashMap.newHashMap/HashSet.newHashSet); gate on JDK >= 21.
 java_major=""
 if [[ -n "$java_bin" ]]; then
   java_major=$("$java_bin" -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n1 || true)
 fi
 if [[ -n "$java_major" && "$java_major" -ge 21 ]]; then
-  if [[ -z "${JAVA_HOME:-}" ]]; then
-    jdk21_home=$(cd "$(dirname "$(readlink -f "$java_bin")")/.." && pwd)
-    if [[ -f "$jdk21_home/jmods/java.base.jmod" ]]; then
-      JAVA_HOME="$jdk21_home" run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
-      JAVA_HOME="$jdk21_home" run_case LinkedHashMapFlatTest LINKED_HASH_MAP_FLAT_OK
-    else
-      run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
-      run_case LinkedHashMapFlatTest LINKED_HASH_MAP_FLAT_OK
-    fi
+  jdk21_home="${JAVA_HOME:-$(cd "$(dirname "$(readlink -f "$java_bin")")/.." && pwd)}"
+  if [[ -z "${JAVA_HOME:-}" && -f "$jdk21_home/jmods/java.base.jmod" ]]; then
+    JAVA_HOME="$jdk21_home" run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
+    JAVA_HOME="$jdk21_home" run_case LinkedHashMapFlatTest LINKED_HASH_MAP_FLAT_OK
   else
     run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
     run_case LinkedHashMapFlatTest LINKED_HASH_MAP_FLAT_OK
   fi
+
+  # JdkStubsTest exercises --jdk-home jmods (SimpleFileVisitor), ResourceBundle
+  # (ListResourceBundle + embedded .properties), Module, TimeZone, InetAddress,
+  # ZIP FileSystem, and Files.walkFileTree.
+  js_javac="${jdk21_home}/bin/javac"
+  [[ -x "$js_javac" ]] || js_javac=$(command -v javac || true)
+  js_jar_bin="${jdk21_home}/bin/jar"
+  [[ -x "$js_jar_bin" ]] || js_jar_bin=$(command -v jar || true)
+  if [[ -f "$jdk21_home/jmods/java.base.jmod" && -n "$js_javac" && -n "$js_jar_bin" ]]; then
+    js_cls="$t/jdkstubs_classes"
+    js_jar="$t/jdkstubs.jar"
+    mkdir -p "$js_cls"
+    "$js_javac" -d "$js_cls" "$root/tests/runtime/JdkStubsTest.java"
+    printf 'msg=embedded-ok\n' > "$js_cls/jdkstubs_test.properties"
+    "$js_jar_bin" cf "$js_jar" -C "$js_cls" .
+    ref=$("$java_bin" -cp "$js_jar" JdkStubsTest)
+    [[ "$ref" == "JDK_STUBS_OK" ]] || { echo "FAIL (JdkStubsTest JVM ref): $ref"; exit 1; }
+    echo "JdkStubsTest JVM ref: $ref"
+    for gc in stw none; do
+      js_bin="$t/JdkStubsTest_${gc}"
+      "$mcj" aot --no-android --jdk-home "$jdk21_home" --main JdkStubsTest \
+        --keep 'JdkStubsTest$SampleBundle*' --gc="$gc" -O1 "$js_jar" -o "$js_bin"
+      out=$("$js_bin")
+      [[ "$out" == "JDK_STUBS_OK" ]] || { echo "FAIL (JdkStubsTest --gc=$gc): $out"; exit 1; }
+      echo "JdkStubsTest AOT --gc=$gc: $out"
+    done
+  else
+    echo "JdkStubsTest: SKIP (requires JDK 21+ with jmods/java.base.jmod, javac, and jar)"
+  fi
 else
   echo "TurbineStdlibJdk21Test: SKIP (requires JDK 21+; active java major=${java_major:-none})"
   echo "LinkedHashMapFlatTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
+  echo "JdkStubsTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
 fi
 
 # ReferenceTest: MCJ_BK_REF subclass layout, ReferenceQueue, and pressure-gated SoftReference.
