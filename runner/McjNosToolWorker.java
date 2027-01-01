@@ -21,6 +21,10 @@ import static javax.tools.StandardLocation.CLASS_PATH;
 /**
  * Stock JDK 17 javac harness for mcj-nos pool. Checkpoint with --wait-stdin READY_FILE,
  * or pass --aot instead of READY_FILE to run directly under pool --exec (no checkpoint).
+ * For a stateless command, use {@code --oneshot -d out Foo.java} or
+ * {@code --aot --cache-jars -- --tool javac -proc:none -d out Foo.java}.
+ * Worker flags precede the delimiter; one-shot mode uses the process cwd,
+ * CLASSPATH and standard streams directly and never enters the frame loop.
  * See tests/nos/test_javac_aot_pool.sh for native JDK 23 compilation and invocation.
  * Use --cache-jars with an explicit classpath and -proc:none for the in-memory JAR path.
  * --warm-jdk prepares the resident module filesystem and reads release 17 signatures
@@ -41,6 +45,7 @@ public final class McjNosToolWorker {
             "-proc:none", "-g", "-parameters", "-nowarn", "-Werror", "-Xlint"});
     private final JavaCompiler javac = Objects.requireNonNull(ToolProvider.getSystemJavaCompiler());
     private final JarCache cache;
+    private final boolean oneShot;
     private Tool turbine;
     private DexTool dex;
 
@@ -55,7 +60,10 @@ public final class McjNosToolWorker {
         void run(Path cwd, List<String> args, JarCache cache, Fusion fusion) throws Exception;
     }
 
-    private McjNosToolWorker(long maxBytes) { cache = new JarCache(maxBytes); }
+    private McjNosToolWorker(long maxBytes, boolean oneShot) {
+        cache = new JarCache(maxBytes);
+        this.oneShot = oneShot;
+    }
 
     // A package index avoids scanning every entry of every archive for each javac list().
     private static final class Index {
@@ -498,6 +506,20 @@ public final class McjNosToolWorker {
         }
     }
 
+    // A directory without services is just a classpath root. Reject even a
+    // dangling services link and don't mistake an I/O error for absence.
+    private static boolean plainDirectory(Path path) throws IOException {
+        if (!Files.isDirectory(path)) return false;
+        Path services = path.resolve("META-INF/services");
+        if (Files.isSymbolicLink(services)) return false;
+        try {
+            Files.readAttributes(services, BasicFileAttributes.class);
+            return false;
+        } catch (java.nio.file.NoSuchFileException absent) {
+            return true;
+        }
+    }
+
     private int compile(Path cwd, String cp, List<String> args, boolean cached,
                         Map<String, byte[]> output) throws IOException {
         List<String> cli = new ArrayList<>();
@@ -576,7 +598,8 @@ public final class McjNosToolWorker {
         // so an unsealed-plugin exception there skips compiler.close() and leaks ct.sym.
         if (processorPath != null) {
             List<java.net.URL> urls = new ArrayList<>();
-            for (Path p : paths(cwd, processorPath)) urls.add(p.toUri().toURL());
+            var entries = paths(cwd, processorPath);
+            for (Path p : entries) urls.add(p.toUri().toURL());
             var probe = new java.net.URLClassLoader(urls.toArray(java.net.URL[]::new), null);
             try (probe) {
                 probe.loadClass("java.lang.Object");
@@ -585,6 +608,14 @@ public final class McjNosToolWorker {
                 if (msg != null && (msg.contains("seal-plugins") || msg.contains("Unsealed")
                         || msg.contains("not baked"))) {
                     throw new ServiceConfigurationError(msg, e);
+                }
+                // A plain AOT binary has no registry. Its URLClassLoader cannot
+                // resolve even Object, so don't silently ignore plugin inputs.
+                if (oneShot) {
+                    for (Path entry : entries) {
+                        if (!plainDirectory(entry)) throw new ServiceConfigurationError(
+                                "Unsealed processor path: " + entry + "; rebuild with --seal-plugins <jar>", e);
+                    }
                 }
             }
         }
@@ -714,6 +745,10 @@ public final class McjNosToolWorker {
             }
         }
         if (start != frame.length) throw new IOException("unterminated argv");
+        return dispatch(cwd, cp, args, cached);
+    }
+
+    private int dispatch(Path cwd, String cp, List<String> args, boolean cached) throws Exception {
         String tool = "javac";
         if (!args.isEmpty() && args.get(0).equals("--tool")) {
             if (args.size() < 2) throw new IOException("missing --tool name");
@@ -736,6 +771,34 @@ public final class McjNosToolWorker {
                 return 0;
             }
             default -> throw new IOException("unknown tool: " + tool);
+        }
+    }
+
+    private static int failure(Throwable e) {
+        if (e instanceof ClassNotFoundException || e instanceof LinkageError || e instanceof ServiceConfigurationError) {
+            System.err.println("worker: missing or incompatible tool adapter or JAR: " + e);
+        } else if (e instanceof java.lang.reflect.InvocationTargetException && e.getCause() != null) {
+            System.err.println("worker: " + e + ": " + e.getCause());
+        } else {
+            System.err.println("worker: " + e);
+        }
+        return 2;
+    }
+
+    private String cacheStats() {
+        return "CACHE hits=" + cache.hits + " misses=" + cache.misses
+                + " evictions=" + cache.evictions + " bytes=" + cache.bytes + "\n";
+    }
+
+    private int oneShot(List<String> args, boolean cached, boolean stats) {
+        try {
+            return dispatch(Path.of(".").toAbsolutePath().normalize(), System.getenv("CLASSPATH"), args, cached);
+        } catch (Exception | LinkageError | ServiceConfigurationError e) {
+            return failure(e);
+        } finally {
+            if (stats) System.err.print(cacheStats());
+            System.out.flush();
+            System.err.flush();
         }
     }
 
@@ -783,21 +846,12 @@ public final class McjNosToolWorker {
             int status;
             try {
                 status = job(frame, cached);
-            } catch (ClassNotFoundException | LinkageError | ServiceConfigurationError e) {
-                System.err.println("worker: missing or incompatible tool adapter or JAR: " + e);
-                status = 2;
-            } catch (Exception e) {
-                if (e instanceof java.lang.reflect.InvocationTargetException && e.getCause() != null) {
-                    System.err.println("worker: " + e + ": " + e.getCause());
-                } else {
-                    System.err.println("worker: " + e);
-                }
-                status = 2;
+            } catch (Exception | LinkageError | ServiceConfigurationError e) {
+                status = failure(e);
             }
             System.out.flush();
             System.err.flush();
-            String trailer = stats ? "CACHE hits=" + cache.hits + " misses=" + cache.misses
-                    + " evictions=" + cache.evictions + " bytes=" + cache.bytes + "\n" : "";
+            String trailer = stats ? cacheStats() : "";
             boolean newline = stats && err.needsNewline();
             if ((long) out.size() + err.size() + trailer.length() + (newline ? 1 : 0) > MAX_FRAME - 8) {
                 out.reset();
@@ -823,13 +877,34 @@ public final class McjNosToolWorker {
     public static void main(String[] args) throws IOException {
         boolean cached = false, stats = false, warm = false;
         long maxMb = 512;
-        String usage = "usage: McjNosToolWorker (READY_FILE | --aot [--warm-jdk]) "
-                + "[--cache-jars] [--cache-max-mb N] [--cache-stats]";
+        String usage = "usage: McjNosToolWorker (READY_FILE | --aot [--warm-jdk] | --oneshot) "
+                + "[--cache-jars] [--cache-max-mb N] [--cache-stats] [--mode TOOL] [--oneshot] [--] [ARGS...]";
         if (args.length == 0) throw new IllegalArgumentException(usage);
-        for (int i = 1; i < args.length; i++) {
+        boolean direct = args[0].equals("--aot") || args[0].equals("--oneshot") || args[0].equals("--");
+        boolean once = false;
+        String mode = null;
+        int i = direct ? 0 : 1;
+        options: for (; i < args.length; i++) {
             switch (args[i]) {
+                case "--aot" -> {
+                    if (i != 0) throw new IllegalArgumentException(usage);
+                }
+                case "--oneshot" -> {
+                    if (!direct || once) throw new IllegalArgumentException(usage);
+                    once = true;
+                }
+                case "--" -> {
+                    if (!direct) throw new IllegalArgumentException(usage);
+                    once = true;
+                    i++;
+                    break options;
+                }
+                case "--mode" -> {
+                    if (!direct || mode != null || ++i >= args.length) throw new IllegalArgumentException(usage);
+                    mode = args[i];
+                }
                 case "--warm-jdk" -> {
-                    if (!args[0].equals("--aot")) throw new IllegalArgumentException(usage);
+                    if (!direct) throw new IllegalArgumentException(usage);
                     warm = true;
                 }
                 case "--cache-jars" -> cached = true;
@@ -838,19 +913,30 @@ public final class McjNosToolWorker {
                     if (++i >= args.length || (maxMb = Long.parseLong(args[i])) <= 0)
                         throw new IllegalArgumentException(usage);
                 }
-                default -> throw new IllegalArgumentException(usage);
+                default -> {
+                    if (!once) throw new IllegalArgumentException(usage);
+                    break options;
+                }
             }
         }
+        if (mode != null && !once) throw new IllegalArgumentException(usage);
         long limit = Math.multiplyExact(maxMb, 1L << 20);
-        if (args[0].equals("--aot")) {
-            var worker = new McjNosToolWorker(limit);
+        if (direct) {
+            var worker = new McjNosToolWorker(limit, once);
             if (warm) worker.warmJdk();
+            if (once) {
+                var toolArgs = new ArrayList<String>();
+                if (mode != null) toolArgs.addAll(List.of("--tool", mode));
+                for (; i < args.length; i++) toolArgs.add(args[i]);
+                System.exit(worker.oneShot(toolArgs, cached, stats));
+                return;
+            }
             worker.serve(cached, stats);
             return;
         }
         var marker = Path.of(args[0]).toAbsolutePath();
-        new McjNosToolWorker(limit).warmup(marker);
-        var worker = new McjNosToolWorker(limit);
+        new McjNosToolWorker(limit, false).warmup(marker);
+        var worker = new McjNosToolWorker(limit, false);
         System.gc();
         Files.createFile(marker);
         worker.serve(cached, stats);
