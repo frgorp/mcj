@@ -8903,13 +8903,816 @@ void rt_Scanner_close(McjObj* self) { static_cast<McjScannerObj*>(mcj_check_null
 // ===========================================================================
 // 6. java.util.regex.Pattern & Matcher
 // ===========================================================================
+namespace {
+// Compact backtracking Java regex engine used when std::regex (ES2011) rejects
+// a pattern (e.g. positive/negative lookbehind (?<=...) / (?<!...), atomic
+// groups (?>...), or constructs unsupported by the platform std::regex).
+struct JavaRegex {
+    enum class Kind : uint8_t {
+        EMPTY, LIT, ANY, CLASS, ANCHOR, SEQ, ALT, GROUP, QUANT, LOOKAHEAD, LOOKBEHIND, BACKREF
+    };
+    struct CharBits {
+        uint64_t w[4] = {0, 0, 0, 0};
+        void set(uint8_t c) noexcept { w[c >> 6] |= (uint64_t{1} << (c & 63)); }
+        bool test(uint8_t c) const noexcept { return (w[c >> 6] & (uint64_t{1} << (c & 63))) != 0; }
+        void merge(const CharBits& o) noexcept { for (int i = 0; i < 4; ++i) w[i] |= o.w[i]; }
+        void invert() noexcept { for (int i = 0; i < 4; ++i) w[i] = ~w[i]; }
+        void fold_ascii_icase() noexcept {
+            for (int c = 'a'; c <= 'z'; ++c) {
+                uint8_t lo = static_cast<uint8_t>(c);
+                uint8_t hi = static_cast<uint8_t>(c - ('a' - 'A'));
+                if (test(lo) || test(hi)) { set(lo); set(hi); }
+            }
+        }
+    };
+    struct Node {
+        Kind kind = Kind::EMPTY;
+        uint8_t lit = 0;
+        uint8_t qmode = 0; // 0=greedy, 1=lazy, 2=possessive
+        bool flag = false; // icase (LIT/BACKREF), dotall (ANY), multiline (ANCHOR), positive (LOOK*)
+        int32_t a = -1;    // child / gidx / class index
+        int32_t b = 0;     // min_rep / min_len / gidx (GROUP: 0=nc, >0=cap, -1=atomic)
+        int32_t c = 0;     // max_rep (-1=inf) / max_len
+        std::vector<int32_t> kids;
+    };
+    static constexpr int32_t kMaxLookbehind = 1000000;
+    static constexpr int32_t kMaxParseDepth = 256;
+    static constexpr int32_t kMaxEvalDepth = 1024;
+    static constexpr uint32_t kMaxSteps = 4000000u;
+
+    std::vector<Node> nodes;
+    std::vector<CharBits> classes;
+    int32_t root = 0;
+    int32_t group_count = 0;
+
+    static bool is_word(uint8_t c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    }
+    static uint8_t to_lower_ascii(uint8_t c) noexcept {
+        return (c >= 'A' && c <= 'Z') ? static_cast<uint8_t>(c + ('a' - 'A')) : c;
+    }
+    static void add_shorthand(CharBits& cb, char s) noexcept {
+        CharBits tmp;
+        bool neg = (s == 'D' || s == 'W' || s == 'S');
+        char lo = static_cast<char>(neg ? (s + ('a' - 'A')) : s);
+        for (int v = 0; v < 256; ++v) {
+            uint8_t c = static_cast<uint8_t>(v);
+            bool m = false;
+            if (lo == 'd') m = (c >= '0' && c <= '9');
+            else if (lo == 'w') m = is_word(c);
+            else if (lo == 's') m = (c == ' ' || c == '\t' || c == '\n' || c == '\x0B' || c == '\f' || c == '\r');
+            if (m != neg) tmp.set(c);
+        }
+        cb.merge(tmp);
+    }
+
+    struct Parser {
+        const std::string& s;
+        size_t pos = 0;
+        bool icase = false;
+        bool multiline = false;
+        bool dotall = false;
+        bool comments = false;
+        int32_t depth = 0;
+        JavaRegex& re;
+        std::string& err;
+
+        int32_t add(Node n) {
+            int32_t id = static_cast<int32_t>(re.nodes.size());
+            re.nodes.push_back(std::move(n));
+            return id;
+        }
+        int32_t fail(const char* msg) {
+            if (err.empty()) err = msg;
+            return -1;
+        }
+        void skip_comments() {
+            if (!comments) return;
+            while (pos < s.size()) {
+                char c = s[pos];
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\x0B') { ++pos; continue; }
+                if (c == '#') { while (pos < s.size() && s[pos] != '\n' && s[pos] != '\r') ++pos; continue; }
+                break;
+            }
+        }
+        bool parse_hex(size_t count, uint32_t& out) {
+            if (pos + count > s.size()) return false;
+            uint32_t v = 0;
+            for (size_t i = 0; i < count; ++i) {
+                char c = s[pos + i];
+                uint32_t d = 0;
+                if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+                else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(10 + c - 'a');
+                else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(10 + c - 'A');
+                else return false;
+                v = (v << 4) | d;
+            }
+            pos += count;
+            out = v;
+            return true;
+        }
+        bool parse_escape_char(uint32_t& out, bool in_class) {
+            if (pos >= s.size()) { fail("Trailing backslash"); return false; }
+            char c = s[pos++];
+            switch (c) {
+                case 'n': out = '\n'; return true;
+                case 'r': out = '\r'; return true;
+                case 't': out = '\t'; return true;
+                case 'f': out = '\f'; return true;
+                case 'a': out = '\x07'; return true;
+                case 'e': out = '\x1B'; return true;
+                case 'v': out = '\x0B'; return true;
+                case 'x': {
+                    if (pos < s.size() && s[pos] == '{') {
+                        ++pos;
+                        size_t st = pos;
+                        while (pos < s.size() && s[pos] != '}') ++pos;
+                        if (pos >= s.size() || pos == st) { fail("Illegal hexadecimal escape"); return false; }
+                        size_t len = pos - st;
+                        pos = st;
+                        if (len > 8 || !parse_hex(len, out) || out > 0x10FFFFu) { fail("Illegal hexadecimal escape"); return false; }
+                        ++pos; // '}'
+                        return true;
+                    }
+                    if (!parse_hex(2, out)) { fail("Illegal hexadecimal escape"); return false; }
+                    return true;
+                }
+                case 'u':
+                    if (!parse_hex(4, out)) { fail("Illegal Unicode escape"); return false; }
+                    return true;
+                case '0': {
+                    uint32_t v = 0;
+                    if (pos < s.size() && s[pos] >= '0' && s[pos] <= '7') {
+                        char first = s[pos++];
+                        v = static_cast<uint32_t>(first - '0');
+                        if (pos < s.size() && s[pos] >= '0' && s[pos] <= '7') {
+                            v = (v << 3) | static_cast<uint32_t>(s[pos++] - '0');
+                            if (first <= '3' && pos < s.size() && s[pos] >= '0' && s[pos] <= '7') {
+                                v = (v << 3) | static_cast<uint32_t>(s[pos++] - '0');
+                            }
+                        }
+                    } else if (in_class) {
+                        v = 0;
+                    }
+                    out = v;
+                    return true;
+                }
+                default:
+                    out = static_cast<uint8_t>(c);
+                    return true;
+            }
+        }
+        int32_t make_codepoint_node(uint32_t cp) {
+            if (cp < 0x80u) {
+                Node n; n.kind = Kind::LIT; n.lit = static_cast<uint8_t>(cp); n.flag = icase;
+                return add(std::move(n));
+            }
+            uint8_t buf[4];
+            size_t len = 0;
+            if (cp < 0x800u) {
+                buf[len++] = static_cast<uint8_t>(0xC0u | (cp >> 6));
+                buf[len++] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+            } else if (cp < 0x10000u) {
+                buf[len++] = static_cast<uint8_t>(0xE0u | (cp >> 12));
+                buf[len++] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
+                buf[len++] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+            } else {
+                buf[len++] = static_cast<uint8_t>(0xF0u | (cp >> 18));
+                buf[len++] = static_cast<uint8_t>(0x80u | ((cp >> 12) & 0x3Fu));
+                buf[len++] = static_cast<uint8_t>(0x80u | ((cp >> 6) & 0x3Fu));
+                buf[len++] = static_cast<uint8_t>(0x80u | (cp & 0x3Fu));
+            }
+            Node seq; seq.kind = Kind::SEQ;
+            for (size_t i = 0; i < len; ++i) {
+                Node b; b.kind = Kind::LIT; b.lit = buf[i];
+                seq.kids.push_back(add(std::move(b)));
+            }
+            return add(std::move(seq));
+        }
+        int32_t parse_class() {
+            ++pos; // '['
+            bool neg = false;
+            if (pos < s.size() && s[pos] == '^') { neg = true; ++pos; }
+            CharBits cb;
+            bool first = true;
+            while (pos < s.size()) {
+                if (s[pos] == ']' && !first) {
+                    ++pos;
+                    if (icase) cb.fold_ascii_icase();
+                    if (neg) cb.invert();
+                    int32_t cid = static_cast<int32_t>(re.classes.size());
+                    re.classes.push_back(cb);
+                    Node n; n.kind = Kind::CLASS; n.a = cid;
+                    return add(std::move(n));
+                }
+                first = false;
+                bool is_single = false;
+                uint32_t lo = 0;
+                if (s[pos] == '\\') {
+                    ++pos;
+                    if (pos >= s.size()) return fail("Unclosed character class");
+                    char c = s[pos];
+                    if (c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S') {
+                        add_shorthand(cb, c);
+                        ++pos;
+                    } else {
+                        if (!parse_escape_char(lo, true)) return -1;
+                        is_single = true;
+                    }
+                } else {
+                    lo = static_cast<uint8_t>(s[pos++]);
+                    is_single = true;
+                }
+                if (is_single && pos + 1 < s.size() && s[pos] == '-' && s[pos + 1] != ']') {
+                    ++pos; // '-'
+                    uint32_t hi = 0;
+                    if (s[pos] == '\\') {
+                        ++pos;
+                        if (pos >= s.size()) return fail("Unclosed character class");
+                        char c = s[pos];
+                        if (c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S') {
+                            return fail("Illegal character range");
+                        }
+                        if (!parse_escape_char(hi, true)) return -1;
+                    } else {
+                        hi = static_cast<uint8_t>(s[pos++]);
+                    }
+                    if (hi < lo) return fail("Illegal character range");
+                    if (lo <= 255u) {
+                        uint32_t lim = std::min<uint32_t>(hi, 255u);
+                        for (uint32_t v = lo; v <= lim; ++v) cb.set(static_cast<uint8_t>(v));
+                    }
+                } else if (is_single && lo <= 255u) {
+                    cb.set(static_cast<uint8_t>(lo));
+                }
+            }
+            return fail("Unclosed character class");
+        }
+        bool parse_uint(int32_t& out) {
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return false;
+            int64_t v = 0;
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                v = v * 10 + (s[pos++] - '0');
+                if (v > INT32_MAX) return false;
+            }
+            out = static_cast<int32_t>(v);
+            return true;
+        }
+        bool compute_len_bounds(int32_t id, int32_t& min_l, int32_t& max_l) const {
+            const Node& n = re.nodes[static_cast<size_t>(id)];
+            switch (n.kind) {
+                case Kind::EMPTY: case Kind::ANCHOR: case Kind::LOOKAHEAD: case Kind::LOOKBEHIND:
+                    min_l = 0; max_l = 0; return true;
+                case Kind::LIT: case Kind::ANY: case Kind::CLASS:
+                    min_l = 1; max_l = 1; return true;
+                case Kind::BACKREF:
+                    return false;
+                case Kind::GROUP:
+                    return compute_len_bounds(n.a, min_l, max_l);
+                case Kind::SEQ: {
+                    int64_t mn = 0, mx = 0;
+                    for (int32_t k : n.kids) {
+                        int32_t cmn = 0, cmx = 0;
+                        if (!compute_len_bounds(k, cmn, cmx)) return false;
+                        mn = std::min<int64_t>(mn + cmn, kMaxLookbehind + 1);
+                        if (mx < 0 || cmx < 0) mx = -1;
+                        else {
+                            mx += cmx;
+                            if (mx > kMaxLookbehind) mx = -1;
+                        }
+                    }
+                    min_l = static_cast<int32_t>(std::min<int64_t>(mn, kMaxLookbehind));
+                    max_l = static_cast<int32_t>(mx);
+                    return true;
+                }
+                case Kind::ALT: {
+                    int32_t mn = INT32_MAX, mx = 0;
+                    for (int32_t k : n.kids) {
+                        int32_t cmn = 0, cmx = 0;
+                        if (!compute_len_bounds(k, cmn, cmx)) return false;
+                        if (cmn < mn) mn = cmn;
+                        if (mx < 0 || cmx < 0) mx = -1;
+                        else if (cmx > mx) mx = cmx;
+                    }
+                    min_l = (mn == INT32_MAX) ? 0 : mn;
+                    max_l = mx;
+                    return true;
+                }
+                case Kind::QUANT: {
+                    int32_t cmn = 0, cmx = 0;
+                    if (!compute_len_bounds(n.a, cmn, cmx)) return false;
+                    int64_t mn = static_cast<int64_t>(n.b) * cmn;
+                    min_l = static_cast<int32_t>(std::min<int64_t>(mn, kMaxLookbehind));
+                    if (n.c == 0) max_l = 0;
+                    else if (n.c < 0 || cmx < 0) max_l = -1;
+                    else {
+                        int64_t mx = static_cast<int64_t>(n.c) * cmx;
+                        max_l = (mx > kMaxLookbehind) ? -1 : static_cast<int32_t>(mx);
+                    }
+                    return true;
+                }
+            }
+            min_l = 0; max_l = -1; return true;
+        }
+        int32_t parse_group() {
+            ++pos; // '('
+            if (++depth > kMaxParseDepth) return fail("Pattern nested too deeply");
+            struct DepthGuard { int32_t& d; ~DepthGuard() { --d; } } _dg{depth};
+            bool save_ic = icase, save_ml = multiline, save_da = dotall, save_cm = comments;
+            auto restore = [&]() { icase = save_ic; multiline = save_ml; dotall = save_da; comments = save_cm; };
+            if (pos < s.size() && s[pos] == '?') {
+                ++pos;
+                if (pos >= s.size()) return fail("Unclosed group");
+                char c = s[pos];
+                if (c == ':' || c == '>' || c == '=' || c == '!') {
+                    ++pos;
+                    int32_t inner = parse_alt();
+                    if (inner < 0) return -1;
+                    if (pos >= s.size() || s[pos] != ')') return fail("Unclosed group");
+                    ++pos;
+                    restore();
+                    if (c == ':') {
+                        const Node& in_node = re.nodes[static_cast<size_t>(inner)];
+                        if (in_node.kind == Kind::EMPTY && in_node.flag) {
+                            Node n; n.kind = Kind::EMPTY; n.flag = false;
+                            return add(std::move(n));
+                        }
+                        return inner;
+                    }
+                    Node n;
+                    if (c == '>') { n.kind = Kind::GROUP; n.a = inner; n.b = -1; }
+                    else { n.kind = Kind::LOOKAHEAD; n.a = inner; n.flag = (c == '='); }
+                    return add(std::move(n));
+                }
+                if (c == '<' && pos + 1 < s.size() && (s[pos + 1] == '=' || s[pos + 1] == '!')) {
+                    bool positive = (s[pos + 1] == '=');
+                    pos += 2;
+                    int32_t inner = parse_alt();
+                    if (inner < 0) return -1;
+                    if (pos >= s.size() || s[pos] != ')') return fail("Unclosed group");
+                    ++pos;
+                    restore();
+                    int32_t mn = 0, mx = 0;
+                    if (!compute_len_bounds(inner, mn, mx)) return fail("Look-behind group does not have an obvious maximum length");
+                    Node n; n.kind = Kind::LOOKBEHIND; n.a = inner; n.flag = positive; n.b = mn; n.c = mx;
+                    return add(std::move(n));
+                }
+                // Inline flags (?imsx-imsx) or (?imsx-imsx:...)
+                bool on = true;
+                bool any_flag = false;
+                while (pos < s.size() && s[pos] != ')' && s[pos] != ':') {
+                    char fc = s[pos++];
+                    if (fc == '-') { on = false; any_flag = true; }
+                    else if (fc == 'i') { icase = on; any_flag = true; }
+                    else if (fc == 'm') { multiline = on; any_flag = true; }
+                    else if (fc == 's') { dotall = on; any_flag = true; }
+                    else if (fc == 'x') { comments = on; any_flag = true; }
+                    else if (fc == 'd' || fc == 'u' || fc == 'U') { any_flag = true; }
+                    else return fail("Unknown inline modifier");
+                }
+                if (!any_flag || pos >= s.size()) return fail("Unclosed inline modifier");
+                if (s[pos] == ')') {
+                    ++pos;
+                    Node n; n.kind = Kind::EMPTY; n.flag = true; // bare inline-flag directive (not quantifiable)
+                    return add(std::move(n));
+                }
+                ++pos; // ':'
+                int32_t inner = parse_alt();
+                if (inner < 0) return -1;
+                if (pos >= s.size() || s[pos] != ')') return fail("Unclosed group");
+                ++pos;
+                restore();
+                const Node& in_node = re.nodes[static_cast<size_t>(inner)];
+                if (in_node.kind == Kind::EMPTY && in_node.flag) {
+                    Node n; n.kind = Kind::EMPTY; n.flag = false;
+                    return add(std::move(n));
+                }
+                return inner;
+            }
+            int32_t gidx = ++re.group_count;
+            int32_t inner = parse_alt();
+            if (inner < 0) return -1;
+            if (pos >= s.size() || s[pos] != ')') return fail("Unclosed group");
+            ++pos;
+            restore();
+            Node n; n.kind = Kind::GROUP; n.a = inner; n.b = gidx;
+            return add(std::move(n));
+        }
+        int32_t parse_atom() {
+            skip_comments();
+            if (pos >= s.size()) return -1;
+            char c = s[pos];
+            if (c == '(') return parse_group();
+            if (c == '[') return parse_class();
+            if (c == '.') {
+                ++pos;
+                Node n; n.kind = Kind::ANY; n.flag = dotall;
+                return add(std::move(n));
+            }
+            if (c == '^' || c == '$') {
+                ++pos;
+                Node n; n.kind = Kind::ANCHOR; n.lit = static_cast<uint8_t>(c); n.flag = multiline;
+                return add(std::move(n));
+            }
+            if (c == '\\') {
+                ++pos;
+                if (pos >= s.size()) return fail("Trailing backslash");
+                char e = s[pos];
+                if (e == 'A' || e == 'Z' || e == 'z' || e == 'b' || e == 'B') {
+                    ++pos;
+                    Node n; n.kind = Kind::ANCHOR; n.lit = static_cast<uint8_t>(e);
+                    return add(std::move(n));
+                }
+                if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
+                    ++pos;
+                    CharBits cb;
+                    add_shorthand(cb, e);
+                    int32_t cid = static_cast<int32_t>(re.classes.size());
+                    re.classes.push_back(cb);
+                    Node n; n.kind = Kind::CLASS; n.a = cid;
+                    return add(std::move(n));
+                }
+                if (e >= '1' && e <= '9') {
+                    int32_t ref = e - '0';
+                    ++pos;
+                    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                        int32_t next = ref * 10 + (s[pos] - '0');
+                        if (next > re.group_count) break;
+                        ref = next;
+                        ++pos;
+                    }
+                    Node n; n.kind = Kind::BACKREF; n.a = ref; n.flag = icase;
+                    return add(std::move(n));
+                }
+                uint32_t cp = 0;
+                if (!parse_escape_char(cp, false)) return -1;
+                return make_codepoint_node(cp);
+            }
+            if (c == '*' || c == '+' || c == '?' || c == '{') return fail("Dangling meta character");
+            ++pos;
+            Node n; n.kind = Kind::LIT; n.lit = static_cast<uint8_t>(c); n.flag = icase;
+            return add(std::move(n));
+        }
+        int32_t parse_seq() {
+            Node seq; seq.kind = Kind::SEQ;
+            while (pos < s.size()) {
+                skip_comments();
+                if (pos >= s.size() || s[pos] == '|' || s[pos] == ')') break;
+                int32_t atom = parse_atom();
+                if (atom < 0) return -1;
+                skip_comments();
+                const Node& an = re.nodes[static_cast<size_t>(atom)];
+                bool is_flag_dir = (an.kind == Kind::EMPTY && an.flag);
+                if (!is_flag_dir && pos < s.size() && (s[pos] == '*' || s[pos] == '+' || s[pos] == '?' || s[pos] == '{')) {
+                    char q = s[pos++];
+                    int32_t mn = 0, mx = -1;
+                    if (q == '*') { mn = 0; mx = -1; }
+                    else if (q == '+') { mn = 1; mx = -1; }
+                    else if (q == '?') { mn = 0; mx = 1; }
+                    else {
+                        if (!parse_uint(mn)) return fail("Illegal repetition");
+                        if (pos < s.size() && s[pos] == ',') {
+                            ++pos;
+                            if (pos < s.size() && s[pos] == '}') { mx = -1; ++pos; }
+                            else if (parse_uint(mx) && pos < s.size() && s[pos] == '}') {
+                                ++pos;
+                                if (mx < mn) return fail("Illegal repetition range");
+                            } else return fail("Illegal repetition");
+                        } else if (pos < s.size() && s[pos] == '}') {
+                            mx = mn; ++pos;
+                        } else return fail("Illegal repetition");
+                    }
+                    uint8_t mode = 0;
+                    if (pos < s.size() && s[pos] == '?') { mode = 1; ++pos; }
+                    else if (pos < s.size() && s[pos] == '+') { mode = 2; ++pos; }
+                    Node qn; qn.kind = Kind::QUANT; qn.a = atom; qn.b = mn; qn.c = mx; qn.qmode = mode;
+                    atom = add(std::move(qn));
+                }
+                seq.kids.push_back(atom);
+            }
+            if (seq.kids.empty()) { Node e; e.kind = Kind::EMPTY; return add(std::move(e)); }
+            if (seq.kids.size() == 1) return seq.kids[0];
+            return add(std::move(seq));
+        }
+        int32_t parse_alt() {
+            int32_t first = parse_seq();
+            if (first < 0) return -1;
+            if (pos >= s.size() || s[pos] != '|') return first;
+            Node alt; alt.kind = Kind::ALT;
+            alt.kids.push_back(first);
+            while (pos < s.size() && s[pos] == '|') {
+                ++pos;
+                int32_t br = parse_seq();
+                if (br < 0) return -1;
+                alt.kids.push_back(br);
+            }
+            return add(std::move(alt));
+        }
+    };
+
+    static std::unique_ptr<JavaRegex> compile(const std::string& expr, bool icase, bool multiline, bool dotall,
+                                              bool comments, std::string& err) {
+        auto re = std::make_unique<JavaRegex>();
+        Parser p{expr, 0, icase, multiline, dotall, comments, 0, *re, err};
+        int32_t r = p.parse_alt();
+        if (r < 0) return nullptr;
+        p.skip_comments();
+        if (p.pos != expr.size()) {
+            if (err.empty()) err = "Unmatched closing ')'";
+            return nullptr;
+        }
+        re->root = r;
+        return re;
+    }
+
+    struct Cont {
+        void* ctx;
+        bool (*fn)(void*, size_t);
+        bool operator()(size_t p) const { return fn(ctx, p); }
+    };
+    template <typename F>
+    static Cont make_cont(F& f) noexcept {
+        return { &f, [](void* c, size_t p) -> bool { return (*static_cast<F*>(c))(p); } };
+    }
+    struct Eval {
+        const JavaRegex& re;
+        const std::string& in;
+        std::vector<std::pair<int32_t, int32_t>>& groups;
+        int32_t depth = 0;
+        uint32_t steps = 0;
+
+        bool match_single(const Node& n, uint8_t ch) const noexcept {
+            if (n.kind == Kind::LIT) return n.flag ? (to_lower_ascii(ch) == to_lower_ascii(n.lit)) : (ch == n.lit);
+            if (n.kind == Kind::ANY) return n.flag || (ch != '\n' && ch != '\r');
+            if (n.kind == Kind::CLASS) return re.classes[static_cast<size_t>(n.a)].test(ch);
+            return false;
+        }
+        static bool is_single(const Node& n) noexcept {
+            return n.kind == Kind::LIT || n.kind == Kind::ANY || n.kind == Kind::CLASS;
+        }
+        struct DepthGuard {
+            int32_t& d;
+            explicit DepthGuard(int32_t& ref) noexcept : d(ref) { ++d; }
+            ~DepthGuard() { --d; }
+        };
+        int32_t unwrap_nc(int32_t id) const noexcept {
+            while (re.nodes[static_cast<size_t>(id)].kind == Kind::GROUP &&
+                   re.nodes[static_cast<size_t>(id)].b == 0) {
+                id = re.nodes[static_cast<size_t>(id)].a;
+            }
+            return id;
+        }
+        bool eval_seq(const std::vector<int32_t>& kids, size_t idx, size_t pos, Cont cont) {
+            const size_t len = in.size();
+            while (idx < kids.size()) {
+                if (++steps > kMaxSteps) return false;
+                const Node& kn = re.nodes[static_cast<size_t>(unwrap_nc(kids[idx]))];
+                if (kn.kind == Kind::EMPTY) { ++idx; continue; }
+                if (is_single(kn)) {
+                    if (pos >= len || !match_single(kn, static_cast<uint8_t>(in[pos]))) return false;
+                    ++pos; ++idx; continue;
+                }
+                break;
+            }
+            if (idx >= kids.size()) return cont(pos);
+            if (idx + 1 == kids.size()) return eval(kids[idx], pos, cont);
+            DepthGuard _dg(depth);
+            if (depth > kMaxEvalDepth) return false;
+            auto next = [&](size_t p) { return eval_seq(kids, idx + 1, p, cont); };
+            return eval(kids[idx], pos, make_cont(next));
+        }
+        bool eval_quant(int32_t child, int32_t min_r, int32_t max_r, uint8_t mode, int32_t rep, size_t pos, Cont cont) {
+            if (++steps > kMaxSteps) return false;
+            DepthGuard _dg(depth);
+            if (depth > kMaxEvalDepth) return false;
+            if (max_r >= 0 && rep == max_r) return cont(pos);
+            if (mode == 1) { // lazy
+                if (rep >= min_r && cont(pos)) return true;
+                auto more = [&](size_t p) {
+                    if (rep >= min_r && p == pos) return false;
+                    return eval_quant(child, min_r, max_r, mode, rep + 1, p, cont);
+                };
+                return eval(child, pos, make_cont(more));
+            }
+            // greedy
+            auto more = [&](size_t p) {
+                if (rep >= min_r && p == pos) return cont(p);
+                return eval_quant(child, min_r, max_r, mode, rep + 1, p, cont);
+            };
+            if (eval(child, pos, make_cont(more))) return true;
+            if (rep >= min_r) return cont(pos);
+            return false;
+        }
+        bool eval(int32_t id, size_t pos, Cont cont) {
+            if (++steps > kMaxSteps || depth > kMaxEvalDepth) return false;
+            id = unwrap_nc(id);
+            const Node& n = re.nodes[static_cast<size_t>(id)];
+            const size_t len = in.size();
+            switch (n.kind) {
+                case Kind::EMPTY:
+                    return cont(pos);
+                case Kind::LIT: case Kind::ANY: case Kind::CLASS:
+                    if (pos >= len || !match_single(n, static_cast<uint8_t>(in[pos]))) return false;
+                    return cont(pos + 1);
+                case Kind::ANCHOR: {
+                    bool ok = false;
+                    switch (static_cast<char>(n.lit)) {
+                        case '^':
+                            ok = (pos == 0) || (n.flag && pos < len &&
+                                 (in[pos - 1] == '\n' || (in[pos - 1] == '\r' && in[pos] != '\n')));
+                            break;
+                        case '$':
+                            if (n.flag) {
+                                ok = (pos == len) || (pos < len &&
+                                     (in[pos] == '\r' || (in[pos] == '\n' && (pos == 0 || in[pos - 1] != '\r'))));
+                            } else {
+                                ok = (pos == len) ||
+                                     (pos + 1 == len && (in[pos] == '\n' || in[pos] == '\r')) ||
+                                     (pos + 2 == len && in[pos] == '\r' && in[pos + 1] == '\n');
+                            }
+                            break;
+                        case 'A': ok = (pos == 0); break;
+                        case 'z': ok = (pos == len); break;
+                        case 'Z':
+                            ok = (pos == len) || (pos + 1 == len && in[pos] == '\n') ||
+                                 (pos + 2 == len && in[pos] == '\r' && in[pos + 1] == '\n');
+                            break;
+                        case 'b': case 'B': {
+                            bool lw = pos > 0 && is_word(static_cast<uint8_t>(in[pos - 1]));
+                            bool rw = pos < len && is_word(static_cast<uint8_t>(in[pos]));
+                            ok = (static_cast<char>(n.lit) == 'b') ? (lw != rw) : (lw == rw);
+                            break;
+                        }
+                    }
+                    return ok && cont(pos);
+                }
+                case Kind::SEQ:
+                    ++depth;
+                    { bool r = eval_seq(n.kids, 0, pos, cont); --depth; return r; }
+                case Kind::ALT:
+                    ++depth;
+                    for (int32_t k : n.kids) {
+                        if (eval(k, pos, cont)) { --depth; return true; }
+                    }
+                    --depth;
+                    return false;
+                case Kind::GROUP: {
+                    if (n.b == 0) return eval(n.a, pos, cont);
+                    if (n.b < 0) { // atomic (?>...)
+                        auto saved = groups;
+                        size_t mend = 0;
+                        auto cap = [&](size_t e) { mend = e; return true; };
+                        ++depth;
+                        bool hit = eval(n.a, pos, make_cont(cap));
+                        --depth;
+                        if (!hit) { groups = std::move(saved); return false; }
+                        if (cont(mend)) return true;
+                        groups = std::move(saved);
+                        return false;
+                    }
+                    auto prev = groups[static_cast<size_t>(n.b)];
+                    auto done = [&](size_t e) {
+                        groups[static_cast<size_t>(n.b)] = {static_cast<int32_t>(pos), static_cast<int32_t>(e)};
+                        if (cont(e)) return true;
+                        groups[static_cast<size_t>(n.b)] = prev;
+                        return false;
+                    };
+                    ++depth;
+                    bool r = eval(n.a, pos, make_cont(done));
+                    --depth;
+                    return r;
+                }
+                case Kind::QUANT: {
+                    int32_t cid = unwrap_nc(n.a);
+                    const Node& ch = re.nodes[static_cast<size_t>(cid)];
+                    if (ch.kind == Kind::EMPTY) return cont(pos);
+                    if (ch.kind == Kind::ANCHOR) return (n.b == 0) ? cont(pos) : eval(cid, pos, cont);
+                    if (is_single(ch)) {
+                        size_t max_k = (n.c < 0) ? (len - pos) : std::min<size_t>(static_cast<size_t>(n.c), len - pos);
+                        size_t min_k = static_cast<size_t>(n.b);
+                        if (max_k < min_k) return false;
+                        if (n.qmode == 1) { // lazy iterative
+                            for (size_t k = 0; ; ++k) {
+                                if (k >= min_k && cont(pos + k)) return true;
+                                if (k == max_k || !match_single(ch, static_cast<uint8_t>(in[pos + k]))) return false;
+                            }
+                        }
+                        size_t cnt = 0;
+                        while (cnt < max_k && match_single(ch, static_cast<uint8_t>(in[pos + cnt]))) ++cnt;
+                        if (cnt < min_k) return false;
+                        if (n.qmode == 2) return cont(pos + cnt); // possessive
+                        for (size_t k = cnt; ; --k) {
+                            if (cont(pos + k)) return true;
+                            if (k == min_k) return false;
+                        }
+                    }
+                    if (n.qmode == 2) { // possessive compound
+                        auto saved = groups;
+                        size_t cur = pos;
+                        int32_t rep = 0;
+                        while (n.c < 0 || rep < n.c) {
+                            size_t mend = 0;
+                            auto cap = [&](size_t e) { mend = e; return true; };
+                            ++depth;
+                            bool hit = eval(n.a, cur, make_cont(cap));
+                            --depth;
+                            if (!hit || (rep >= n.b && mend == cur)) break;
+                            cur = mend;
+                            ++rep;
+                        }
+                        if (rep < n.b || !cont(cur)) { groups = std::move(saved); return false; }
+                        return true;
+                    }
+                    return eval_quant(cid, n.b, n.c, n.qmode, 0, pos, cont);
+                }
+                case Kind::LOOKAHEAD: {
+                    auto saved = groups;
+                    auto ok = [](size_t) { return true; };
+                    ++depth;
+                    bool hit = eval(n.a, pos, make_cont(ok));
+                    --depth;
+                    if (!n.flag) {
+                        groups = std::move(saved);
+                        return !hit && cont(pos);
+                    }
+                    if (!hit) { groups = std::move(saved); return false; }
+                    if (cont(pos)) return true;
+                    groups = std::move(saved);
+                    return false;
+                }
+                case Kind::LOOKBEHIND: {
+                    auto saved = groups;
+                    size_t mn = static_cast<size_t>(n.b);
+                    bool hit = false;
+                    if (pos >= mn) {
+                        size_t hi = (n.c < 0) ? pos : std::min(static_cast<size_t>(n.c), pos);
+                        auto eq = [&](size_t e) { return e == pos; };
+                        ++depth;
+                        for (size_t l = mn; l <= hi && steps <= kMaxSteps; ++l) {
+                            if (eval(n.a, pos - l, make_cont(eq))) { hit = true; break; }
+                        }
+                        --depth;
+                    }
+                    if (!n.flag) {
+                        groups = std::move(saved);
+                        return !hit && cont(pos);
+                    }
+                    if (!hit) { groups = std::move(saved); return false; }
+                    if (cont(pos)) return true;
+                    groups = std::move(saved);
+                    return false;
+                }
+                case Kind::BACKREF: {
+                    if (n.a <= 0 || static_cast<size_t>(n.a) >= groups.size()) return false;
+                    auto [gs, ge] = groups[static_cast<size_t>(n.a)];
+                    if (gs < 0) return false;
+                    size_t gl = static_cast<size_t>(ge - gs);
+                    if (pos + gl > len) return false;
+                    for (size_t i = 0; i < gl; ++i) {
+                        uint8_t a = static_cast<uint8_t>(in[static_cast<size_t>(gs) + i]);
+                        uint8_t b = static_cast<uint8_t>(in[pos + i]);
+                        if (n.flag ? (to_lower_ascii(a) != to_lower_ascii(b)) : (a != b)) return false;
+                    }
+                    return cont(pos + gl);
+                }
+            }
+            return false;
+        }
+    };
+
+    bool match_at(const std::string& input, size_t start, bool full,
+                  std::vector<std::pair<int32_t, int32_t>>& out_groups) const {
+        std::vector<std::pair<int32_t, int32_t>> groups(static_cast<size_t>(group_count + 1), {-1, -1});
+        Eval ev{*this, input, groups};
+        auto finish = [&](size_t end) {
+            if (full && end != input.size()) return false;
+            groups[0] = {static_cast<int32_t>(start), static_cast<int32_t>(end)};
+            return true;
+        };
+        if (!ev.eval(root, start, make_cont(finish))) return false;
+        out_groups = std::move(groups);
+        return true;
+    }
+    bool find_from(const std::string& input, size_t start,
+                   std::vector<std::pair<int32_t, int32_t>>& out_groups) const {
+        for (size_t p = start; p <= input.size(); ++p) {
+            if (match_at(input, p, false, out_groups)) return true;
+        }
+        return false;
+    }
+};
+} // namespace
+
 struct McjPatternObj : McjObj {
     std::string raw;
     int32_t flags = 0;
     std::regex re;
+    std::unique_ptr<JavaRegex> custom;
     std::map<std::string, int32_t> named_groups;
     McjPatternObj(std::string r, int32_t f, std::regex compiled, std::map<std::string, int32_t> ng = {})
         : McjObj(&MCJ_CLS_java_util_regex_Pattern), raw(std::move(r)), flags(f), re(std::move(compiled)), named_groups(std::move(ng)) {}
+    McjPatternObj(std::string r, int32_t f, std::unique_ptr<JavaRegex> compiled, std::map<std::string, int32_t> ng = {})
+        : McjObj(&MCJ_CLS_java_util_regex_Pattern), raw(std::move(r)), flags(f), custom(std::move(compiled)), named_groups(std::move(ng)) {}
     McjString* j_toString() override { return mcj_str_from_utf8(raw); }
 };
 
@@ -8941,12 +9744,13 @@ static std::string escape_regex_literal(const std::string& s) {
     return out;
 }
 
-static std::string translate_java_regex(const std::string& raw, std::regex_constants::syntax_option_type& opts, bool& dotall) {
+static std::string translate_java_regex(const std::string& raw, std::regex_constants::syntax_option_type& opts, bool& dotall,
+                                        bool for_java_engine = false) {
     std::string out;
     out.reserve(raw.size() + 16);
     size_t i = 0;
     // Strip leading inline flags like (?i), (?m), (?s), (?d), (?u), (?im)
-    while (i + 3 <= raw.size() && raw[i] == '(' && raw[i + 1] == '?') {
+    while (!for_java_engine && i + 3 <= raw.size() && raw[i] == '(' && raw[i + 1] == '?') {
         size_t j = i + 2;
         bool valid = (j < raw.size() && raw[j] != ')');
         while (j < raw.size() && raw[j] != ')') {
@@ -9013,8 +9817,8 @@ static std::string translate_java_regex(const std::string& raw, std::regex_const
                 continue;
             }
             if (n == 'E') { i += 2; continue; }
-            if (!in_class && n == 'A') { out.push_back('^'); i += 2; continue; }
-            if (!in_class && (n == 'Z' || n == 'z')) { out.push_back('$'); i += 2; continue; }
+            if (!for_java_engine && !in_class && n == 'A') { out.push_back('^'); i += 2; continue; }
+            if (!for_java_engine && !in_class && (n == 'Z' || n == 'z')) { out.push_back('$'); i += 2; continue; }
             if (!in_class && n == 'R') { out += "(?:\\r\\n|[\\n\\v\\f\\r])"; i += 2; continue; }
             if (!in_class && n == 'h') { out += "[ \\t]"; i += 2; continue; }
             if (!in_class && n == 'v') { out += "[\\n\\x0B\\f\\r]"; i += 2; continue; }
@@ -9068,7 +9872,7 @@ static std::string translate_java_regex(const std::string& raw, std::regex_const
             continue;
         }
         // Scoped inline flag groups: (?i:...) / (?-i:...) -> (?:...)
-        if (c == '(' && i + 2 < raw.size() && raw[i + 1] == '?') {
+        if (!for_java_engine && c == '(' && i + 2 < raw.size() && raw[i + 1] == '?') {
             size_t j = i + 2;
             bool flags_ok = false;
             while (j < raw.size() && raw[j] != ':' && raw[j] != ')') {
@@ -9116,7 +9920,7 @@ static std::string translate_java_regex(const std::string& raw, std::regex_const
             continue;
         }
         // Java allows quantifiers on ^ and $ anchors; ECMAScript std::regex forbids them.
-        if ((c == '^' || c == '$') && i + 1 < raw.size() &&
+        if (!for_java_engine && (c == '^' || c == '$') && i + 1 < raw.size() &&
             (raw[i + 1] == '?' || raw[i + 1] == '*' || raw[i + 1] == '+')) {
             char q = raw[i + 1];
             i += 2;
@@ -9125,18 +9929,18 @@ static std::string translate_java_regex(const std::string& raw, std::regex_const
             else out += "(?:)";
             continue;
         }
-        if (c == '.' && dotall) {
+        if (!for_java_engine && c == '.' && dotall) {
             out += "[\\s\\S]";
             ++i;
             continue;
         }
         // Convert possessive quantifiers ++, *+, ?+ to greedy +, *, ?
-        if ((c == '+' || c == '*' || c == '?') && i + 1 < raw.size() && raw[i + 1] == '+') {
+        if (!for_java_engine && (c == '+' || c == '*' || c == '?') && i + 1 < raw.size() && raw[i + 1] == '+') {
             out.push_back(c);
             i += 2;
             continue;
         }
-        if (cur_icase && !(opts & std::regex::icase) &&
+        if (!for_java_engine && cur_icase && !(opts & std::regex::icase) &&
             ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
             char lo = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
             char hi = static_cast<char>(lo - ('a' - 'A'));
@@ -9189,11 +9993,22 @@ McjObj* rt_Pattern_compile_I(McjObj* regex, int32_t flags) {
     if (flags & 8) opts |= std::regex::multiline;
     bool dotall = (flags & 32) != 0;
     std::map<std::string, int32_t> ng;
-    std::string expr = (flags & 16) ? escape_regex_literal(raw) : translate_java_regex(extract_named_groups(raw, ng), opts, dotall);
+    std::string stripped = (flags & 16) ? escape_regex_literal(raw) : extract_named_groups(raw, ng);
+    std::string expr = (flags & 16) ? stripped : translate_java_regex(stripped, opts, dotall);
     try {
         return mcj_alloc<McjPatternObj>(raw, flags, std::regex(expr, opts), std::move(ng));
     } catch (const std::regex_error& e) {
-        mcj_throw_pattern_syntax(e.what());
+        std::string jerr;
+        if (!(flags & 16)) {
+            auto jopts = std::regex::ECMAScript;
+            bool jdotall = (flags & 32) != 0;
+            std::string jexpr = translate_java_regex(stripped, jopts, jdotall, /*for_java_engine=*/true);
+            if (auto compiled = JavaRegex::compile(jexpr, (flags & 2) != 0, (flags & 8) != 0,
+                                                   (flags & 32) != 0, (flags & 4) != 0, jerr)) {
+                return mcj_alloc<McjPatternObj>(raw, flags, std::move(compiled), std::move(ng));
+            }
+        }
+        mcj_throw_pattern_syntax(!jerr.empty() ? jerr.c_str() : e.what());
     }
 }
 int32_t rt_Pattern_matches(McjObj* regex, McjObj* input) {
@@ -9208,6 +10023,7 @@ McjObj* rt_Pattern_quote(McjObj* s) {
 McjObj* rt_Pattern_matcher(McjObj* self, McjObj* input) {
     auto* p = static_cast<McjPatternObj*>(mcj_check_null(self));
     mcj_check_null(input);
+    McjGcKeep _kp(p);
     return mcj_alloc<McjMatcherObj>(p, mcj_obj_to_utf8(input));
 }
 McjObj* rt_Pattern_pattern(McjObj* self) { return mcj_str_from_utf8(static_cast<McjPatternObj*>(mcj_check_null(self))->raw); }
@@ -9220,19 +10036,34 @@ McjObj* rt_Pattern_split_I(McjObj* self, McjObj* input, int32_t limit) {
     std::vector<std::string> parts;
     size_t idx = 0;
     bool limited = limit > 0;
-    auto it = std::sregex_iterator(in.begin(), in.end(), p->re);
-    auto end = std::sregex_iterator();
-    for (; it != end; ++it) {
-        size_t mpos = static_cast<size_t>(it->position());
-        size_t mlen = static_cast<size_t>(it->length());
-        // Java Pattern.split skips zero-width match at index 0 for non-empty input
-        if (idx == 0 && mpos == 0 && mlen == 0 && !in.empty()) continue;
-        if (limited && static_cast<int32_t>(parts.size()) >= limit - 1) break;
-        parts.push_back(in.substr(idx, mpos - idx));
-        idx = mpos + mlen;
+    if (p->custom) {
+        size_t pos = 0;
+        std::vector<std::pair<int32_t, int32_t>> groups;
+        while (pos <= in.size() && p->custom->find_from(in, pos, groups)) {
+            size_t mpos = static_cast<size_t>(groups[0].first);
+            size_t mlen = static_cast<size_t>(groups[0].second - groups[0].first);
+            pos = (mlen == 0) ? (mpos + 1) : (mpos + mlen);
+            if (idx == 0 && mpos == 0 && mlen == 0 && !in.empty()) continue;
+            if (limited && static_cast<int32_t>(parts.size()) >= limit - 1) break;
+            parts.push_back(in.substr(idx, mpos - idx));
+            idx = mpos + mlen;
+        }
+    } else {
+        auto it = std::sregex_iterator(in.begin(), in.end(), p->re);
+        auto end = std::sregex_iterator();
+        for (; it != end; ++it) {
+            size_t mpos = static_cast<size_t>(it->position());
+            size_t mlen = static_cast<size_t>(it->length());
+            // Java Pattern.split skips zero-width match at index 0 for non-empty input
+            if (idx == 0 && mpos == 0 && mlen == 0 && !in.empty()) continue;
+            if (limited && static_cast<int32_t>(parts.size()) >= limit - 1) break;
+            parts.push_back(in.substr(idx, mpos - idx));
+            idx = mpos + mlen;
+        }
     }
     if (idx == 0) {
         auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_String, 1);
+        McjGcKeep _ka(arr);
         arr->elems[0] = mcj_str_from_utf8(in);
         return arr;
     }
@@ -9241,29 +10072,54 @@ McjObj* rt_Pattern_split_I(McjObj* self, McjObj* input, int32_t limit) {
         while (!parts.empty() && parts.back().empty()) parts.pop_back();
     }
     auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_String, static_cast<int32_t>(parts.size()));
+    McjGcKeep _ka(arr);
     for (size_t i = 0; i < parts.size(); ++i) arr->elems[i] = mcj_str_from_utf8(parts[i]);
     return arr;
 }
 
 int32_t rt_Matcher_matches(McjObj* self) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
+    if (m->pat->custom) {
+        m->is_snapshot = true;
+        m->has_match = m->pat->custom->match_at(m->input, 0, true, m->snap_groups);
+        return m->has_match ? 1 : 0;
+    }
+    m->is_snapshot = false;
     m->has_match = std::regex_match(m->input, m->match, m->pat->re);
     return m->has_match ? 1 : 0;
 }
 int32_t rt_Matcher_lookingAt(McjObj* self) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
+    if (m->pat->custom) {
+        m->is_snapshot = true;
+        m->has_match = m->pat->custom->match_at(m->input, 0, false, m->snap_groups);
+        return m->has_match ? 1 : 0;
+    }
+    m->is_snapshot = false;
     m->has_match = std::regex_search(m->input, m->match, m->pat->re, std::regex_constants::match_continuous);
     return m->has_match ? 1 : 0;
 }
 int32_t rt_Matcher_find(McjObj* self) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
     if (m->search_pos > m->input.size()) { m->has_match = false; return 0; }
+    if (m->pat->custom) {
+        m->is_snapshot = true;
+        m->has_match = m->pat->custom->find_from(m->input, m->search_pos, m->snap_groups);
+        if (m->has_match) {
+            size_t st = static_cast<size_t>(m->snap_groups[0].first);
+            size_t en = static_cast<size_t>(m->snap_groups[0].second);
+            m->search_pos = (en == st) ? (en + 1) : en;
+        }
+        return m->has_match ? 1 : 0;
+    }
+    m->is_snapshot = false;
     auto flags = (m->search_pos > 0) ? std::regex_constants::match_prev_avail : std::regex_constants::match_default;
     m->has_match = std::regex_search(m->input.cbegin() + static_cast<ptrdiff_t>(m->search_pos),
                                      m->input.cend(), m->match, m->pat->re, flags);
     if (m->has_match) {
-        size_t end = static_cast<size_t>(m->match[0].second - m->input.cbegin());
-        m->search_pos = (end == m->search_pos) ? (end + 1) : end;
+        size_t st = static_cast<size_t>(m->match[0].first - m->input.cbegin());
+        size_t en = static_cast<size_t>(m->match[0].second - m->input.cbegin());
+        m->search_pos = (en == st) ? (en + 1) : en;
     }
     return m->has_match ? 1 : 0;
 }
@@ -9289,7 +10145,7 @@ McjObj* rt_Matcher_group_I(McjObj* self, int32_t g) {
 }
 int32_t rt_Matcher_groupCount(McjObj* self) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
-    return static_cast<int32_t>(m->pat->re.mark_count());
+    return m->pat->custom ? m->pat->custom->group_count : static_cast<int32_t>(m->pat->re.mark_count());
 }
 int32_t rt_Matcher_start(McjObj* self) { return rt_Matcher_start_I(self, 0); }
 int32_t rt_Matcher_start_I(McjObj* self, int32_t g) {
@@ -9315,7 +10171,7 @@ int32_t rt_Matcher_end_I(McjObj* self, int32_t g) {
     if (!m->match[static_cast<size_t>(g)].matched) return -1;
     return static_cast<int32_t>(m->match[static_cast<size_t>(g)].second - m->input.cbegin());
 }
-static std::string expand_java_replacement(const std::smatch& match, const std::string& repl) {
+static std::string expand_java_replacement(const McjMatcherObj* m, const std::string& repl) {
     std::string out;
     for (size_t i = 0; i < repl.size(); ++i) {
         if (repl[i] == '\\' && i + 1 < repl.size()) {
@@ -9325,8 +10181,13 @@ static std::string expand_java_replacement(const std::smatch& match, const std::
             while (i + 1 < repl.size() && repl[i + 1] >= '0' && repl[i + 1] <= '9') {
                 g = g * 10 + (repl[++i] - '0');
             }
-            if (static_cast<size_t>(g) < match.size() && match[static_cast<size_t>(g)].matched) {
-                out += match[static_cast<size_t>(g)].str();
+            if (m->is_snapshot) {
+                if (static_cast<size_t>(g) < m->snap_groups.size()) {
+                    auto [gs, ge] = m->snap_groups[static_cast<size_t>(g)];
+                    if (gs >= 0) out.append(m->input, static_cast<size_t>(gs), static_cast<size_t>(ge - gs));
+                }
+            } else if (static_cast<size_t>(g) < m->match.size() && m->match[static_cast<size_t>(g)].matched) {
+                out += m->match[static_cast<size_t>(g)].str();
             }
         } else {
             out.push_back(repl[i]);
@@ -9338,10 +10199,12 @@ McjObj* rt_Matcher_appendReplacement(McjObj* self, McjObj* sb, McjObj* repl) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
     mcj_check_null(sb);
     if (!m->has_match) mcj_throw_ise("No match available");
-    size_t st = static_cast<size_t>(m->match[0].first - m->input.cbegin());
-    size_t en = static_cast<size_t>(m->match[0].second - m->input.cbegin());
+    mcj_check_null(repl);
+    McjGcKeep _km(m); McjGcKeep _ksb(sb); McjGcKeep _kr(repl);
+    size_t st = static_cast<size_t>(rt_Matcher_start_I(m, 0));
+    size_t en = static_cast<size_t>(rt_Matcher_end_I(m, 0));
     std::string chunk = m->input.substr(m->append_pos, st - m->append_pos);
-    chunk += expand_java_replacement(m->match, static_cast<McjString*>(mcj_check_null(repl))->to_utf8());
+    chunk += expand_java_replacement(m, static_cast<McjString*>(repl)->to_utf8());
     rt_SB_append_S(sb, mcj_str_from_utf8(chunk));
     m->append_pos = en;
     return m;
@@ -9349,14 +10212,17 @@ McjObj* rt_Matcher_appendReplacement(McjObj* self, McjObj* sb, McjObj* repl) {
 McjObj* rt_Matcher_appendTail(McjObj* self, McjObj* sb) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
     mcj_check_null(sb);
+    McjGcKeep _km(m); McjGcKeep _ksb(sb);
     rt_SB_append_S(sb, mcj_str_from_utf8(m->input.substr(m->append_pos)));
     return sb;
 }
 McjObj* rt_Matcher_replaceAll(McjObj* self, McjObj* repl) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
+    McjGcKeep _km(m); McjGcKeep _kr(repl);
     rt_Matcher_reset(m);
     if (!rt_Matcher_find(m)) return mcj_str_from_utf8(m->input);
     McjObj* sb = mcj_new_StringBuilder();
+    McjGcKeep _ksb(sb);
     do {
         rt_Matcher_appendReplacement(m, sb, repl);
     } while (rt_Matcher_find(m));
@@ -9365,9 +10231,11 @@ McjObj* rt_Matcher_replaceAll(McjObj* self, McjObj* repl) {
 }
 McjObj* rt_Matcher_replaceFirst(McjObj* self, McjObj* repl) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
+    McjGcKeep _km(m); McjGcKeep _kr(repl);
     rt_Matcher_reset(m);
     if (!rt_Matcher_find(m)) return mcj_str_from_utf8(m->input);
     McjObj* sb = mcj_new_StringBuilder();
+    McjGcKeep _ksb(sb);
     rt_Matcher_appendReplacement(m, sb, repl);
     rt_Matcher_appendTail(m, sb);
     return rt_SB_toString(sb);
@@ -9825,6 +10693,8 @@ McjObj* rt_Matcher_usePattern(McjObj* self, McjObj* new_pat) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
     auto* p = static_cast<McjPatternObj*>(mcj_check_null(new_pat));
     m->pat = p;
+    m->has_match = false;
+    m->is_snapshot = false;
     return m;
 }
 
