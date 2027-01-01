@@ -1271,11 +1271,14 @@ void rt_DOS_writeLong(McjObj* self, int64_t v) {
 void rt_DOS_writeFloat(McjObj* self, float v) { rt_DOS_writeInt(self, rt_Float_floatToIntBits(v)); }
 void rt_DOS_writeDouble(McjObj* self, double v) { rt_DOS_writeLong(self, rt_Double_doubleToLongBits(v)); }
 void rt_DOS_writeBytes(McjObj* self, McjObj* s) {
-    const auto& u16 = static_cast<McjString*>(mcj_check_null(s))->data;
-    for (char16_t c : u16) rt_OutputStream_write_I(self, c & 0xFF);
+    auto* str = static_cast<McjString*>(mcj_check_null(s));
+    McjGcKeep _kself(self), _ks(str);
+    for (char16_t c : str->data) rt_OutputStream_write_I(self, c & 0xFF);
 }
 void rt_DOS_writeUTF(McjObj* self, McjObj* s) {
-    const auto& u16 = static_cast<McjString*>(mcj_check_null(s))->data;
+    auto* str = static_cast<McjString*>(mcj_check_null(s));
+    McjGcKeep _kself(self), _ks(str);
+    const auto& u16 = str->data;
     std::vector<uint8_t> enc;
     for (char16_t ch : u16) {
         uint16_t c = static_cast<uint16_t>(ch);
@@ -3219,8 +3222,116 @@ McjObj* rt_URL_openStream(McjObj* self) {
 // Path.relativize/startsWith/toUri, StandardOpenOption/FileVisitResult/MapMode,
 // javax.xml.stream.XMLInputFactory/XMLStreamReader
 // ===========================================================================
+// Java Object Serialization Stream Protocol writer: STREAM_MAGIC/STREAM_VERSION
+// followed by OpenJDK BlockDataOutputStream 1024-byte TC_BLOCKDATA /
+// TC_BLOCKDATALONG framing for primitive and raw-byte writes.
+struct McjObjectOS : McjDataOutputStream {
+    static constexpr int32_t kMaxBlockSize = 1024;
+    int8_t buf[kMaxBlockSize]{};
+    int32_t pos = 0;
+
+    McjObjectOS() : McjDataOutputStream(&MCJ_CLS_java_io_ObjectOutputStream) {}
+
+    void write_raw(const int8_t* data, int32_t len) {
+        if (!out || len <= 0) return;
+        McjGcKeep _kself(this);
+        auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, len);
+        McjGcKeep _ka(arr);
+        std::memcpy(arr->elems.data(), data, static_cast<size_t>(len));
+        out->os_write_buf(arr, 0, len);
+    }
+
+    void write_block_header(int32_t len) {
+        if (len <= 0xFF) {
+            int8_t hdr[2] = {
+                static_cast<int8_t>(0x77), // TC_BLOCKDATA
+                static_cast<int8_t>(len & 0xFF),
+            };
+            write_raw(hdr, 2);
+        } else {
+            uint32_t u = static_cast<uint32_t>(len);
+            int8_t hdr[5] = {
+                static_cast<int8_t>(0x7A), // TC_BLOCKDATALONG
+                static_cast<int8_t>((u >> 24) & 0xFF),
+                static_cast<int8_t>((u >> 16) & 0xFF),
+                static_cast<int8_t>((u >> 8) & 0xFF),
+                static_cast<int8_t>(u & 0xFF),
+            };
+            write_raw(hdr, 5);
+        }
+    }
+
+    void drain() {
+        if (pos == 0) return;
+        McjGcKeep _kself(this);
+        write_block_header(pos);
+        write_raw(buf, pos);
+        pos = 0;
+    }
+
+    void os_write(int32_t b) override {
+        if (pos >= kMaxBlockSize) drain();
+        buf[pos++] = static_cast<int8_t>(b & 0xFF);
+    }
+
+    void os_write_buf(McjByteArray* b, int32_t off, int32_t len) override {
+        McjGcKeep _kself(this), _kb(b);
+        while (len > 0) {
+            if (pos >= kMaxBlockSize) drain();
+            if (len >= kMaxBlockSize && pos == 0) {
+                write_block_header(kMaxBlockSize);
+                if (out) out->os_write_buf(b, off, kMaxBlockSize);
+                off += kMaxBlockSize;
+                len -= kMaxBlockSize;
+            } else {
+                int32_t wlen = std::min(len, kMaxBlockSize - pos);
+                std::memcpy(buf + pos, b->elems.data() + off, static_cast<size_t>(wlen));
+                pos += wlen;
+                off += wlen;
+                len -= wlen;
+            }
+        }
+    }
+
+    void os_flush() override {
+        McjGcKeep _kself(this);
+        drain();
+        if (out) out->os_flush();
+    }
+
+    void os_close() override {
+        McjGcKeep _kself(this);
+        drain();
+        if (out) {
+            out->os_flush();
+            out->os_close();
+        }
+    }
+};
+#if MCJ_GC_MODE != 0
+template <> struct McjGcTrivialPayload<McjObjectOS> : std::true_type {};
+#endif
+
 McjObj* mcj_new_ObjectOutputStream() {
-    return mcj_alloc<McjDataOutputStream>(&MCJ_CLS_java_io_ObjectOutputStream);
+    return mcj_alloc<McjObjectOS>();
+}
+void rt_OOS_init(McjObj* self, McjObj* out) {
+    auto* oos = static_cast<McjObjectOS*>(mcj_check_null(self));
+    auto* inner = static_cast<McjOutputStream*>(mcj_check_null(out));
+    McjGcKeep _kself(oos), _kout(inner);
+    oos->out = inner;
+    oos->pos = 0;
+    static constexpr int8_t kStreamHeader[4] = {
+        static_cast<int8_t>(0xAC), static_cast<int8_t>(0xED),
+        static_cast<int8_t>(0x00), static_cast<int8_t>(0x05),
+    };
+    oos->write_raw(kStreamHeader, 4);
+}
+void rt_OOS_writeChars(McjObj* self, McjObj* s) {
+    mcj_check_null(self);
+    auto* str = static_cast<McjString*>(mcj_check_null(s));
+    McjGcKeep _kself(self), _ks(str);
+    for (char16_t c : str->data) rt_DOS_writeShort(self, static_cast<uint16_t>(c));
 }
 
 namespace {

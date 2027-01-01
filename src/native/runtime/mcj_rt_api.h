@@ -2755,6 +2755,8 @@ void rt_Unsafe_putLong(McjObj* self, McjObj* o, int64_t off, int64_t v);
 
 // IO / NIO / URI / XML (mcj_rt_io.cpp)
 McjObj* mcj_new_ObjectOutputStream();
+void rt_OOS_init(McjObj* self, McjObj* out);
+void rt_OOS_writeChars(McjObj* self, McjObj* s);
 McjObj* rt_URI_create(McjObj* s);
 McjObj* rt_URI_toURL(McjObj* self);
 McjObj* rt_URI_getPath(McjObj* self);

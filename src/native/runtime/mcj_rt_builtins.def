@@ -3871,7 +3871,7 @@ MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putInt", "(Ljava/lang/Object;JI)V", "rt_U
 MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putLong", "(Ljava/lang/Object;JJ)V", "rt_Unsafe_putLong", MCJ_BM_VIRTUAL)
 
 // IO / NIO / URI / ZipFile / XML
-MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "<init>", "(Ljava/io/OutputStream;)V", "rt_DOS_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "<init>", "(Ljava/io/OutputStream;)V", "rt_OOS_init", MCJ_BM_CTOR)
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "writeBoolean", "(Z)V", "rt_DOS_writeBoolean", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "writeByte", "(I)V", "rt_DOS_writeByte", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "writeShort", "(I)V", "rt_DOS_writeShort", MCJ_BM_VIRTUAL)
@@ -3881,6 +3881,7 @@ MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "writeLong", "(J)V", "rt_DOS_wr
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "writeFloat", "(F)V", "rt_DOS_writeFloat", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "writeDouble", "(D)V", "rt_DOS_writeDouble", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "writeBytes", "(Ljava/lang/String;)V", "rt_DOS_writeBytes", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "writeChars", "(Ljava/lang/String;)V", "rt_OOS_writeChars", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "writeUTF", "(Ljava/lang/String;)V", "rt_DOS_writeUTF", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "write", "(I)V", "rt_OutputStream_write_I", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "write", "([B)V", "rt_OutputStream_write_B", MCJ_BM_VIRTUAL)
