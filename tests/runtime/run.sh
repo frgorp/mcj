@@ -174,6 +174,27 @@ if [[ -n "$javac_bin" ]]; then
     echo "StringInlineGcTest (javac jar) AOT --gc=$gc: $out"
   done
 
+  # LazyFrameTraceTest (JDK 17+ compatible): exercises opt-in --aot-opt=+lazy-frame
+  # cold-path McjStackFrame push/pop, unwind parity, and inline array/div/checkcast.
+  lf_src="$root/tests/runtime/LazyFrameTraceTest.java"
+  lf_cls="$t/lf_classes"
+  lf_jar="$t/lf.jar"
+  mkdir -p "$lf_cls"
+  "$javac_bin" -d "$lf_cls" "$lf_src"
+  if [[ -n "$java_bin" ]]; then
+    ref=$("$java_bin" -cp "$lf_cls" LazyFrameTraceTest)
+    [[ "$ref" == "LAZY_FRAME_TRACE_OK" ]] || { echo "FAIL (LazyFrameTraceTest JVM ref): $ref"; exit 1; }
+    echo "LazyFrameTraceTest JVM ref: $ref"
+  fi
+  (cd "$lf_cls" && "$jar_bin" cf "$lf_jar" .)
+  for gc in stw none; do
+    bin="$t/LazyFrameTraceTest_jar_${gc}"
+    "$mcj" aot --no-android --main LazyFrameTraceTest --aot-opt=+lazy-frame --gc="$gc" -O1 "$lf_jar" -o "$bin"
+    out=$("$bin")
+    [[ "$out" == "LAZY_FRAME_TRACE_OK" ]] || { echo "FAIL (LazyFrameTraceTest jar --gc=$gc): $out"; exit 1; }
+    echo "LazyFrameTraceTest (javac jar) AOT --gc=$gc: $out"
+  done
+
   # UnsafeVarHandleTest exercises JDK 22+ byteArrayViewVarHandle CAS UOE semantics
   # and --jdk-home jmods (Atomic*FieldUpdater, VarHandle, Unsafe, Reflection, java.time).
   if [[ -n "$java_major" && "$java_major" -ge 22 ]]; then
@@ -214,6 +235,7 @@ if [[ -n "$javac_bin" ]]; then
 else
   echo "FunctionalHooksTest: SKIP (javac not found; requires javac for invokedynamic LambdaMetafactory)"
   echo "StringInlineGcTest: SKIP (javac not found)"
+  echo "LazyFrameTraceTest: SKIP (javac not found)"
   echo "UnsafeVarHandleTest: SKIP (javac not found)"
 fi
 
