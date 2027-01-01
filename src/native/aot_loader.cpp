@@ -1023,7 +1023,8 @@ struct LoaderState {
             if (jmod_index) add_compiler_service(cls_name);
             auto it = out.service_providers.find(cls_name);
             if (it != out.service_providers.end()) {
-                for (const auto& prov : it->second) mark(prov);
+                std::vector<std::string> providers = it->second;
+                for (const auto& prov : providers) mark(prov);
             }
         };
 
@@ -1903,7 +1904,8 @@ struct LoaderState {
             if (jmod_index) add_compiler_service(name);
             auto it = out.service_providers.find(name);
             if (it == out.service_providers.end()) return;
-            for (const auto& provider : it->second) {
+            std::vector<std::string> providers = it->second;
+            for (const auto& provider : providers) {
                 mark_all_methods_of_id(resolve_or_load_node(provider));
             }
         };
