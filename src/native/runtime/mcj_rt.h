@@ -2645,7 +2645,8 @@ struct McjRandom : McjObj {
 };
 
 // 4-slot SBO + power-of-2 circular buffer for McjListBase (O(1) push/pop at both ends,
-// zero malloc/free/dtor_bits for len <= 4 such as empty lists, singletonList, and subList views).
+// zero malloc/free/dtor_bits: len <= 4 stays inline, larger buffers use a GC-leaf McjByteArray
+// matching McjMapImpl::flat_table). Must only be embedded at McjListBase::items (offset sizeof(McjObj)).
 struct McjListVec {
     static constexpr uint32_t kInlineCap = 4u;
     using value_type = McjObj*;
@@ -2657,6 +2658,9 @@ struct McjListVec {
     uint32_t cap_ = 0;   // 0 when inline, else power of 2 >= 8
     uint32_t head_ = 0;  // index of logical element 0 in buf_
     uint32_t len_ = 0;
+#if MCJ_GC_MODE != 0
+    McjByteArray* backing_ = nullptr; // GC-leaf backing for buf_ (inline slab tail for cap <= 1016, large mmap for > 8192)
+#endif
     McjObj* inline_[kInlineCap] = {nullptr, nullptr, nullptr, nullptr};
 
     McjListVec() noexcept = default;
@@ -2664,12 +2668,19 @@ struct McjListVec {
         assign_slice(o, 0u, o.len_);
     }
     McjListVec(McjListVec&& o) noexcept
-        : buf_(o.buf_), cap_(o.cap_), head_(o.head_), len_(o.len_) {
+        : buf_(o.buf_), cap_(o.cap_), head_(o.head_), len_(o.len_)
+#if MCJ_GC_MODE != 0
+          , backing_(o.backing_)
+#endif
+    {
         for (uint32_t i = 0; i < kInlineCap; ++i) {
             inline_[i] = o.inline_[i];
             o.inline_[i] = nullptr;
         }
         o.buf_ = nullptr;
+#if MCJ_GC_MODE != 0
+        o.backing_ = nullptr;
+#endif
         o.cap_ = 0;
         o.head_ = 0;
         o.len_ = 0;
@@ -2688,11 +2699,7 @@ struct McjListVec {
         for (uint32_t i = 0; i < len_; ++i) out.push_back((*this)[i]);
         return out;
     }
-    ~McjListVec() noexcept {
-#if MCJ_GC_MODE != 0
-        if (buf_) std::free(buf_);
-#endif
-    }
+    ~McjListVec() noexcept = default;
 
     bool has_heap() const noexcept { return buf_ != nullptr; }
     size_t size() const noexcept { return static_cast<size_t>(len_); }
@@ -2773,14 +2780,20 @@ struct McjListVec {
             if (nc > (size_t(1) << 30)) mcj_throw_oom("list size overflow");
             nc <<= 1;
         }
-#if MCJ_GC_MODE == 0
         size_t bytes = nc * sizeof(McjObj*);
+#if MCJ_GC_MODE == 0
         auto* nb = static_cast<McjObj**>(mcj_tlab_alloc(bytes, 16u));
         std::memset(nb, 0, bytes);
 #else
-        auto* nb = static_cast<McjObj**>(std::calloc(nc, sizeof(McjObj*)));
-        if (!nb) mcj_throw_oom("list allocation failed");
+        if (bytes > static_cast<size_t>(INT32_MAX)) mcj_throw_oom("list size overflow");
+        // Pin the enclosing McjListBase and current backing_ across mcj_alloc.
+        // Callers passing a newly allocated element or external source must pin those too.
+        McjGcKeep _ko(reinterpret_cast<const uint8_t*>(this) - sizeof(McjObj));
+        McjGcKeep _kold(backing_);
+        auto* nba = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, static_cast<int32_t>(bytes));
+        auto* nb = reinterpret_cast<McjObj**>(nba->elems.data());
 #endif
+        McjGcDeferGuard _gd;
         McjObj** old = buf_;
         uint32_t old_cap = cap_;
         uint32_t h = head_;
@@ -2793,23 +2806,15 @@ struct McjListVec {
                 for (uint32_t i = 0; i < n; ++i) nb[i] = inline_[i];
             }
         }
-        {
-            McjGcDeferGuard _gd;
-            buf_ = nb;
-            cap_ = static_cast<uint32_t>(nc);
-            head_ = 0u;
-            if (!old) {
-                for (uint32_t i = 0; i < kInlineCap; ++i) inline_[i] = nullptr;
-            }
-        }
+        buf_ = nb;
 #if MCJ_GC_MODE != 0
-        if (old) {
-            std::free(old);
-        } else {
-            mcj_gc_mark_needs_dtor(reinterpret_cast<McjObj*>(
-                reinterpret_cast<uint8_t*>(this) - sizeof(McjObj)));
-        }
+        backing_ = nba;
 #endif
+        cap_ = static_cast<uint32_t>(nc);
+        head_ = 0u;
+        if (!old) {
+            for (uint32_t i = 0; i < kInlineCap; ++i) inline_[i] = nullptr;
+        }
     }
 
     void reserve(size_t n) {
@@ -2823,15 +2828,13 @@ struct McjListVec {
             McjObj** old = buf_;
             uint32_t mask = cap_ - 1u;
             uint32_t h = head_;
-            {
-                McjGcDeferGuard _gd;
-                for (uint32_t i = 0; i < len_; ++i) inline_[i] = old[(h + i) & mask];
-                for (uint32_t i = len_; i < kInlineCap; ++i) inline_[i] = nullptr;
-                buf_ = nullptr;
-                cap_ = 0u;
-                head_ = 0u;
-            }
-            std::free(old);
+            McjGcDeferGuard _gd;
+            for (uint32_t i = 0; i < len_; ++i) inline_[i] = old[(h + i) & mask];
+            for (uint32_t i = len_; i < kInlineCap; ++i) inline_[i] = nullptr;
+            buf_ = nullptr;
+            backing_ = nullptr;
+            cap_ = 0u;
+            head_ = 0u;
         }
 #endif
     }
@@ -2854,8 +2857,10 @@ struct McjListVec {
                 inline_[len_++] = e;
                 return;
             }
+            McjGcKeep _ke(e);
             grow_to(8u);
         } else if (len_ == cap_) [[unlikely]] {
+            McjGcKeep _ke(e);
             grow_to(static_cast<size_t>(cap_) * 2u);
         }
         buf_[(head_ + len_) & (cap_ - 1u)] = e;
@@ -2871,8 +2876,10 @@ struct McjListVec {
                 ++len_;
                 return;
             }
+            McjGcKeep _ke(e);
             grow_to(8u);
         } else if (len_ == cap_) [[unlikely]] {
+            McjGcKeep _ke(e);
             grow_to(static_cast<size_t>(cap_) * 2u);
         }
         McjGcDeferGuard _gd;
@@ -2910,7 +2917,10 @@ struct McjListVec {
     void insert_at(size_t idx, McjObj* e) {
         if (idx == len_) { push_back(e); return; }
         if (idx == 0u) { push_front(e); return; }
-        if (len_ + 1u > capacity()) grow_to(static_cast<size_t>(len_) + 1u);
+        if (static_cast<size_t>(len_) + 1u > capacity()) {
+            McjGcKeep _ke(e);
+            grow_to(static_cast<size_t>(len_) + 1u);
+        }
         linearize();
         McjGcDeferGuard _gd;
         McjObj** d = raw_data();
@@ -2968,9 +2978,14 @@ struct McjListVec {
         len_ -= static_cast<uint32_t>(cnt);
     }
 
+    // Precondition: &src != this; callers should pin src's enclosing McjListBase (pinned here too).
     void assign_slice(const McjListVec& src, size_t off, size_t n) {
         clear();
         if (n == 0u) return;
+        McjGcKeep _ks(reinterpret_cast<const uint8_t*>(&src) - sizeof(McjObj));
+#if MCJ_GC_MODE != 0
+        McjGcKeep _ksb(src.backing_);
+#endif
         reserve(n);
         McjGcDeferGuard _gd;
         McjObj** d = raw_data();
@@ -2982,6 +2997,7 @@ struct McjListVec {
     void assign(size_t n, McjObj* val) {
         clear();
         if (n == 0u) return;
+        McjGcKeep _kv(val);
         reserve(n);
         McjGcDeferGuard _gd;
         McjObj** d = raw_data();
@@ -3019,7 +3035,7 @@ struct McjListBase : McjObj {
     int32_t sub_size = 0;
     uint32_t sub_expected_mod = 0;
     explicit McjListBase(const McjClassInfo* k = &MCJ_CLS_java_util_ArrayList) noexcept : McjObj(k) {}
-    bool gc_needs_dtor() const noexcept { return items.has_heap(); }
+    bool gc_needs_dtor() const noexcept { return false; }
     McjString* j_toString() override;
     bool j_equals(McjObj* other) override;
     int32_t j_hashCode() override;
@@ -3052,8 +3068,12 @@ struct McjMapBase : McjObj {
 template <> struct McjGcDynamicDtor<McjString> : std::true_type {};
 template <> struct McjGcDynamicDtor<McjStringBuilder> : std::true_type {};
 template <> struct McjGcDynamicDtor<McjStringBuffer> : std::true_type {};
-template <> struct McjGcDynamicDtor<McjListBase> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjListBase> : std::true_type {};
 template <> struct McjGcDynamicDtor<McjMapBase> : std::true_type {};
+static_assert(std::is_trivially_destructible_v<McjListVec>,
+              "McjListVec must be trivially destructible for McjGcTrivialPayload<McjListBase>");
+static_assert(sizeof(McjListBase) <= 128u,
+              "McjListBase must remain within the 128-byte GC size class");
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
 static_assert(offsetof(McjListBase, items) == sizeof(McjObj),
