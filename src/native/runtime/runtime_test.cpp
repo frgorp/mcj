@@ -2368,7 +2368,8 @@ void test_phase_b5() {
 
     // b6b-3: lazy OrderedData, StringBuilder/StringBuffer dynamic dtor, BitSet SBO
     {
-        // Empty LinkedHashMap / TreeMap start with gc_needs_dtor() == false and spill on first put.
+        // Empty LinkedHashMap / TreeMap start with gc_needs_dtor() == false and stay dtor-free
+        // for compact small TreeMap (<= 64), spilling only when TreeMap promotes above 64 entries.
         auto* tm = static_cast<McjMapBase*>(mcj_new_TreeMap());
         auto* lhm = static_cast<McjMapBase*>(mcj_new_LinkedHashMap());
         McjGcKeep _ktm(tm), _klhm(lhm);
@@ -2396,9 +2397,19 @@ void test_phase_b5() {
         CHECK(!it_empty->j_hasNext());
         CHECK_THROWS(MCJ_CID_NO_SUCH_ELEMENT_EXCEPTION, it_empty->j_next());
         rt_Map_put(tm, S("a"), S("1"));
-        CHECK(tm->gc_needs_dtor());
+        CHECK(!tm->gc_needs_dtor());
         CHECK(!it_empty->j_hasNext());
         CHECK_THROWS(MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, it_empty->j_next());
+        for (int i = 0; i < 63; ++i) {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "k%02d", i);
+            rt_Map_put(tm, S(buf), S("v"));
+        }
+        CHECK(rt_Map_size(tm) == 64);
+        CHECK(!tm->gc_needs_dtor());
+        rt_Map_put(tm, S("k64"), S("v"));
+        CHECK(rt_Map_size(tm) == 65);
+        CHECK(tm->gc_needs_dtor());
         rt_Map_put(lhm, S("x"), S("9"));
         CHECK(!lhm->gc_needs_dtor());
         CHECK_EQ_STR(rt_Map_get(lhm, S("x")), "9");

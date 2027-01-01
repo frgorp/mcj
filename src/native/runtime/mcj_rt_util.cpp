@@ -51,6 +51,14 @@ static inline bool java_eq(McjObj* a, McjObj* b) {
     return a->j_equals(b);
 }
 
+struct JavaTreeCmp {
+    McjObj* const* cmp_ptr = nullptr;
+    bool operator()(McjObj* a, McjObj* b) const {
+        return cmp_objs(a, b, cmp_ptr ? *cmp_ptr : nullptr) < 0;
+    }
+};
+using TreeMapStd = std::map<McjObj*, McjObj*, JavaTreeCmp>;
+
 // Forward declarations for Map / Set / PriorityQueue / LBQ interop
 thread_local int tl_col_rec_depth = 0;
 struct ColDepthGuard {
@@ -105,7 +113,7 @@ struct McjMapEntryObj : McjObj {
 
 // Trivial-payload iterator (no std::vector or std::list::iterator -> zero GC destructor cost).
 struct McjFastIter : McjObj {
-    enum class Kind : uint8_t { LIST, FLAT_KEYS, FLAT_VALS, FLAT_ENTRIES };
+    enum class Kind : uint8_t { LIST, FLAT_KEYS, FLAT_VALS, FLAT_ENTRIES, TREE_KEYS, TREE_VALS, TREE_ENTRIES };
     McjObj* container = nullptr; // McjListBase* or McjMapBase*
     uint32_t cursor = 0;
     int32_t last_ret = -1;
@@ -131,8 +139,8 @@ struct McjVecIterator : McjObj {
     McjTrampolineFn dyn_size = nullptr;
     McjTrampolineFn dyn_get = nullptr;
     McjMapBase* live_map = nullptr;
-    std::list<std::pair<McjObj*, McjObj*>>::iterator map_it{};
-    std::list<std::pair<McjObj*, McjObj*>>::iterator last_map_it{};
+    TreeMapStd::iterator map_it{};
+    TreeMapStd::iterator last_map_it{};
     McjObj* last_map_key = nullptr;
     McjPriorityQueueObj* live_pq = nullptr;
     size_t cursor = 0;
@@ -142,6 +150,7 @@ struct McjVecIterator : McjObj {
     bool is_map_entries = false;
     bool is_map_values = false;
     bool use_map_it = false;
+    bool map_it_at_end = false;
     bool has_last_map_it = false;
     bool map_unmod = false;
     bool check_map_mod = false;
@@ -166,8 +175,8 @@ struct McjVecIterator : McjObj {
         for (McjObj* e : value_keys) v.visit(e);
     }
 };
-static_assert(std::is_trivially_destructible_v<std::list<std::pair<McjObj*, McjObj*>>::iterator>,
-              "list iterator must be trivially destructible for McjVecIterator McjGcDynamicDtor");
+static_assert(std::is_trivially_destructible_v<TreeMapStd::iterator>,
+              "map iterator must be trivially destructible for McjVecIterator McjGcDynamicDtor");
 
 static inline void sync_vec_iter_dtor(McjVecIterator* it) noexcept {
 #if MCJ_GC_MODE != 0
@@ -404,8 +413,18 @@ struct McjMapImpl {
         int32_t prev;
         int32_t next;
     };
+    // Compact sorted KV entry for small MapMode::TREE (<= kTreeSmallMax), backed by flat_table
+    // (16 B/entry, zero malloc/dtor). Keeps is_flat() == false so open-addressing paths never
+    // read TreeSlot as FlatSlot.
+    struct TreeSlot {
+        McjObj* key;
+        McjObj* val;
+    };
+    static constexpr uint32_t kTreeSmallMax = 64u;
     static_assert(sizeof(FlatSlot) % alignof(LinkNode) == 0,
                   "FlatSlot size must preserve LinkNode alignment");
+    static_assert(alignof(TreeSlot) <= alignof(FlatSlot),
+                  "TreeSlot alignment must not exceed FlatSlot alignment");
     static constexpr uint32_t kFlatEnd = UINT32_MAX;
 
     // Hot fields packed into the first cache line for fast HASH/IDENTITY probes.
@@ -463,40 +482,13 @@ struct McjMapImpl {
     };
     std::unique_ptr<ComputeState> compute_state;
 
-    // Ordered storage (allocated lazily ONLY for MapMode::TREE).
-    using Iter = std::list<std::pair<McjObj*, McjObj*>>::iterator;
-
-    struct JavaKeyHash {
-        bool identity = false;
-        size_t operator()(McjObj* k) const {
-            if (!k) return 0;
-            if (identity) return static_cast<size_t>(rt_System_identityHashCode(k));
-            return static_cast<size_t>(static_cast<uint32_t>(k->j_hashCode()));
-        }
+    // Promoted ordered storage (allocated lazily ONLY for MapMode::TREE with > kTreeSmallMax entries).
+    struct TreeData {
+        using Val = std::pair<McjObj* const, McjObj*>;
+        TreeMapStd entries;
+        explicit TreeData(McjObj* const* cmp_ptr) : entries(JavaTreeCmp{cmp_ptr}) {}
     };
-    struct JavaKeyEq {
-        bool identity = false;
-        bool operator()(McjObj* a, McjObj* b) const {
-            if (a == b) return true;
-            if (identity || !a || !b) return false;
-            return a->j_equals(b);
-        }
-    };
-    struct JavaTreeCmp {
-        McjObj* const* cmp_ptr = nullptr;
-        bool operator()(McjObj* a, McjObj* b) const {
-            return cmp_objs(a, b, cmp_ptr ? *cmp_ptr : nullptr) < 0;
-        }
-    };
-    struct OrderedData {
-        std::list<std::pair<McjObj*, McjObj*>> entries;
-        std::unordered_map<McjObj*, Iter, JavaKeyHash, JavaKeyEq> index;
-        std::map<McjObj*, Iter, JavaTreeCmp> tree_index;
-        explicit OrderedData(McjObj* const* cmp_ptr)
-            : index(0, JavaKeyHash{false}, JavaKeyEq{false}),
-              tree_index(JavaTreeCmp{cmp_ptr}) {}
-    };
-    std::unique_ptr<OrderedData> ord;
+    std::unique_ptr<TreeData> tree;
 
     explicit McjMapImpl(MapMode m) : mode(m) {
         if (m == MapMode::IDENTITY) flat_seq = 0u;
@@ -926,20 +918,6 @@ struct McjMapImpl {
         return true;
     }
 
-    OrderedData* ensure_ord() {
-        if (!ord) [[unlikely]] {
-            auto fresh = std::make_unique<OrderedData>(&comparator);
-            {
-                McjGcDeferGuard _gd;
-                ord = std::move(fresh);
-            }
-#if MCJ_GC_MODE != 0
-            mcj_gc_mark_needs_dtor(const_cast<McjObj*>(owner_obj()));
-#endif
-        }
-        return ord.get();
-    }
-
     inline const McjObj* owner_obj() const noexcept {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
@@ -951,6 +929,10 @@ struct McjMapImpl {
         return mode == MapMode::HASH || mode == MapMode::IDENTITY || mode == MapMode::LINKED;
     }
     inline bool is_linked() const noexcept { return mode == MapMode::LINKED; }
+    inline bool is_tree() const noexcept { return mode == MapMode::TREE; }
+    inline bool is_tree_small() const noexcept { return mode == MapMode::TREE && !tree; }
+    inline TreeSlot* tree_slots() noexcept { return reinterpret_cast<TreeSlot*>(flat_slots); }
+    inline const TreeSlot* tree_slots() const noexcept { return reinterpret_cast<const TreeSlot*>(flat_slots); }
     static inline LinkNode* links_of(FlatSlot* tbl, uint32_t cap) noexcept {
         return reinterpret_cast<LinkNode*>(tbl + cap);
     }
@@ -985,7 +967,8 @@ struct McjMapImpl {
     }
     inline size_t size() const noexcept {
         if (is_sharded()) return compute_state ? compute_state->total_len.load(std::memory_order_relaxed) : 0u;
-        return is_flat() ? static_cast<size_t>(flat_len) : (ord ? ord->entries.size() : 0u);
+        if (is_tree() && tree) return tree->entries.size();
+        return static_cast<size_t>(flat_len);
     }
     inline bool empty() const noexcept { return size() == 0u; }
 
@@ -1151,15 +1134,230 @@ struct McjMapImpl {
         return true;
     }
 
-    Iter find_key_ordered(McjObj* k) {
-        if (!allow_null_key && !k) mcj_throw_npe();
-        if (mode == MapMode::TREE) {
-            if (!comparator && !k) mcj_throw_npe();
-            auto tit = ord->tree_index.find(k);
-            return tit == ord->tree_index.end() ? ord->entries.end() : tit->second;
+    // Small MapMode::TREE binary search helpers (re-entrancy & GC safe).
+    // Returns 1 if found at pos_out, 0 if not found (insert at pos_out), -1 if promoted to tree.
+    int tree_find_small(McjObj* k, uint32_t& pos_out) const {
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kk(k);
+        while (true) {
+            if (tree) return -1;
+            if (!flat_slots || flat_len == 0u) { pos_out = 0u; return 0; }
+            McjByteArray* tb = flat_table;
+            McjGcKeep _kt(tb);
+            const TreeSlot* ts = tree_slots();
+            const uint32_t mc = mod_count;
+            uint32_t lo = 0u, hi = flat_len;
+            bool matched_hi = false;
+            bool restarted = false;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                McjObj* mk = ts[mid].key;
+                int32_t c = cmp_objs(mk, k, comparator);
+                if (tree) return -1;
+                if (flat_table != tb || mod_count != mc) { restarted = true; break; }
+                if (c < 0) {
+                    lo = mid + 1u;
+                } else {
+                    hi = mid;
+                    matched_hi = (c == 0);
+                }
+            }
+            if (!restarted) {
+                pos_out = lo;
+                return matched_hi ? 1 : 0;
+            }
         }
-        auto it = ord->index.find(k);
-        return it == ord->index.end() ? ord->entries.end() : it->second;
+    }
+
+    // Returns lower_bound (upper=false) or upper_bound (upper=true) in small tree, or kFlatEnd if promoted.
+    uint32_t tree_bound_small(McjObj* k, bool upper) const {
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kk(k);
+        while (true) {
+            if (tree) return kFlatEnd;
+            if (!flat_slots || flat_len == 0u) return 0u;
+            McjByteArray* tb = flat_table;
+            McjGcKeep _kt(tb);
+            const TreeSlot* ts = tree_slots();
+            const uint32_t mc = mod_count;
+            uint32_t lo = 0u, hi = flat_len;
+            bool restarted = false;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                McjObj* mk = ts[mid].key;
+                int32_t c = cmp_objs(mk, k, comparator);
+                if (tree) return kFlatEnd;
+                if (flat_table != tb || mod_count != mc) { restarted = true; break; }
+                if (upper ? (c <= 0) : (c < 0)) lo = mid + 1u;
+                else hi = mid;
+            }
+            if (!restarted) return lo;
+        }
+    }
+
+    // Promotes small sorted array to TreeData. Returns false if re-entrantly mutated (caller retries).
+    bool tree_promote() {
+        McjGcKeep _ko(owner_obj());
+        if (tree) return true;
+        McjByteArray* tb = flat_table;
+        McjGcKeep _kt(tb);
+        const TreeSlot* ts = tree_slots();
+        const uint32_t len = flat_len;
+        const uint32_t mc = mod_count;
+        auto fresh = std::make_unique<TreeData>(&comparator);
+        for (uint32_t i = 0; i < len; ++i) {
+            // Pass prvalue value_type&& so overload resolution selects std::map::insert(value_type&&)
+            // -> _M_insert_unique, avoiding hint-based insertion issues with overflowing comparators.
+            (void)fresh->entries.insert(TreeData::Val{ts[i].key, ts[i].val});
+            if (tree || flat_table != tb || mod_count != mc) return false;
+        }
+        {
+            McjGcDeferGuard _gd;
+            tree = std::move(fresh);
+            flat_table = nullptr;
+            flat_slots = nullptr;
+            flat_cap = 0u;
+            flat_len = 0u;
+            flat_used = 0u;
+            ++mod_count;
+        }
+#if MCJ_GC_MODE != 0
+        mcj_gc_mark_needs_dtor(const_cast<McjObj*>(owner_obj()));
+#endif
+        return true;
+    }
+
+    void tree_copy_small_from(const McjMapImpl& src) {
+        McjGcKeep _ko(owner_obj()), _kso(src.owner_obj()), _kst(src.flat_table);
+        uint32_t cap = src.flat_cap;
+        uint32_t len = src.flat_len;
+        if (cap == 0u || len == 0u || !src.flat_slots) return;
+        McjByteArray* ntb = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B,
+                                                    static_cast<int32_t>(static_cast<size_t>(cap) * sizeof(TreeSlot)));
+        McjGcDeferGuard _gd;
+        std::memcpy(ntb->elems.data(), src.flat_slots, static_cast<size_t>(len) * sizeof(TreeSlot));
+        flat_table = ntb;
+        flat_slots = reinterpret_cast<FlatSlot*>(ntb->elems.data());
+        flat_cap = cap;
+        flat_len = len;
+        flat_used = 0u;
+        ++mod_count;
+    }
+
+    bool tree_remove_at(uint32_t idx) {
+        if (unmodifiable) mcj_throw_uoe();
+        if (!flat_slots || idx >= flat_len) return false;
+        McjGcDeferGuard _gd;
+        TreeSlot* ts = tree_slots();
+        uint32_t tail = flat_len - idx - 1u;
+        if (tail > 0u) std::memmove(ts + idx, ts + idx + 1u, static_cast<size_t>(tail) * sizeof(TreeSlot));
+        ts[flat_len - 1u] = {nullptr, nullptr};
+        --flat_len;
+        ++mod_count;
+        return true;
+    }
+
+    // kind: 0=ceiling (>=), 1=higher (>), 2=floor (<=), 3=lower (<)
+    bool tree_nav(McjObj* k, int kind, McjObj** k_out, McjObj** v_out) const {
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kk(k);
+        const bool upper = (kind == 1 || kind == 2);
+        const bool prev = (kind == 2 || kind == 3);
+        while (true) {
+            if (tree) {
+                auto tit = upper ? tree->entries.upper_bound(k) : tree->entries.lower_bound(k);
+                if (prev) {
+                    if (tit == tree->entries.begin()) return false;
+                    --tit;
+                } else if (tit == tree->entries.end()) {
+                    return false;
+                }
+                if (k_out) *k_out = tit->first;
+                if (v_out) *v_out = tit->second;
+                return true;
+            }
+            if (!flat_slots || flat_len == 0u) return false;
+            uint32_t idx = tree_bound_small(k, upper);
+            if (idx == kFlatEnd || tree) continue;
+            if (prev) {
+                if (idx == 0u) return false;
+                --idx;
+            } else if (idx >= flat_len) {
+                return false;
+            }
+            const TreeSlot* ts = tree_slots();
+            if (k_out) *k_out = ts[idx].key;
+            if (v_out) *v_out = ts[idx].val;
+            return true;
+        }
+    }
+
+    bool tree_first(McjObj** k_out, McjObj** v_out) const noexcept {
+        if (tree) {
+            if (tree->entries.empty()) return false;
+            auto it = tree->entries.begin();
+            if (k_out) *k_out = it->first;
+            if (v_out) *v_out = it->second;
+            return true;
+        }
+        if (!flat_slots || flat_len == 0u) return false;
+        const TreeSlot* ts = tree_slots();
+        if (k_out) *k_out = ts[0].key;
+        if (v_out) *v_out = ts[0].val;
+        return true;
+    }
+
+    bool tree_last(McjObj** k_out, McjObj** v_out) const noexcept {
+        if (tree) {
+            if (tree->entries.empty()) return false;
+            auto it = std::prev(tree->entries.end());
+            if (k_out) *k_out = it->first;
+            if (v_out) *v_out = it->second;
+            return true;
+        }
+        if (!flat_slots || flat_len == 0u) return false;
+        const TreeSlot* ts = tree_slots();
+        if (k_out) *k_out = ts[flat_len - 1u].key;
+        if (v_out) *v_out = ts[flat_len - 1u].val;
+        return true;
+    }
+
+    template <typename Fn>
+    void tree_for_each_range(bool has_from, McjObj* from, bool has_to, McjObj* to, Fn&& fn) const {
+        if (has_from && !comparator && !from) mcj_throw_npe();
+        if (has_to && !comparator && !to) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kf(from), _kto(to);
+        while (true) {
+            if (tree) {
+                const uint32_t mc = mod_count;
+                auto it = has_from ? tree->entries.lower_bound(from) : tree->entries.begin();
+                if (mod_count != mc) mcj_throw_cme();
+                auto end = has_to ? tree->entries.lower_bound(to) : tree->entries.end();
+                if (mod_count != mc) mcj_throw_cme();
+                for (; it != end; ) {
+                    auto nxt = std::next(it);
+                    fn(it->first, it->second);
+                    if (!tree || mod_count != mc) mcj_throw_cme();
+                    it = nxt;
+                }
+                return;
+            }
+            if (!flat_slots || flat_len == 0u) return;
+            McjByteArray* tb = flat_table;
+            McjGcKeep _kt(tb);
+            const uint32_t mc = mod_count;
+            uint32_t lo = has_from ? tree_bound_small(from, false) : 0u;
+            if (lo == kFlatEnd || tree || flat_table != tb || mod_count != mc) continue;
+            uint32_t hi = has_to ? tree_bound_small(to, false) : flat_len;
+            if (hi == kFlatEnd || tree || flat_table != tb || mod_count != mc) continue;
+            if (lo >= hi) return;
+            const TreeSlot* ts = tree_slots();
+            for (uint32_t i = lo; i < hi; ++i) {
+                fn(ts[i].key, ts[i].val);
+                if (tree || flat_table != tb || mod_count != mc) mcj_throw_cme();
+            }
+            return;
+        }
     }
 
     bool contains_key(McjObj* k) {
@@ -1173,9 +1371,12 @@ struct McjMapImpl {
             uint32_t h = compute_flat_hash(k);
             return flat_find_idx_with_hash(k, h) < flat_cap;
         }
-        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
-        if (!ord) return false;
-        return find_key_ordered(k) != ord->entries.end();
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kk(k);
+        uint32_t pos = 0u;
+        int r = tree_find_small(k, pos);
+        if (r >= 0) return r == 1;
+        return tree && tree->entries.find(k) != tree->entries.end();
     }
 
     McjObj* get_val(McjObj* k, bool* found = nullptr) {
@@ -1195,13 +1396,24 @@ struct McjMapImpl {
             if (found) *found = false;
             return nullptr;
         }
-        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
-        if (!ord) {
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kk(k);
+        uint32_t pos = 0u;
+        int r = tree_find_small(k, pos);
+        if (r >= 0) {
+            if (r == 1) {
+                if (found) *found = true;
+                return tree_slots()[pos].val;
+            }
             if (found) *found = false;
             return nullptr;
         }
-        auto it = find_key_ordered(k);
-        if (it == ord->entries.end()) {
+        if (!tree) {
+            if (found) *found = false;
+            return nullptr;
+        }
+        auto it = tree->entries.find(k);
+        if (it == tree->entries.end()) {
             if (found) *found = false;
             return nullptr;
         }
@@ -1228,18 +1440,7 @@ struct McjMapImpl {
             if (found) *found = false;
             return nullptr;
         }
-        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
-        if (!ord) {
-            if (found) *found = false;
-            return nullptr;
-        }
-        auto it = find_key_ordered(k);
-        if (it == ord->entries.end()) {
-            if (found) *found = false;
-            return nullptr;
-        }
-        if (found) *found = true;
-        return it->second;
+        return get_val(k, found);
     }
 
     bool set_existing(McjObj* k, McjObj* new_val, McjObj** old_out = nullptr,
@@ -1260,10 +1461,20 @@ struct McjMapImpl {
             if (record_access && is_linked() && access_order) linked_move_to_tail(idx);
             return true;
         }
-        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
-        if (!ord) return false;
-        auto it = find_key_ordered(k);
-        if (it == ord->entries.end()) return false;
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kk(k), _kv(new_val);
+        uint32_t pos = 0u;
+        int r = tree_find_small(k, pos);
+        if (r >= 0) {
+            if (r == 0) return false;
+            if (check_null_val && !allow_null_val && !new_val) mcj_throw_npe();
+            if (old_out) *old_out = tree_slots()[pos].val;
+            tree_slots()[pos].val = new_val;
+            return true;
+        }
+        if (!tree) return false;
+        auto it = tree->entries.find(k);
+        if (it == tree->entries.end()) return false;
         if (check_null_val && !allow_null_val && !new_val) mcj_throw_npe();
         if (old_out) *old_out = it->second;
         it->second = new_val;
@@ -1288,11 +1499,26 @@ struct McjMapImpl {
             if (record_access && is_linked() && access_order) linked_move_to_tail(idx);
             return true;
         }
-        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
-        if (!ord) return false;
-        auto it = find_key_ordered(k);
-        if (it == ord->entries.end() || !java_eq(it->second, old_v)) return false;
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kk(k), _kov(old_v), _knv(new_v);
+        uint32_t pos = 0u;
+        int r = tree_find_small(k, pos);
+        if (r >= 0) {
+            if (r == 0 || !java_eq(tree_slots()[pos].val, old_v)) return false;
+            if (!allow_null_val && !new_v) mcj_throw_npe();
+            r = tree_find_small(k, pos);
+            if (r == 1) {
+                tree_slots()[pos].val = new_v;
+                return true;
+            }
+            if (r == 0) return false;
+        }
+        if (!tree) return false;
+        auto it = tree->entries.find(k);
+        if (it == tree->entries.end() || !java_eq(it->second, old_v)) return false;
         if (!allow_null_val && !new_v) mcj_throw_npe();
+        it = tree->entries.find(k);
+        if (it == tree->entries.end()) return false;
         it->second = new_v;
         return true;
     }
@@ -1461,93 +1687,82 @@ struct McjMapImpl {
                 return nullptr;
             }
         }
-        if (mode == MapMode::TREE) {
-            if (!comparator && !k) mcj_throw_npe();
-            if (!ord || ord->entries.empty()) {
-                // Validate key comparability/nullability against itself (JDK-5045147)
+        // MapMode::TREE (all other modes returned above).
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj());
+        while (true) {
+            if (!tree) {
+                if (flat_len == 0u) {
+                    // Validate key comparability/nullability against itself (JDK-5045147).
+                    (void)cmp_objs(k, k, comparator);
+                    if (tree || flat_len > 0u) continue;
+                }
+                uint32_t pos = 0u;
+                int r = (flat_len == 0u) ? 0 : tree_find_small(k, pos);
+                if (r < 0) continue;
+                if (r == 1) {
+                    McjObj* old = tree_slots()[pos].val;
+                    if (existed) *existed = true;
+                    if (only_if_absent_or_null && old != nullptr) return old;
+                    tree_slots()[pos].val = v;
+                    return old;
+                }
+                if (flat_len < kTreeSmallMax) {
+                    if (flat_len == flat_cap) {
+                        uint32_t new_cap = flat_cap == 0u ? 4u : std::min<uint32_t>(flat_cap * 2u, kTreeSmallMax);
+                        McjByteArray* ntb = mcj_alloc<McjByteArray>(
+                            &MCJ_CLS_ARR_B,
+                            static_cast<int32_t>(static_cast<size_t>(new_cap) * sizeof(TreeSlot)));
+                        McjGcDeferGuard _gd;
+                        auto* nts = reinterpret_cast<TreeSlot*>(ntb->elems.data());
+                        const TreeSlot* ts = tree_slots();
+                        if (pos > 0u) std::memcpy(nts, ts, static_cast<size_t>(pos) * sizeof(TreeSlot));
+                        nts[pos] = {k, v};
+                        uint32_t tail = flat_len - pos;
+                        if (tail > 0u) std::memcpy(nts + pos + 1u, ts + pos, static_cast<size_t>(tail) * sizeof(TreeSlot));
+                        flat_table = ntb;
+                        flat_slots = reinterpret_cast<FlatSlot*>(nts);
+                        flat_cap = new_cap;
+                        ++flat_len;
+                        ++mod_count;
+                    } else {
+                        McjGcDeferGuard _gd;
+                        TreeSlot* ts = tree_slots();
+                        uint32_t tail = flat_len - pos;
+                        if (tail > 0u) std::memmove(ts + pos + 1u, ts + pos, static_cast<size_t>(tail) * sizeof(TreeSlot));
+                        ts[pos] = {k, v};
+                        ++flat_len;
+                        ++mod_count;
+                    }
+                    if (existed) *existed = false;
+                    return nullptr;
+                }
+                if (!tree_promote()) continue;
+            }
+            if (tree->entries.empty()) {
                 (void)cmp_objs(k, k, comparator);
             }
-            ensure_ord();
-            // Pass a prvalue value_type&& so overload resolution selects std::map::insert(value_type&&)
-            // -> _M_insert_unique, NOT emplace_hint()/emplace()/insert(_Pair&&). In libstdc++ 15
-            // (C++17+), the hint-based paths check key_comp(p, k) and then _M_insert_ re-checks
-            // key_comp(k, p); with non-asymmetric overflowing comparators (e.g. `0 - MIN < 0 &&
-            // MIN - 0 < 0`), that overwrites an existing left subtree and causes a heap-UAF on
-            // erase/iteration. Also guarantees a 1:1 bijection between tree_index and entries.
-            using TreeVal = std::pair<McjObj* const, Iter>;
-            auto [tit, inserted] = ord->tree_index.insert(TreeVal{k, ord->entries.end()});
+            // Pass prvalue value_type&& so overload resolution selects std::map::insert(value_type&&)
+            // -> _M_insert_unique, avoiding hint-based insertion issues with overflowing comparators.
+            auto [tit, inserted] = tree->entries.insert(TreeData::Val{k, v});
             if (!inserted) {
-                McjObj* old = tit->second->second;
+                McjObj* old = tit->second;
                 if (existed) *existed = true;
                 if (only_if_absent_or_null && old != nullptr) return old;
-                tit->second->second = v;
+                tit->second = v;
                 return old;
             }
-            auto nxt = std::next(tit);
-            Iter pos = (nxt == ord->tree_index.end()) ? ord->entries.end() : nxt->second;
-            { McjGcDeferGuard _gd; tit->second = ord->entries.emplace(pos, k, v); }
             ++mod_count;
             if (existed) *existed = false;
             return nullptr;
         }
-        ensure_ord();
-        auto it = ord->index.find(k);
-        if (it != ord->index.end()) {
-            McjObj* old = it->second->second;
-            if (existed) *existed = true;
-            if (only_if_absent_or_null && old != nullptr) return old;
-            it->second->second = v;
-            return old;
-        }
-        // Reserve hash-index bucket BEFORE appending to entries so self-referential s.add(s) hashes empty s.
-        auto [slot_it, inserted] = ord->index.emplace(k, ord->entries.end());
-        (void)inserted;
-        Iter eit;
-        { McjGcDeferGuard _gd; eit = ord->entries.emplace(ord->entries.end(), k, v); }
-        slot_it->second = eit;
-        ++mod_count;
-        if (existed) *existed = false;
-        return nullptr;
     }
 
-    McjObj* remove_ordered_iter(Iter eit) {
+    McjObj* remove_tree_iter(TreeMapStd::iterator tit) {
         if (unmodifiable) mcj_throw_uoe();
-        McjObj* k = eit->first;
-        McjObj* old = eit->second;
-        // Fast path: O(log N) / O(1) index lookup checking the exact entry iterator (guards
-        // against non-transitive/overflowing comparators such as `a - b` with Integer.MIN_VALUE,
-        // equal_range duplicates, or mutated hash codes). Never hold McjGcDeferGuard across
-        // find() because Java compareTo/hashCode/equals may allocate and trigger STW GC.
-        if (mode == MapMode::TREE) {
-            auto tit = ord->tree_index.find(k);
-            if (tit != ord->tree_index.end() && tit->second == eit) {
-                McjGcDeferGuard _gd;
-                ord->tree_index.erase(tit);
-            } else {
-                for (auto it = ord->tree_index.begin(); it != ord->tree_index.end(); ++it) {
-                    if (it->second == eit) {
-                        McjGcDeferGuard _gd;
-                        ord->tree_index.erase(it);
-                        break;
-                    }
-                }
-            }
-        } else {
-            auto hit = ord->index.find(k);
-            if (hit != ord->index.end() && hit->second == eit) {
-                McjGcDeferGuard _gd;
-                ord->index.erase(hit);
-            } else {
-                for (auto it = ord->index.begin(); it != ord->index.end(); ++it) {
-                    if (it->second == eit) {
-                        McjGcDeferGuard _gd;
-                        ord->index.erase(it);
-                        break;
-                    }
-                }
-            }
-        }
-        { McjGcDeferGuard _gd; ord->entries.erase(eit); }
+        McjObj* old = tit->second;
+        // Erase directly by iterator without invoking JavaTreeCmp (safe for non-asymmetric comparators).
+        { McjGcDeferGuard _gd; tree->entries.erase(tit); }
         ++mod_count;
         return old;
     }
@@ -1572,18 +1787,31 @@ struct McjMapImpl {
             if (existed) *existed = true;
             return old;
         }
-        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
-        if (!ord) {
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kk(k);
+        uint32_t pos = 0u;
+        int r = tree_find_small(k, pos);
+        if (r >= 0) {
+            if (r == 0) {
+                if (existed) *existed = false;
+                return nullptr;
+            }
+            McjObj* old = tree_slots()[pos].val;
+            tree_remove_at(pos);
+            if (existed) *existed = true;
+            return old;
+        }
+        if (!tree) {
             if (existed) *existed = false;
             return nullptr;
         }
-        auto eit = find_key_ordered(k);
-        if (eit == ord->entries.end()) {
+        auto tit = tree->entries.find(k);
+        if (tit == tree->entries.end()) {
             if (existed) *existed = false;
             return nullptr;
         }
         if (existed) *existed = true;
-        return remove_ordered_iter(eit);
+        return remove_tree_iter(tit);
     }
 
     bool remove_if_eq(McjObj* k, McjObj* v) {
@@ -1599,11 +1827,22 @@ struct McjMapImpl {
             if (idx >= flat_cap) return false;
             return flat_remove_slot(idx);
         }
-        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
-        if (!ord) return false;
-        auto eit = find_key_ordered(k);
-        if (eit == ord->entries.end() || !java_eq(eit->second, v)) return false;
-        remove_ordered_iter(eit);
+        if (!comparator && !k) mcj_throw_npe();
+        McjGcKeep _ko(owner_obj()), _kk(k), _kv(v);
+        uint32_t pos = 0u;
+        int r = tree_find_small(k, pos);
+        if (r >= 0) {
+            if (r == 0 || !java_eq(tree_slots()[pos].val, v)) return false;
+            r = tree_find_small(k, pos);
+            if (r == 1) return tree_remove_at(pos);
+            if (r == 0) return false;
+        }
+        if (!tree) return false;
+        auto tit = tree->entries.find(k);
+        if (tit == tree->entries.end() || !java_eq(tit->second, v)) return false;
+        tit = tree->entries.find(k);
+        if (tit == tree->entries.end()) return false;
+        remove_tree_iter(tit);
         return true;
     }
 
@@ -1648,10 +1887,15 @@ struct McjMapImpl {
             }
             return;
         }
-        if (ord && !ord->entries.empty()) {
-            { McjGcDeferGuard _gd; ord->entries.clear(); }
-            ord->index.clear();
-            ord->tree_index.clear();
+        if (tree) {
+            if (!tree->entries.empty()) {
+                { McjGcDeferGuard _gd; tree->entries.clear(); }
+                ++mod_count;
+            }
+        } else if (flat_len > 0u) {
+            McjGcDeferGuard _gd;
+            if (flat_slots) std::memset(flat_slots, 0, static_cast<size_t>(flat_len) * sizeof(TreeSlot));
+            flat_len = 0u;
             ++mod_count;
         }
     }
@@ -1690,8 +1934,11 @@ struct McjMapImpl {
             }
             return;
         }
-        if (ord) {
-            for (const auto& kv : ord->entries) fn(kv.first, kv.second);
+        if (tree) {
+            for (const auto& kv : tree->entries) fn(kv.first, kv.second);
+        } else if (flat_slots && flat_len > 0u) {
+            const TreeSlot* ts = tree_slots();
+            for (uint32_t i = 0; i < flat_len; ++i) fn(ts[i].key, ts[i].val);
         }
     }
 
@@ -1731,9 +1978,26 @@ struct McjMapImpl {
             }
             return;
         }
-        if (ord) {
+        if (tree) {
             McjGcKeep _ko(owner_obj());
-            for (const auto& kv : ord->entries) fn(kv.first, kv.second);
+            const uint32_t mc = mod_count;
+            for (auto it = tree->entries.begin(); it != tree->entries.end(); ) {
+                auto nxt = std::next(it);
+                fn(it->first, it->second);
+                if (!tree || mod_count != mc) mcj_throw_cme();
+                it = nxt;
+            }
+        } else if (flat_slots && flat_len > 0u) {
+            McjGcKeep _ko(owner_obj());
+            McjByteArray* tb = flat_table;
+            McjGcKeep _kt(tb);
+            const TreeSlot* ts = tree_slots();
+            const uint32_t len = flat_len;
+            const uint32_t mc = mod_count;
+            for (uint32_t i = 0; i < len; ++i) {
+                fn(ts[i].key, ts[i].val);
+                if (tree || flat_table != tb || mod_count != mc) mcj_throw_cme();
+            }
         }
     }
 
@@ -1774,10 +2038,27 @@ struct McjMapImpl {
             }
             return false;
         }
-        if (ord) {
+        if (tree) {
             McjGcKeep _ko(owner_obj());
-            for (const auto& kv : ord->entries) {
-                if (fn(kv.first, kv.second)) return true;
+            const uint32_t mc = mod_count;
+            for (auto it = tree->entries.begin(); it != tree->entries.end(); ) {
+                auto nxt = std::next(it);
+                bool hit = fn(it->first, it->second);
+                if (!tree || mod_count != mc) mcj_throw_cme();
+                if (hit) return true;
+                it = nxt;
+            }
+        } else if (flat_slots && flat_len > 0u) {
+            McjGcKeep _ko(owner_obj());
+            McjByteArray* tb = flat_table;
+            McjGcKeep _kt(tb);
+            const TreeSlot* ts = tree_slots();
+            const uint32_t len = flat_len;
+            const uint32_t mc = mod_count;
+            for (uint32_t i = 0; i < len; ++i) {
+                bool hit = fn(ts[i].key, ts[i].val);
+                if (tree || flat_table != tb || mod_count != mc) mcj_throw_cme();
+                if (hit) return true;
             }
         }
         return false;
@@ -1811,9 +2092,36 @@ struct McjMapImpl {
             }
             return;
         }
-        if (ord) {
+        if (tree) {
             McjGcKeep _ko(owner_obj());
-            for (auto& kv : ord->entries) fn(kv.first, kv.second);
+            const uint32_t mc = mod_count;
+            for (auto it = tree->entries.begin(); it != tree->entries.end(); ) {
+                auto nxt = std::next(it);
+                McjObj* key = it->first;
+                McjObj* orig_v = it->second;
+                McjGcKeep _kk(key), _kv(orig_v);
+                McjObj* new_v = orig_v;
+                fn(key, new_v);
+                if (!tree || mod_count != mc) mcj_throw_cme();
+                it->second = new_v;
+                it = nxt;
+            }
+        } else if (flat_slots && flat_len > 0u) {
+            McjGcKeep _ko(owner_obj());
+            McjByteArray* tb = flat_table;
+            McjGcKeep _kt(tb);
+            TreeSlot* ts = tree_slots();
+            const uint32_t len = flat_len;
+            const uint32_t mc = mod_count;
+            for (uint32_t i = 0; i < len; ++i) {
+                McjObj* key = ts[i].key;
+                McjObj* orig_v = ts[i].val;
+                McjGcKeep _kk(key), _kv(orig_v);
+                McjObj* new_v = orig_v;
+                fn(key, new_v);
+                if (tree || flat_table != tb || mod_count != mc) mcj_throw_cme();
+                ts[i].val = new_v;
+            }
         }
     }
 
@@ -1851,10 +2159,19 @@ struct McjMapImpl {
             }
             return;
         }
-        if (ord) {
-            for (const auto& kv : ord->entries) {
-                v.visit(kv.first);
-                v.visit(kv.second);
+        if (tree) {
+            for (const auto& kv : tree->entries) {
+                if (kv.first) v.visit(kv.first);
+                if (kv.second) v.visit(kv.second);
+            }
+        } else {
+            if (flat_table) v.visit(flat_table);
+            if (flat_slots && flat_len > 0u) {
+                const TreeSlot* ts = tree_slots();
+                for (uint32_t i = 0; i < flat_len; ++i) {
+                    if (ts[i].key) v.visit(ts[i].key);
+                    if (ts[i].val) v.visit(ts[i].val);
+                }
             }
         }
     }
@@ -1882,6 +2199,9 @@ bool McjFastIter::j_hasNext() {
         return n > 0 && cursor < static_cast<uint32_t>(n);
     }
     auto* m = static_cast<McjMapBase*>(container);
+    if (kind == Kind::TREE_KEYS || kind == Kind::TREE_VALS || kind == Kind::TREE_ENTRIES) {
+        return cursor != McjMapImpl::kFlatEnd;
+    }
     return cursor < m->impl->flat_cap;
 }
 McjObj* McjFastIter::j_next() {
@@ -1898,6 +2218,22 @@ McjObj* McjFastIter::j_next() {
     auto* m = static_cast<McjMapBase*>(container);
     auto* impl = m->impl;
     if (impl->mod_count != expected_mod) mcj_throw_cme();
+    if (kind == Kind::TREE_KEYS || kind == Kind::TREE_VALS || kind == Kind::TREE_ENTRIES) {
+        if (cursor == McjMapImpl::kFlatEnd || impl->tree || !impl->flat_slots || cursor >= impl->flat_len) {
+            mcj_throw_nsee();
+        }
+        uint32_t idx = cursor;
+        const auto* ts = impl->tree_slots();
+        McjObj* k = ts[idx].key;
+        McjObj* v = ts[idx].val;
+        last_ret = static_cast<int32_t>(idx);
+        cursor = reversed
+            ? (idx > 0u ? idx - 1u : McjMapImpl::kFlatEnd)
+            : (idx + 1u < impl->flat_len ? idx + 1u : McjMapImpl::kFlatEnd);
+        if (kind == Kind::TREE_KEYS) return k;
+        if (kind == Kind::TREE_VALS) return v;
+        return mcj_alloc<McjMapEntryObj>(k, v, m);
+    }
     if (cursor >= impl->flat_cap || !impl->flat_slots) mcj_throw_nsee();
     uint32_t idx = cursor;
     McjObj* k = impl->flat_slots[idx].key;
@@ -1909,7 +2245,7 @@ McjObj* McjFastIter::j_next() {
     return mcj_alloc<McjMapEntryObj>(k, v, m);
 }
 bool McjVecIterator_hasNext_impl(McjVecIterator* it) {
-    if (it->use_map_it) return it->map_it != it->live_map->impl->ord->entries.end();
+    if (it->use_map_it) return !it->map_it_at_end;
     if (it->dyn_list) {
         int32_t sz = it->dyn_size(it->dyn_list, nullptr, 0).i;
         return sz > 0 && it->cursor < static_cast<size_t>(sz);
@@ -1919,12 +2255,14 @@ bool McjVecIterator_hasNext_impl(McjVecIterator* it) {
 }
 McjObj* McjVecIterator_next_impl(McjVecIterator* it) {
     if (it->use_map_it) {
-        if (it->check_map_mod && it->live_map->impl->mod_count != it->expected_mod) mcj_throw_cme();
-        if (it->map_it == it->live_map->impl->ord->entries.end()) mcj_throw_nsee();
+        auto* impl = it->live_map->impl;
+        if (it->check_map_mod && impl->mod_count != it->expected_mod) mcj_throw_cme();
+        if (it->map_it_at_end || !impl->tree || it->map_it == impl->tree->entries.end()) mcj_throw_nsee();
         auto cur = it->map_it;
         McjObj* k = cur->first;
         McjObj* v = cur->second;
         ++it->map_it;
+        it->map_it_at_end = (it->map_it == impl->tree->entries.end());
         it->last_map_it = cur;
         it->has_last_map_it = true;
         it->last_map_key = k;
@@ -1980,11 +2318,20 @@ struct McjMapKeySetObj : McjSetBase {
                 it->cursor = reversed_view ? backing->impl->flat_rbegin() : backing->impl->flat_begin();
                 return it;
             }
+            if (backing->impl->is_tree_small()) {
+                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_KEYS,
+                                                  backing->impl->mod_count, false,
+                                                  &MCJ_CLS_java_util_Iterator, reversed_view);
+                uint32_t len = backing->impl->flat_len;
+                it->cursor = len > 0u ? (reversed_view ? len - 1u : 0u) : McjMapImpl::kFlatEnd;
+                return it;
+            }
             if (!reversed_view) {
                 auto* it = mcj_alloc<McjVecIterator>();
                 it->live_map = backing;
-                if (backing->impl->ord) {
-                    it->map_it = backing->impl->ord->entries.begin();
+                if (backing->impl->tree) {
+                    it->map_it = backing->impl->tree->entries.begin();
+                    it->map_it_at_end = (it->map_it == backing->impl->tree->entries.end());
                     it->use_map_it = true;
                 }
                 it->is_map_keys = true;
@@ -2045,10 +2392,16 @@ struct McjMapEntrySetObj : McjSetBase {
                 it->cursor = backing->impl->flat_begin();
                 return it;
             }
+            if (backing->impl->is_tree_small()) {
+                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_ENTRIES, backing->impl->mod_count);
+                it->cursor = backing->impl->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
+                return it;
+            }
             auto* it = mcj_alloc<McjVecIterator>();
             it->live_map = backing;
-            if (backing->impl->ord) {
-                it->map_it = backing->impl->ord->entries.begin();
+            if (backing->impl->tree) {
+                it->map_it = backing->impl->tree->entries.begin();
+                it->map_it_at_end = (it->map_it == backing->impl->tree->entries.end());
                 it->use_map_it = true;
             }
             it->is_map_entries = true;
@@ -2114,10 +2467,16 @@ struct McjMapValuesObj : McjObj {
                 it->cursor = backing->impl->flat_begin();
                 return it;
             }
+            if (backing->impl->is_tree_small()) {
+                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_VALS, backing->impl->mod_count);
+                it->cursor = backing->impl->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
+                return it;
+            }
             auto* it = mcj_alloc<McjVecIterator>();
             it->live_map = backing;
-            if (backing->impl->ord) {
-                it->map_it = backing->impl->ord->entries.begin();
+            if (backing->impl->tree) {
+                it->map_it = backing->impl->tree->entries.begin();
+                it->map_it_at_end = (it->map_it == backing->impl->tree->entries.end());
                 it->use_map_it = true;
             }
             it->is_map_values = true;
@@ -2402,6 +2761,8 @@ McjMapBase::McjMapBase(const McjClassInfo* k) : McjObj(k) {
     bool no_null_k = false, no_null_v = false, sync = false, conc = false;
     if (k == &MCJ_CLS_java_util_LinkedHashMap) {
         m = MapMode::LINKED;
+    } else if (k == &MCJ_CLS_java_util_TreeMap) {
+        m = MapMode::TREE;
     } else if (k != &MCJ_CLS_java_util_HashMap) {
         for (const McjClassInfo* p = k; p; p = p->super_class) {
             if (p->cls_id == MCJ_CID_CONCURRENT_SKIP_LIST_MAP) {
@@ -2454,7 +2815,7 @@ bool McjMapBase::gc_needs_dtor() const noexcept {
     if constexpr (!std::is_trivially_destructible_v<std::recursive_mutex>) {
         return true;
     }
-    return impl->ord != nullptr || impl->compute_state != nullptr;
+    return impl->tree != nullptr || impl->compute_state != nullptr;
 }
 McjString* McjMapBase::j_toString() {
     McjGcKeep _mcj_kthis(this);
@@ -2540,11 +2901,15 @@ McjObj* McjMapBase::j_clone() {
     c->impl->comparator = impl->comparator;
     c->impl->access_order = impl->access_order;
     if (impl->mode == MapMode::TREE) c->impl->enum_elem_type = impl->enum_elem_type;
-    if (!impl->is_sharded() && impl->is_flat() && impl->flat_len > 0u) {
-        uint64_t want = (static_cast<uint64_t>(impl->flat_len) * 4u) / 3u + 1u;
-        c->impl->reserve(static_cast<int32_t>(std::min<uint64_t>(want, 65536u)));
+    if (!impl->is_sharded() && impl->is_tree_small() && impl->flat_len > 0u) {
+        c->impl->tree_copy_small_from(*impl);
+    } else {
+        if (!impl->is_sharded() && impl->is_flat() && impl->flat_len > 0u) {
+            uint64_t want = (static_cast<uint64_t>(impl->flat_len) * 4u) / 3u + 1u;
+            c->impl->reserve(static_cast<int32_t>(std::min<uint64_t>(want, 65536u)));
+        }
+        impl->for_each_kv([&](McjObj* k, McjObj* v) { c->impl->put(k, v); });
     }
-    impl->for_each_kv([&](McjObj* k, McjObj* v) { c->impl->put(k, v); });
     if (has_tail) {
         const size_t tail_off = (sizeof(McjMapBase) + 7u) & ~size_t(7u);
         if (klass->instance_size > tail_off) {
@@ -2641,10 +3006,16 @@ McjObj* McjSetBase::j_iterator() {
             it->cursor = backing->impl->flat_begin();
             return it;
         }
+        if (backing->impl->is_tree_small()) {
+            auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_KEYS, backing->impl->mod_count, unmodifiable);
+            it->cursor = backing->impl->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
+            return it;
+        }
         auto* it = mcj_alloc<McjVecIterator>();
         it->live_map = backing;
-        if (backing->impl->ord) {
-            it->map_it = backing->impl->ord->entries.begin();
+        if (backing->impl->tree) {
+            it->map_it = backing->impl->tree->entries.begin();
+            it->map_it_at_end = (it->map_it == backing->impl->tree->entries.end());
             it->use_map_it = true;
         }
         it->is_map_keys = true;
@@ -2820,7 +3191,13 @@ void rt_Iterator_remove(McjObj* self) {
         auto* m = static_cast<McjMapBase*>(fi->container);
         if (fi->unmod || m->impl->unmodifiable) mcj_throw_uoe();
         if (m->impl->mod_count != fi->expected_mod) mcj_throw_cme();
-        m->impl->flat_remove_slot(static_cast<uint32_t>(fi->last_ret));
+        if (fi->kind == McjFastIter::Kind::TREE_KEYS || fi->kind == McjFastIter::Kind::TREE_VALS ||
+            fi->kind == McjFastIter::Kind::TREE_ENTRIES) {
+            if (m->impl->tree || !m->impl->tree_remove_at(static_cast<uint32_t>(fi->last_ret))) mcj_throw_cme();
+            if (!fi->reversed && fi->cursor != McjMapImpl::kFlatEnd) --fi->cursor;
+        } else {
+            m->impl->flat_remove_slot(static_cast<uint32_t>(fi->last_ret));
+        }
         fi->expected_mod = m->impl->mod_count;
         fi->last_ret = -1;
         return;
@@ -2882,7 +3259,8 @@ void rt_Iterator_remove(McjObj* self) {
         if (it->map_unmod || impl->unmodifiable) mcj_throw_uoe();
         if (it->check_map_mod && impl->mod_count != it->expected_mod) mcj_throw_cme();
         if (it->use_map_it && it->has_last_map_it && impl->mod_count == it->expected_mod) {
-            impl->remove_ordered_iter(it->last_map_it);
+            if (!impl->tree) mcj_throw_cme();
+            impl->remove_tree_iter(it->last_map_it);
         } else {
             McjObj* k = nullptr;
             if (it->use_map_it) {
@@ -2895,11 +3273,21 @@ void rt_Iterator_remove(McjObj* self) {
             }
             bool existed = false;
             impl->remove_key(k, &existed);
-            if (!existed && !impl->is_flat() && impl->mode == MapMode::TREE && impl->ord) {
-                for (auto eit = impl->ord->entries.begin(); eit != impl->ord->entries.end(); ++eit) {
-                    if (eit->first == k) {
-                        impl->remove_ordered_iter(eit);
-                        break;
+            if (!existed && impl->mode == MapMode::TREE) {
+                if (impl->tree) {
+                    for (auto tit = impl->tree->entries.begin(); tit != impl->tree->entries.end(); ++tit) {
+                        if (tit->first == k) {
+                            impl->remove_tree_iter(tit);
+                            break;
+                        }
+                    }
+                } else if (impl->flat_slots) {
+                    const auto* ts = impl->tree_slots();
+                    for (uint32_t i = 0; i < impl->flat_len; ++i) {
+                        if (ts[i].key == k) {
+                            impl->tree_remove_at(i);
+                            break;
+                        }
                     }
                 }
             }
@@ -4802,7 +5190,11 @@ McjObj* rt_Map_firstKey(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     MCJ_MAP_LOCK(m);
     if (m->impl->empty()) mcj_throw_nsee();
-    if (!m->impl->is_flat()) return m->impl->ord->entries.front().first;
+    if (!m->impl->is_flat()) {
+        McjObj* k = nullptr;
+        if (!m->impl->tree_first(&k, nullptr)) mcj_throw_nsee();
+        return k;
+    }
     uint32_t i = m->impl->flat_begin();
     if (i >= m->impl->flat_cap) mcj_throw_nsee();
     return m->impl->flat_slots[i].key;
@@ -4811,7 +5203,11 @@ McjObj* rt_Map_lastKey(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     MCJ_MAP_LOCK(m);
     if (m->impl->empty()) mcj_throw_nsee();
-    if (!m->impl->is_flat()) return m->impl->ord->entries.back().first;
+    if (!m->impl->is_flat()) {
+        McjObj* k = nullptr;
+        if (!m->impl->tree_last(&k, nullptr)) mcj_throw_nsee();
+        return k;
+    }
     uint32_t i = m->impl->flat_rbegin();
     if (i >= m->impl->flat_cap) mcj_throw_nsee();
     return m->impl->flat_slots[i].key;
@@ -4820,10 +5216,8 @@ McjObj* rt_Map_ceilingKey(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
-        if (!m->impl->comparator && !k) mcj_throw_npe();
-        if (!m->impl->ord) return nullptr;
-        auto tit = m->impl->ord->tree_index.lower_bound(k);
-        return tit == m->impl->ord->tree_index.end() ? nullptr : tit->first;
+        McjObj* out = nullptr;
+        return m->impl->tree_nav(k, 0, &out, nullptr) ? out : nullptr;
     }
     McjObj* res = nullptr;
     m->impl->any_kv([&](McjObj* kk, McjObj*) {
@@ -4836,10 +5230,8 @@ McjObj* rt_Map_higherKey(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
-        if (!m->impl->comparator && !k) mcj_throw_npe();
-        if (!m->impl->ord) return nullptr;
-        auto tit = m->impl->ord->tree_index.upper_bound(k);
-        return tit == m->impl->ord->tree_index.end() ? nullptr : tit->first;
+        McjObj* out = nullptr;
+        return m->impl->tree_nav(k, 1, &out, nullptr) ? out : nullptr;
     }
     McjObj* res = nullptr;
     m->impl->any_kv([&](McjObj* kk, McjObj*) {
@@ -4852,12 +5244,8 @@ McjObj* rt_Map_floorKey(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
-        if (!m->impl->comparator && !k) mcj_throw_npe();
-        if (!m->impl->ord) return nullptr;
-        auto tit = m->impl->ord->tree_index.upper_bound(k);
-        if (tit == m->impl->ord->tree_index.begin()) return nullptr;
-        --tit;
-        return tit->first;
+        McjObj* out = nullptr;
+        return m->impl->tree_nav(k, 2, &out, nullptr) ? out : nullptr;
     }
     McjObj* best = nullptr;
     m->impl->any_kv([&](McjObj* kk, McjObj*) {
@@ -4870,12 +5258,8 @@ McjObj* rt_Map_lowerKey(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
-        if (!m->impl->comparator && !k) mcj_throw_npe();
-        if (!m->impl->ord) return nullptr;
-        auto tit = m->impl->ord->tree_index.lower_bound(k);
-        if (tit == m->impl->ord->tree_index.begin()) return nullptr;
-        --tit;
-        return tit->first;
+        McjObj* out = nullptr;
+        return m->impl->tree_nav(k, 3, &out, nullptr) ? out : nullptr;
     }
     McjObj* best = nullptr;
     m->impl->any_kv([&](McjObj* kk, McjObj*) {
@@ -4889,7 +5273,10 @@ McjObj* rt_Map_firstEntry(McjObj* self) {
     MCJ_MAP_LOCK(m);
     if (m->impl->empty()) return nullptr;
     if (!m->impl->is_flat()) {
-        return mcj_alloc<McjMapEntryObj>(m->impl->ord->entries.front().first, m->impl->ord->entries.front().second, m);
+        McjObj* k = nullptr;
+        McjObj* v = nullptr;
+        if (!m->impl->tree_first(&k, &v)) return nullptr;
+        return mcj_alloc<McjMapEntryObj>(k, v, m);
     }
     uint32_t i = m->impl->flat_begin();
     if (i >= m->impl->flat_cap) return nullptr;
@@ -4900,7 +5287,10 @@ McjObj* rt_Map_lastEntry(McjObj* self) {
     MCJ_MAP_LOCK(m);
     if (m->impl->empty()) return nullptr;
     if (!m->impl->is_flat()) {
-        return mcj_alloc<McjMapEntryObj>(m->impl->ord->entries.back().first, m->impl->ord->entries.back().second, m);
+        McjObj* k = nullptr;
+        McjObj* v = nullptr;
+        if (!m->impl->tree_last(&k, &v)) return nullptr;
+        return mcj_alloc<McjMapEntryObj>(k, v, m);
     }
     uint32_t i = m->impl->flat_rbegin();
     if (i >= m->impl->flat_cap) return nullptr;
@@ -4911,12 +5301,22 @@ McjObj* rt_Map_pollFirstEntry(McjObj* self) {
     MCJ_MAP_LOCK(m);
     if (m->impl->empty()) return nullptr;
     if (!m->impl->is_flat()) {
-        auto eit = m->impl->ord->entries.begin();
-        McjObj* k = eit->first;
-        McjObj* v = eit->second;
-        McjGcKeep _mcj_kk(k);
-        McjGcKeep _mcj_kv(v);
-        m->impl->remove_ordered_iter(eit);
+        McjObj* k = nullptr;
+        McjObj* v = nullptr;
+        if (m->impl->tree) {
+            auto tit = m->impl->tree->entries.begin();
+            if (tit == m->impl->tree->entries.end()) return nullptr;
+            k = tit->first;
+            v = tit->second;
+            McjGcKeep _mcj_kk(k), _mcj_kv(v);
+            m->impl->remove_tree_iter(tit);
+            return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
+        }
+        if (!m->impl->flat_slots || m->impl->flat_len == 0u) return nullptr;
+        k = m->impl->tree_slots()[0].key;
+        v = m->impl->tree_slots()[0].val;
+        McjGcKeep _mcj_kk(k), _mcj_kv(v);
+        m->impl->tree_remove_at(0u);
         return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
     }
     uint32_t i = m->impl->flat_begin();
@@ -4932,12 +5332,23 @@ McjObj* rt_Map_pollLastEntry(McjObj* self) {
     MCJ_MAP_LOCK(m);
     if (m->impl->empty()) return nullptr;
     if (!m->impl->is_flat()) {
-        auto eit = std::prev(m->impl->ord->entries.end());
-        McjObj* k = eit->first;
-        McjObj* v = eit->second;
-        McjGcKeep _mcj_kk(k);
-        McjGcKeep _mcj_kv(v);
-        m->impl->remove_ordered_iter(eit);
+        McjObj* k = nullptr;
+        McjObj* v = nullptr;
+        if (m->impl->tree) {
+            if (m->impl->tree->entries.empty()) return nullptr;
+            auto tit = std::prev(m->impl->tree->entries.end());
+            k = tit->first;
+            v = tit->second;
+            McjGcKeep _mcj_kk(k), _mcj_kv(v);
+            m->impl->remove_tree_iter(tit);
+            return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
+        }
+        if (!m->impl->flat_slots || m->impl->flat_len == 0u) return nullptr;
+        uint32_t last = m->impl->flat_len - 1u;
+        k = m->impl->tree_slots()[last].key;
+        v = m->impl->tree_slots()[last].val;
+        McjGcKeep _mcj_kk(k), _mcj_kv(v);
+        m->impl->tree_remove_at(last);
         return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
     }
     uint32_t i = m->impl->flat_rbegin();
@@ -4952,12 +5363,9 @@ McjObj* rt_Map_floorEntry(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     MCJ_MAP_LOCK(m);
     if (m->impl->mode == MapMode::TREE) {
-        if (!m->impl->comparator && !k) mcj_throw_npe();
-        if (!m->impl->ord) return nullptr;
-        auto tit = m->impl->ord->tree_index.upper_bound(k);
-        if (tit == m->impl->ord->tree_index.begin()) return nullptr;
-        --tit;
-        return mcj_alloc<McjMapEntryObj>(tit->second->first, tit->second->second, m);
+        McjObj* fk = nullptr;
+        McjObj* fv = nullptr;
+        return m->impl->tree_nav(k, 2, &fk, &fv) ? mcj_alloc<McjMapEntryObj>(fk, fv, m) : nullptr;
     }
     bool found = false;
     McjObj* bk = nullptr;
@@ -4972,6 +5380,7 @@ McjObj* rt_Map_descendingMap(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     MCJ_MAP_LOCK(m);
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
+    McjGcKeep _kout(out);
     out->impl->comparator = m->impl->comparator
         ? rt_Comparator_reversed(m->impl->comparator)
         : rt_Comparator_reverseOrder();
@@ -5152,6 +5561,15 @@ McjObj* rt_Collection_descendingIterator(McjObj* self) {
     mcj_check_null(self);
     if (is_set_like(self)) {
         auto* s = static_cast<McjSetBase*>(self);
+        if (!s->synchronized_ops && !s->backing->impl->synchronized_ops && !s->backing->impl->is_sharded() &&
+            s->backing->impl->is_tree_small()) {
+            auto* fi = mcj_alloc<McjFastIter>(s->backing, McjFastIter::Kind::TREE_KEYS,
+                                              s->backing->impl->mod_count, s->unmodifiable,
+                                              &MCJ_CLS_java_util_Iterator, true);
+            uint32_t len = s->backing->impl->flat_len;
+            fi->cursor = len > 0u ? len - 1u : McjMapImpl::kFlatEnd;
+            return fi;
+        }
         auto* vit = mcj_alloc<McjVecIterator>();
         uint32_t mod = 0;
         {
@@ -5169,9 +5587,14 @@ McjObj* rt_Collection_descendingIterator(McjObj* self) {
                          i = s->backing->impl->flat_retreat(i)) {
                         vit->snapshot.push_back(s->backing->impl->flat_slots[i].key);
                     }
-                } else if (s->backing->impl->ord) {
-                    for (auto it = s->backing->impl->ord->entries.rbegin(); it != s->backing->impl->ord->entries.rend(); ++it) {
+                } else if (s->backing->impl->tree) {
+                    for (auto it = s->backing->impl->tree->entries.rbegin(); it != s->backing->impl->tree->entries.rend(); ++it) {
                         vit->snapshot.push_back(it->first);
+                    }
+                } else if (s->backing->impl->is_tree() && s->backing->impl->flat_slots) {
+                    const auto* ts = s->backing->impl->tree_slots();
+                    for (uint32_t i = s->backing->impl->flat_len; i > 0u; --i) {
+                        vit->snapshot.push_back(ts[i - 1u].key);
                     }
                 }
             }
@@ -6965,13 +7388,10 @@ McjObj* rt_Map_subMap(McjObj* self, McjObj* from, McjObj* to) {
     McjGcKeep _km(m), _kf(from), _kt(to);
     if (cmp_objs(from, to, m->impl->comparator) > 0) mcj_throw_iae("fromKey > toKey");
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
+    McjGcKeep _kout(out);
     out->impl->comparator = m->impl->comparator;
     if (m->impl->mode == MapMode::TREE) {
-        if (!m->impl->ord) return out;
-        auto end = m->impl->ord->tree_index.lower_bound(to);
-        for (auto it = m->impl->ord->tree_index.lower_bound(from); it != end; ++it) {
-            out->impl->put(it->second->first, it->second->second);
-        }
+        m->impl->tree_for_each_range(true, from, true, to, [&](McjObj* k, McjObj* v) { out->impl->put(k, v); });
         return out;
     }
     m->impl->for_each_kv([&](McjObj* k, McjObj* v) {
@@ -6986,14 +7406,10 @@ McjObj* rt_Map_headMap(McjObj* self, McjObj* to) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     McjGcKeep _km(m), _kt(to);
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
+    McjGcKeep _kout(out);
     out->impl->comparator = m->impl->comparator;
     if (m->impl->mode == MapMode::TREE) {
-        if (!m->impl->comparator && !to) mcj_throw_npe();
-        if (!m->impl->ord) return out;
-        auto end = m->impl->ord->tree_index.lower_bound(to);
-        for (auto it = m->impl->ord->tree_index.begin(); it != end; ++it) {
-            out->impl->put(it->second->first, it->second->second);
-        }
+        m->impl->tree_for_each_range(false, nullptr, true, to, [&](McjObj* k, McjObj* v) { out->impl->put(k, v); });
         return out;
     }
     m->impl->for_each_kv([&](McjObj* k, McjObj* v) {
@@ -7005,13 +7421,10 @@ McjObj* rt_Map_tailMap(McjObj* self, McjObj* from) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
     McjGcKeep _km(m), _kf(from);
     auto* out = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap);
+    McjGcKeep _kout(out);
     out->impl->comparator = m->impl->comparator;
     if (m->impl->mode == MapMode::TREE) {
-        if (!m->impl->comparator && !from) mcj_throw_npe();
-        if (!m->impl->ord) return out;
-        for (auto it = m->impl->ord->tree_index.lower_bound(from); it != m->impl->ord->tree_index.end(); ++it) {
-            out->impl->put(it->second->first, it->second->second);
-        }
+        m->impl->tree_for_each_range(true, from, false, nullptr, [&](McjObj* k, McjObj* v) { out->impl->put(k, v); });
         return out;
     }
     m->impl->for_each_kv([&](McjObj* k, McjObj* v) {
