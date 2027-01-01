@@ -746,6 +746,7 @@ bool compile_program_to_native(
                   << "; nothrow-frame: elided=" << st.frames_elided << " lazy=" << st.frames_lazy
                   << ((ctx.opts.unwind_frames && !ctx.open_world)
                           ? ("; unwind-frames: guards=" + std::to_string(st.unwind_guards) +
+                             " vdisp_guards=" + std::to_string(st.unwind_vdisp_guards) +
                              " notail=" + std::to_string(st.unwind_notail) +
                              " noinline=" + std::to_string(st.unwind_noinline))
                           : std::string())

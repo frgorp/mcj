@@ -702,11 +702,45 @@ std::string llvm_emit_ci_ptr(LlvmTuEmitter& em, const AotContext& ctx,
 
 namespace {
 thread_local bool g_notail_calls = false;
+thread_local uint32_t g_caller_scc = 0;
+thread_local bool g_force_notail = false;
 struct NotailCallScope {
     bool prev;
     explicit NotailCallScope(bool enable) : prev(g_notail_calls) { g_notail_calls = enable; }
     ~NotailCallScope() { g_notail_calls = prev; }
 };
+struct NotailMethodScope {
+    uint32_t prev_scc;
+    bool prev_force;
+    NotailMethodScope(uint32_t scc, bool force) : prev_scc(g_caller_scc), prev_force(g_force_notail) {
+        g_caller_scc = scc;
+        g_force_notail = force;
+    }
+    ~NotailMethodScope() {
+        g_caller_scc = prev_scc;
+        g_force_notail = prev_force;
+    }
+};
+bool direct_call_needs_notail(const AotContext& ctx, const ParsedClass& impl,
+                              std::string_view name, std::string_view desc) {
+    if (g_force_notail) return true;
+    if (g_caller_scc == 0) return false;
+    for (const auto& cm : impl.methods) {
+        if (cm.name == name && cm.descriptor == desc) {
+            return ctx.recursive_scc_id(cm) == g_caller_scc;
+        }
+    }
+    return false;
+}
+bool builtin_call_needs_notail(const std::vector<std::string>& params) {
+    if (g_force_notail) return true;
+    if (g_caller_scc == 0) return false;
+    for (const auto& pd : params) {
+        const char* cd = nullptr;
+        if (AotContext::callback_interface_sig(pd, cd)) return true;
+    }
+    return false;
+}
 } // namespace
 
 std::string llvm_emit_call(LlvmTuEmitter& em,
@@ -1420,6 +1454,9 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
                 std::string scope = ctx.resolve_declared_pkg_private_owner(owner, name, desc);
                 auto vd = aot_vdisp_name(scope, name, desc);
                 em.decl_fn(vd, ret_ty, param_sig);
+                bool nt = g_force_notail || ctx.is_guarded_vdisp(scope, name, desc);
+                NotailCallScope nt_scope(nt);
+                if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
                 va = llvm_emit_call(em, ret_ty, vd, args, unwind_lpad);
             } else {
                 va = call_impl(targets.secondary);
@@ -1438,6 +1475,9 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
     if (ctx.needs_vdisp(owner, name, desc, scope_pkg)) {
         std::string vd = aot_vdisp_name(scope_pkg, name, desc);
         em.decl_fn(vd, ret_ty, llvm_params_sig(mp, true));
+        bool nt = g_force_notail || ctx.is_guarded_vdisp(scope_pkg, name, desc);
+        NotailCallScope nt_scope(nt);
+        if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
         return finish_ret(llvm_emit_call(em, ret_ty, vd, build_args(recv, 1), unwind_lpad));
     }
     if (const auto* bm = ctx.find_builtin_method(owner, name, desc, false, false)) {
@@ -1557,18 +1597,24 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     // 1. invokestatic
     if (is_static) {
         if (const ParsedClass* impl = ctx.resolve_static_impl(o, n, dc)) {
-            if (is_caller_static || is_caller_iface || impl->name != caller_cls.name) {
+            if (!ctx.clinit_covered_by(caller_cls, impl->name)) {
                 emit_clinit_if_needed(em, ctx, impl->name, unwind_lpad);
             }
             std::string fn = aot_fn_name(impl->name, n, dc);
             bool nw = is_compiled_method_nothrow(ctx, *impl, n, dc);
             em.decl_fn(fn, ret_ty, llvm_params_sig(mp, false), false, false, nw);
+            bool nt = direct_call_needs_notail(ctx, *impl, n, dc);
+            NotailCallScope nt_scope(nt);
+            if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
             store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(false, false), unwind_lpad, false, nw));
             return false;
         }
         if (const auto* bm = ctx.find_builtin_method(o, n, dc, true, false)) {
             bool nw = AotContext::is_pure_nothrow_static_builtin(o, n, dc);
             em.decl_fn(bm->cpp_fn, ret_ty, llvm_params_sig(mp, false), false, false, nw);
+            bool nt = builtin_call_needs_notail(mp);
+            NotailCallScope nt_scope(nt);
+            if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
             store_ret(llvm_emit_call(em, ret_ty, bm->cpp_fn, load_args_ir(false, false), unwind_lpad, false, nw));
             return false;
         }
@@ -1584,6 +1630,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
             std::string fn = aot_fn_name(impl->name, n, dc);
             bool nw = is_compiled_method_nothrow(ctx, *impl, n, dc);
             em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true), false, false, nw);
+            bool nt = direct_call_needs_notail(ctx, *impl, n, dc);
+            NotailCallScope nt_scope(nt);
+            if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
             store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(true, true), unwind_lpad, false, nw));
             return false;
         }
@@ -1619,6 +1668,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
             }
             bool nw = (bm->owner == "java/lang/Object" && n == "<init>" && dc == "()V");
             em.decl_fn(bm->cpp_fn, ret_ty, llvm_params_sig(mp, true), false, false, nw);
+            bool nt = builtin_call_needs_notail(mp);
+            NotailCallScope nt_scope(nt);
+            if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
             store_ret(llvm_emit_call(em, ret_ty, bm->cpp_fn, load_args_ir(true, true), unwind_lpad, false, nw));
             return false;
         }
@@ -1633,6 +1685,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         std::string fn = aot_fn_name(priv_impl->name, n, dc);
         bool nw = is_compiled_method_nothrow(ctx, *priv_impl, n, dc);
         em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true), false, false, nw);
+        bool nt = direct_call_needs_notail(ctx, *priv_impl, n, dc);
+        NotailCallScope nt_scope(nt);
+        if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
         store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(true, true), unwind_lpad, false, nw));
         return false;
     }
@@ -1660,6 +1715,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
             std::string fn = aot_fn_name(impl->name, n, dc);
             bool nw = is_compiled_method_nothrow(ctx, *impl, n, dc);
             em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true), false, false, nw);
+            bool nt = direct_call_needs_notail(ctx, *impl, n, dc);
+            NotailCallScope nt_scope(nt);
+            if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
             store_ret(llvm_emit_call(em, ret_ty, fn, args, unwind_lpad, false, nw));
         };
         if (targets.guard_cid) {
@@ -1673,6 +1731,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
             std::string scope = ctx.resolve_declared_pkg_private_owner(o, n, dc);
             auto vd = aot_vdisp_name(scope, n, dc);
             em.decl_fn(vd, ret_ty, llvm_params_sig(mp, true));
+            bool nt = g_force_notail || ctx.is_guarded_vdisp(scope, n, dc);
+            NotailCallScope nt_scope(nt);
+            if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
             store_ret(llvm_emit_call(em, ret_ty, vd, args, unwind_lpad));
             em.body() << "  br label %join_" << id << "\njoin_" << id << ":\n";
         } else if (!targets.secondary) {
@@ -1701,12 +1762,18 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     if (ctx.needs_vdisp(o, n, dc, scope_pkg)) {
         std::string vd = aot_vdisp_name(scope_pkg, n, dc);
         em.decl_fn(vd, ret_ty, llvm_params_sig(mp, true));
+        bool nt = g_force_notail || ctx.is_guarded_vdisp(scope_pkg, n, dc);
+        NotailCallScope nt_scope(nt);
+        if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
         store_ret(llvm_emit_call(em, ret_ty, vd, load_args_ir(true, false), unwind_lpad));
         return false;
     }
 
     if (const auto* bm = ctx.find_builtin_method(o, n, dc, false, false)) {
         em.decl_fn(bm->cpp_fn, ret_ty, llvm_params_sig(mp, true));
+        bool nt = builtin_call_needs_notail(mp);
+        NotailCallScope nt_scope(nt);
+        if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
         store_ret(llvm_emit_call(em, ret_ty, bm->cpp_fn, load_args_ir(true, true), unwind_lpad));
         return false;
     }
@@ -2743,6 +2810,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     bool need_pc = has_meta || has_ex;
     bool need_guard = unwind && !trivial_getter && !is_native && ctx.needs_stack_guard(m);
     uint32_t scc_id = (unwind && !trivial_getter && !is_native) ? ctx.recursive_scc_id(m) : 0;
+    bool is_reflective = unwind && !trivial_getter && !is_native && ctx.is_reflective_caller(m);
     bool stack_sensitive = unwind && !trivial_getter && !is_native && ctx.is_stack_sensitive(m);
     if (safe && any_can_throw && !trivial_getter) ctx.stats.frames_elided.fetch_add(1, std::memory_order_relaxed);
     if (lazy) ctx.stats.frames_lazy.fetch_add(1, std::memory_order_relaxed);
@@ -2953,21 +3021,27 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     }
 
     // Pass B: Emit LLVM IR for every reachable bytecode instruction
+    NotailMethodScope method_notail_scope(scc_id, stack_sensitive || is_reflective);
+    bool prev_assert_disabled = false;
     for (size_t pc = 0; pc < bc.size(); ) {
         size_t len = aot_jvm_insn_len(bc, pc);
         if (len == 0 || pc + len > bc.size()) break;
-        if (depth[pc] < 0) { pc += len; continue; }
+        if (depth[pc] < 0) { prev_assert_disabled = false; pc += len; continue; }
 
         int sp = depth[pc];
-        if (label_pcs.count(pc)) {
+        bool is_label = label_pcs.count(pc) != 0;
+        if (is_label) {
             if (!block_terminated) em.body() << "  br label %bb_" << pc << "\n";
             em.body() << "bb_" << pc << ":\n";
             block_terminated = false;
+            prev_assert_disabled = false;
         } else if (block_terminated) {
             // Unreachable instruction after always-throw before next label
+            prev_assert_disabled = false;
             pc += len;
             continue;
         }
+        bool cur_assert_disabled = false;
 
         uint8_t op = bc[pc];
         bool can_throw_here = opcode_can_throw(op);
@@ -3389,8 +3463,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string v = load_slot(em, S(sp - 1), "I"), c = em.next_reg();
                 int32_t tgt = int32_t(pc) + rd_i2(bc, pc + 1);
                 std::string ft = "ft_" + std::to_string(em.next_tu_id());
+                const char* prof = (prev_assert_disabled && (op == 0x99 || op == 0x9A))
+                    ? em.cold_edge(op == 0x99) : "";
                 em.body() << "  " << c << " = icmp " << kPred[op - 0x99] << " i32 " << v << ", 0\n"
-                          << "  br i1 " << c << ", label %bb_" << tgt << ", label %" << ft << "\n"
+                          << "  br i1 " << c << ", label %bb_" << tgt << ", label %" << ft << prof << "\n"
                           << ft << ":\n";
                 break;
             }
@@ -3486,19 +3562,19 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
                 std::string fo;
                 if (ctx.resolve_field(o, n, dc, true, fo)) {
-                    // Per JVMS §5.5, concrete cls is already initialized (or being initialized on
-                    // this thread) before any instance method/<init> of cls executes. Keep
-                    // <clinit> on interfaces (default methods on indirect superinterfaces/lambdas).
-                    if (is_static || is_iface || fo != cls.name) {
+                    if (!ctx.clinit_covered_by(cls, fo)) {
                         emit_clinit_if_needed(em, ctx, fo, lp);
                     }
                     std::string sf = aot_sfield_name(fo, n, dc);
                     std::string ty = llvm_type_for_desc(dc);
                     em.decl_global(sf, ty, false);
                     std::string v = em.next_reg();
+                    const bool is_ad = (m.name != "<clinit>" && ctx.opts.ir_meta &&
+                                        ctx.is_assertion_disabled_field(fo, n));
                     em.body() << "  " << v << " = load " << ty << ", ptr @" << sf
                               << ", align " << llvm_align_for_desc(dc) << "\n";
                     store_slot(em, S(sp), dc, v);
+                    cur_assert_disabled = is_ad;
                 } else if (const auto* bsf = ctx.find_builtin_sfield(o, n, dc)) {
                     store_slot(em, S(sp), dc, emit_builtin_sfield_val(em, ctx, *bsf, lp));
                 } else {
@@ -3512,10 +3588,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 int vsp = is_wide_desc(dc) ? (sp - 2) : (sp - 1);
                 std::string fo;
                 if (ctx.resolve_field(o, n, dc, true, fo)) {
-                    // Per JVMS §5.5, concrete cls is already initialized (or being initialized on
-                    // this thread) before any instance method/<init> of cls executes. Keep
-                    // <clinit> on interfaces (default methods on indirect superinterfaces/lambdas).
-                    if (is_static || is_iface || fo != cls.name) {
+                    if (!ctx.clinit_covered_by(cls, fo)) {
                         emit_clinit_if_needed(em, ctx, fo, lp);
                     }
                     std::string sf = aot_sfield_name(fo, n, dc);
@@ -3582,9 +3655,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             // Invocations
             case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                const bool need_notail = (scc_id != 0 || stack_sensitive);
-                NotailCallScope notail_scope(need_notail);
-                if (need_notail) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
+                NotailCallScope nt_scope(stack_sensitive || is_reflective);
                 if (emit_llvm_invoke_op(em, ctx, lay, cls, op, sp, o, n, dc, lp, is_static, is_iface)) block_terminated = true;
                 break;
             }
@@ -3600,7 +3671,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
                 std::string r;
                 if (const auto* cl = lay.find_class_layout(cn)) {
-                    if (is_static || is_iface || cn != cls.name) {
+                    if (!ctx.clinit_covered_by(cls, cn)) {
                         emit_clinit_if_needed(em, ctx, cn, lp);
                     }
                     std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
@@ -3754,6 +3825,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 break;
             }
         }
+        prev_assert_disabled = cur_assert_disabled;
         pc += len;
     }
     em.clear_lazy_frame();

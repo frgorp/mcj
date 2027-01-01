@@ -161,7 +161,7 @@ struct AotPassStats {
     std::atomic<size_t> nonnull_this{0}, alloc_returns{0}, cold_edges{0};
     std::atomic<size_t> frames_elided{0}, frames_lazy{0}, bitmap_sites{0}, flat_tables{0}, flat_bytes{0}, flat_capped{0};
     std::atomic<size_t> inline_arrays{0}, inline_divs{0}, inline_casts{0}, inline_instanceofs{0};
-    std::atomic<size_t> unwind_guards{0}, unwind_notail{0}, unwind_noinline{0};
+    std::atomic<size_t> unwind_guards{0}, unwind_vdisp_guards{0}, unwind_notail{0}, unwind_noinline{0};
 };
 
 // Whole-program AOT analysis & dispatch context shared across aot_compiler, aot_dispatch, aot_indy, aot_llvm*.
@@ -188,8 +188,14 @@ public:
         return it != recursive_scc_.end() ? it->second : 0;
     }
     bool needs_stack_guard(const ParsedMethod& method) const { return stack_guard_.contains(&method); }
+    bool is_reflective_caller(const ParsedMethod& method) const { return reflective_callers_.contains(&method); }
     bool is_stack_sensitive(const ParsedMethod& method) const { return stack_sensitive_.contains(&method); }
+    bool is_guarded_vdisp(size_t vi) const { return vi < guarded_vdisp_.size() && guarded_vdisp_[vi] != 0; }
+    bool is_guarded_vdisp(const std::string& scope_pkg, const std::string& name, const std::string& desc) const;
     bool clinit_is_noop(const std::string& cls_name) const { return clinit_noop_.contains(cls_name); }
+    bool clinit_covered_by(const ParsedClass& caller, const std::string& target_name) const;
+    bool is_assertion_disabled_field(const std::string& owner, const std::string& name) const;
+    static const char* callback_interface_sig(std::string_view param_desc, const char*& desc_out);
     static bool is_pure_nothrow_static_builtin(std::string_view owner, std::string_view name, std::string_view desc);
 
     const AotProgram& program() const { return program_; }
@@ -344,10 +350,15 @@ private:
     std::unordered_set<const ParsedMethod*> lazy_frame_;
     std::unordered_map<const ParsedMethod*, uint32_t> recursive_scc_;
     std::unordered_set<const ParsedMethod*> stack_guard_;
+    std::unordered_set<const ParsedMethod*> reflective_callers_;
     std::unordered_set<const ParsedMethod*> stack_sensitive_;
+    std::vector<uint8_t> guarded_vdisp_;
     std::unordered_set<std::string> clinit_noop_;
+    std::unordered_set<std::string> has_own_clinit_;
+    std::unordered_set<std::string> assertion_disabled_fields_;
     void build_subtype_bitmap();
     void analyze_clinit_noop();
+    void analyze_assertion_disabled_fields();
     void analyze_nothrow();
     void analyze_lazy_frame();
     void analyze_unwind_frames();

@@ -1487,6 +1487,7 @@ void AotContext::build_dispatch_tables() {
     if (opts.flat_vtable && !is_plugin()) plan_flat_tables();
     if (opts.subtype_bitmap && !is_plugin()) build_subtype_bitmap();
     analyze_clinit_noop();
+    if (opts.ir_meta && !open_world) analyze_assertion_disabled_fields();
     if (opts.nothrow_frame) {
         analyze_nothrow();
         if (opts.lazy_frame && !opts.unwind_frames && !open_world) analyze_lazy_frame();
@@ -1591,7 +1592,16 @@ bool AotContext::is_pure_nothrow_static_builtin(std::string_view owner, std::str
 
 void AotContext::analyze_clinit_noop() {
     clinit_noop_.clear();
+    has_own_clinit_.clear();
     if (is_plugin() || open_world) return;
+    for (const auto* c : topo_order_) {
+        for (const auto& m : c->methods) {
+            if (m.name == "<clinit>" && m.descriptor == "()V" && is_method_compiled(*c, m)) {
+                has_own_clinit_.insert(c->name);
+                break;
+            }
+        }
+    }
     std::unordered_map<std::string, bool> memo;
     std::unordered_set<std::string> visiting;
     std::function<bool(const std::string&)> is_noop = [&](const std::string& name) -> bool {
@@ -1623,6 +1633,120 @@ void AotContext::analyze_clinit_noop() {
     for (const auto* c : topo_order_) {
         if (is_noop(c->name)) clinit_noop_.insert(c->name);
     }
+}
+
+bool AotContext::clinit_covered_by(const ParsedClass& caller, const std::string& target_name) const {
+    if (clinit_is_noop(target_name)) return true;
+    if (open_world || is_plugin() || (caller.access_flags & ACC_INTERFACE)) return false;
+    if (target_name == caller.name || is_subclass_of(caller.name, target_name)) return true;
+    // Also skip if target (e.g. a concrete subclass instantiated by a superclass
+    // factory) has no own <clinit> or non-noop default-method superinterfaces
+    // before reaching caller or an ancestor of caller.
+    std::string cur = target_name;
+    for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
+        if (clinit_is_noop(cur) || cur == caller.name || is_subclass_of(caller.name, cur)) return true;
+        const ParsedClass* tc = find_class(cur);
+        if (!tc || (tc->access_flags & ACC_INTERFACE)) return false;
+        if (has_own_clinit_.contains(cur)) return false;
+        for (const auto& def_if : default_method_superinterfaces(*tc)) {
+            if (!clinit_is_noop(def_if)) return false;
+        }
+        cur = tc->super_name;
+    }
+    return false;
+}
+
+void AotContext::analyze_assertion_disabled_fields() {
+    assertion_disabled_fields_.clear();
+    if (open_world || is_plugin()) return;
+    auto is_static_final_bool = [](const ParsedClass& c, const std::string& name) -> bool {
+        for (const auto& f : c.fields) {
+            if (f.name == name && f.descriptor == "Z" &&
+                (f.access_flags & (ACC_STATIC | ACC_FINAL)) == (ACC_STATIC | ACC_FINAL)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const auto* c : topo_order_) {
+        if (!has_own_clinit_.contains(c->name)) continue;
+        for (const auto& m : c->methods) {
+            if (m.name != "<clinit>" || m.descriptor != "()V" || !m.has_code) continue;
+            const auto& bc = m.code.bytecode;
+            for (size_t pc = 0; pc + 3 < bc.size();) {
+                size_t len = aot_jvm_insn_len(bc, pc);
+                if (!len || pc + len > bc.size()) break;
+                if (bc[pc] == 0xB6 && len == 3) {
+                    auto ref = c->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                    if (ref.owner == "java/lang/Class" &&
+                        ref.name == "desiredAssertionStatus" && ref.desc == "()Z") {
+                        size_t p = pc + 3;
+                        size_t put_pc = SIZE_MAX;
+                        // R8/D8: iconst_1; ixor; putstatic
+                        if (p + 5 <= bc.size() && bc[p] == 0x04 && bc[p + 1] == 0x82 && bc[p + 2] == 0xB3) {
+                            put_pc = p + 2;
+                        }
+                        // javac: ifne +7; iconst_1; goto +4; iconst_0; putstatic
+                        else if (p + 11 <= bc.size() && bc[p] == 0x9A && bc[p + 1] == 0 && bc[p + 2] == 7 &&
+                                 bc[p + 3] == 0x04 && bc[p + 4] == 0xA7 && bc[p + 5] == 0 && bc[p + 6] == 4 &&
+                                 bc[p + 7] == 0x03 && bc[p + 8] == 0xB3) {
+                            put_pc = p + 8;
+                        }
+                        if (put_pc != SIZE_MAX) {
+                            auto fref = c->cp_member_ref((uint16_t(bc[put_pc + 1]) << 8) | bc[put_pc + 2]);
+                            if (fref.owner == c->name && fref.desc == "Z" &&
+                                is_static_final_bool(*c, fref.name)) {
+                                assertion_disabled_fields_.insert(c->name + "#" + fref.name);
+                            }
+                        }
+                    }
+                }
+                pc += len;
+            }
+            break;
+        }
+    }
+}
+
+bool AotContext::is_assertion_disabled_field(const std::string& owner, const std::string& name) const {
+    if (assertion_disabled_fields_.empty()) return false;
+    return assertion_disabled_fields_.contains(owner + "#" + name);
+}
+
+bool AotContext::is_guarded_vdisp(const std::string& scope_pkg, const std::string& name,
+                                  const std::string& desc) const {
+    if (guarded_vdisp_.empty()) return false;
+    ScopedVdispKey key{scope_pkg, name, desc};
+    auto it = std::lower_bound(vdisp_list_.begin(), vdisp_list_.end(), key);
+    if (it == vdisp_list_.end() ||
+        it->scope_pkg != scope_pkg || it->name != name || it->desc != desc) {
+        return false;
+    }
+    return is_guarded_vdisp(static_cast<size_t>(it - vdisp_list_.begin()));
+}
+
+const char* AotContext::callback_interface_sig(std::string_view pd, const char*& desc_out) {
+    if (pd.size() < 4 || pd.front() != 'L' || pd.back() != ';') return nullptr;
+    std::string_view iname = pd.substr(1, pd.size() - 2);
+    if (iname == "java/lang/Runnable") { desc_out = "()V"; return "run"; }
+    if (iname == "java/util/concurrent/Callable") { desc_out = "()Ljava/lang/Object;"; return "call"; }
+    if (iname == "java/util/Comparator") { desc_out = "(Ljava/lang/Object;Ljava/lang/Object;)I"; return "compare"; }
+    if (iname == "java/util/function/Function" || iname == "java/util/function/UnaryOperator") {
+        desc_out = "(Ljava/lang/Object;)Ljava/lang/Object;"; return "apply";
+    }
+    if (iname == "java/util/function/BiFunction" || iname == "java/util/function/BinaryOperator") {
+        desc_out = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"; return "apply";
+    }
+    if (iname == "java/util/function/Consumer") { desc_out = "(Ljava/lang/Object;)V"; return "accept"; }
+    if (iname == "java/util/function/BiConsumer") { desc_out = "(Ljava/lang/Object;Ljava/lang/Object;)V"; return "accept"; }
+    if (iname == "java/util/function/Predicate") { desc_out = "(Ljava/lang/Object;)Z"; return "test"; }
+    if (iname == "java/util/function/BiPredicate") { desc_out = "(Ljava/lang/Object;Ljava/lang/Object;)Z"; return "test"; }
+    if (iname == "java/util/function/Supplier") { desc_out = "()Ljava/lang/Object;"; return "get"; }
+    if (iname == "java/nio/file/FileVisitor") {
+        desc_out = "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;";
+        return "visitFile";
+    }
+    return nullptr;
 }
 
 // Conservative non-throwing proof via least fixed point (cycles are never trusted,
@@ -1926,7 +2050,9 @@ void AotContext::analyze_lazy_frame() {
 void AotContext::analyze_unwind_frames() {
     recursive_scc_.clear();
     stack_guard_.clear();
+    reflective_callers_.clear();
     stack_sensitive_.clear();
+    guarded_vdisp_.clear();
     if (open_world) return;
 
     std::vector<const ParsedClass*> m_cls;
@@ -1992,6 +2118,12 @@ void AotContext::analyze_unwind_frames() {
                 if (vt.secondary) add_method_edge(u, vt.secondary, name, desc);
                 return true;
             }
+            // Speculative guard_cid dispatches directly to vt.primary, bypassing
+            // vdisp on the fast path; include that direct edge so removing
+            // guarded vdisps cannot hide a speculative-path cycle.
+            if (vt.primary && vt.guard_cid) {
+                add_method_edge(u, vt.primary, name, desc);
+            }
         }
         std::string scope;
         if (needs_vdisp(owner, name, desc, scope)) {
@@ -2045,22 +2177,8 @@ void AotContext::analyze_unwind_frames() {
             adj[u].push_back(vn);
         };
         for (const auto& pd : parse_method_param_descs(desc)) {
-            if (pd.size() < 4 || pd.front() != 'L' || pd.back() != ';') continue;
-            std::string_view iname(pd.data() + 1, pd.size() - 2);
-            if (iname == "java/lang/Runnable") add_cb("run", "()V");
-            else if (iname == "java/util/concurrent/Callable") add_cb("call", "()Ljava/lang/Object;");
-            else if (iname == "java/util/Comparator") add_cb("compare", "(Ljava/lang/Object;Ljava/lang/Object;)I");
-            else if (iname == "java/util/function/Function" || iname == "java/util/function/UnaryOperator")
-                add_cb("apply", "(Ljava/lang/Object;)Ljava/lang/Object;");
-            else if (iname == "java/util/function/BiFunction" || iname == "java/util/function/BinaryOperator")
-                add_cb("apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-            else if (iname == "java/util/function/Consumer") add_cb("accept", "(Ljava/lang/Object;)V");
-            else if (iname == "java/util/function/BiConsumer") add_cb("accept", "(Ljava/lang/Object;Ljava/lang/Object;)V");
-            else if (iname == "java/util/function/Predicate") add_cb("test", "(Ljava/lang/Object;)Z");
-            else if (iname == "java/util/function/BiPredicate") add_cb("test", "(Ljava/lang/Object;Ljava/lang/Object;)Z");
-            else if (iname == "java/util/function/Supplier") add_cb("get", "()Ljava/lang/Object;");
-            else if (iname == "java/nio/file/FileVisitor")
-                add_cb("visitFile", "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;");
+            const char* cd = nullptr;
+            if (const char* cn = callback_interface_sig(pd, cd)) add_cb(cn, cd);
         }
     };
 
@@ -2205,17 +2323,19 @@ void AotContext::analyze_unwind_frames() {
         }
     }
 
-    // 3. Iterative Tarjan SCC + back-edge feedback vertex set.
+    // 3. Pass 1: Iterative Tarjan SCC on the full graph G.
+    // Every real vdisp node participating in a recursive SCC is guarded at its
+    // own entry (and marked noinline, with notail at all callers), shattering
+    // the giant hub-induced SCC without placing guards on acyclic methods.
     struct Frame { uint32_t u; size_t ei; };
     std::vector<uint32_t> dfn(n_all_nodes, 0), low(n_all_nodes, 0);
     std::vector<uint8_t> on_stack(n_all_nodes, 0), self_loop(n_all_nodes, 0);
-    std::vector<uint8_t> backedge(n_methods, 0), vdisp_be(n_virtual, 0);
     std::vector<uint32_t> tstack, scc;
     std::vector<Frame> dfs;
     tstack.reserve(256);
     dfs.reserve(256);
+    guarded_vdisp_.assign(n_vdisp, 0);
     uint32_t timer = 0;
-    uint32_t next_scc_id = 0;
 
     for (uint32_t start = 0; start < n_all_nodes; ++start) {
         if (dfn[start] != 0) continue;
@@ -2236,9 +2356,6 @@ void AotContext::analyze_unwind_frames() {
                 } else if (on_stack[v]) {
                     if (dfn[v] < low[u]) low[u] = dfn[v];
                     if (v == u) self_loop[u] = 1;
-                    if (v < n_methods) backedge[v] = 1;
-                    else if (u < n_methods) backedge[u] = 1;
-                    else vdisp_be[v - n_methods] = 1;
                 }
             } else {
                 dfs.pop_back();
@@ -2248,13 +2365,77 @@ void AotContext::analyze_unwind_frames() {
                 }
                 if (low[u] == dfn[u]) {
                     scc.clear();
-                    bool any_vbe = false;
                     while (true) {
                         uint32_t w = tstack.back();
                         tstack.pop_back();
                         on_stack[w] = 0;
                         scc.push_back(w);
-                        if (w >= n_methods && vdisp_be[w - n_methods]) any_vbe = true;
+                        if (w == u) break;
+                    }
+                    if (scc.size() > 1 || self_loop[u]) {
+                        for (uint32_t w : scc) {
+                            if (w >= n_methods && w < n_methods + n_vdisp) {
+                                guarded_vdisp_[w - n_methods] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Pass 2: Iterative Tarjan SCC on residual G' = G \ guarded_vdisp.
+    // Remaining cycles lie strictly inside methods + extra_cb nodes.
+    auto is_removed = [&](uint32_t x) -> bool {
+        return x >= n_methods && x < n_methods + n_vdisp && guarded_vdisp_[x - n_methods] != 0;
+    };
+    std::fill(dfn.begin(), dfn.end(), 0);
+    std::fill(low.begin(), low.end(), 0);
+    std::fill(on_stack.begin(), on_stack.end(), 0);
+    std::fill(self_loop.begin(), self_loop.end(), 0);
+    std::vector<uint8_t> backedge(n_methods, 0), extra_be(extra_cb_sigs.size(), 0);
+    timer = 0;
+    uint32_t next_scc_id = 0;
+
+    for (uint32_t start = 0; start < n_all_nodes; ++start) {
+        if (is_removed(start) || dfn[start] != 0) continue;
+        dfn[start] = low[start] = ++timer;
+        tstack.push_back(start);
+        on_stack[start] = 1;
+        dfs.push_back({start, 0});
+        while (!dfs.empty()) {
+            auto& fr = dfs.back();
+            uint32_t u = fr.u;
+            if (fr.ei < adj[u].size()) {
+                uint32_t v = adj[u][fr.ei++];
+                if (is_removed(v)) continue;
+                if (dfn[v] == 0) {
+                    dfn[v] = low[v] = ++timer;
+                    tstack.push_back(v);
+                    on_stack[v] = 1;
+                    dfs.push_back({v, 0});
+                } else if (on_stack[v]) {
+                    if (dfn[v] < low[u]) low[u] = dfn[v];
+                    if (v == u) self_loop[u] = 1;
+                    if (v < n_methods) backedge[v] = 1;
+                    else if (u < n_methods) backedge[u] = 1;
+                    else if (v >= n_methods + n_vdisp) extra_be[v - n_methods - n_vdisp] = 1;
+                }
+            } else {
+                dfs.pop_back();
+                if (!dfs.empty()) {
+                    uint32_t p = dfs.back().u;
+                    if (low[u] < low[p]) low[p] = low[u];
+                }
+                if (low[u] == dfn[u]) {
+                    scc.clear();
+                    bool any_ebe = false;
+                    while (true) {
+                        uint32_t w = tstack.back();
+                        tstack.pop_back();
+                        on_stack[w] = 0;
+                        scc.push_back(w);
+                        if (w >= n_methods + n_vdisp && extra_be[w - n_methods - n_vdisp]) any_ebe = true;
                         if (w == u) break;
                     }
                     if (scc.size() > 1 || self_loop[u]) {
@@ -2262,7 +2443,7 @@ void AotContext::analyze_unwind_frames() {
                         for (uint32_t w : scc) {
                             if (w < n_methods) {
                                 recursive_scc_.emplace(m_ptr[w], sid);
-                                if (backedge[w] || any_vbe) stack_guard_.insert(m_ptr[w]);
+                                if (backedge[w] || any_ebe) stack_guard_.insert(m_ptr[w]);
                             }
                         }
                     }
@@ -2274,9 +2455,7 @@ void AotContext::analyze_unwind_frames() {
     // Conservatively guard reflective invocation callers against indirect cycles.
     for (uint32_t u : reflective_callers) {
         stack_guard_.insert(m_ptr[u]);
-        if (!recursive_scc_.contains(m_ptr[u])) {
-            recursive_scc_.emplace(m_ptr[u], ++next_scc_id);
-        }
+        reflective_callers_.insert(m_ptr[u]);
     }
 }
 

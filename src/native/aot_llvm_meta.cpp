@@ -755,11 +755,13 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             auto impl_params = parse_method_param_descs(lam.impl_desc);
             bool impl_has_recv = (lam.impl_ref_kind == 5 || lam.impl_ref_kind == 7 || lam.impl_ref_kind == 9);
 
-            em.body() << "define " << llvm_type_for_desc(call_ret) << " @" << fn << "(ptr %self";
+            em.body() << "define " << (!ctx.open_world ? "hidden " : "")
+                      << llvm_type_for_desc(call_ret) << " @" << fn
+                      << (ctx.opts.ir_meta ? "(ptr nonnull %self" : "(ptr %self");
             for (size_t i = 0; i < call_params.size(); ++i) {
                 em.body() << ", " << llvm_type_for_desc(call_params[i]) << " %a" << i;
             }
-            em.body() << ") uwtable {\nentry:\n";
+            em.body() << ") " << (!ctx.open_world ? "local_unnamed_addr " : "") << "uwtable {\nentry:\n";
 
             std::vector<std::string> raw_regs;
             std::vector<std::string> raw_descs;
@@ -767,7 +769,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
                 std::string fp = em.next_reg(), fv = em.next_reg();
                 em.body() << "  " << fp << " = getelementptr inbounds i8, ptr %self, i64 " << ll.cap_offsets[i] << "\n"
                           << "  " << fv << " = load " << llvm_type_for_desc(lam.cap_descs[i]) << ", ptr " << fp
-                          << ", align " << llvm_align_for_desc(lam.cap_descs[i]) << "\n";
+                          << ", align " << llvm_align_for_desc(lam.cap_descs[i]) << em.immutable_load() << "\n";
                 raw_regs.push_back(fv);
                 raw_descs.push_back(lam.cap_descs[i]);
             }
@@ -1229,13 +1231,16 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         em.mark_defined_fn(vd_sym);
         em.reset_regs();
         const bool plugin = ctx.is_plugin();
-        // Every DSO has its own dispatchers. -rdynamic is required for actual
-        // host methods/metadata, not these implementation-local wrappers.
-        em.body() << (ctx.open_world ? "define hidden " : "define ") << rty << " @" << vd_sym << "(ptr %self";
+        const bool guard_vd = ctx.is_guarded_vdisp(vi);
+        // Dispatchers are implementation-local wrappers and never exported.
+        em.body() << "define hidden " << rty << " @" << vd_sym << "(ptr %self";
         for (size_t i = 0; i < params.size(); ++i) {
             em.body() << ", " << llvm_type_for_desc(params[i]) << " %a" << i;
         }
-        em.body() << ") uwtable {\nentry:\n";
+        // Guarded vdisps are marked noinline so callers' notail calls cannot
+        // be inlined away into a constant-stack tail-call cycle.
+        em.body() << ") " << (!ctx.open_world ? "local_unnamed_addr " : "") << "uwtable"
+                  << (guard_vd ? " noinline" : "") << " {\nentry:\n";
 
         // Null check on receiver
         std::string npe_s = em.intern_cstr("Null receiver in virtual call " + vk.name);
@@ -1245,8 +1250,16 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                   << "npe:\n"
                   << "  call void @mcjc_throw_npe(ptr " << npe_s << ")\n"
                   << "  unreachable\n"
-                  << "disp:\n"
-                  << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
+                  << "disp:\n";
+        if (guard_vd) {
+            em.decl_fn("llvm.stacksave.p0", "ptr", "", false, false, true);
+            em.decl_fn("mcjc_stack_check", "void", "ptr");
+            std::string sp_reg = em.next_reg();
+            em.body() << "  " << sp_reg << " = call ptr @llvm.stacksave.p0()\n"
+                      << "  call void @mcjc_stack_check(ptr " << sp_reg << ")\n";
+            ctx.stats.unwind_vdisp_guards.fetch_add(1, std::memory_order_relaxed);
+        }
+        em.body() << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
                   << "  %klass = load ptr, ptr %kp, align 8" << em.immutable_load() << "\n"
                   << "  %cidp = getelementptr inbounds i8, ptr %klass, i64 " << lay.target().off_ci_cls_id << "\n"
                   << "  %cid = load i32, ptr %cidp, align 4" << em.immutable_load() << "\n";
@@ -1421,12 +1434,18 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         size_t cache_slots = 8;
         if (cache_builtin) {
             ctx.stats.cached_dispatchers.fetch_add(1, std::memory_order_relaxed);
-            cache_slots = (bms.size() >= 4) ? 8 : 4;
+            cache_slots = (bms.size() >= 8) ? 16 : ((bms.size() >= 4) ? 8 : 4);
             cache = "@.dispatch_cache." + std::to_string(vi);
             em.add_module_global(cache + " = internal thread_local global [" +
                                  std::to_string(cache_slots) + " x {ptr, ptr}] zeroinitializer, align 8");
-            em.body() << "  %index = and i32 %cid, " << (cache_slots - 1) << "\n"
-                      << "  %entry_ptr = getelementptr inbounds [" << cache_slots
+            if (cache_slots >= 8) {
+                em.body() << "  %cid_hi = lshr i32 %cid, 3\n"
+                          << "  %cid_mix = xor i32 %cid, %cid_hi\n"
+                          << "  %index = and i32 %cid_mix, " << (cache_slots - 1) << "\n";
+            } else {
+                em.body() << "  %index = and i32 %cid, " << (cache_slots - 1) << "\n";
+            }
+            em.body() << "  %entry_ptr = getelementptr inbounds [" << cache_slots
                       << " x {ptr, ptr}], ptr " << cache << ", i32 0, i32 %index\n"
                       << "  %fn_ptr = getelementptr inbounds {ptr, ptr}, ptr %entry_ptr, i32 0, i32 1\n"
                       << "  %cached_class = load ptr, ptr %entry_ptr, align 8\n"
@@ -1452,9 +1471,15 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                       << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
                       << "  %klass = load ptr, ptr %kp, align 8" << em.immutable_load() << "\n"
                       << "  %cidp = getelementptr inbounds i8, ptr %klass, i64 " << lay.target().off_ci_cls_id << "\n"
-                      << "  %cid = load i32, ptr %cidp, align 4" << em.immutable_load() << "\n"
-                      << "  %index = and i32 %cid, " << (cache_slots - 1) << "\n"
-                      << "  %entry_ptr = getelementptr inbounds [" << cache_slots
+                      << "  %cid = load i32, ptr %cidp, align 4" << em.immutable_load() << "\n";
+            if (cache_slots >= 8) {
+                em.body() << "  %cid_hi = lshr i32 %cid, 3\n"
+                          << "  %cid_mix = xor i32 %cid, %cid_hi\n"
+                          << "  %index = and i32 %cid_mix, " << (cache_slots - 1) << "\n";
+            } else {
+                em.body() << "  %index = and i32 %cid, " << (cache_slots - 1) << "\n";
+            }
+            em.body() << "  %entry_ptr = getelementptr inbounds [" << cache_slots
                       << " x {ptr, ptr}], ptr " << cache << ", i32 0, i32 %index\n"
                       << "  %fn_ptr = getelementptr inbounds {ptr, ptr}, ptr %entry_ptr, i32 0, i32 1\n";
         }
