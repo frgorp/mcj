@@ -19,6 +19,12 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <cerrno>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
 #include <unordered_set>
 extern bool mcj_plugin_services(McjObj* cl, const std::string& path, std::string& text);
@@ -33,6 +39,29 @@ namespace {
     const void* vp = nullptr;
     std::memcpy(&vp, static_cast<const void*>(o), sizeof(vp));
     return vp;
+}
+
+// TLS inline-tail McjByteArray allocation for map/shard backing tables up to
+// kMcjGcMaxSmall - 64 B (bypasses mcj_alloc_array_stw's 64 B tiny threshold).
+[[gnu::always_inline]] inline McjByteArray* mcj_alloc_flat_bytes(int32_t len_i) {
+#if MCJ_GC_MODE != 0
+    constexpr size_t kArrTailOff = 64u;
+    static_assert(sizeof(McjByteArray) <= kArrTailOff, "McjByteArray exceeds 64 B tail offset");
+    if (len_i > 0 && static_cast<size_t>(len_i) <= kMcjGcMaxSmall - kArrTailOff) [[likely]] {
+        const size_t n = static_cast<size_t>(len_i);
+        const uint32_t sc = mcj_gc_size_class(kArrTailOff + n);
+        McjGcDeferGuard defer_guard;
+        if (void* mem = mcj_gc_try_alloc_tls_sc(sc)) [[likely]] {
+            auto* tail = reinterpret_cast<int8_t*>(static_cast<uint8_t*>(mem) + kArrTailOff);
+            std::memset(tail, 0, n);
+            auto* obj = ::new (mem) McjByteArray(&MCJ_CLS_ARR_B, len_i, tail);
+            obj->gc_bits_set_init(MCJ_GC_MANAGED);
+            mcj_gc_publish_small_sc(obj, sc, false);
+            return obj;
+        }
+    }
+#endif
+    return mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, len_i);
 }
 
 template <typename T, typename... Args>
@@ -1015,9 +1044,112 @@ struct McjMapImpl {
         struct { int32_t head; int32_t tail; } linked; // MapMode::LINKED only (-1 = empty)
         ChmShard* chm_shards;                         // MapMode::HASH (is_sharded()) only; owned by compute_state
     };
+    // Compact 8-byte recursive futex lock for MapMode::IDENTITY (overlaid with `defaults`,
+    // which is only used by Properties / MapMode::HASH, keeping sizeof(McjMapImpl) == 120 B).
+    // Eliminates pthread_mutex_lock/unlock PLT calls on uncontended IdentityHashMap writes.
+    struct IdentLock {
+        static constexpr uint32_t kWaiterBit = 0x80000000u;
+        static constexpr uint32_t kTidMask = 0x7fffffffu;
+        uint32_t owner; // 0 = unlocked; [30:0] = thread id; bit 31 = waiters may be sleeping
+        uint32_t depth; // extra recursive depth (0 = held once); only touched by owner
+#if defined(__linux__) || defined(__ANDROID__)
+        [[gnu::always_inline]] static uint32_t thread_id() noexcept {
+            static std::atomic<uint32_t> next_id{1u};
+            static constinit thread_local uint32_t tl_id = 0u;
+            uint32_t id = tl_id;
+            if (id == 0u) [[unlikely]] {
+                id = next_id.fetch_add(1u, std::memory_order_relaxed);
+                if (id == 0u || id > kTidMask) [[unlikely]] std::abort();
+                tl_id = id;
+            }
+            return id;
+        }
+        [[gnu::noinline]] static void lock_slow(uint32_t* state, uint32_t tid) noexcept {
+            for (int spin = 0; spin < 32; ++spin) {
+                uint32_t cur = __atomic_load_n(state, __ATOMIC_RELAXED);
+                if (cur == 0u) {
+                    if (__atomic_compare_exchange_n(state, &cur, tid, false,
+                                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                        return;
+                    }
+                }
+                McjMapImpl::cpu_relax();
+            }
+            const int saved_errno = errno;
+            for (;;) {
+                uint32_t cur = __atomic_load_n(state, __ATOMIC_RELAXED);
+                if (cur == 0u) {
+                    // Preserve kWaiterBit so any other sleeping waiters are still woken.
+                    if (__atomic_compare_exchange_n(state, &cur, tid | kWaiterBit, false,
+                                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                        errno = saved_errno;
+                        return;
+                    }
+                    continue;
+                }
+                if ((cur & kWaiterBit) == 0u) {
+                    if (!__atomic_compare_exchange_n(state, &cur, cur | kWaiterBit, false,
+                                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                        continue;
+                    }
+                    cur |= kWaiterBit;
+                }
+                (void)syscall(SYS_futex, state, FUTEX_WAIT_PRIVATE, static_cast<int>(cur),
+                              nullptr, nullptr, 0);
+            }
+        }
+        [[gnu::noinline]] static void wake_slow(uint32_t* state) noexcept {
+            const int saved_errno = errno;
+            (void)syscall(SYS_futex, state, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+            errno = saved_errno;
+        }
+        [[gnu::always_inline]] void lock() noexcept {
+            const uint32_t tid = thread_id();
+            uint32_t expected = 0u;
+            if (__atomic_compare_exchange_n(&owner, &expected, tid, false,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) [[likely]] {
+                return;
+            }
+            if ((expected & kTidMask) == tid) [[likely]] {
+                ++depth;
+                return;
+            }
+            lock_slow(&owner, tid);
+        }
+        [[gnu::always_inline]] void unlock() noexcept {
+            if (depth != 0u) [[unlikely]] {
+                --depth;
+                return;
+            }
+            const uint32_t old = __atomic_exchange_n(&owner, 0u, __ATOMIC_RELEASE);
+            if ((old & kWaiterBit) != 0u) [[unlikely]] wake_slow(&owner);
+        }
+#endif
+    };
+    static_assert(sizeof(IdentLock) == sizeof(McjObj*), "IdentLock must match pointer size");
     McjObj* comparator = nullptr;
-    McjObj* defaults = nullptr; // for Properties
+    union {
+        McjObj* defaults;             // Properties (MapMode::HASH) only
+        mutable IdentLock ident_lock; // MapMode::IDENTITY only
+    };
     mutable std::recursive_mutex mu;
+#if defined(__linux__) || defined(__ANDROID__)
+    [[gnu::always_inline]] void lock_ident() const noexcept { ident_lock.lock(); }
+    [[gnu::always_inline]] void unlock_ident() const noexcept { ident_lock.unlock(); }
+    [[gnu::always_inline]] void lock_sync() const {
+        if (mode == MapMode::IDENTITY) ident_lock.lock();
+        else mu.lock();
+    }
+    [[gnu::always_inline]] void unlock_sync() const {
+        if (mode == MapMode::IDENTITY) ident_lock.unlock();
+        else mu.unlock();
+    }
+#else
+    void lock_ident() const { mu.lock(); }
+    void unlock_ident() const { mu.unlock(); }
+    void lock_sync() const { mu.lock(); }
+    void unlock_sync() const { mu.unlock(); }
+#endif
 
     // Per-key-hash compute serialization for ConcurrentHashMap/ConcurrentSkipListMap
     // so mu is NEVER held across user remapping callbacks (preventing get()-vs-compute()
@@ -1048,6 +1180,8 @@ struct McjMapImpl {
         : mode(m) {
         if (m == MapMode::LINKED) { linked.head = -1; linked.tail = -1; }
         else flat_seq = 0u;
+        if (m == MapMode::IDENTITY) ident_lock = {0u, 0u};
+        else defaults = nullptr;
     }
     ~McjMapImpl() = default;
 
@@ -1194,6 +1328,48 @@ struct McjMapImpl {
         }
         return {nullptr, false, false};
     }
+    // Single-attempt lock-free identity probe: 0 = miss, 1 = hit (val_out set), 2 = retry.
+    // Caller must keep the owning McjMapBase pinned; k is only compared by pointer address.
+    [[gnu::always_inline]] uint8_t try_identity_lookup_once(McjObj* k, McjObj*& val_out) const noexcept {
+        const uint64_t s1 = __atomic_load_n(&flat_seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0u) [[unlikely]] return 0u;
+        if (!(s1 & 1u)) [[likely]] {
+            McjByteArray* tb = __atomic_load_n(&flat_table, __ATOMIC_RELAXED);
+            if (!tb) [[unlikely]] {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (__atomic_load_n(&flat_seq, __ATOMIC_RELAXED) == s1) [[likely]] return 0u;
+            } else {
+                McjGcKeep _ktb(tb);
+                const FlatSlot* tbl = __atomic_load_n(&flat_slots, __ATOMIC_RELAXED);
+                const uint32_t cap = __atomic_load_n(&flat_cap, __ATOMIC_RELAXED);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (__atomic_load_n(&flat_seq, __ATOMIC_RELAXED) == s1 && tbl && cap != 0u) [[likely]] {
+                    const uint32_t h = compute_identity_flat_hash(k);
+                    const FlatSlot* end = tbl + cap;
+                    const FlatSlot* sl = tbl + (h & (cap - 1u));
+                    for (uint32_t probe = 0u; probe < cap; ++probe) {
+                        const uint8_t st = __atomic_load_n(&sl->state, __ATOMIC_RELAXED);
+                        if (st == 0u) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            if (__atomic_load_n(&flat_seq, __ATOMIC_RELAXED) == s1) [[likely]] return 0u;
+                            break;
+                        }
+                        if (st == 1u && __atomic_load_n(&sl->key, __ATOMIC_RELAXED) == k) {
+                            McjObj* v = __atomic_load_n(&sl->val, __ATOMIC_RELAXED);
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            if (__atomic_load_n(&flat_seq, __ATOMIC_RELAXED) == s1) [[likely]] {
+                                val_out = v;
+                                return 1u;
+                            }
+                            break;
+                        }
+                        if (++sl == end) [[unlikely]] sl = tbl;
+                    }
+                }
+            }
+        }
+        return 2u;
+    }
     LockfreeGetResult try_get_identity_lockfree(McjObj* k) const noexcept {
         return try_get_identity_lockfree_h<false>(k, compute_identity_flat_hash(k));
     }
@@ -1300,7 +1476,7 @@ struct McjMapImpl {
         if (new_cap > static_cast<uint32_t>(INT32_MAX / sizeof(FlatSlot))) mcj_throw_oom();
         int32_t alloc_bytes = static_cast<int32_t>(new_cap * sizeof(FlatSlot));
         McjGcKeep _ko(owner_obj());
-        McjByteArray* ntb = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, alloc_bytes);
+        McjByteArray* ntb = mcj_alloc_flat_bytes(alloc_bytes);
         auto* nt = reinterpret_cast<FlatSlot*>(ntb->elems.data());
         uint32_t mask = new_cap - 1u;
         FlatSlot* old = sh.slots;
@@ -1413,6 +1589,7 @@ struct McjMapImpl {
     // Single-attempt identity-only lock-free probe (no equals/memcmp/EH frame/retry loop).
     [[gnu::noinline]] static McjObj* sharded_get_val_h(const ChmShard& sh, McjObj* k, uint32_t h) {
         const uint64_t s1 = __atomic_load_n(&sh.seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0u) [[unlikely]] return nullptr;
         if (!(s1 & 1u)) [[likely]] {
             McjByteArray* tb = __atomic_load_n(&sh.table, __ATOMIC_RELAXED);
             if (!tb) [[unlikely]] {
@@ -1436,17 +1613,19 @@ struct McjMapImpl {
                                 if (__atomic_load_n(&sh.seq, __ATOMIC_RELAXED) == s1) [[likely]] return nullptr;
                                 break;
                             }
-                            if (st == 1u && __atomic_load_n(&sl->hash, __ATOMIC_RELAXED) == h) {
+                            if (st == 1u) {
                                 McjObj* sk = __atomic_load_n(&sl->key, __ATOMIC_RELAXED);
-                                McjObj* sv = __atomic_load_n(&sl->val, __ATOMIC_RELAXED);
                                 if (sk == k) [[likely]] {
+                                    McjObj* sv = __atomic_load_n(&sl->val, __ATOMIC_RELAXED);
                                     std::atomic_thread_fence(std::memory_order_acquire);
                                     if (__atomic_load_n(&sh.seq, __ATOMIC_RELAXED) == s1) [[likely]] return sv;
                                     break;
                                 }
-                                eq_sk = sk;
-                                eq_sv = sv;
-                                break;
+                                if (__atomic_load_n(&sl->hash, __ATOMIC_RELAXED) == h) {
+                                    eq_sk = sk;
+                                    eq_sv = __atomic_load_n(&sl->val, __ATOMIC_RELAXED);
+                                    break;
+                                }
                             }
                             if (++sl == end) [[unlikely]] sl = tbl;
                         }
@@ -1863,7 +2042,7 @@ struct McjMapImpl {
         if (new_cap > static_cast<uint32_t>(INT32_MAX / stride)) mcj_throw_oom();
         int32_t alloc_bytes = static_cast<int32_t>(static_cast<size_t>(new_cap) * stride);
         McjGcKeep _ko(owner_obj());
-        McjByteArray* ntb = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, alloc_bytes);
+        McjByteArray* ntb = mcj_alloc_flat_bytes(alloc_bytes);
         auto* nt = reinterpret_cast<FlatSlot*>(ntb->elems.data());
         uint32_t mask = new_cap - 1u;
         FlatSlot* old = flat_slots;
@@ -1903,7 +2082,7 @@ struct McjMapImpl {
             __atomic_store_n(&flat_table, ntb, __ATOMIC_RELEASE);
             __atomic_store_n(&flat_slots, nt, __ATOMIC_RELAXED);
             __atomic_store_n(&flat_cap, new_cap, __ATOMIC_RELAXED);
-            flat_len = copied;
+            __atomic_store_n(&flat_len, copied, __ATOMIC_RELAXED);
             flat_used = copied;
             if (is_lnk) {
                 linked.head = new_head;
@@ -2040,7 +2219,7 @@ struct McjMapImpl {
             SeqWriteGuard _sw(ident_seq_ptr());
             if (is_linked()) linked_unlink(links_of(flat_slots, flat_cap), static_cast<int32_t>(idx));
             slot_tombstone(flat_slots[idx]);
-            --flat_len;
+            __atomic_store_n(&flat_len, flat_len - 1u, __ATOMIC_RELAXED);
             ++mod_count;
         }
         return true;
@@ -2475,7 +2654,7 @@ struct McjMapImpl {
             McjGcDeferGuard _gd;
             SeqWriteGuard _sw(&flat_seq);
             slot_store(*dst, k, v, h, 1u);
-            ++flat_len;
+            __atomic_store_n(&flat_len, flat_len + 1u, __ATOMIC_RELAXED);
             ++flat_used;
             ++mod_count;
         }
@@ -2483,10 +2662,49 @@ struct McjMapImpl {
         return nullptr;
     }
 
+    // Fast first-element initialization for an empty IdentityHashMap (caller holds ident_lock,
+    // and pins owner/k/v): allocates cap=8 (192 B, exact 256 B class) via inline TLS fast path
+    // with compile-time-constant zeroing and publishes in a single SeqWriteGuard.
+    [[gnu::always_inline]] void flat_init_identity_one(McjObj* k, McjObj* v, uint32_t h) {
+#if MCJ_GC_MODE != 0
+        constexpr uint32_t kInitCap = 8u;
+        constexpr size_t kArrTailOff = 64u;
+        constexpr int32_t kInitBytes = static_cast<int32_t>(kInitCap * sizeof(FlatSlot));
+        constexpr uint32_t kInitSc = mcj_gc_size_class(kArrTailOff + static_cast<size_t>(kInitBytes));
+        static_assert(kArrTailOff + static_cast<size_t>(kInitBytes) <= kMcjGcMaxSmall,
+                      "initial identity table must fit in small GC class");
+        {
+            McjGcDeferGuard _gd;
+            if (void* mem = mcj_gc_try_alloc_tls_sc(kInitSc)) [[likely]] {
+                auto* tail = reinterpret_cast<int8_t*>(static_cast<uint8_t*>(mem) + kArrTailOff);
+                std::memset(tail, 0, static_cast<size_t>(kInitBytes));
+                auto* ntb = ::new (mem) McjByteArray(&MCJ_CLS_ARR_B, kInitBytes, tail);
+                auto* nt = reinterpret_cast<FlatSlot*>(tail);
+                slot_store(nt[h & (kInitCap - 1u)], k, v, h, 1u);
+                ntb->gc_bits_set_init(MCJ_GC_MANAGED);
+                mcj_gc_publish_small_sc(ntb, kInitSc, false);
+                SeqWriteGuard _sw(&flat_seq);
+                __atomic_store_n(&flat_table, ntb, __ATOMIC_RELEASE);
+                __atomic_store_n(&flat_slots, nt, __ATOMIC_RELAXED);
+                __atomic_store_n(&flat_cap, kInitCap, __ATOMIC_RELAXED);
+                __atomic_store_n(&flat_len, 1u, __ATOMIC_RELAXED);
+                flat_used = 1u;
+                ++mod_count;
+                return;
+            }
+        }
+#endif
+        (void)flat_insert_grow_identity(k, v, h, nullptr);
+    }
+
     McjObj* put_identity_h(McjObj* k, McjObj* v, uint32_t h, bool* existed, bool only_if_absent_or_null) {
         FlatSlot* tbl = flat_slots;
         uint32_t cap = flat_cap;
-        if (cap == 0u) [[unlikely]] return flat_insert_grow_identity(k, v, h, existed);
+        if (cap == 0u) [[unlikely]] {
+            flat_init_identity_one(k, v, h);
+            if (existed) *existed = false;
+            return nullptr;
+        }
         FlatSlot* end = tbl + cap;
         FlatSlot* sl = tbl + (h & (cap - 1u));
         FlatSlot* first_tomb = nullptr;
@@ -2518,7 +2736,7 @@ struct McjMapImpl {
             McjGcDeferGuard _gd;
             SeqWriteGuard _sw(&flat_seq);
             slot_store(*dst, k, v, h, 1u);
-            ++flat_len;
+            __atomic_store_n(&flat_len, flat_len + 1u, __ATOMIC_RELAXED);
             flat_used += static_cast<uint32_t>(was_empty);
             ++mod_count;
         }
@@ -2529,10 +2747,26 @@ struct McjMapImpl {
         return put_identity_h(k, v, compute_identity_flat_hash(k), existed, only_if_absent_or_null);
     }
 
+    struct IdentLockGuard {
+        const McjMapImpl* imp;
+        explicit IdentLockGuard(const McjMapImpl* p) noexcept : imp(p) { imp->lock_ident(); }
+        ~IdentLockGuard() noexcept { imp->unlock_ident(); }
+        IdentLockGuard(const IdentLockGuard&) = delete;
+        IdentLockGuard& operator=(const IdentLockGuard&) = delete;
+    };
+    [[gnu::noinline]] int32_t add_identity_set_empty(McjObj* e, uint32_t h) {
+        McjObj* v = cached_bool_true();
+        IdentLockGuard lk(this);
+        if (flat_cap == 0u) [[likely]] {
+            flat_init_identity_one(e, v, h);
+            return 1;
+        }
+        return (put_identity_h(e, v, h, nullptr, false) != nullptr) ? 0 : 1;
+    }
     // Odd seq signals no validated miss slot; otherwise ins_off is a byte offset into flat_slots.
     [[gnu::noinline]] int32_t add_identity_set_slow(McjObj* e, uint32_t h, uint64_t seq, uint32_t ins_off) {
         McjObj* v = cached_bool_true();
-        std::lock_guard<std::recursive_mutex> lk(mu);
+        IdentLockGuard lk(this);
         const uint32_t cap = flat_cap;
         if ((seq & 1u) == 0u &&
             ins_off < cap * static_cast<uint32_t>(sizeof(FlatSlot)) &&
@@ -2548,10 +2782,14 @@ struct McjMapImpl {
                 McjGcDeferGuard _gd;
                 SeqWriteGuard _sw(&flat_seq);
                 slot_store(*dst, e, v, h, 1u);
-                ++flat_len;
+                __atomic_store_n(&flat_len, flat_len + 1u, __ATOMIC_RELAXED);
                 flat_used += static_cast<uint32_t>(was_empty);
                 ++mod_count;
             }
+            return 1;
+        }
+        if (cap == 0u) [[unlikely]] {
+            flat_init_identity_one(e, v, h);
             return 1;
         }
         return (put_identity_h(e, v, h, nullptr, false) != nullptr) ? 0 : 1;
@@ -2572,10 +2810,11 @@ struct McjMapImpl {
     [[gnu::always_inline]] inline int32_t add_identity_set_locked(McjObj* e) {
         const uint32_t h = compute_identity_flat_hash(e);
         const uint64_t s1 = __atomic_load_n(&flat_seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0u) [[unlikely]] return add_identity_set_empty(e, h);
         if (!(s1 & 1u)) [[likely]] {
             McjByteArray* tb = __atomic_load_n(&flat_table, __ATOMIC_RELAXED);
             if (!tb) [[unlikely]] {
-                return add_identity_set_slow(e, h, 1u, UINT32_MAX);
+                return add_identity_set_empty(e, h);
             }
             uint32_t ins_off = UINT32_MAX;
             bool miss_ok = false;
@@ -2586,10 +2825,9 @@ struct McjMapImpl {
                 const uint32_t cap = __atomic_load_n(&flat_cap, __ATOMIC_RELAXED);
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (__atomic_load_n(&flat_seq, __ATOMIC_RELAXED) == s1 && tbl && cap != 0u) [[likely]] {
-                    const uint32_t mask = cap - 1u;
-                    uint32_t idx = h & mask;
+                    const FlatSlot* end = tbl + cap;
+                    const FlatSlot* sl = tbl + (h & (cap - 1u));
                     for (uint32_t probe = 0u; probe < cap; ++probe) {
-                        const FlatSlot* sl = tbl + idx;
                         const uint8_t st = __atomic_load_n(&sl->state, __ATOMIC_RELAXED);
                         if (st == 0u) {
                             std::atomic_thread_fence(std::memory_order_acquire);
@@ -2612,7 +2850,7 @@ struct McjMapImpl {
                         } else {
                             break;
                         }
-                        idx = (idx + 1u) & mask;
+                        if (++sl == end) [[unlikely]] sl = tbl;
                     }
                 }
             }
@@ -2967,14 +3205,15 @@ struct McjMapImpl {
                     if (mode == MapMode::IDENTITY) {
                         SeqWriteGuard _sw(&flat_seq);
                         slots_zero_atomic(flat_slots, flat_cap);
+                        __atomic_store_n(&flat_len, 0u, __ATOMIC_RELAXED);
                     } else {
                         std::memset(flat_slots, 0, static_cast<size_t>(flat_cap) * sizeof(FlatSlot));
                         if (is_linked()) {
                             linked.head = -1;
                             linked.tail = -1;
                         }
+                        flat_len = 0u;
                     }
-                    flat_len = 0u;
                     flat_used = 0u;
                     ++mod_count;
                 }
@@ -3187,6 +3426,25 @@ struct McjMapImpl {
                 }
                 return;
             }
+            if (mode == MapMode::IDENTITY) {
+                McjGcKeep _kt(flat_table);
+                FlatSlot* const tbl = flat_slots;
+                const uint32_t cap = flat_cap;
+                const uint32_t mc = mod_count;
+                for (uint32_t i = 0; i < cap; ++i) {
+                    if (tbl[i].state == 1u) {
+                        McjObj* key = tbl[i].key;
+                        McjObj* new_v = tbl[i].val;
+                        McjGcKeep _kk(key), _kv(new_v);
+                        fn(key, new_v);
+                        if (flat_slots != tbl || mod_count != mc) mcj_throw_cme();
+                        McjGcDeferGuard _gd;
+                        SeqWriteGuard _sw(&flat_seq);
+                        __atomic_store_n(&tbl[i].val, new_v, __ATOMIC_RELAXED);
+                    }
+                }
+                return;
+            }
             for (uint32_t i = 0; i < flat_cap; ++i) {
                 if (flat_slots[i].state == 1u) fn(flat_slots[i].key, flat_slots[i].val);
             }
@@ -3227,7 +3485,7 @@ struct McjMapImpl {
 
     void trace(McjGcVisitor& v) const {
         if (comparator) v.visit(comparator);
-        if (defaults) v.visit(defaults);
+        if (mode != MapMode::IDENTITY && defaults) v.visit(defaults);
         if (is_sharded()) {
             ChmShard* shs = __atomic_load_n(&chm_shards, __ATOMIC_RELAXED);
             if (!shs) return;
@@ -3280,6 +3538,154 @@ template <> struct McjGcTrivialPayload<McjVecIterator> : std::true_type {};
 #endif
 
 namespace {
+struct MapSyncLock {
+    const McjMapImpl* imp = nullptr;
+    bool locked = false;
+    explicit MapSyncLock(const McjMapImpl* p, bool take = true) : imp(p) {
+        if (take && p) lock();
+    }
+    [[gnu::always_inline]] void lock() {
+        if (!locked && imp) {
+            imp->lock_sync();
+            locked = true;
+        }
+    }
+    [[gnu::always_inline]] void unlock() {
+        if (locked && imp) {
+            locked = false;
+            imp->unlock_sync();
+        }
+    }
+    ~MapSyncLock() { unlock(); }
+    MapSyncLock(const MapSyncLock&) = delete;
+    MapSyncLock& operator=(const MapSyncLock&) = delete;
+};
+
+// Leaf TLS allocation fast path for trivially-destructible small GC objects (no atomic lock-or
+// on the unpublished object, no EH pad). Callers must pin pointer args on the slow fallback.
+template <typename T, bool CtorNoThrow = false, typename... Args>
+[[gnu::always_inline]] inline T* mcj_try_alloc_leaf(Args&&... args) noexcept {
+#if MCJ_GC_MODE == 0
+    return mcj_alloc<T>(std::forward<Args>(args)...);
+#else
+    static_assert(McjGcTrivialPayload<T>::value, "requires McjGcTrivialPayload");
+    static_assert(!McjGcDynamicDtor<T>::value, "cannot use with dynamic dtor");
+    static_assert(std::is_nothrow_constructible_v<T, Args...> || CtorNoThrow,
+                  "requires non-throwing constructor");
+    constexpr size_t kSz = sizeof(T);
+    static_assert(kSz <= kMcjGcMaxSmall && alignof(T) <= 16u, "exceeds small GC class");
+    constexpr uint32_t kSc = mcj_gc_size_class(kSz);
+    static_assert(kMcjGcClassSizes[kSc] % alignof(T) == 0u, "size class breaks alignment");
+    McjGcDeferGuard defer_guard;
+    void* mem = mcj_gc_try_alloc_tls_sc(kSc);
+    if (!mem) [[unlikely]] return nullptr;
+    auto* obj = ::new (mem) T(std::forward<Args>(args)...);
+    obj->gc_bits_set_init(MCJ_GC_MANAGED);
+    mcj_gc_publish_small_sc(obj, kSc, false);
+    return obj;
+#endif
+}
+[[gnu::noinline]] McjFastIter* mcj_alloc_fast_iter_slow(McjObj* c, McjFastIter::Kind k, uint32_t mod,
+                                                        bool u, const McjClassInfo* cls, bool rev) {
+    McjGcKeep _kc(c);
+    return mcj_alloc<McjFastIter>(c, k, mod, u, cls, rev);
+}
+[[gnu::always_inline]] inline McjFastIter* mcj_alloc_fast_iter(
+    McjObj* c, McjFastIter::Kind k, uint32_t mod, bool u = false,
+    const McjClassInfo* cls = &MCJ_CLS_java_util_Iterator, bool rev = false) {
+    if (auto* it = mcj_try_alloc_leaf<McjFastIter>(c, k, mod, u, cls, rev)) [[likely]] return it;
+    return mcj_alloc_fast_iter_slow(c, k, mod, u, cls, rev);
+}
+[[gnu::noinline]] McjVecIterator* mcj_alloc_vec_iter_slow() {
+    return mcj_alloc<McjVecIterator>();
+}
+[[gnu::always_inline]] inline McjVecIterator* mcj_alloc_vec_iter() {
+    if (auto* it = mcj_try_alloc_leaf<McjVecIterator>()) [[likely]] return it;
+    return mcj_alloc_vec_iter_slow();
+}
+[[gnu::noinline]] McjSetBase* mcj_alloc_set_slow(const McjClassInfo* cls, McjMapBase* m) {
+    McjGcKeep _km(m);
+    return mcj_alloc<McjSetBase>(cls, m);
+}
+[[gnu::always_inline]] inline McjSetBase* mcj_alloc_set_fast(const McjClassInfo* cls, McjMapBase* m) {
+    // McjSetBase(cls, existing) is inline `: McjObj(k), backing(existing) {}` (non-throwing).
+    if (auto* s = mcj_try_alloc_leaf<McjSetBase, true>(cls, m)) [[likely]] return s;
+    return mcj_alloc_set_slow(cls, m);
+}
+template <typename V>
+[[gnu::noinline]] V* mcj_alloc_map_view_slow(McjMapBase* m) {
+    McjGcKeep _km(m);
+    return mcj_alloc<V>(m);
+}
+template <typename V>
+[[gnu::always_inline]] inline V* mcj_alloc_map_view_fast(McjMapBase* m) {
+    if (auto* v = mcj_try_alloc_leaf<V>(m)) [[likely]] return v;
+    return mcj_alloc_map_view_slow<V>(m);
+}
+// Lock-free seqlock empty-check & small-table snapshot for IdentityHashMap iterators.
+// Returns make_empty_iterator() when empty, a populated McjVecIterator when cap <= 64 and
+// no concurrent write raced, or nullptr (writing est_out when known) to fall back to locking.
+template <bool NeedVals>
+[[gnu::noinline]] McjObj* try_iter_identity_lockfree(
+    McjMapBase* backing, bool attach_live_keys, bool map_unmod, size_t* est_out) {
+    const McjMapImpl* imp = backing->impl;
+    const uint64_t s1 = __atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE);
+    if (s1 == 0u) [[unlikely]] return make_empty_iterator();
+    if (s1 & 1u) [[unlikely]] return nullptr;
+    const uint32_t len = __atomic_load_n(&imp->flat_len, __ATOMIC_RELAXED);
+    if (len == 0u) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (__atomic_load_n(&imp->flat_seq, __ATOMIC_RELAXED) == s1) [[likely]] return make_empty_iterator();
+        return nullptr;
+    }
+    constexpr uint32_t kMaxCap = 64u;
+    McjObj* tmp_k[kMaxCap];
+    McjObj* tmp_v[NeedVals ? kMaxCap : 1u];
+    uint32_t count = 0u;
+    {
+        McjByteArray* tb = __atomic_load_n(&imp->flat_table, __ATOMIC_RELAXED);
+        if (!tb) return nullptr;
+        McjGcKeep _ktb(tb);
+        const auto* tbl = __atomic_load_n(&imp->flat_slots, __ATOMIC_RELAXED);
+        const uint32_t cap = __atomic_load_n(&imp->flat_cap, __ATOMIC_RELAXED);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (__atomic_load_n(&imp->flat_seq, __ATOMIC_RELAXED) != s1 || !tbl || cap == 0u) return nullptr;
+        if (cap > kMaxCap) {
+            *est_out = static_cast<size_t>(len);
+            return nullptr;
+        }
+        for (uint32_t i = 0u; i < cap; ++i) {
+            if (__atomic_load_n(&tbl[i].state, __ATOMIC_RELAXED) == 1u) {
+                if (count >= kMaxCap) return nullptr;
+                tmp_k[count] = __atomic_load_n(&tbl[i].key, __ATOMIC_RELAXED);
+                if constexpr (NeedVals) tmp_v[count] = __atomic_load_n(&tbl[i].val, __ATOMIC_RELAXED);
+                ++count;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (__atomic_load_n(&imp->flat_seq, __ATOMIC_RELAXED) != s1 || count != len) return nullptr;
+    }
+    McjGcKeep _kb(backing);
+    auto* it = mcj_alloc_vec_iter();
+    McjGcKeep _kit(it);
+    if constexpr (NeedVals) {
+        it->snapshot.assign_span(tmp_v, count);
+        it->value_keys.assign_span(tmp_k, count);
+        it->live_map = backing;
+        it->is_map_values = true;
+    } else {
+        it->snapshot.assign_span(tmp_k, count);
+        if (attach_live_keys) {
+            it->live_map = backing;
+            it->is_map_keys = true;
+        }
+        it->map_unmod = map_unmod;
+    }
+    it->check_map_mod = false;
+    asm volatile("" :: "m"(tmp_k) : "memory");
+    if constexpr (NeedVals) asm volatile("" :: "m"(tmp_v) : "memory");
+    return it;
+}
 inline int32_t list_off_raw(McjListBase* l) {
     while (l && l->sub_root && l->sub_size < 0) l = l->sub_parent ? l->sub_parent : l->sub_root;
     return (l && l->sub_root) ? l->sub_offset : 0;
@@ -3444,26 +3850,27 @@ McjObj* McjVecIterator::j_next() { return McjVecIterator_next_impl(this); }
 
 struct McjMapKeySetObj : McjSetBase {
     bool reversed_view = false;
-    explicit McjMapKeySetObj(McjMapBase* m, const McjClassInfo* k = &MCJ_CLS_java_util_Set, bool rev = false)
+    explicit McjMapKeySetObj(McjMapBase* m, const McjClassInfo* k = &MCJ_CLS_java_util_Set, bool rev = false) noexcept
         : McjSetBase(k, m), reversed_view(rev) {}
     McjObj* j_iterator() override {
         if (backing == mcj_collections_empty_map() ||
             (backing->klass->cls_id == MCJ_CID_HASHTABLE && backing->impl->empty())) {
             return make_empty_iterator();
         }
-        if (!synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
-            if (backing->impl->is_flat() && (!reversed_view || backing->impl->is_linked())) {
-                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_KEYS,
-                                                  backing->impl->mod_count, unmodifiable,
-                                                  &MCJ_CLS_java_util_Iterator, reversed_view);
-                it->cursor = reversed_view ? backing->impl->flat_rbegin() : backing->impl->flat_begin();
+        McjMapImpl* imp = backing->impl;
+        if (!synchronized_ops && !imp->synchronized_ops && !imp->is_sharded()) {
+            if (imp->is_flat() && (!reversed_view || imp->is_linked())) {
+                auto* it = mcj_alloc_fast_iter(backing, McjFastIter::Kind::FLAT_KEYS,
+                                               imp->mod_count, unmodifiable,
+                                               &MCJ_CLS_java_util_Iterator, reversed_view);
+                it->cursor = reversed_view ? imp->flat_rbegin() : imp->flat_begin();
                 return it;
             }
-            if (backing->impl->is_tree_small()) {
-                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_KEYS,
-                                                  backing->impl->mod_count, unmodifiable,
-                                                  &MCJ_CLS_java_util_Iterator, reversed_view);
-                uint32_t len = backing->impl->flat_len;
+            if (imp->is_tree_small()) {
+                auto* it = mcj_alloc_fast_iter(backing, McjFastIter::Kind::TREE_KEYS,
+                                               imp->mod_count, unmodifiable,
+                                               &MCJ_CLS_java_util_Iterator, reversed_view);
+                uint32_t len = imp->flat_len;
                 it->cursor = len > 0u ? (reversed_view ? len - 1u : 0u) : McjMapImpl::kFlatEnd;
                 return it;
             }
@@ -3482,25 +3889,31 @@ struct McjMapKeySetObj : McjSetBase {
                 return it;
             }
         }
+        if (imp->mode == MapMode::IDENTITY && __atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE) == 0u) {
+            return make_empty_iterator();
+        }
         McjGcKeep _kself(this), _kb(backing);
         size_t est = 0;
-        {
-            std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
-            if (backing->impl->synchronized_ops) lk.lock();
-            est = backing->impl->size();
+        if (imp->mode == MapMode::IDENTITY && !reversed_view) {
+            if (McjObj* fast = try_iter_identity_lockfree<false>(backing, true, unmodifiable, &est)) return fast;
+        }
+        if (est == 0u) {
+            MapSyncLock lk(imp, false);
+            if (imp->synchronized_ops) lk.lock();
+            est = imp->size();
         }
         if (est == 0u) return make_empty_iterator();
-        auto* it = mcj_alloc<McjVecIterator>();
+        auto* it = mcj_alloc_vec_iter();
         McjGcKeep _kit(it);
         it->snapshot.reserve_exact(est);
         uint32_t mod = 0;
         {
-            std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
-            if (backing->impl->synchronized_ops) lk.lock();
-            size_t n = backing->impl->size();
+            MapSyncLock lk(imp, false);
+            if (imp->synchronized_ops) lk.lock();
+            size_t n = imp->size();
             if (n == 0u) return make_empty_iterator();
             if (n > it->snapshot.capacity()) it->snapshot.reserve_exact(n);
-            backing->impl->for_each_kv_snapshot([&](McjObj* k, McjObj*) { it->snapshot.push_back(k); });
+            imp->for_each_kv_snapshot([&](McjObj* k, McjObj*) { it->snapshot.push_back(k); });
             if (reversed_view && it->snapshot.size() > 1u) {
                 McjGcDeferGuard _gd;
                 std::reverse(it->snapshot.begin(), it->snapshot.end());
@@ -3517,11 +3930,11 @@ struct McjMapKeySetObj : McjSetBase {
 };
 
 struct McjMapEntrySetObj : McjSetBase {
-    explicit McjMapEntrySetObj(McjMapBase* m) : McjSetBase(&MCJ_CLS_java_util_Set, m) {}
+    explicit McjMapEntrySetObj(McjMapBase* m) noexcept : McjSetBase(&MCJ_CLS_java_util_Set, m) {}
     int32_t j_hashCode() override {
         McjGcKeep _kself(this), _kb(backing);
         ColDepthGuard dg;
-        std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(backing->impl, false);
         if (synchronized_ops || backing->impl->synchronized_ops) lk.lock();
         uint32_t h = 0;
         backing->impl->for_each_kv([&](McjObj* k, McjObj* v) {
@@ -3536,15 +3949,16 @@ struct McjMapEntrySetObj : McjSetBase {
             (backing->klass->cls_id == MCJ_CID_HASHTABLE && backing->impl->empty())) {
             return make_empty_iterator();
         }
-        if (!synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
-            if (backing->impl->is_flat()) {
-                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_ENTRIES, backing->impl->mod_count, unmodifiable);
-                it->cursor = backing->impl->flat_begin();
+        McjMapImpl* imp = backing->impl;
+        if (!synchronized_ops && !imp->synchronized_ops && !imp->is_sharded()) {
+            if (imp->is_flat()) {
+                auto* it = mcj_alloc_fast_iter(backing, McjFastIter::Kind::FLAT_ENTRIES, imp->mod_count, unmodifiable);
+                it->cursor = imp->flat_begin();
                 return it;
             }
-            if (backing->impl->is_tree_small()) {
-                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_ENTRIES, backing->impl->mod_count, unmodifiable);
-                it->cursor = backing->impl->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
+            if (imp->is_tree_small()) {
+                auto* it = mcj_alloc_fast_iter(backing, McjFastIter::Kind::TREE_ENTRIES, imp->mod_count, unmodifiable);
+                it->cursor = imp->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
                 return it;
             }
             auto* it = mcj_alloc<McjVecIterator>();
@@ -3560,19 +3974,22 @@ struct McjMapEntrySetObj : McjSetBase {
             it->expected_mod = backing->impl->mod_count;
             return it;
         }
+        if (imp->mode == MapMode::IDENTITY && __atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE) == 0u) {
+            return make_empty_iterator();
+        }
         McjGcKeep _kself(this), _kb(backing);
         size_t est = 0;
         {
-            std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
-            if (backing->impl->synchronized_ops) lk.lock();
-            est = backing->impl->size();
+            MapSyncLock lk(imp, false);
+            if (imp->synchronized_ops) lk.lock();
+            est = imp->size();
         }
         if (est == 0u) return make_empty_iterator();
         GcObjBuf kvs;
         kvs.reserve_exact(est * 2u);
         uint32_t mod = 0;
         {
-            std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
+            MapSyncLock lk(backing->impl, false);
             if (backing->impl->synchronized_ops) lk.lock();
             size_t n = backing->impl->size();
             if (n == 0u) return make_empty_iterator();
@@ -3585,7 +4002,7 @@ struct McjMapEntrySetObj : McjSetBase {
         }
         McjGcKeep _kkvs(kvs.array());
         if (kvs.size() < 2u) return make_empty_iterator();
-        auto* it = mcj_alloc<McjVecIterator>();
+        auto* it = mcj_alloc_vec_iter();
         McjGcKeep _kit(it);
         it->snapshot.reserve_exact(kvs.size() / 2u);
         for (size_t i = 0; i + 1 < kvs.size(); i += 2) {
@@ -3617,21 +4034,22 @@ struct McjMapEntrySetObj : McjSetBase {
 
 struct McjMapValuesObj : McjObj {
     McjMapBase* backing = nullptr;
-    explicit McjMapValuesObj(McjMapBase* m) : McjObj(&MCJ_CLS_java_util_Collection), backing(m) {}
+    explicit McjMapValuesObj(McjMapBase* m) noexcept : McjObj(&MCJ_CLS_java_util_Collection), backing(m) {}
     McjObj* j_iterator() override {
         if (backing == mcj_collections_empty_map() ||
             (backing->klass->cls_id == MCJ_CID_HASHTABLE && backing->impl->empty())) {
             return make_empty_iterator();
         }
-        if (!backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
-            if (backing->impl->is_flat()) {
-                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_VALS, backing->impl->mod_count);
-                it->cursor = backing->impl->flat_begin();
+        McjMapImpl* imp = backing->impl;
+        if (!imp->synchronized_ops && !imp->is_sharded()) {
+            if (imp->is_flat()) {
+                auto* it = mcj_alloc_fast_iter(backing, McjFastIter::Kind::FLAT_VALS, imp->mod_count);
+                it->cursor = imp->flat_begin();
                 return it;
             }
-            if (backing->impl->is_tree_small()) {
-                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_VALS, backing->impl->mod_count);
-                it->cursor = backing->impl->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
+            if (imp->is_tree_small()) {
+                auto* it = mcj_alloc_fast_iter(backing, McjFastIter::Kind::TREE_VALS, imp->mod_count);
+                it->cursor = imp->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
                 return it;
             }
             auto* it = mcj_alloc<McjVecIterator>();
@@ -3646,21 +4064,27 @@ struct McjMapValuesObj : McjObj {
             it->expected_mod = backing->impl->mod_count;
             return it;
         }
+        if (imp->mode == MapMode::IDENTITY && __atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE) == 0u) {
+            return make_empty_iterator();
+        }
         McjGcKeep _kself(this), _kb(backing);
         size_t est = 0;
-        {
-            std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
-            if (backing->impl->synchronized_ops) lk.lock();
-            est = backing->impl->size();
+        if (imp->mode == MapMode::IDENTITY) {
+            if (McjObj* fast = try_iter_identity_lockfree<true>(backing, false, false, &est)) return fast;
+        }
+        if (est == 0u) {
+            MapSyncLock lk(imp, false);
+            if (imp->synchronized_ops) lk.lock();
+            est = imp->size();
         }
         if (est == 0u) return make_empty_iterator();
-        auto* it = mcj_alloc<McjVecIterator>();
+        auto* it = mcj_alloc_vec_iter();
         McjGcKeep _kit(it);
         it->snapshot.reserve_exact(est);
         it->value_keys.reserve_exact(est);
         uint32_t mod = 0;
         {
-            std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
+            MapSyncLock lk(backing->impl, false);
             if (backing->impl->synchronized_ops) lk.lock();
             size_t n = backing->impl->size();
             if (n == 0u) return make_empty_iterator();
@@ -4142,7 +4566,7 @@ bool McjMapBase::gc_needs_dtor() const noexcept {
 McjString* McjMapBase::j_toString() {
     McjGcKeep _mcj_kthis(this);
     if (klass && klass->hooks && klass->hooks->j_toString) return static_cast<McjString*>(klass->hooks->j_toString(this));
-    std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+    MapSyncLock lk(impl, false);
     if (impl->synchronized_ops) lk.lock();
     std::string out = "{";
     bool first = true;
@@ -4171,14 +4595,14 @@ bool McjMapBase::j_equals(McjObj* other) {
             if (impl->synchronized_ops || impl->is_sharded()) {
                 size_t est = 0;
                 {
-                    std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+                    MapSyncLock lk(impl, false);
                     if (impl->synchronized_ops) lk.lock();
                     est = impl->size();
                 }
                 GcObjBuf snap;
                 if (est > 0u) snap.reserve_exact(est * 2u);
                 {
-                    std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+                    MapSyncLock lk(impl, false);
                     if (impl->synchronized_ops) lk.lock();
                     size_t n = impl->size();
                     if (n * 2u > snap.capacity()) snap.reserve_exact(n * 2u);
@@ -4214,7 +4638,7 @@ bool McjMapBase::j_equals(McjObj* other) {
     if (impl->synchronized_ops || impl->is_sharded() || om->impl->synchronized_ops || om->impl->is_sharded()) {
         size_t est = 0;
         {
-            std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+            MapSyncLock lk(impl, false);
             if (impl->synchronized_ops) lk.lock();
             est = impl->size();
         }
@@ -4222,7 +4646,7 @@ bool McjMapBase::j_equals(McjObj* other) {
         if (est > 0u) snap.reserve_exact(est * 2u);
         size_t my_sz = 0;
         {
-            std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+            MapSyncLock lk(impl, false);
             if (impl->synchronized_ops) lk.lock();
             size_t n = impl->size();
             if (n * 2u > snap.capacity()) snap.reserve_exact(n * 2u);
@@ -4233,7 +4657,7 @@ bool McjMapBase::j_equals(McjObj* other) {
             my_sz = snap.size() / 2u;
         }
         McjGcKeep _ksnap(snap.array());
-        std::unique_lock<std::recursive_mutex> olk(om->impl->mu, std::defer_lock);
+        MapSyncLock olk(om->impl, false);
         if (om->impl->synchronized_ops) olk.lock();
         if (my_sz != om->impl->size()) return false;
         for (size_t i = 0; i + 1 < snap.size(); i += 2) {
@@ -4254,7 +4678,7 @@ int32_t McjMapBase::j_hashCode() {
     McjGcKeep _mcj_kthis(this);
     if (klass && klass->hooks && klass->hooks->j_hashCode) return klass->hooks->j_hashCode(this);
     ColDepthGuard dg;
-    std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+    MapSyncLock lk(impl, false);
     if (impl->synchronized_ops) lk.lock();
     uint32_t h = 0;
     impl->for_each_kv([&](McjObj* k, McjObj* v) {
@@ -4272,7 +4696,7 @@ McjObj* McjMapBase::j_clone() {
         ? static_cast<McjMapBase*>(mcjc_new_subobj(klass, MCJ_BASE_MAP, klass->instance_size))
         : mcj_alloc<McjMapBase>(klass);
     McjGcKeep _mcj_kc(c);
-    std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+    MapSyncLock lk(impl, false);
     if (impl->synchronized_ops) lk.lock();
     c->impl->comparator = impl->comparator;
     c->impl->access_order = impl->access_order;
@@ -4340,7 +4764,7 @@ McjSetBase::McjSetBase(const McjClassInfo* k) : McjObj(k) {
 McjString* McjSetBase::j_toString() {
     McjGcKeep _mcj_kthis(this);
     if (klass && klass->hooks && klass->hooks->j_toString) return static_cast<McjString*>(klass->hooks->j_toString(this));
-    std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
+    MapSyncLock lk(backing->impl, false);
     if (synchronized_ops || backing->impl->synchronized_ops) lk.lock();
     std::string out = "[";
     bool first = true;
@@ -4361,7 +4785,7 @@ bool McjSetBase::j_equals(McjObj* other) {
     if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Set)) return false;
     size_t my_sz = 0;
     {
-        std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(backing->impl, false);
         if (synchronized_ops || backing->impl->synchronized_ops) lk.lock();
         my_sz = backing->impl->size();
     }
@@ -4376,7 +4800,7 @@ int32_t McjSetBase::j_hashCode() {
     McjGcKeep _mcj_kthis(this);
     if (klass && klass->hooks && klass->hooks->j_hashCode) return klass->hooks->j_hashCode(this);
     ColDepthGuard dg;
-    std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
+    MapSyncLock lk(backing->impl, false);
     if (synchronized_ops || backing->impl->synchronized_ops) lk.lock();
     uint32_t h = 0;
     backing->impl->for_each_kv([&](McjObj* k, McjObj*) {
@@ -4385,46 +4809,60 @@ int32_t McjSetBase::j_hashCode() {
     return static_cast<int32_t>(h);
 }
 McjObj* McjSetBase::j_iterator() {
-    McjGcKeep _mcj_kthis(this);
-    if (klass && klass->hooks && klass->hooks->j_iterator) return klass->hooks->j_iterator(this);
+    if (klass && klass->hooks && klass->hooks->j_iterator) [[unlikely]] {
+        McjGcKeep _mcj_kthis(this);
+        return klass->hooks->j_iterator(this);
+    }
     if (this == mcj_collections_empty_set()) return make_empty_iterator();
-    if (!synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
-        if (backing->impl->is_flat()) {
-            auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_KEYS, backing->impl->mod_count, unmodifiable);
-            it->cursor = backing->impl->flat_begin();
+    McjMapImpl* imp = backing->impl;
+    if (!synchronized_ops && !imp->synchronized_ops && !imp->is_sharded()) {
+        if (imp->is_flat()) {
+            auto* it = mcj_alloc_fast_iter(backing, McjFastIter::Kind::FLAT_KEYS, imp->mod_count, unmodifiable);
+            it->cursor = imp->flat_begin();
             return it;
         }
-        if (backing->impl->is_tree_small()) {
-            auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_KEYS, backing->impl->mod_count, unmodifiable);
-            it->cursor = backing->impl->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
+        if (imp->is_tree_small()) {
+            auto* it = mcj_alloc_fast_iter(backing, McjFastIter::Kind::TREE_KEYS, imp->mod_count, unmodifiable);
+            it->cursor = imp->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
             return it;
         }
-        auto* it = mcj_alloc<McjVecIterator>();
+        McjGcKeep _mcj_kthis(this);
+        auto* it = mcj_alloc_vec_iter();
         it->live_map = backing;
-        if (backing->impl->tree) {
-            it->map_it = backing->impl->tree->entries.begin();
+        if (imp->tree) {
+            it->map_it = imp->tree->entries.begin();
             it->map_it_at_end = (it->map_it == nullptr);
             it->use_map_it = true;
         }
         it->is_map_keys = true;
         it->map_unmod = unmodifiable;
         it->check_map_mod = true;
-        it->expected_mod = backing->impl->mod_count;
+        it->expected_mod = imp->mod_count;
         return it;
     }
+    if (imp->mode == MapMode::IDENTITY && __atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE) == 0u) {
+        return make_empty_iterator();
+    }
+    McjGcKeep _mcj_kthis(this), _mcj_kb(backing);
     size_t est = 0;
-    {
-        std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
-        if (backing->impl->synchronized_ops) lk.lock();
-        est = backing->impl->size();
+    if (imp->mode == MapMode::IDENTITY) {
+        const bool cow = (klass != &MCJ_CLS_java_util_Set) && is_cow_set(klass);
+        if (McjObj* fast = try_iter_identity_lockfree<false>(backing, !cow && !unmodifiable, cow, &est)) {
+            return fast;
+        }
+    }
+    if (est == 0u) {
+        MapSyncLock lk(imp, false);
+        if (imp->synchronized_ops) lk.lock();
+        est = imp->size();
     }
     if (est == 0u) return make_empty_iterator();
-    auto* it = mcj_alloc<McjVecIterator>();
+    auto* it = mcj_alloc_vec_iter();
     McjGcKeep _kit(it);
     it->snapshot.reserve_exact(est);
     uint32_t mod = 0;
     {
-        std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(backing->impl, false);
         if (backing->impl->synchronized_ops) lk.lock();
         size_t n = backing->impl->size();
         if (n == 0u) return make_empty_iterator();
@@ -4531,8 +4969,12 @@ McjObj* mcj_new_CopyOnWriteArrayList() {
 McjObj* mcj_new_CopyOnWriteArraySet() {
     return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet);
 }
-McjObj* mcj_new_HashSet() { return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_HashSet); }
-McjObj* mcj_new_LinkedHashSet() { return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_LinkedHashSet); }
+McjObj* mcj_new_HashSet() {
+    return mcj_alloc_set_fast(&MCJ_CLS_java_util_HashSet, mcj_alloc_map_fast<&MCJ_CLS_java_util_HashMap>());
+}
+McjObj* mcj_new_LinkedHashSet() {
+    return mcj_alloc_set_fast(&MCJ_CLS_java_util_LinkedHashSet, mcj_alloc_map_fast<&MCJ_CLS_java_util_LinkedHashMap>());
+}
 McjObj* mcj_new_TreeSet() { return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_TreeSet); }
 McjObj* mcj_new_SimpleEntry() { return mcj_alloc<McjMapEntryObj>(); }
 
@@ -4645,7 +5087,7 @@ void rt_Iterator_remove(McjObj* self) {
     if (it->live_map && (it->is_map_keys || it->is_map_entries || it->is_map_values)) {
         McjGcKeep _mcj_km(it->live_map);
         auto& impl = it->live_map->impl;
-        std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+        MapSyncLock lk(impl, false);
         if (impl->synchronized_ops) lk.lock();
         if (it->map_unmod || impl->unmodifiable) mcj_throw_uoe();
         if (it->check_map_mod && impl->mod_count != it->expected_mod) mcj_throw_cme();
@@ -4919,12 +5361,12 @@ void rt_PriorityQueue_init_ICmp(McjObj* self, int32_t cap, McjObj* cmp) {
         if (!s->synchronized_ops && !s->backing->impl->synchronized_ops) {
             return static_cast<int32_t>(s->backing->impl->size());
         }
-        std::lock_guard<std::recursive_mutex> lk(s->backing->impl->mu);
+        MapSyncLock lk(s->backing->impl);
         return static_cast<int32_t>(s->backing->impl->size());
     }
     if (auto* lq = as_lifo_queue(self)) return rt_Collection_size(lq->deque);
     if (auto* mv = as_map_values(self)) {
-        std::unique_lock<std::recursive_mutex> lk(mv->backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(mv->backing->impl, false);
         if (mv->backing->impl->synchronized_ops) lk.lock();
         return static_cast<int32_t>(mv->backing->impl->size());
     }
@@ -4941,7 +5383,7 @@ void rt_PriorityQueue_init_ICmp(McjObj* self, int32_t cap, McjObj* cmp) {
     }
     if (is_set_like(self)) {
         auto* s = static_cast<McjSetBase*>(self);
-        std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(s->backing->impl, false);
         if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
         return static_cast<int32_t>(s->backing->impl->size());
     }
@@ -4994,7 +5436,7 @@ int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
         if (!s->synchronized_ops && !imp->synchronized_ops) [[likely]] {
             return imp->contains_key(o) ? 1 : 0;
         }
-        std::lock_guard<std::recursive_mutex> lk(imp->mu);
+        MapSyncLock lk(imp);
         return imp->contains_key(o) ? 1 : 0;
     }
     if (scid == MCJ_CID_ARRAYLIST) {
@@ -5017,7 +5459,7 @@ int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
             ek = rt_MapEntry_getKey(o);
             ev = rt_MapEntry_getValue(o);
         }
-        std::unique_lock<std::recursive_mutex> lk(mes->backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(mes->backing->impl, false);
         if (mes->backing->impl->synchronized_ops) lk.lock();
         bool found = false;
         McjObj* mv_val = mes->backing->impl->get_val(ek, &found);
@@ -5027,13 +5469,17 @@ int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
         auto* s = static_cast<McjSetBase*>(self);
         McjMapImpl* imp = s->backing->impl;
         if (imp->mode == MapMode::IDENTITY) {
-            McjGcKeep _kb(s->backing), _ko(o);
+            McjGcKeep _kb(s->backing);
+            McjObj* v = nullptr;
+            const uint8_t st = imp->try_identity_lookup_once(o, v);
+            if (st <= 1u) [[likely]] return static_cast<int32_t>(st);
+            McjGcKeep _ko(o);
             if (auto r = imp->try_get_identity_lockfree(o); r.ok) [[likely]] return r.found ? 1 : 0;
         }
         if (!s->synchronized_ops && !imp->synchronized_ops) [[likely]] {
             return imp->contains_key(o) ? 1 : 0;
         }
-        std::lock_guard<std::recursive_mutex> lk(imp->mu);
+        MapSyncLock lk(imp);
         return imp->contains_key(o) ? 1 : 0;
     }
     if (auto* l = as_concrete_list(self)) {
@@ -5093,7 +5539,7 @@ int32_t rt_Collection_containsAll(McjObj* self, McjObj* col) {
     return 1;
 }
 [[gnu::noinline]] static int32_t rt_Collection_add_set_sync_other(McjMapImpl* imp, McjObj* e) {
-    std::lock_guard<std::recursive_mutex> lk(imp->mu);
+    MapSyncLock lk(imp);
     return (imp->put(e, cached_bool_true()) != nullptr) ? 0 : 1;
 }
 [[gnu::noinline]] static int32_t rt_Collection_add_set_sync(McjSetBase* s, McjObj* e) {
@@ -5182,7 +5628,7 @@ int32_t rt_Collection_containsAll(McjObj* self, McjObj* col) {
         if (!s->synchronized_ops && !imp->synchronized_ops) [[likely]] {
             res = (imp->put(e, mcj_bool_true()) != nullptr) ? 0 : 1;
         } else {
-            std::lock_guard<std::recursive_mutex> lk(imp->mu);
+            MapSyncLock lk(imp);
             res = (imp->put(e, mcj_bool_true()) != nullptr) ? 0 : 1;
         }
         (void)_ks; (void)_kb;
@@ -5298,7 +5744,7 @@ int32_t rt_Collection_addAll(McjObj* self, McjObj* col) {
             if (n == 0) return 0;
             int32_t off = list_off(src);
             McjListBase* sr = list_root(src);
-            std::unique_lock<std::recursive_mutex> lk(dst->backing->impl->mu, std::defer_lock);
+            MapSyncLock lk(dst->backing->impl, false);
             if (dst->synchronized_ops || dst->backing->impl->synchronized_ops) lk.lock();
             bool modified = false;
             for (int32_t i = 0; i < n; ++i) {
@@ -5361,7 +5807,7 @@ int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
     if (auto* lq = as_lifo_queue(self)) return rt_Collection_remove_Obj(lq->deque, o);
     if (auto* mv = as_map_values(self)) {
         if (mv->backing->impl->unmodifiable) mcj_throw_uoe();
-        std::unique_lock<std::recursive_mutex> lk(mv->backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(mv->backing->impl, false);
         if (mv->backing->impl->synchronized_ops) lk.lock();
         McjObj* found_k = nullptr;
         bool has_k = mv->backing->impl->any_kv([&](McjObj* k, McjObj* v) {
@@ -5378,7 +5824,7 @@ int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
         if (mes->unmodifiable || mes->backing->impl->unmodifiable) mcj_throw_uoe();
         auto* e = as_map_entry(o);
         if (!e) return 0;
-        std::unique_lock<std::recursive_mutex> lk(mes->backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(mes->backing->impl, false);
         if (mes->backing->impl->synchronized_ops) lk.lock();
         return mes->backing->impl->remove_if_eq(e->key, e->value) ? 1 : 0;
     }
@@ -5390,7 +5836,7 @@ int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
         if (!s->synchronized_ops && !imp->synchronized_ops) [[likely]] {
             imp->remove_key(o, &existed);
         } else {
-            std::lock_guard<std::recursive_mutex> lk(imp->mu);
+            MapSyncLock lk(imp);
             imp->remove_key(o, &existed);
         }
         return existed ? 1 : 0;
@@ -5498,7 +5944,7 @@ void rt_Collection_clear(McjObj* self) {
     if (self == mcj_collections_empty_list() || self == mcj_collections_empty_set()) return;
     if (auto* lq = as_lifo_queue(self)) { rt_Collection_clear(lq->deque); return; }
     if (auto* mv = as_map_values(self)) {
-        std::unique_lock<std::recursive_mutex> lk(mv->backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(mv->backing->impl, false);
         if (mv->backing->impl->synchronized_ops) lk.lock();
         mv->backing->impl->clear();
         return;
@@ -5506,7 +5952,7 @@ void rt_Collection_clear(McjObj* self) {
     if (is_set_like(self)) {
         auto* s = static_cast<McjSetBase*>(self);
         if (s->unmodifiable) mcj_throw_uoe();
-        std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
+        MapSyncLock lk(s->backing->impl, false);
         if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
         s->backing->impl->clear();
         return;
@@ -6314,7 +6760,7 @@ struct ConcurrentKeyGuard {
 };
 } // namespace
 
-#define MCJ_MAP_LOCK(m) McjGcKeep __mcj_keep_m(m); std::unique_lock<std::recursive_mutex> __lk((m)->impl->mu, std::defer_lock); if ((m)->impl->synchronized_ops) __lk.lock()
+#define MCJ_MAP_LOCK(m) McjGcKeep __mcj_keep_m(m); MapSyncLock __lk((m)->impl, false); if ((m)->impl->synchronized_ops) __lk.lock()
 
 int32_t rt_Map_size(McjObj* self) {
     mcj_check_null(self);
@@ -6487,10 +6933,17 @@ int32_t rt_Map_isEmpty(McjObj* self) {
     }
     return rt_Map_containsKey_slow(self, m, k);
 }
-[[gnu::noinline]] static int32_t rt_Map_containsKey_identity(McjMapBase* m, McjObj* k) {
+[[gnu::noinline]] static int32_t rt_Map_containsKey_identity_retry(McjMapBase* m, McjObj* k) {
     McjGcKeep _km(m), _kk(k);
     if (auto r = m->impl->try_get_identity_lockfree(k); r.ok) [[likely]] return r.found ? 1 : 0;
     return rt_Map_containsKey_slow(m, m, k);
+}
+[[gnu::noinline]] static int32_t rt_Map_containsKey_identity(McjMapBase* m, McjObj* k) {
+    McjGcKeep _km(m);
+    McjObj* v = nullptr;
+    const uint8_t st = m->impl->try_identity_lookup_once(k, v);
+    if (st <= 1u) [[likely]] return static_cast<int32_t>(st);
+    return rt_Map_containsKey_identity_retry(m, k);
 }
 [[gnu::noinline]] static int32_t rt_Map_containsKey_chm(McjMapBase* m, McjObj* k) {
     McjGcKeep _km(m);
@@ -6586,10 +7039,18 @@ int32_t rt_Map_containsValue(McjObj* self, McjObj* v) {
     }
     return rt_Map_get_slow(self, m, k);
 }
-[[gnu::noinline]] static McjObj* rt_Map_get_identity(McjMapBase* m, McjObj* k) {
+[[gnu::noinline]] static McjObj* rt_Map_get_identity_retry(McjMapBase* m, McjObj* k) {
     McjGcKeep _km(m), _kk(k);
     if (auto r = m->impl->try_get_identity_lockfree(k); r.ok) [[likely]] return r.val;
     return rt_Map_get_slow(m, m, k);
+}
+[[gnu::noinline]] static McjObj* rt_Map_get_identity(McjMapBase* m, McjObj* k) {
+    McjGcKeep _km(m);
+    McjObj* v = nullptr;
+    const uint8_t st = m->impl->try_identity_lookup_once(k, v);
+    if (st == 1u) return v;
+    if (st == 0u) [[likely]] return nullptr;
+    return rt_Map_get_identity_retry(m, k);
 }
 [[gnu::noinline]] static McjObj* rt_Map_get_chm(McjMapBase* m, McjObj* k) {
     McjGcKeep _km(m);
@@ -6732,40 +7193,10 @@ McjObj* rt_Map_get(McjObj* self, McjObj* k) {
 }
 [[gnu::noinline]] static McjObj* rt_Map_getOrDefault_identity(McjMapBase* m, McjObj* k, McjObj* def) {
     McjGcKeep _km(m);
-    const McjMapImpl* imp = m->impl;
-    const uint64_t s1 = __atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE);
-    if (!(s1 & 1u)) [[likely]] {
-        McjByteArray* tb = __atomic_load_n(&imp->flat_table, __ATOMIC_RELAXED);
-        if (!tb) [[unlikely]] {
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (__atomic_load_n(&imp->flat_seq, __ATOMIC_RELAXED) == s1) [[likely]] return def;
-        } else {
-            McjGcKeep _ktb(tb);
-            const auto* tbl = __atomic_load_n(&imp->flat_slots, __ATOMIC_RELAXED);
-            const uint32_t cap = __atomic_load_n(&imp->flat_cap, __ATOMIC_RELAXED);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (__atomic_load_n(&imp->flat_seq, __ATOMIC_RELAXED) == s1 && tbl && cap != 0u) [[likely]] {
-                const uint32_t h = McjMapImpl::compute_identity_flat_hash(k);
-                const auto* end = tbl + cap;
-                const auto* sl = tbl + (h & (cap - 1u));
-                for (uint32_t probe = 0; probe < cap; ++probe) {
-                    const uint8_t st = __atomic_load_n(&sl->state, __ATOMIC_RELAXED);
-                    if (st == 0u) {
-                        std::atomic_thread_fence(std::memory_order_acquire);
-                        if (__atomic_load_n(&imp->flat_seq, __ATOMIC_RELAXED) == s1) [[likely]] return def;
-                        break;
-                    }
-                    if (st == 1u && __atomic_load_n(&sl->key, __ATOMIC_RELAXED) == k) {
-                        McjObj* v = __atomic_load_n(&sl->val, __ATOMIC_RELAXED);
-                        std::atomic_thread_fence(std::memory_order_acquire);
-                        if (__atomic_load_n(&imp->flat_seq, __ATOMIC_RELAXED) == s1) [[likely]] return v;
-                        break;
-                    }
-                    if (++sl == end) [[unlikely]] sl = tbl;
-                }
-            }
-        }
-    }
+    McjObj* v = nullptr;
+    const uint8_t st = m->impl->try_identity_lookup_once(k, v);
+    if (st == 1u) return v;
+    if (st == 0u) [[likely]] return def;
     return rt_Map_getOrDefault_identity_retry(m, k, def);
 }
 [[gnu::noinline]] static McjObj* rt_Map_getOrDefault_chm(McjMapBase* m, McjObj* k, McjObj* def) {
@@ -6831,11 +7262,12 @@ static inline void linked_maybe_remove_eldest(McjMapBase* m, McjObj* old) {
         if (!existed) linked_maybe_remove_eldest(m, old);
         return old;
     }
-    std::lock_guard<std::recursive_mutex> lk(imp->mu);
     if (imp->mode == MapMode::IDENTITY && !imp->unmodifiable) [[likely]] {
+        McjMapImpl::IdentLockGuard lk(imp);
         McjGcKeep _kk(k), _kv(v);
         return imp->put_identity(k, v, nullptr, false);
     }
+    MapSyncLock lk(imp);
     if (imp->mode != MapMode::LINKED) [[likely]] {
         return imp->put(k, v);
     }
@@ -6919,14 +7351,14 @@ static void map_put_all(McjObj* self, McjObj* other, bool evict, bool raw_src) {
             McjGcKeep _ko(om);
             size_t est = 0;
             {
-                std::unique_lock<std::recursive_mutex> olk(om->impl->mu, std::defer_lock);
+                MapSyncLock olk(om->impl, false);
                 if (om->impl->synchronized_ops) olk.lock();
                 est = om->impl->size();
             }
             GcObjBuf snap;
             if (est > 0u) snap.reserve_exact(est * 2u);
             {
-                std::unique_lock<std::recursive_mutex> olk(om->impl->mu, std::defer_lock);
+                MapSyncLock olk(om->impl, false);
                 if (om->impl->synchronized_ops) olk.lock();
                 size_t n = om->impl->size();
                 if (n * 2u > snap.capacity()) snap.reserve_exact(n * 2u);
@@ -7113,21 +7545,21 @@ McjObj* rt_Map_computeIfAbsent(McjObj* self, McjObj* k, McjObj* fn) {
     if (m->impl->is_concurrent) {
         if (!m->impl->allow_null_key && !k) mcj_throw_npe();
         {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             McjObj* cur = m->impl->get_val(k);
             if (cur != nullptr) return cur;
         }
         ConcurrentKeyGuard kg(m->impl, k);
         {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             McjObj* cur = m->impl->get_val(k);
             if (cur != nullptr) return cur;
         }
         McjObj* nv = fn->j_apply(k);
         if (nv != nullptr) {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             McjObj* prev = m->impl->put(k, nv, nullptr, /*only_if_absent_or_null=*/true);
             if (prev != nullptr) return prev;
@@ -7162,13 +7594,13 @@ McjObj* rt_Map_merge(McjObj* self, McjObj* k, McjObj* v, McjObj* fn) {
         ConcurrentKeyGuard kg(m->impl, k);
         McjObj* old = nullptr;
         {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             old = m->impl->put(k, v, nullptr, /*only_if_absent_or_null=*/true);
             if (!old) return v;
         }
         McjObj* nv = fn->j_biApply(old, v);
-        std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+        MapSyncLock lk(m->impl, false);
         if (m->impl->synchronized_ops) lk.lock();
         if (!nv) m->impl->remove_key(k);
         else m->impl->put(k, nv);
@@ -7201,14 +7633,14 @@ void rt_Map_forEach(McjObj* self, McjObj* bi_consumer) {
     if (m->impl->is_concurrent) {
         size_t est = 0;
         {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             est = m->impl->size();
         }
         GcObjBuf snap;
         if (est > 0u) snap.reserve_exact(est * 2u);
         {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             size_t n = m->impl->size();
             if (n * 2u > snap.capacity()) snap.reserve_exact(n * 2u);
@@ -7254,7 +7686,7 @@ McjObj* rt_Map_keySet(McjObj* self) {
         }
         return out;
     }
-    return mcj_alloc<McjMapKeySetObj>(m);
+    return mcj_alloc_map_view_fast<McjMapKeySetObj>(m);
 }
 McjObj* rt_Map_values(McjObj* self) {
     mcj_check_null(self);
@@ -7276,13 +7708,13 @@ McjObj* rt_Map_values(McjObj* self) {
         }
         return out;
     }
-    return mcj_alloc<McjMapValuesObj>(m);
+    return mcj_alloc_map_view_fast<McjMapValuesObj>(m);
 }
 McjObj* rt_Map_entrySet(McjObj* self) {
     mcj_check_null(self);
     auto* m = as_map_base(self);
     if (!m) return dyn_map_call0(self, "entrySet", "()Ljava/util/Set;").r;
-    return mcj_alloc<McjMapEntrySetObj>(m);
+    return mcj_alloc_map_view_fast<McjMapEntrySetObj>(m);
 }
 McjObj* rt_Map_firstKey(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
@@ -7787,7 +8219,7 @@ McjObj* rt_Collection_descendingIterator(McjObj* self) {
         McjGcKeep _kvit(vit);
         uint32_t mod = 0;
         {
-            std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
+            MapSyncLock lk(s->backing->impl, false);
             if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
             size_t n = s->backing->impl->size();
             if (n > 0u) vit->snapshot.reserve_exact(n);
@@ -10504,13 +10936,13 @@ McjObj* rt_Map_computeIfPresent(McjObj* self, McjObj* k, McjObj* fn) {
         ConcurrentKeyGuard kg(m->impl, k);
         McjObj* old = nullptr;
         {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             old = m->impl->get_val(k);
             if (old == nullptr) return nullptr;
         }
         McjObj* nv = fn->j_biApply(k, old);
-        std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+        MapSyncLock lk(m->impl, false);
         if (m->impl->synchronized_ops) lk.lock();
         if (nv != nullptr) {
             m->impl->put(k, nv);
@@ -10519,7 +10951,7 @@ McjObj* rt_Map_computeIfPresent(McjObj* self, McjObj* k, McjObj* fn) {
         m->impl->remove_key(k);
         return nullptr;
     }
-    std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+    MapSyncLock lk(m->impl, false);
     if (m->impl->synchronized_ops) lk.lock();
     McjObj* old = m->impl->get_val(k);
     if (old == nullptr) return nullptr;
@@ -10555,12 +10987,12 @@ McjObj* rt_Map_compute(McjObj* self, McjObj* k, McjObj* fn) {
         McjObj* old = nullptr;
         bool present = false;
         {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             old = m->impl->get_val(k, &present);
         }
         McjObj* nv = fn->j_biApply(k, old);
-        std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+        MapSyncLock lk(m->impl, false);
         if (m->impl->synchronized_ops) lk.lock();
         if (nv == nullptr) {
             if (present || m->impl->contains_key(k)) m->impl->remove_key(k);
@@ -10569,7 +11001,7 @@ McjObj* rt_Map_compute(McjObj* self, McjObj* k, McjObj* fn) {
         m->impl->put(k, nv);
         return nv;
     }
-    std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+    MapSyncLock lk(m->impl, false);
     if (m->impl->synchronized_ops) lk.lock();
     bool present = false;
     McjObj* old = m->impl->get_val(k, &present);
@@ -10600,14 +11032,14 @@ void rt_Map_replaceAll(McjObj* self, McjObj* fn) {
     if (m->impl->is_concurrent) {
         size_t est = 0;
         {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             est = m->impl->size();
         }
         GcObjBuf snap;
         if (est > 0u) snap.reserve_exact(est * 2u);
         {
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             size_t n = m->impl->size();
             if (n * 2u > snap.capacity()) snap.reserve_exact(n * 2u);
@@ -10620,13 +11052,13 @@ void rt_Map_replaceAll(McjObj* self, McjObj* fn) {
         for (size_t i = 0; i + 1 < snap.size(); i += 2) {
             McjObj* nv = fn->j_biApply(snap[i], snap[i + 1]);
             if (!m->impl->allow_null_val && !nv) mcj_throw_npe();
-            std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+            MapSyncLock lk(m->impl, false);
             if (m->impl->synchronized_ops) lk.lock();
             m->impl->set_existing(snap[i], nv);
         }
         return;
     }
-    std::unique_lock<std::recursive_mutex> lk(m->impl->mu, std::defer_lock);
+    MapSyncLock lk(m->impl, false);
     if (m->impl->synchronized_ops) lk.lock();
     m->impl->for_each_kv_mut([&](McjObj* k, McjObj*& v) {
         McjObj* nv = fn->j_biApply(k, v);
@@ -10776,10 +11208,27 @@ int32_t rt_Collections_replaceAll(McjObj* list, McjObj* old_v, McjObj* new_v) {
 McjObj* rt_Collections_asLifoQueue(McjObj* deque) {
     return mcj_alloc<McjLifoQueueObj>(mcj_check_null(deque));
 }
+[[gnu::noinline, gnu::cold]] static void rt_Collections_newSetFromMap_check_slow(McjMapBase* m) {
+    McjGcKeep _km(m);
+    McjMapImpl* imp = m->impl;
+    MapSyncLock lk(imp, false);
+    if (imp->synchronized_ops) lk.lock();
+    if (!imp->empty()) mcj_throw_iae("Map is non-empty");
+}
 McjObj* rt_Collections_newSetFromMap(McjObj* map) {
-    auto* m = static_cast<McjMapBase*>(mcj_check_null(map));
-    if (!m->impl->empty()) mcj_throw_iae("Map is non-empty");
-    return mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_Set, m);
+    if (!map) [[unlikely]] mcj_throw_npe();
+    auto* m = static_cast<McjMapBase*>(map);
+    const McjMapImpl* imp = m->impl;
+    if (imp->mode == MapMode::IDENTITY) {
+        if (__atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE) != 0u) [[unlikely]] {
+            rt_Collections_newSetFromMap_check_slow(m);
+        }
+    } else if (imp->is_flat() && !imp->is_concurrent && !imp->synchronized_ops) [[likely]] {
+        if (imp->flat_len != 0u) [[unlikely]] mcj_throw_iae("Map is non-empty");
+    } else {
+        rt_Collections_newSetFromMap_check_slow(m);
+    }
+    return mcj_alloc_set_fast(&MCJ_CLS_java_util_Set, m);
 }
 
 McjObj* rt_Base64_getMimeEncoder_IB(int32_t line_len, McjObj* line_sep) {
