@@ -1425,6 +1425,7 @@ void AotContext::build_dispatch_tables() {
     vdisp_list_.assign(vdisp_keys_.begin(), vdisp_keys_.end());
     if (opts.flat_vtable && !is_plugin()) plan_flat_tables();
     if (opts.subtype_bitmap && !is_plugin()) build_subtype_bitmap();
+    analyze_clinit_noop();
     if (opts.nothrow_frame) analyze_nothrow();
 }
 
@@ -1496,65 +1497,238 @@ void AotContext::build_subtype_bitmap() {
     }
 }
 
-// A deliberately small proof language: straight-line numeric operations,
-// resolved `this` fields, and zero-argument calls on the same `this` to
-// previously proven methods. Reject even potentially throwing paths, all
-// class initialization, native calls, monitors, handler edges and recursion.
+bool AotContext::is_pure_nothrow_static_builtin(std::string_view owner, std::string_view name,
+                                                std::string_view /*desc*/) {
+    if (owner == "java/lang/System") return name == "identityHashCode";
+    if (owner == "java/lang/Math" || owner == "java/lang/StrictMath") {
+        return name == "min" || name == "max" || name == "abs" || name == "signum" ||
+               name == "copySign" || name == "floor" || name == "ceil" || name == "rint";
+    }
+    if (owner == "java/lang/Integer" || owner == "java/lang/Long") {
+        return name == "numberOfLeadingZeros" || name == "numberOfTrailingZeros" ||
+               name == "bitCount" || name == "highestOneBit" || name == "lowestOneBit" ||
+               name == "rotateLeft" || name == "rotateRight" || name == "reverse" ||
+               name == "reverseBytes" || name == "signum" || name == "compare" ||
+               name == "compareUnsigned" || name == "hashCode";
+    }
+    if (owner == "java/lang/Float") {
+        return name == "floatToIntBits" || name == "floatToRawIntBits" ||
+               name == "intBitsToFloat" || name == "isNaN" || name == "isInfinite" ||
+               name == "isFinite" || name == "compare" || name == "hashCode";
+    }
+    if (owner == "java/lang/Double") {
+        return name == "doubleToLongBits" || name == "doubleToRawLongBits" ||
+               name == "longBitsToDouble" || name == "isNaN" || name == "isInfinite" ||
+               name == "isFinite" || name == "compare" || name == "hashCode";
+    }
+    return false;
+}
+
+void AotContext::analyze_clinit_noop() {
+    clinit_noop_.clear();
+    if (is_plugin() || open_world) return;
+    std::unordered_map<std::string, bool> memo;
+    std::unordered_set<std::string> visiting;
+    std::function<bool(const std::string&)> is_noop = [&](const std::string& name) -> bool {
+        if (auto it = memo.find(name); it != memo.end()) return it->second;
+        const ParsedClass* c = find_class(name);
+        if (!c) return true;
+        if (!visiting.insert(name).second) return false;
+        bool ok = true;
+        for (const auto& m : c->methods) {
+            if (m.name == "<clinit>" && m.descriptor == "()V" && is_method_compiled(*c, m)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && !(c->access_flags & ACC_INTERFACE)) {
+            if (!c->super_name.empty() && find_class(c->super_name) && !is_noop(c->super_name)) {
+                ok = false;
+            }
+            if (ok) {
+                for (const auto& def_if : default_method_superinterfaces(*c)) {
+                    if (!is_noop(def_if)) { ok = false; break; }
+                }
+            }
+        }
+        visiting.erase(name);
+        memo[name] = ok;
+        return ok;
+    };
+    for (const auto* c : topo_order_) {
+        if (is_noop(c->name)) clinit_noop_.insert(c->name);
+    }
+}
+
+// Conservative non-throwing proof via least fixed point (cycles are never trusted,
+// so recursive methods always retain McjStackFrame for StackOverflowError checks).
 // McjStackFrame is a diagnostic chain; STW scans native stacks separately.
 void AotContext::analyze_nothrow() {
     struct Candidate { const ParsedMethod* method; std::vector<const ParsedMethod*> dependencies; };
     std::vector<Candidate> pending;
-    for (const auto* cls : topo_order_) for (const auto& m : cls->methods) {
-        if (!m.has_code || m.code.bytecode.empty() || !m.code.exceptions.empty() ||
-            (m.access_flags & (ACC_SYNCHRONIZED | ACC_NATIVE)) || m.name == "<clinit>" ||
-            !is_method_compiled(*cls, m)) continue;
-        const auto& bc = m.code.bytecode;
-        Candidate candidate{&m, {}};
-        bool safe = true;
-        uint8_t prev = 0;
-        for (size_t pc = 0; safe && pc < bc.size();) {
-            size_t len = aot_jvm_insn_len(bc, pc);
-            if (!len || pc + len > bc.size()) { safe = false; break; }
-            uint8_t op = bc[pc];
-            bool on_this = !(m.access_flags & ACC_STATIC) && prev == 0x2a;
-            // No stores (including overwriting local 0), no branch targets.
-            if (op <= 0x11 || (op >= 0x15 && op <= 0x2d) ||
-                (op >= 0x57 && op <= 0x83 && op != 0x6c && op != 0x6d && op != 0x70 && op != 0x71) ||
-                (op >= 0x85 && op <= 0x98) || (op >= 0xac && op <= 0xb1)) {
-                // Pure loads, constants, stack operations, arithmetic and returns.
-            } else if (op >= 0x12 && op <= 0x14) {
-                size_t idx = op == 0x12 ? bc[pc + 1] : (bc[pc + 1] << 8) | bc[pc + 2];
-                safe = idx < cls->cp.size() && cls->cp[idx].tag >= CP_INTEGER && cls->cp[idx].tag <= CP_DOUBLE;
-            } else if (on_this && (op == 0xb4 || op == 0xb6 || op == 0xb7 || op == 0xb9)) {
-                auto ref = cls->cp_member_ref((bc[pc+1] << 8) | bc[pc+2]);
-                if (op == 0xb4) {
-                    std::string resolved;
-                    safe = resolve_field(ref.owner, ref.name, ref.desc, false, resolved);
-                } else {
-                    if (!ref.desc.starts_with("()")) { safe = false; break; }
-                    const ParsedClass* target = op == 0xb7
-                        ? resolve_special_impl(*cls, ref.owner, ref.name, ref.desc)
-                        : find_private_method_owner(ref.owner, ref.name, ref.desc);
-                    if (!target && op != 0xb7) {
-                        auto targets = virtual_targets(ref.owner, ref.name, ref.desc);
-                        if (!targets.secondary && !targets.guard_cid) target = targets.primary;
-                    }
-                    safe = false;
-                    if (target) for (const auto& called : target->methods) {
-                        if (called.name == ref.name && called.descriptor == ref.desc) {
-                            candidate.dependencies.push_back(&called);
-                            safe = true;
-                            break;
-                        }
+    auto rd_s16 = [](const std::vector<uint8_t>& b, size_t p) -> int32_t {
+        return static_cast<int16_t>((uint16_t(b[p]) << 8) | b[p + 1]);
+    };
+    auto rd_s32 = [](const std::vector<uint8_t>& b, size_t p) -> int32_t {
+        return static_cast<int32_t>((uint32_t(b[p]) << 24) | (uint32_t(b[p + 1]) << 16) |
+                                    (uint32_t(b[p + 2]) << 8) | b[p + 3]);
+    };
+    auto is_pure_push = [](const ParsedClass& cls, const std::vector<uint8_t>& bc, size_t p) -> bool {
+        uint8_t op = bc[p];
+        if ((op >= 0x01 && op <= 0x11) || (op >= 0x15 && op <= 0x2d)) return true;
+        if (op >= 0x12 && op <= 0x14) {
+            size_t idx = op == 0x12 ? bc[p + 1] : ((size_t(bc[p + 1]) << 8) | bc[p + 2]);
+            return idx < cls.cp.size() && cls.cp[idx].tag >= CP_INTEGER && cls.cp[idx].tag <= CP_DOUBLE;
+        }
+        return false;
+    };
+    for (const auto* cls : topo_order_) {
+        const bool is_iface = (cls->access_flags & ACC_INTERFACE) != 0;
+        for (const auto& m : cls->methods) {
+            if (!m.has_code || m.code.bytecode.empty() || !m.code.exceptions.empty() ||
+                (m.access_flags & (ACC_SYNCHRONIZED | ACC_NATIVE)) || m.name == "<clinit>" ||
+                !is_method_compiled(*cls, m)) continue;
+            const auto& bc = m.code.bytecode;
+            const bool is_static = (m.access_flags & ACC_STATIC) != 0;
+
+            // Collect branch targets and detect any write to local 0 (`this`).
+            std::vector<uint8_t> is_target(bc.size(), 0);
+            bool writes_local0 = false;
+            bool malformed = false;
+            for (size_t pc = 0; pc < bc.size();) {
+                size_t len = aot_jvm_insn_len(bc, pc);
+                if (!len || pc + len > bc.size()) { malformed = true; break; }
+                uint8_t op = bc[pc];
+                auto mark_rel = [&](int32_t off) {
+                    int64_t t = static_cast<int64_t>(pc) + off;
+                    if (t >= 0 && static_cast<size_t>(t) < bc.size()) is_target[static_cast<size_t>(t)] = 1;
+                };
+                if ((op >= 0x99 && op <= 0xa7) || op == 0xc6 || op == 0xc7) {
+                    mark_rel(rd_s16(bc, pc + 1));
+                } else if (op == 0xc8) {
+                    mark_rel(rd_s32(bc, pc + 1));
+                } else if (op == 0xaa) {
+                    size_t p = (pc + 4) & ~size_t(3);
+                    if (p + 12 > bc.size()) { malformed = true; break; }
+                    mark_rel(rd_s32(bc, p));
+                    int32_t lo = rd_s32(bc, p + 4), hi = rd_s32(bc, p + 8);
+                    int64_t cnt = (hi >= lo) ? (int64_t(hi) - int64_t(lo) + 1) : 0;
+                    if (p + 12 + size_t(cnt) * 4 > bc.size()) { malformed = true; break; }
+                    for (int64_t k = 0; k < cnt; ++k) mark_rel(rd_s32(bc, p + 12 + size_t(k) * 4));
+                } else if (op == 0xab) {
+                    size_t p = (pc + 4) & ~size_t(3);
+                    if (p + 8 > bc.size()) { malformed = true; break; }
+                    mark_rel(rd_s32(bc, p));
+                    int32_t np = rd_s32(bc, p + 4);
+                    if (np < 0 || p + 8 + size_t(np) * 8 > bc.size()) { malformed = true; break; }
+                    for (int32_t k = 0; k < np; ++k) mark_rel(rd_s32(bc, p + 8 + size_t(k) * 8 + 4));
+                } else if (!is_static) {
+                    if ((op >= 0x36 && op <= 0x3a && bc[pc + 1] == 0) ||
+                        op == 0x3b || op == 0x3f || op == 0x43 || op == 0x47 || op == 0x4b ||
+                        (op == 0x84 && bc[pc + 1] == 0)) {
+                        writes_local0 = true;
+                    } else if (op == 0xc4 && len >= 4) {
+                        uint8_t sub = bc[pc + 1];
+                        uint16_t idx = (uint16_t(bc[pc + 2]) << 8) | bc[pc + 3];
+                        if (idx == 0 && ((sub >= 0x36 && sub <= 0x3a) || sub == 0x84)) writes_local0 = true;
                     }
                 }
-            } else safe = false;
-            prev = op;
-            pc += len;
+                pc += len;
+            }
+            if (malformed) continue;
+
+            Candidate candidate{&m, {}};
+            bool safe = true;
+            uint8_t prev = 0, prev2 = 0;
+            size_t prev_pc = 0;
+            for (size_t pc = 0; safe && pc < bc.size();) {
+                size_t len = aot_jvm_insn_len(bc, pc);
+                uint8_t op = bc[pc];
+                bool on_this = !is_static && !writes_local0 && prev == 0x2a && !is_target[pc];
+                bool putfield_this = !is_static && !writes_local0 && prev2 == 0x2a &&
+                                     !is_target[pc] && !is_target[prev_pc] && is_pure_push(*cls, bc, prev_pc);
+                if (op <= 0x11 || (op >= 0x15 && op <= 0x2d) || (op >= 0x36 && op <= 0x4e) ||
+                    (op >= 0x57 && op <= 0x84 && op != 0x6c && op != 0x6d && op != 0x70 && op != 0x71) ||
+                    (op >= 0x85 && op <= 0xa7) || op == 0xaa || op == 0xab ||
+                    (op >= 0xac && op <= 0xb1) || op == 0xc6 || op == 0xc7 || op == 0xc8) {
+                    // Pure loads/stores, constants, stack ops, non-div arithmetic, branches, returns.
+                } else if (op == 0xc4) {
+                    uint8_t sub = bc[pc + 1];
+                    safe = (sub >= 0x15 && sub <= 0x19) || (sub >= 0x36 && sub <= 0x3a) || sub == 0x84;
+                } else if (op >= 0x12 && op <= 0x14) {
+                    size_t idx = op == 0x12 ? bc[pc + 1] : ((size_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                    safe = idx < cls->cp.size() && cls->cp[idx].tag >= CP_INTEGER && cls->cp[idx].tag <= CP_DOUBLE;
+                } else if (op == 0xc1) {
+                    std::string cn = cls->cp_class((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                    safe = !open_world && find_class(cn) != nullptr;
+                } else if (op == 0xb2 || op == 0xb3) {
+                    auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                    std::string resolved;
+                    safe = resolve_field(ref.owner, ref.name, ref.desc, true, resolved) &&
+                           (clinit_is_noop(resolved) || (!is_static && !is_iface && resolved == cls->name));
+                } else if (op == 0xb4 && on_this) {
+                    auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                    std::string resolved;
+                    safe = resolve_field(ref.owner, ref.name, ref.desc, false, resolved);
+                } else if (op == 0xb5 && putfield_this) {
+                    auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                    std::string resolved;
+                    safe = resolve_field(ref.owner, ref.name, ref.desc, false, resolved);
+                } else if (op == 0xb8) {
+                    auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                    if (const ParsedClass* target = resolve_static_impl(ref.owner, ref.name, ref.desc)) {
+                        safe = false;
+                        if (clinit_is_noop(target->name) || (!is_static && !is_iface && target->name == cls->name)) {
+                            for (const auto& called : target->methods) {
+                                if (called.name == ref.name && called.descriptor == ref.desc) {
+                                    candidate.dependencies.push_back(&called);
+                                    safe = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (find_builtin_method(ref.owner, ref.name, ref.desc, true, false) &&
+                               is_pure_nothrow_static_builtin(ref.owner, ref.name, ref.desc)) {
+                        safe = true;
+                    } else {
+                        safe = false;
+                    }
+                } else if (on_this && (op == 0xb6 || op == 0xb7 || op == 0xb9)) {
+                    auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
+                    if (op == 0xb7 && ref.owner == "java/lang/Object" &&
+                        ref.name == "<init>" && ref.desc == "()V") {
+                        safe = true;
+                    } else if (!ref.desc.starts_with("()")) {
+                        safe = false;
+                    } else {
+                        const ParsedClass* target = op == 0xb7
+                            ? resolve_special_impl(*cls, ref.owner, ref.name, ref.desc)
+                            : find_private_method_owner(ref.owner, ref.name, ref.desc);
+                        if (!target && op != 0xb7) {
+                            auto targets = virtual_targets(ref.owner, ref.name, ref.desc);
+                            if (!targets.secondary && !targets.guard_cid) target = targets.primary;
+                        }
+                        safe = false;
+                        if (target) for (const auto& called : target->methods) {
+                            if (called.name == ref.name && called.descriptor == ref.desc) {
+                                candidate.dependencies.push_back(&called);
+                                safe = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    safe = false;
+                }
+                prev2 = prev;
+                prev = op;
+                prev_pc = pc;
+                pc += len;
+            }
+            if (!safe) continue;
+            if (candidate.dependencies.empty()) nothrow_.insert(&m);
+            else pending.push_back(std::move(candidate));
         }
-        if (!safe) continue;
-        if (candidate.dependencies.empty()) nothrow_.insert(&m);
-        else pending.push_back(std::move(candidate));
     }
     // Least fixed point: cycles never become trusted by assuming themselves.
     size_t previous;

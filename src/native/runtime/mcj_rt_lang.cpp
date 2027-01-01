@@ -484,17 +484,30 @@ int32_t McjString::j_hashCode() {
 
 int32_t McjString::j_compareTo(McjObj* other) {
     mcj_check_null(other);
+    if (this == other) return 0;
     if (other->klass->cls_id != MCJ_CID_STRING) {
         mcj_throw_class_cast(other->klass, &MCJ_CLS_java_lang_String);
     }
     const auto& o = static_cast<McjString*>(other)->data;
-    size_t lim = std::min(data.size(), o.size());
-    for (size_t i = 0; i < lim; ++i) {
-        uint16_t c1 = static_cast<uint16_t>(data[i]);
-        uint16_t c2 = static_cast<uint16_t>(o[i]);
+    const size_t n1 = data.size();
+    const size_t n2 = o.size();
+    const size_t lim = std::min(n1, n2);
+    const char16_t* p1 = data.data();
+    const char16_t* p2 = o.data();
+    size_t i = 0;
+    while (i + 4u <= lim) {
+        uint64_t w1, w2;
+        std::memcpy(&w1, p1 + i, sizeof(w1));
+        std::memcpy(&w2, p2 + i, sizeof(w2));
+        if (w1 != w2) break;
+        i += 4u;
+    }
+    for (; i < lim; ++i) {
+        uint16_t c1 = static_cast<uint16_t>(p1[i]);
+        uint16_t c2 = static_cast<uint16_t>(p2[i]);
         if (c1 != c2) return static_cast<int32_t>(c1) - static_cast<int32_t>(c2);
     }
-    return static_cast<int32_t>(data.size()) - static_cast<int32_t>(o.size());
+    return static_cast<int32_t>(n1) - static_cast<int32_t>(n2);
 }
 
 uint16_t McjString::j_charSequenceCharAt(int32_t idx) {

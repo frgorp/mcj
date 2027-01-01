@@ -44,6 +44,23 @@ std::string field_layout_key(const std::string& owner, const std::string& name, 
     return owner + "#" + name + "#" + desc;
 }
 
+void emit_clinit_if_needed(LlvmTuEmitter& em, const AotContext& ctx,
+                           const std::string& cls_name, const std::string& unwind_lpad) {
+    if (ctx.clinit_is_noop(cls_name)) return;
+    std::string cln = aot_clinit_name(cls_name);
+    em.decl_fn(cln, "void", "");
+    llvm_emit_call(em, "void", cln, "", unwind_lpad);
+}
+
+bool is_compiled_method_nothrow(const AotContext& ctx, const ParsedClass& impl,
+                                std::string_view name, std::string_view desc) {
+    if (!ctx.opts.nothrow_frame) return false;
+    for (const auto& m : impl.methods) {
+        if (m.name == name && m.descriptor == desc) return ctx.nothrow_method(m);
+    }
+    return false;
+}
+
 bool opcode_can_throw(uint8_t op) {
     if (op >= 0x2E && op <= 0x35) return true;
     if (op >= 0x4F && op <= 0x56) return true;
@@ -711,7 +728,11 @@ void LlvmTuEmitter::decl_fn(const std::string& name, const std::string& ret_ty,
                             const std::string& params_ty, bool is_vararg,
                             bool is_noreturn, bool is_nounwind) {
     auto it = fn_decls_.find(name);
-    if (it != fn_decls_.end()) return;
+    if (it != fn_decls_.end()) {
+        if (is_nounwind) it->second.is_nounwind = true;
+        if (is_noreturn) it->second.is_noreturn = true;
+        return;
+    }
     fn_decls_[name] = {ret_ty, params_ty, is_vararg, is_noreturn, is_nounwind};
 }
 
@@ -1033,9 +1054,7 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
     if (is_ctor) {
         std::string obj_reg;
         if (const auto* cl = lay.find_class_layout(owner)) {
-            std::string cln = aot_clinit_name(owner);
-            em.decl_fn(cln, "void", "");
-            llvm_emit_call(em, "void", cln, "", unwind_lpad);
+            emit_clinit_if_needed(em, ctx, owner, unwind_lpad);
             std::string ci = llvm_emit_ci_ptr(em, ctx, owner, unwind_lpad);
             obj_reg = emit_new_subobj_call(em, ci, cl->base_kind, cl->total_size, unwind_lpad);
         } else if (const auto* bc = ctx.find_builtin_class(owner); bc && !bc->alloc_fn.empty()) {
@@ -1082,12 +1101,11 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
 
     if (is_static) {
         if (const ParsedClass* impl = ctx.resolve_static_impl(owner, name, desc)) {
-            std::string cln = aot_clinit_name(impl->name);
-            em.decl_fn(cln, "void", "");
-            llvm_emit_call(em, "void", cln, "", unwind_lpad);
+            emit_clinit_if_needed(em, ctx, impl->name, unwind_lpad);
             std::string fn = aot_fn_name(impl->name, name, desc);
-            em.decl_fn(fn, ret_ty, llvm_params_sig(mp, false));
-            return finish_ret(llvm_emit_call(em, ret_ty, fn, build_args("", 0), unwind_lpad));
+            bool nw = is_compiled_method_nothrow(ctx, *impl, name, desc);
+            em.decl_fn(fn, ret_ty, llvm_params_sig(mp, false), false, false, nw);
+            return finish_ret(llvm_emit_call(em, ret_ty, fn, build_args("", 0), unwind_lpad, false, nw));
         }
         if (const auto* bm = ctx.find_builtin_method(owner, name, desc, true, false)) {
             em.decl_fn(bm->cpp_fn, ret_ty, llvm_params_sig(mp, false));
@@ -1240,7 +1258,8 @@ bool emit_class_test(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutT
 bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
                          const ParsedClass& caller_cls,
                          uint8_t op, int sp, const std::string& o, const std::string& n,
-                         const std::string& dc, const std::string& unwind_lpad) {
+                         const std::string& dc, const std::string& unwind_lpad,
+                         bool is_caller_static, bool is_caller_iface) {
     auto mp = parse_method_param_descs(dc);
     std::string ret = parse_method_return_desc(dc);
     std::string ret_ty = llvm_type_for_desc(ret);
@@ -1307,17 +1326,19 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     // 1. invokestatic
     if (is_static) {
         if (const ParsedClass* impl = ctx.resolve_static_impl(o, n, dc)) {
-            std::string cln = aot_clinit_name(impl->name);
-            em.decl_fn(cln, "void", "");
-            llvm_emit_call(em, "void", cln, "", unwind_lpad);
+            if (is_caller_static || is_caller_iface || impl->name != caller_cls.name) {
+                emit_clinit_if_needed(em, ctx, impl->name, unwind_lpad);
+            }
             std::string fn = aot_fn_name(impl->name, n, dc);
-            em.decl_fn(fn, ret_ty, llvm_params_sig(mp, false));
-            store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(false, false), unwind_lpad));
+            bool nw = is_compiled_method_nothrow(ctx, *impl, n, dc);
+            em.decl_fn(fn, ret_ty, llvm_params_sig(mp, false), false, false, nw);
+            store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(false, false), unwind_lpad, false, nw));
             return false;
         }
         if (const auto* bm = ctx.find_builtin_method(o, n, dc, true, false)) {
-            em.decl_fn(bm->cpp_fn, ret_ty, llvm_params_sig(mp, false));
-            store_ret(llvm_emit_call(em, ret_ty, bm->cpp_fn, load_args_ir(false, false), unwind_lpad));
+            bool nw = AotContext::is_pure_nothrow_static_builtin(o, n, dc);
+            em.decl_fn(bm->cpp_fn, ret_ty, llvm_params_sig(mp, false), false, false, nw);
+            store_ret(llvm_emit_call(em, ret_ty, bm->cpp_fn, load_args_ir(false, false), unwind_lpad, false, nw));
             return false;
         }
         std::string ms = em.intern_cstr(o + "." + n + dc);
@@ -1330,8 +1351,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     if (op == 0xB7) {
         if (const ParsedClass* impl = ctx.resolve_special_impl(caller_cls, o, n, dc)) {
             std::string fn = aot_fn_name(impl->name, n, dc);
-            em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true));
-            store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(true, true), unwind_lpad));
+            bool nw = is_compiled_method_nothrow(ctx, *impl, n, dc);
+            em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true), false, false, nw);
+            store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(true, true), unwind_lpad, false, nw));
             return false;
         }
         if (const auto* bm = ctx.find_builtin_method(o, n, dc, false, n == "<init>")) {
@@ -1377,8 +1399,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     // 3. invokevirtual / invokeinterface
     if (const ParsedClass* priv_impl = ctx.find_private_method_owner(o, n, dc)) {
         std::string fn = aot_fn_name(priv_impl->name, n, dc);
-        em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true));
-        store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(true, true), unwind_lpad));
+        bool nw = is_compiled_method_nothrow(ctx, *priv_impl, n, dc);
+        em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true), false, false, nw);
+        store_ret(llvm_emit_call(em, ret_ty, fn, load_args_ir(true, true), unwind_lpad, false, nw));
         return false;
     }
 
@@ -1403,8 +1426,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
                 }
             }
             std::string fn = aot_fn_name(impl->name, n, dc);
-            em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true));
-            store_ret(llvm_emit_call(em, ret_ty, fn, args, unwind_lpad));
+            bool nw = is_compiled_method_nothrow(ctx, *impl, n, dc);
+            em.decl_fn(fn, ret_ty, llvm_params_sig(mp, true), false, false, nw);
+            store_ret(llvm_emit_call(em, ret_ty, fn, args, unwind_lpad, false, nw));
         };
         if (targets.guard_cid) {
             auto cid = emit_class_id(em, lay, recv), match = em.next_reg();
@@ -1939,9 +1963,7 @@ bool emit_llvm_condy_ldc(LlvmTuEmitter& em, const AotContext& ctx, const ParsedC
                 ? cls.cp_class(bm.args[0]) : desc_to_internal_type(desc);
             std::string fo;
             if (ctx.resolve_field(target_cls, name, desc, true, fo)) {
-                std::string cln = aot_clinit_name(fo);
-                em.decl_fn(cln, "void", "");
-                llvm_emit_call(em, "void", cln, "", unwind_lpad);
+                emit_clinit_if_needed(em, ctx, fo, unwind_lpad);
                 std::string sf = aot_sfield_name(fo, name, desc);
                 std::string ty = llvm_type_for_desc(desc);
                 em.decl_global(sf, ty, false);
@@ -2323,6 +2345,9 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         }
     }
     fn_hdr << ") uwtable";
+    if (safe && !has_frame && !is_sync && !has_ex && !is_native) {
+        fn_hdr << " nounwind";
+    }
     if (need_personality) {
         em.decl_fn("__gxx_personality_v0", "i32", "", /*is_vararg=*/true);
         fn_hdr << " personality ptr @__gxx_personality_v0";
@@ -2470,8 +2495,20 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         }
 
         uint8_t op = bc[pc];
-        std::string lp = opcode_can_throw(op) ? lpad_for_pc(pc) : "";
-        if (has_frame && opcode_can_throw(op)) {
+        bool can_throw_here = opcode_can_throw(op);
+        if (can_throw_here) {
+            if (op >= 0x12 && op <= 0x14) {
+                uint16_t idx = (op == 0x12) ? bc[pc + 1] : rd_u2(bc, pc + 1);
+                if (idx < cls.cp.size() && cls.cp[idx].tag >= CP_INTEGER && cls.cp[idx].tag <= CP_DOUBLE) {
+                    can_throw_here = false;
+                }
+            } else if (op == 0xC1 && !ctx.open_world) {
+                std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
+                if (ctx.find_class(cn) != nullptr) can_throw_here = false;
+            }
+        }
+        std::string lp = can_throw_here ? lpad_for_pc(pc) : "";
+        if (has_frame && can_throw_here) {
             em.body() << "  store i32 " << pc << ", ptr %__pc, align 4\n";
         }
 
@@ -2942,9 +2979,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     // this thread) before any instance method/<init> of cls executes. Keep
                     // <clinit> on interfaces (default methods on indirect superinterfaces/lambdas).
                     if (is_static || is_iface || fo != cls.name) {
-                        std::string cln = aot_clinit_name(fo);
-                        em.decl_fn(cln, "void", "");
-                        llvm_emit_call(em, "void", cln, "", lp);
+                        emit_clinit_if_needed(em, ctx, fo, lp);
                     }
                     std::string sf = aot_sfield_name(fo, n, dc);
                     std::string ty = llvm_type_for_desc(dc);
@@ -2970,9 +3005,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     // this thread) before any instance method/<init> of cls executes. Keep
                     // <clinit> on interfaces (default methods on indirect superinterfaces/lambdas).
                     if (is_static || is_iface || fo != cls.name) {
-                        std::string cln = aot_clinit_name(fo);
-                        em.decl_fn(cln, "void", "");
-                        llvm_emit_call(em, "void", cln, "", lp);
+                        emit_clinit_if_needed(em, ctx, fo, lp);
                     }
                     std::string sf = aot_sfield_name(fo, n, dc);
                     std::string ty = llvm_type_for_desc(dc);
@@ -3038,7 +3071,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             // Invocations
             case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                if (emit_llvm_invoke_op(em, ctx, lay, cls, op, sp, o, n, dc, lp)) block_terminated = true;
+                if (emit_llvm_invoke_op(em, ctx, lay, cls, op, sp, o, n, dc, lp, is_static, is_iface)) block_terminated = true;
                 break;
             }
             case 0xBA: {
@@ -3054,9 +3087,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string r;
                 if (const auto* cl = lay.find_class_layout(cn)) {
                     if (is_static || is_iface || cn != cls.name) {
-                        std::string cln = aot_clinit_name(cn);
-                        em.decl_fn(cln, "void", "");
-                        llvm_emit_call(em, "void", cln, "", lp);
+                        emit_clinit_if_needed(em, ctx, cn, lp);
                     }
                     std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
                     r = emit_new_subobj_call(em, ci, cl->base_kind, cl->total_size, lp);
@@ -3115,9 +3146,9 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string obj = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
                 std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
                 if (emit_class_test(em, ctx, lay, cn, obj, ci, S(sp - 1), false, lp)) break;
-                em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr");
+                em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr", false, false, true);
                 store_slot(em, S(sp - 1), "I",
-                           llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp));
+                           llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp, false, true));
                 break;
             }
             case 0xC2: { // monitorenter

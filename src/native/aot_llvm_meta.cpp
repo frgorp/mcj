@@ -398,45 +398,54 @@ void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const Ll
     std::string clinit_sym = aot_clinit_name(c->name);
     std::string ci_sym = aot_ci_name(c->name);
 
+    const bool clinit_noop = ctx.clinit_is_noop(c->name);
     em.mark_defined_global(st_sym);
-    em.body() << "@" << st_sym << " = global %McjClinitState zeroinitializer, align 8\n";
+    em.body() << "@" << st_sym << " = global %McjClinitState "
+              << (clinit_noop ? "{ i32 2, i64 0 }" : "zeroinitializer") << ", align 8\n";
 
-    em.mark_defined_fn(body_sym);
-    em.body() << "define internal void @" << body_sym << "() uwtable {\nentry:\n";
-    if (!(c->access_flags & ACC_INTERFACE) && !c->super_name.empty() && ctx.find_class(c->super_name)) {
-        std::string sup_cl = aot_clinit_name(c->super_name);
-        em.decl_fn(sup_cl, "void", "");
-        em.body() << "  call void @" << sup_cl << "()\n";
-    }
-    if (!(c->access_flags & ACC_INTERFACE)) {
-        for (const auto& def_if : ctx.default_method_superinterfaces(*c)) {
-            std::string if_cl = aot_clinit_name(def_if);
-            em.decl_fn(if_cl, "void", "");
-            em.body() << "  call void @" << if_cl << "()\n";
+    if (clinit_noop) {
+        em.mark_defined_fn(clinit_sym);
+        em.body() << "define void @" << clinit_sym << "() uwtable nounwind {\nentry:\n  ret void\n}\n\n";
+    } else {
+        em.mark_defined_fn(body_sym);
+        em.body() << "define internal void @" << body_sym << "() uwtable {\nentry:\n";
+        if (!(c->access_flags & ACC_INTERFACE) && !c->super_name.empty() && ctx.find_class(c->super_name) &&
+            !ctx.clinit_is_noop(c->super_name)) {
+            std::string sup_cl = aot_clinit_name(c->super_name);
+            em.decl_fn(sup_cl, "void", "");
+            em.body() << "  call void @" << sup_cl << "()\n";
         }
-    }
-    for (const auto& m : c->methods) {
-        if (m.name == "<clinit>" && m.descriptor == "()V" && ctx.is_method_compiled(*c, m)) {
-            std::string fn = aot_fn_name(c->name, m.name, m.descriptor);
-            em.decl_fn(fn, "void", "");
-            em.body() << "  call void @" << fn << "()\n";
-            break;
+        if (!(c->access_flags & ACC_INTERFACE)) {
+            for (const auto& def_if : ctx.default_method_superinterfaces(*c)) {
+                if (ctx.clinit_is_noop(def_if)) continue;
+                std::string if_cl = aot_clinit_name(def_if);
+                em.decl_fn(if_cl, "void", "");
+                em.body() << "  call void @" << if_cl << "()\n";
+            }
         }
-    }
-    em.body() << "  ret void\n}\n\n";
+        for (const auto& m : c->methods) {
+            if (m.name == "<clinit>" && m.descriptor == "()V" && ctx.is_method_compiled(*c, m)) {
+                std::string fn = aot_fn_name(c->name, m.name, m.descriptor);
+                em.decl_fn(fn, "void", "");
+                em.body() << "  call void @" << fn << "()\n";
+                break;
+            }
+        }
+        em.body() << "  ret void\n}\n\n";
 
-    em.mark_defined_fn(clinit_sym);
-    em.decl_fn("mcjc_clinit_exec_slow", "void", "ptr, ptr, ptr");
-    em.body() << "define void @" << clinit_sym << "() uwtable {\nentry:\n"
-              << "  %st = load atomic i32, ptr @" << st_sym << " acquire, align 4\n"
-              << "  %done = icmp eq i32 %st, 2\n"
-              << "  br i1 %done, label %r, label %slow" << em.cold_edge(false) << "\n"
-              << "r:\n"
-              << "  ret void\n"
-              << "slow:\n"
-              << "  call void @mcjc_clinit_exec_slow(ptr @" << st_sym << ", ptr @" << ci_sym
-              << ", ptr @" << body_sym << ")\n"
-              << "  ret void\n}\n\n";
+        em.mark_defined_fn(clinit_sym);
+        em.decl_fn("mcjc_clinit_exec_slow", "void", "ptr, ptr, ptr");
+        em.body() << "define void @" << clinit_sym << "() uwtable {\nentry:\n"
+                  << "  %st = load atomic i32, ptr @" << st_sym << " acquire, align 4\n"
+                  << "  %done = icmp eq i32 %st, 2\n"
+                  << "  br i1 %done, label %r, label %slow" << em.cold_edge(false) << "\n"
+                  << "r:\n"
+                  << "  ret void\n"
+                  << "slow:\n"
+                  << "  call void @mcjc_clinit_exec_slow(ptr @" << st_sym << ", ptr @" << ci_sym
+                  << ", ptr @" << body_sym << ")\n"
+                  << "  ret void\n}\n\n";
+    }
 
     // 3. McjObjHooks (all 49 slots: base_kind, ref_offsets, direct hooks, prim-func adapters, base hooks)
     std::array<std::string, HK_SLOT_COUNT> hook_slots;
@@ -1401,25 +1410,53 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         if (!cases.empty()) em.body() << "def:\n";
         if (ctx.dynamic_dispatch()) emit_dynamic_fallback(em, ctx, vk, params, rty);
         auto bms = ctx.find_all_builtin_virtuals(vk.name, vk.desc);
-        // Overloaded collection signatures (e.g. size, isEmpty) can require
-        // dozens of instanceof probes. Cache only successful builtin fallback
-        // selections. The key is the immutable class, never a Java object.
-        // Keep user-class dispatch independent of this cache.
-        const bool cache_builtin = ctx.opts.devirt && bms.size() >= (ctx.open_world ? 2 : 4);
+        // Overloaded builtin signatures (e.g. hasNext, get, size, iterator) otherwise
+        // probe mcj_is_assignable_from on every call and force callee-saved spills in the
+        // vdisp prologue. Cache winning (klass -> fn) pairs per thread and outline the
+        // miss probe into a noinline cold helper so the fast path stays 0-spill.
+        const bool only_object_bm = (bms.size() == 1 && bms[0]->owner == "java/lang/Object");
+        const bool cache_builtin = ctx.opts.devirt && !bms.empty() && !only_object_bm;
+        const bool outline_slow = cache_builtin;
+        std::string cache;
+        size_t cache_slots = 8;
         if (cache_builtin) {
             ctx.stats.cached_dispatchers.fetch_add(1, std::memory_order_relaxed);
-            std::string cache = "@.dispatch_cache." + std::to_string(vi);
-            em.add_module_global(cache + " = internal thread_local global [8 x {ptr, ptr}] zeroinitializer, align 8");
-            em.body() << "  %index = and i32 %cid, 7\n"
-                      << "  %entry_ptr = getelementptr inbounds [8 x {ptr, ptr}], ptr " << cache << ", i32 0, i32 %index\n"
+            cache_slots = (bms.size() >= 4) ? 8 : 4;
+            cache = "@.dispatch_cache." + std::to_string(vi);
+            em.add_module_global(cache + " = internal thread_local global [" +
+                                 std::to_string(cache_slots) + " x {ptr, ptr}] zeroinitializer, align 8");
+            em.body() << "  %index = and i32 %cid, " << (cache_slots - 1) << "\n"
+                      << "  %entry_ptr = getelementptr inbounds [" << cache_slots
+                      << " x {ptr, ptr}], ptr " << cache << ", i32 0, i32 %index\n"
                       << "  %fn_ptr = getelementptr inbounds {ptr, ptr}, ptr %entry_ptr, i32 0, i32 1\n"
                       << "  %cached_class = load ptr, ptr %entry_ptr, align 8\n"
                       << "  %hit = icmp eq ptr %klass, %cached_class\n"
-                      << "  br i1 %hit, label %cached, label %lookup\n"
+                      << "  br i1 %hit, label %cached, label %lookup" << em.cold_edge(false) << "\n"
                       << "cached:\n"
                       << "  %fn = load ptr, ptr %fn_ptr, align 8\n";
             emit_dispatch_tail(em, rty, "%fn", call_args);
             em.body() << "lookup:\n";
+        }
+        std::string slow_sym;
+        if (outline_slow) {
+            slow_sym = vd_sym + "__slow";
+            emit_dispatch_tail(em, rty, "@" + slow_sym, call_args);
+            em.body() << "}\n\n";
+            em.mark_defined_fn(slow_sym);
+            em.reset_regs();
+            em.body() << "define internal " << rty << " @" << slow_sym << "(ptr %self";
+            for (size_t i = 0; i < params.size(); ++i) {
+                em.body() << ", " << llvm_type_for_desc(params[i]) << " %a" << i;
+            }
+            em.body() << ") noinline cold uwtable {\nentry:\n"
+                      << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
+                      << "  %klass = load ptr, ptr %kp, align 8\n"
+                      << "  %cidp = getelementptr inbounds i8, ptr %klass, i64 " << lay.target().off_ci_cls_id << "\n"
+                      << "  %cid = load i32, ptr %cidp, align 4" << em.immutable_load() << "\n"
+                      << "  %index = and i32 %cid, " << (cache_slots - 1) << "\n"
+                      << "  %entry_ptr = getelementptr inbounds [" << cache_slots
+                      << " x {ptr, ptr}], ptr " << cache << ", i32 0, i32 %index\n"
+                      << "  %fn_ptr = getelementptr inbounds {ptr, ptr}, ptr %entry_ptr, i32 0, i32 1\n";
         }
         bool emitted_uncond = false;
         std::unordered_set<std::string> emitted_owners;
@@ -1427,6 +1464,10 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             if (!emitted_owners.insert(bm->owner).second) continue;
             em.decl_fn(bm->cpp_fn, rty, param_sig);
             if (bm->owner == "java/lang/Object") {
+                if (cache_builtin) {
+                    em.body() << "  store ptr @" << bm->cpp_fn << ", ptr %fn_ptr, align 8\n"
+                              << "  store ptr %klass, ptr %entry_ptr, align 8\n";
+                }
                 emit_dispatch_tail(em, rty, "@" + bm->cpp_fn, call_args);
                 emitted_uncond = true;
                 break;
@@ -1539,9 +1580,11 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
                     std::string en = anno_desc_to_internal_ll(v.s1);
                     std::string fo;
                     if (ctx.resolve_field(en, v.s2, v.s1, true, fo)) {
-                        std::string cln = aot_clinit_name(fo);
-                        em.decl_fn(cln, "void", "");
-                        em.body() << "  call void @" << cln << "()\n";
+                        if (!ctx.clinit_is_noop(fo)) {
+                            std::string cln = aot_clinit_name(fo);
+                            em.decl_fn(cln, "void", "");
+                            em.body() << "  call void @" << cln << "()\n";
+                        }
                         std::string sf = aot_sfield_name(fo, v.s2, v.s1);
                         em.decl_global(sf, "ptr", false);
                         std::string r = em.next_reg();

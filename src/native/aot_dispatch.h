@@ -180,6 +180,8 @@ public:
     size_t subtype_stride() const { return (topo_order_.size() + 7) / 8; }
     const std::vector<uint8_t>& subtype_bits() const { return subtype_bits_; }
     bool nothrow_method(const ParsedMethod& method) const { return nothrow_.contains(&method); }
+    bool clinit_is_noop(const std::string& cls_name) const { return clinit_noop_.contains(cls_name); }
+    static bool is_pure_nothrow_static_builtin(std::string_view owner, std::string_view name, std::string_view desc);
 
     const AotProgram& program() const { return program_; }
     const std::vector<const ParsedClass*>& topo_order() const { return topo_order_; }
@@ -329,7 +331,9 @@ private:
     std::vector<uint8_t> subtype_bits_;
     std::unordered_set<std::string> open_types_; // includes ancestors of exposed types
     std::unordered_set<const ParsedMethod*> nothrow_;
+    std::unordered_set<std::string> clinit_noop_;
     void build_subtype_bitmap();
+    void analyze_clinit_noop();
     void analyze_nothrow();
 
     std::unordered_map<std::string, BuiltinClassSpec> builtin_classes_;

@@ -691,6 +691,8 @@ struct GcGlobal {
     size_t large_bytes = 0;
     uintptr_t large_min = UINTPTR_MAX;
     uintptr_t large_max = 0;
+    GcLargeObj* large_cache_head = nullptr;
+    size_t large_cache_bytes = 0;
 
     MmapVec<McjObj*> pinned_roots;
     MmapVec<McjObj**> static_roots;
@@ -819,6 +821,70 @@ struct GcThreadAutoUnreg {
         mcj_gc_unregister_current_thread();
     }
 };
+
+constexpr size_t kMaxCachedLargeObjBytes = 16ULL * 1024ULL * 1024ULL;
+
+inline size_t gc_large_cache_cap(const GcGlobal& g) noexcept {
+    constexpr size_t kHardCap = 64ULL * 1024ULL * 1024ULL;
+    size_t q = g.arena_size / 4u;
+    return q < kHardCap ? q : kHardCap;
+}
+
+void gc_flush_large_cache(GcGlobal& g) noexcept {
+    GcLargeObj* list = nullptr;
+    {
+        std::lock_guard<std::mutex> hlk(g.heap_mu);
+        list = g.large_cache_head;
+        g.large_cache_head = nullptr;
+        g.large_cache_bytes = 0;
+    }
+    while (list) {
+        GcLargeObj* nxt = list->next;
+        ::munmap(list, list->map_size);
+        list = nxt;
+    }
+}
+
+// Pre-zero [sizeof(GcLargeObj), msz) without faulting untouched demand-paged tail
+// pages (e.g. sparse 256 KiB per-class scratch buffers). Resident pages are zeroed
+// in-place; non-resident pages receive MADV_DONTNEED (no-op on unfaulted PTEs, and
+// drops any swapped-out dirty pages so subsequent reads are guaranteed zero).
+bool gc_scrub_large_for_cache(GcLargeObj* lo, size_t msz) noexcept {
+#if defined(__linux__) && !defined(__ANDROID__)
+    static const size_t kPage = []() noexcept -> size_t {
+        long p = ::sysconf(_SC_PAGESIZE);
+        return (p > 0) ? static_cast<size_t>(p) : 4096u;
+    }();
+    if (kPage < sizeof(GcLargeObj) || (msz % kPage) != 0u) return false;
+    const size_t npages = msz / kPage;
+    if (npages == 0u || npages > 4096u) return false;
+    unsigned char vec[4096];
+    auto* base = reinterpret_cast<uint8_t*>(lo);
+    if (::mincore(base, msz, vec) != 0) return false;
+    size_t i = 0;
+    while (i < npages) {
+        const bool res = (vec[i] & 1u) != 0u;
+        size_t j = i + 1u;
+        while (j < npages && ((vec[j] & 1u) != 0u) == res) ++j;
+        if (res || i == 0u) {
+            size_t off = (i == 0u) ? sizeof(GcLargeObj) : (i * kPage);
+            size_t end = res ? (j * kPage) : kPage;
+            std::memset(base + off, 0, end - off);
+            if (!res && j > 1u) {
+                if (::madvise(base + kPage, (j - 1u) * kPage, MADV_DONTNEED) != 0) return false;
+            }
+        } else {
+            if (::madvise(base + i * kPage, (j - i) * kPage, MADV_DONTNEED) != 0) return false;
+        }
+        i = j;
+    }
+    return true;
+#else
+    (void)lo;
+    (void)msz;
+    return false;
+#endif
+}
 
 void gc_flush_slot_locked(GcGlobal& g, GcThreadSlot* slot, bool to_lists) {
     McjGcTlsFast* tls = slot->tls_ptr;
@@ -1298,11 +1364,13 @@ void gc_run_mark_worker(GcGlobal& g, GcMarkWorker& w) {
             }
             g.mark_lock.unlock();
         }
-        if (idle_spins < 256u) {
+        if (idle_spins < 4096u) {
             ++idle_spins;
             gc_cpu_relax_early();
-        } else {
+        } else if ((idle_spins++ & 63u) == 0u) {
             std::this_thread::yield();
+        } else {
+            gc_cpu_relax_early();
         }
     }
 }
@@ -1538,7 +1606,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         auto att_start = std::chrono::steady_clock::now();
         auto last_resig = att_start;
         auto last_safety_resig = att_start;
-        const int64_t budget_us = std::min<int64_t>(1500, 300 + static_cast<int64_t>(attempt) * 100);
+        const int64_t budget_us = std::min<int64_t>(3000, 1000 + static_cast<int64_t>(attempt) * 200);
         for (int spin = 0; ; ++spin) {
             size_t stopped = 0;
             bool any_deferred = false;
@@ -1983,13 +2051,39 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         }
     }
     flush_ready_slabs();
+    const size_t large_cache_cap = forced ? 0u : gc_large_cache_cap(g);
     for (size_t i = 0; i < g.pending_large_dtors.len; ++i) {
         GcLargeObj* dead_lo = g.pending_large_dtors.data[i];
         if (dead_lo->needs_dtor) {
             reinterpret_cast<McjObj*>(reinterpret_cast<uint8_t*>(dead_lo) + sizeof(GcLargeObj))->~McjObj();
         }
-        ::munmap(dead_lo, dead_lo->map_size);
+        size_t msz = dead_lo->map_size;
+        bool cached = false;
+        if (msz <= kMaxCachedLargeObjBytes && msz <= large_cache_cap) {
+            bool room = false;
+            {
+                std::lock_guard<std::mutex> hlk(g.heap_mu);
+                room = (g.large_cache_bytes + msz <= large_cache_cap);
+            }
+            if (room && gc_scrub_large_for_cache(dead_lo, msz)) {
+                dead_lo->magic = 0;
+                dead_lo->published = 0;
+                dead_lo->marked = 0;
+                dead_lo->draining = 0;
+                dead_lo->obj_size = 0;
+                std::lock_guard<std::mutex> hlk(g.heap_mu);
+                if (g.large_cache_bytes + msz <= large_cache_cap) {
+                    dead_lo->prev = nullptr;
+                    dead_lo->next = g.large_cache_head;
+                    g.large_cache_head = dead_lo;
+                    g.large_cache_bytes += msz;
+                    cached = true;
+                }
+            }
+        }
+        if (!cached) ::munmap(dead_lo, msz);
     }
+    if (forced) gc_flush_large_cache(g);
     g.pending_dtors.clear();
     g.pending_large_dtors.clear();
     auto t_dtor1 = std::chrono::steady_clock::now();
@@ -2005,6 +2099,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
     }
 
     // 12. Recycle drained slabs, grow if post-GC free headroom is tight, & release excess arenas.
+    bool flush_large_cache = false;
     {
         std::lock_guard<std::mutex> hlk(g.heap_mu);
         while (GcSlab* s = g.draining_slabs.pop_front()) {
@@ -2022,8 +2117,11 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
             gc_map_arena_locked(g, /*is_primary=*/false);
             free_headroom += g.arena_size;
         }
+        size_t prev_munmap = g.munmap_arenas.load(std::memory_order_relaxed);
         gc_release_excess_arenas_locked(g, live_bytes);
+        flush_large_cache = (g.munmap_arenas.load(std::memory_order_relaxed) != prev_munmap);
     }
+    if (flush_large_cache) gc_flush_large_cache(g);
     // Wait for all resumed threads to exit gc_suspend_handler before releasing stw_mu.
     for (size_t i = 0; i < n_targets; ++i) {
         while (targets[i]->state.load(std::memory_order_acquire) == 2) {
@@ -2226,7 +2324,33 @@ void* mcj_gc_alloc_slow(size_t size) {
         }
         if (size > SIZE_MAX - sizeof(GcLargeObj) - 4096u) gc_throw_oom();
         size_t map_sz = (sizeof(GcLargeObj) + size + 4095u) & ~size_t(4095u);
-        void* p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* p = MAP_FAILED;
+        if (map_sz <= kMaxCachedLargeObjBytes) {
+            size_t max_ok = map_sz + (map_sz >> 2);
+            if (max_ok < map_sz) max_ok = SIZE_MAX;
+            GcLockDeferSafe hlk(g.heap_mu);
+            GcLargeObj** best_pp = nullptr;
+            size_t best_sz = SIZE_MAX;
+            for (GcLargeObj** pp = &g.large_cache_head; *pp; pp = &(*pp)->next) {
+                size_t csz = (*pp)->map_size;
+                if (csz >= map_sz && csz <= max_ok && csz < best_sz) {
+                    best_sz = csz;
+                    best_pp = pp;
+                    if (csz == map_sz) break;
+                }
+            }
+            if (best_pp) {
+                GcLargeObj* hit = *best_pp;
+                *best_pp = hit->next;
+                hit->next = nullptr;
+                g.large_cache_bytes = (g.large_cache_bytes >= best_sz) ? (g.large_cache_bytes - best_sz) : 0;
+                p = hit;
+                map_sz = best_sz;
+            }
+        }
+        if (p == MAP_FAILED) {
+            p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        }
         if (p == MAP_FAILED && cur_d <= 1u && g.enabled && std::uncaught_exceptions() == 0) {
             if (cur_d == 1u) {
                 std::atomic_signal_fence(std::memory_order_seq_cst);
