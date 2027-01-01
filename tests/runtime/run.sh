@@ -52,13 +52,20 @@ run_case TurbineStdlibTest TURBINE_STDLIB_OK
 run_case MapFastPathTest MAP_FAST_PATH_OK
 run_case ListGcDtorTest LIST_GC_DTOR_OK
 run_case ListVecGcTest LIST_VEC_GC_OK
+run_case Fr48ClassLoaderTest FR48_CLASSLOADER_OK
 
-# TurbineStdlibJdk21Test, LinkedHashMapFlatTest, and JdkStubsTest use JDK 19–21
-# APIs (SequencedSet, StringBuilder.repeat, Duration.isPositive, MatchException,
-# HashMap.newHashMap/HashSet.newHashSet); gate on JDK >= 21.
+# Fr48Jdk15StreamTest uses JDK 15–16 APIs (String.translateEscapes, Stream.toList);
+# TurbineStdlibJdk21Test, LinkedHashMapFlatTest, ColFastPathTest, and JdkStubsTest
+# use JDK 19–21 APIs (SequencedSet, StringBuilder.repeat, Duration.isPositive,
+# MatchException, HashMap.newHashMap/HashSet.newHashSet).
 java_major=""
 if [[ -n "$java_bin" ]]; then
   java_major=$("$java_bin" -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n1 || true)
+fi
+if [[ -z "$java_major" || "$java_major" -ge 16 ]]; then
+  run_case Fr48Jdk15StreamTest FR48_JDK15_STREAM_OK
+else
+  echo "Fr48Jdk15StreamTest: SKIP (requires JDK 16+; active java major=${java_major})"
 fi
 if [[ -n "$java_major" && "$java_major" -ge 21 ]]; then
   jdk21_home="${JAVA_HOME:-$(cd "$(dirname "$(readlink -f "$java_bin")")/.." && pwd)}"
