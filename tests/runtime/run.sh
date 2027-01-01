@@ -57,6 +57,7 @@ run_case Fr48RegexTest FR48_REGEX_OK
 run_case Fr49ArenaTrimTest FR49_ARENA_TRIM_OK
 run_case Fr49EpRuntimeTest FR49_EP_RUNTIME_OK
 run_case Fr49MapSubclassTest FR49_MAP_SUBCLASS_OK
+run_case Fr50DoubleStreamTest FR50_DOUBLE_STREAM_OK
 
 # Fr48Jdk15StreamTest uses JDK 15–16 APIs (String.translateEscapes, Stream.toList);
 # TurbineStdlibJdk21Test, LinkedHashMapFlatTest, ColFastPathTest, and JdkStubsTest
