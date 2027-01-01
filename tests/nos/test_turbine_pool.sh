@@ -50,8 +50,9 @@ fi
 
 t=$(mktemp -d "${TMPDIR:-/tmp}/nos-turbine.XXXXXXXX")
 cleanup() {
-    if [[ -d "$t/pool_state" && -n "$nos" ]]; then
-        "$nos" pool --shutdown "$t/pool_state" >/dev/null 2>&1 || true
+    if [[ -n "$nos" ]]; then
+        [[ -d "$t/pool_state" ]] && "$nos" pool --shutdown "$t/pool_state" >/dev/null 2>&1 || true
+        [[ -d "$t/pool_state_ast" ]] && "$nos" pool --shutdown "$t/pool_state_ast" >/dev/null 2>&1 || true
     fi
     rm -rf "$t"
 }
@@ -269,7 +270,7 @@ class Worker:
                 target = os.readlink(fd)
             except FileNotFoundError:
                 continue
-            if re.search(r"(\.jar|ct\.sym)( \(deleted\))?$", target, re.I):
+            if re.search(r"(\.jar|\.srcjar|\.java|ct\.sym)( \(deleted\))?$", target, re.I):
                 assert target in self.allowed_jars, f"leaked FD {fd} -> {target}"
 
     def close(self):
@@ -461,7 +462,186 @@ def run_suite(label, base_cmd, allowed_jars):
         w3.close()
     print(f"PASS: {label}")
 
+AST_STAT_RE = re.compile(
+    rb"(?m)^CACHE hits=(\d+) misses=(\d+) evictions=(\d+) bytes=(\d+) "
+    rb"ctsym_hits=(\d+) ctsym_misses=(\d+) "
+    rb"ast_hits=(\d+) ast_misses=(\d+) ast_evictions=(\d+) ast_bytes=(\d+)\n"
+)
+
+def parse_ast_stats(err):
+    m = AST_STAT_RE.search(err)
+    assert m, f"missing CACHE ast_* trailer in {err!r}"
+    return tuple(map(int, m.groups())), err[:m.start()] + err[m.end():]
+
+def run_ast_suite(label, base_cmd, allowed_jars):
+    print(f"=== Running AST cache suite: {label} ===")
+    ast_dir = cwd / f"ast_{label}"
+    ast_dir.mkdir(exist_ok=True)
+    rel = ast_dir.name
+    f_a = ast_dir / "A.java"
+    f_b = ast_dir / "B.java"
+    f_c = ast_dir / "C.java"
+    sj = ast_dir / "gen.srcjar"
+
+    def ref_compile(tag, sources, srcjars=(), manifest=False):
+        rj = root / f"ast_ref_{label}_{tag}.jar"
+        rs = root / f"ast_ref_{label}_{tag}.gensrc.jar"
+        rm = root / f"ast_ref_{label}_{tag}.manifest"
+        cmd = [f"{jdk}/bin/java", "-cp", turbine, "com.google.turbine.main.Main",
+               "--sources", *sources]
+        if srcjars:
+            cmd += ["--source_jars", *srcjars]
+        cmd += ["--javacopts", "--release", "17", "--",
+                "--output", str(rj), "--gensrc_output", str(rs)]
+        if manifest:
+            cmd += ["--output_manifest_proto", str(rm)]
+        subprocess.run(cmd, cwd=cwd, check=True, env=clean_env)
+        return sha(rj), sha(rs), (sha(rm) if manifest else None)
+
+    def w_compile(w, tag, sources, srcjars=(), manifest=False, expect_ok=True):
+        wj = cwd / f"out/ast_{label}_{tag}.jar"
+        ws = cwd / f"out/ast_{label}_{tag}.gensrc.jar"
+        wm = cwd / f"out/ast_{label}_{tag}.manifest"
+        for p in (wj, ws, wm):
+            if p.exists(): p.unlink()
+        args = ["--sources", *sources]
+        if srcjars:
+            args += ["--source_jars", *srcjars]
+        args += ["--javacopts", "--release", "17", "--",
+                 "--output", f"out/{wj.name}", "--gensrc_output", f"out/{ws.name}"]
+        if manifest:
+            args += ["--output_manifest_proto", f"out/{wm.name}"]
+        st, so, se = w.call(args)
+        assert not so, (tag, so)
+        s, diag = parse_ast_stats(se)
+        assert s[9] <= (1 << 20), (tag, s)
+        w.check_idle_fds()
+        if expect_ok:
+            assert st == 0 and not diag, (tag, st, diag)
+            rj, rs, rm = ref_compile(tag, sources, srcjars, manifest=manifest)
+            assert sha(wj) == rj, f"{label}/{tag} jar mismatch"
+            assert sha(ws) == rs, f"{label}/{tag} gensrc mismatch"
+            if manifest:
+                assert sha(wm) == rm, f"{label}/{tag} manifest mismatch"
+        else:
+            assert st == 1 and diag, (tag, st, diag)
+        return s, diag
+
+    w = Worker(
+        [*base_cmd, "--warm-release", "17", "--cache-asts", "--ast-cache-max-mb", "1", "--cache-stats"],
+        env=clean_env,
+        allowed_jars=allowed_jars,
+    )
+    try:
+        # Initial 2 files + 1 srcjar.
+        f_a.write_text('package p; public class A { public static final String V = "V001"; int f() { return 1; } }\n')
+        f_b.write_text('package p; public class B { public A a; public g.G g; }\n')
+        sj.write_bytes(make_jar([("g/G.java", b"package g; public interface G { int K = 1; }\n")]))
+        srcs = [f"{rel}/A.java", f"{rel}/B.java"]
+        s0, _ = w_compile(w, "init", srcs, [f"{rel}/gen.srcjar"], manifest=True)
+        assert (s0[6], s0[7]) == (0, 3), s0
+
+        # Repeat: all 3 hit.
+        s1, _ = w_compile(w, "rep", srcs, [f"{rel}/gen.srcjar"])
+        assert (s1[6], s1[7]) == (3, 3), s1
+
+        # (a) 1-file body edit (same signature, different size/mtime).
+        f_a.write_text('package p; public class A { public static final String V = "V001"; int f() { return 1 + 2 + 3; } }\n')
+        sa, _ = w_compile(w, "body", srcs, [f"{rel}/gen.srcjar"])
+        assert (sa[6] - s1[6], sa[7] - s1[7]) == (2, 1), (s1, sa)
+
+        # (b) 1-file signature edit + srcjar edit.
+        f_a.write_text('package p; public class A { public static final String V = "V002"; public String extra(int x) { return ""; } }\n')
+        sj.write_bytes(make_jar([("g/G.java", b"package g; public interface G { int K = 2; long m(); }\n")]))
+        sb, _ = w_compile(w, "sig", srcs, [f"{rel}/gen.srcjar"])
+        assert (sb[6] - sa[6], sb[7] - sa[7]) == (1, 2), (sa, sb)
+
+        # (c) File addition.
+        f_c.write_text('package p; public class C extends A {}\n')
+        srcs3 = [f"{rel}/A.java", f"{rel}/B.java", f"{rel}/C.java"]
+        sc, _ = w_compile(w, "add", srcs3, [f"{rel}/gen.srcjar"])
+        assert (sc[6] - sb[6], sc[7] - sb[7]) == (3, 1), (sb, sc)
+
+        # (d) File deletion: calling with deleted file fails & evicts stale entry; then drop it.
+        bytes_before_del = sc[9]
+        f_c.unlink()
+        sd_err, _ = w_compile(w, "del_err", srcs3, [f"{rel}/gen.srcjar"], expect_ok=False)
+        assert sd_err[9] < bytes_before_del, (bytes_before_del, sd_err)
+        sd, _ = w_compile(w, "del_ok", srcs, [f"{rel}/gen.srcjar"])
+        assert (sd[6] - sd_err[6], sd[7] - sd_err[7]) == (3, 0), (sd_err, sd)
+
+        # (e) In-place mutation: sub-ms mtime_ns, same-mtime inode swap, size change.
+        t1 = b'package p; public class A { public static final String V = "M001"; }\n'
+        f_a.write_bytes(t1)
+        st0 = f_a.stat()
+        se0, _ = w_compile(w, "mut0", srcs, [f"{rel}/gen.srcjar"])
+
+        t2 = b'package p; public class A { public static final String V = "M002"; }\n'
+        assert len(t2) == st0.st_size
+        with open(f_a, "r+b") as f:
+            f.write(t2)
+        os.utime(f_a, ns=(st0.st_atime_ns, st0.st_mtime_ns + 123456))
+        se1, _ = w_compile(w, "mut_ns", srcs, [f"{rel}/gen.srcjar"])
+        assert se1[7] == se0[7] + 1 and se1[9] == se0[9], (se0, se1)
+
+        st1 = f_a.stat()
+        t3 = b'package p; public class A { public static final String V = "M003"; }\n'
+        assert len(t3) == st1.st_size
+        tmp_a = ast_dir / "A.java.tmp"
+        tmp_a.write_bytes(t3)
+        os.utime(tmp_a, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+        os.replace(tmp_a, f_a)
+        assert f_a.stat().st_ino != st1.st_ino
+        se2, _ = w_compile(w, "mut_ino", srcs, [f"{rel}/gen.srcjar"])
+        assert se2[7] == se1[7] + 1 and se2[9] == se1[9], (se1, se2)
+
+        f_a.write_text('package p; public class A { public static final String V = "M004_LONGER"; }\n')
+        se3, _ = w_compile(w, "mut_sz", srcs, [f"{rel}/gen.srcjar"])
+        assert se3[7] == se2[7] + 1, (se2, se3)
+
+        # (f) Syntax error + recovery (no cache poison; unchanged files keep hitting).
+        f_a.write_text('package p; public class A { @@@ BROKEN\n')
+        sf_err, diag = w_compile(w, "syn_err", srcs, [f"{rel}/gen.srcjar"], expect_ok=False)
+        assert sf_err[7] == se3[7] + 1, (se3, sf_err)
+        assert sf_err[9] < se3[9], (se3, sf_err)
+        f_a.write_text('package p; public class A { public static final String V = "M005"; }\n')
+        sf_ok, _ = w_compile(w, "syn_ok", srcs, [f"{rel}/gen.srcjar"])
+        assert (sf_ok[6] - sf_err[6], sf_ok[7] - sf_err[7]) == (2, 1), (sf_err, sf_ok)
+
+        # Binding (compile) error (valid syntax, missing symbol) + recovery.
+        f_a.write_text('package p; public class A extends MissingBase { }\n')
+        sb_err, bdiag = w_compile(w, "bind_err", srcs, [f"{rel}/gen.srcjar"], expect_ok=False)
+        assert b"MissingBase" in bdiag and sb_err[6] - sf_ok[6] == 2 and sb_err[7] == sf_ok[7] + 1, sb_err
+        f_a.write_text('package p; public class A { public static final String V = "M006"; }\n')
+        sb_ok, _ = w_compile(w, "bind_ok", srcs, [f"{rel}/gen.srcjar"])
+        assert (sb_ok[6] - sb_err[6], sb_ok[7] - sb_err[7]) == (2, 1), (sb_err, sb_ok)
+
+        # (i) Relative path alias isolation (SourceFile.path() in manifest proto must match CLI string).
+        alias_srcs = [f"./{rel}/A.java", f"{rel}/B.java"]
+        w_compile(w, "alias", alias_srcs, [f"{rel}/gen.srcjar"], manifest=True)
+
+        # (h) LRU eviction under --ast-cache-max-mb 1 (estimate ~2x UTF-8 -> >300 KB each evicts).
+        pad = "// " + ("x" * 320_000) + "\n"
+        big_srcs = []
+        for idx in range(3):
+            bf = ast_dir / f"Big{idx}.java"
+            bf.write_text(f"package p;\n{pad}public class Big{idx} {{ public static final int N = {idx}; }}\n")
+            big_srcs.append(f"{rel}/Big{idx}.java")
+        sb_ev, _ = w_compile(w, "lru", big_srcs)
+        assert sb_ev[8] > sb_ok[8] and sb_ev[9] <= (1 << 20), (sb_ok, sb_ev)
+        # Re-compile Big2 (still hot) -> hit.
+        sb_hot, _ = w_compile(w, "lru_hot", [big_srcs[2]])
+        assert sb_hot[6] == sb_ev[6] + 1 and sb_hot[7] == sb_ev[7], (sb_ev, sb_hot)
+    finally:
+        w.close()
+    print(f"PASS: ast-{label}")
+
 run_suite(
+    "jvm",
+    [f"{jdk}/bin/java", "-cp", f"{worker_jar}:{turbine}", "McjNosTurbineWorker"],
+    allowed_jars={worker_jar, turbine},
+)
+run_ast_suite(
     "jvm",
     [f"{jdk}/bin/java", "-cp", f"{worker_jar}:{turbine}", "McjNosTurbineWorker"],
     allowed_jars={worker_jar, turbine},
@@ -469,6 +649,7 @@ run_suite(
 
 if aot_bin:
     run_suite("aot", [aot_bin], allowed_jars=set())
+    run_ast_suite("aot", [aot_bin], allowed_jars=set())
 else:
     print("SKIP: AOT worker suite (MCJ / TURBINE_WORKER_BIN not provided)")
 
@@ -507,6 +688,38 @@ if aot_bin and nos:
         subprocess.run([nos, "pool", "--shutdown", str(state)], check=False, env=env)
     after = subprocess.run([nos, "pool", "--status", str(state)], capture_output=True, env=env)
     assert after.returncode != 0, f"pool still running after shutdown: {after.stdout!r}"
+    # Also verify live mcj-nos pool --exec with --cache-asts.
+    state_ast = root / "pool_state_ast"
+    state_ast.mkdir(mode=0o700)
+    subprocess.run(
+        [nos, "pool", "start", str(state_ast),
+         "--exec", aot_bin,
+         "--exec-arg", "--warm-release", "--exec-arg", "17",
+         "--exec-arg", "--cache-asts",
+         "--exec-arg", "--cache-stats",
+         "-W", "1", "--daemon"],
+        check=True, env=env,
+    )
+    try:
+        clear_app_outs()
+        ra1 = subprocess.run(
+            [nos, "pool", "run", str(state_ast), "--cwd", str(cwd), "--", "@app.params"],
+            capture_output=True, check=True, env=env,
+        )
+        clear_app_outs()
+        ra2 = subprocess.run(
+            [nos, "pool", "run", str(state_ast), "--cwd", str(cwd), "--", "@app.params"],
+            capture_output=True, check=True, env=env,
+        )
+        assert sha(cwd / "out/app.jar") == sha(ref_dir / "app.jar")
+        sa1, _ = parse_ast_stats(ra1.stderr)
+        sa2, _ = parse_ast_stats(ra2.stderr)
+        assert sa1[6] == 0 and sa1[7] == 2, sa1
+        assert sa2[6] == 2 and sa2[7] == 2, sa2
+    finally:
+        subprocess.run([nos, "pool", "--shutdown", str(state_ast)], check=False, env=env)
+    after_ast = subprocess.run([nos, "pool", "--status", str(state_ast)], capture_output=True, env=env)
+    assert after_ast.returncode != 0, f"ast pool still running after shutdown: {after_ast.stdout!r}"
     print("PASS: mcj-nos pool --exec")
 else:
     print("SKIP: mcj-nos pool --exec suite (NOS with --exec not available)")

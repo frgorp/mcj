@@ -83,6 +83,11 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  * {@code --bootclasspath} JAR bytes keyed on {@code (fileKey, mtime_ns, size)} (falling back to
  * {@code (realPath, mtime_ns, size)}). Archives are read in full and closed immediately so zero
  * {@code .jar} or {@code ct.sym} file descriptors remain open while idle.
+ *
+ * <p>With {@code --cache-asts} (opt-in), also caches immutable parsed {@link Tree.CompUnit} ASTs
+ * for {@code --sources} and {@code --source_jars} in a bounded LRU ({@code --ast-cache-max-mb},
+ * default 64 MiB), keyed on path, {@code (fileKey, mtime_ns, size)}, and charset while always
+ * re-running binding and lowering across every unit.
  */
 public final class McjNosTurbineWorker {
     private static final int MAX_FRAME = 64 << 20;
@@ -101,12 +106,17 @@ public final class McjNosTurbineWorker {
     private static final String USAGE_EXCEPTION = "com.google.turbine.main.UsageException";
 
     private final boolean cacheEnabled;
+    private final boolean astCacheEnabled;
     private final JarCache jarCache;
+    private final AstCache astCache;
     private final CtSymCache ctSymCache = new CtSymCache();
 
-    private McjNosTurbineWorker(boolean cacheEnabled, long cacheMaxBytes) {
+    private McjNosTurbineWorker(boolean cacheEnabled, long cacheMaxBytes,
+                                boolean astCacheEnabled, long astCacheMaxBytes) {
         this.cacheEnabled = cacheEnabled;
+        this.astCacheEnabled = astCacheEnabled;
         this.jarCache = new JarCache(cacheMaxBytes);
+        this.astCache = astCacheEnabled ? new AstCache(astCacheMaxBytes) : null;
     }
 
     // ---- File identity & LRU caches ----
@@ -476,6 +486,221 @@ public final class McjNosTurbineWorker {
         }
     }
 
+    // Turbine AST nodes (com.google.turbine.tree.* and .model.*) and SourceFile are immutable
+    // (only SourceFile.lineMap is lazily memoized from final source text). Keying on both the
+    // exact CLI sourcePath (for diagnostics / manifest proto) and normalized resolvedPath (across
+    // cwds) plus (fileKey, mtime_ns, size) and charset prevents aliasing across edits or symlinks.
+    private static final class AstKey {
+        final String sourcePath;
+        final Path resolvedPath;
+        final Stamp stamp;
+        final String charset;
+        final boolean isSourceJar;
+        final int hash;
+
+        AstKey(String sourcePath, Path resolvedPath, Stamp stamp, String charset, boolean isSourceJar) {
+            this.sourcePath = sourcePath;
+            this.resolvedPath = resolvedPath;
+            this.stamp = stamp;
+            this.charset = charset;
+            this.isSourceJar = isSourceJar;
+            int h = sourcePath.hashCode();
+            h = 31 * h + resolvedPath.hashCode();
+            h = 31 * h + stamp.hash;
+            h = 31 * h + charset.hashCode();
+            h = 31 * h + (isSourceJar ? 1 : 0);
+            this.hash = h;
+        }
+
+        @Override public int hashCode() { return hash; }
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof AstKey other)) return false;
+            return isSourceJar == other.isSourceJar
+                    && stamp.equals(other.stamp)
+                    && sourcePath.equals(other.sourcePath)
+                    && resolvedPath.equals(other.resolvedPath)
+                    && charset.equals(other.charset);
+        }
+    }
+
+    private static final class AstEntry {
+        final Tree.CompUnit unit;
+        final ImmutableList<Tree.CompUnit> units;
+        final long estimatedBytes;
+
+        AstEntry(Tree.CompUnit unit, ImmutableList<Tree.CompUnit> units, long estimatedBytes) {
+            this.unit = unit;
+            this.units = units;
+            this.estimatedBytes = estimatedBytes;
+        }
+    }
+
+    private static final class AstCache {
+        private static final String UTF8_NAME = UTF_8.name();
+        final LinkedHashMap<AstKey, AstEntry> entries = new LinkedHashMap<>(64, 0.75f, true);
+        final HashMap<Path, List<AstKey>> keysByPath = new HashMap<>();
+        final long limit;
+        long bytes;
+        long hits;
+        long misses;
+        long evictions;
+
+        AstCache(long limit) { this.limit = limit; }
+
+        private static long estimateBytes(long utf8Bytes) {
+            if (utf8Bytes >= (Long.MAX_VALUE - 512L) / 2L) return Long.MAX_VALUE;
+            return Math.max(utf8Bytes * 2L + 512L, 1024L);
+        }
+
+        private void removeFromPathIndex(AstKey key) {
+            List<AstKey> list = keysByPath.get(key.resolvedPath);
+            if (list == null) return;
+            list.remove(key);
+            if (list.isEmpty()) keysByPath.remove(key.resolvedPath);
+        }
+
+        private void evictByPath(Path norm) {
+            List<AstKey> list = keysByPath.remove(norm);
+            if (list == null) return;
+            for (AstKey k : list) {
+                AstEntry removed = entries.remove(k);
+                if (removed != null) {
+                    bytes -= removed.estimatedBytes;
+                    evictions++;
+                }
+            }
+        }
+
+        private void evictStaleForPath(Path norm, Stamp stamp) {
+            List<AstKey> list = keysByPath.get(norm);
+            if (list == null) return;
+            Iterator<AstKey> it = list.iterator();
+            while (it.hasNext()) {
+                AstKey k = it.next();
+                if (!k.stamp.equals(stamp)) {
+                    it.remove();
+                    AstEntry removed = entries.remove(k);
+                    if (removed != null) {
+                        bytes -= removed.estimatedBytes;
+                        evictions++;
+                    }
+                }
+            }
+            if (list.isEmpty()) keysByPath.remove(norm);
+        }
+
+        private void put(AstKey key, AstEntry entry) {
+            if (entry.estimatedBytes > limit) return;
+            Iterator<Map.Entry<AstKey, AstEntry>> it = entries.entrySet().iterator();
+            while (it.hasNext() && entry.estimatedBytes > limit - bytes) {
+                Map.Entry<AstKey, AstEntry> victim = it.next();
+                bytes -= victim.getValue().estimatedBytes;
+                removeFromPathIndex(victim.getKey());
+                it.remove();
+                evictions++;
+            }
+            AstEntry prev = entries.put(key, entry);
+            if (prev != null) {
+                bytes -= prev.estimatedBytes;
+            } else {
+                keysByPath.computeIfAbsent(key.resolvedPath, k -> new ArrayList<>(1)).add(key);
+            }
+            bytes += entry.estimatedBytes;
+        }
+
+        Tree.CompUnit getSource(Path resolved, String sourcePath) throws IOException {
+            Path norm = resolved.normalize();
+            BasicFileAttributes stat;
+            try {
+                stat = Files.readAttributes(resolved, BasicFileAttributes.class);
+            } catch (IOException e) {
+                evictByPath(norm);
+                throw e;
+            }
+            if (!stat.isRegularFile()) {
+                evictByPath(norm);
+                String content = new String(Files.readAllBytes(resolved), UTF_8);
+                return Parser.parse(new SourceFile(sourcePath, content));
+            }
+            Stamp stamp = Stamp.of(resolved, stat);
+            AstKey key = new AstKey(sourcePath, norm, stamp, UTF8_NAME, false);
+            AstEntry hit = entries.get(key);
+            if (hit != null) {
+                hits++;
+                return hit.unit;
+            }
+            misses++;
+            evictStaleForPath(norm, stamp);
+            byte[] raw = Files.readAllBytes(resolved);
+            Tree.CompUnit unit = Parser.parse(new SourceFile(sourcePath, new String(raw, UTF_8)));
+            if ((long) raw.length == stat.size()) {
+                put(key, new AstEntry(unit, null, estimateBytes(raw.length)));
+            }
+            return unit;
+        }
+
+        ImmutableList<Tree.CompUnit> getSourceJar(Path resolved) throws IOException {
+            Path norm = resolved.normalize();
+            BasicFileAttributes stat;
+            try {
+                stat = Files.readAttributes(resolved, BasicFileAttributes.class);
+            } catch (IOException e) {
+                evictByPath(norm);
+                throw e;
+            }
+            if (!stat.isRegularFile()) {
+                evictByPath(norm);
+                return parseSourceJarUncached(resolved);
+            }
+            Stamp stamp = Stamp.of(resolved, stat);
+            AstKey key = new AstKey("", norm, stamp, UTF8_NAME, true);
+            AstEntry hit = entries.get(key);
+            if (hit != null) {
+                hits++;
+                return hit.units;
+            }
+            misses++;
+            evictStaleForPath(norm, stamp);
+            RawZip zip = RawZip.load(resolved, false);
+            ImmutableList.Builder<Tree.CompUnit> out = ImmutableList.builder();
+            long totalUtf8 = 0;
+            int count = 0;
+            for (EntryRef e : zip.entries) {
+                if (e.name.endsWith(".java")) {
+                    byte[] data = e.read(zip.raw);
+                    out.add(Parser.parse(new SourceFile(e.name, new String(data, UTF_8))));
+                    totalUtf8 = totalUtf8 > Long.MAX_VALUE - data.length
+                            ? Long.MAX_VALUE : totalUtf8 + data.length;
+                    count++;
+                }
+            }
+            ImmutableList<Tree.CompUnit> list = out.build();
+            boolean sizeStable = zip.raw != null
+                    ? (long) zip.raw.length == stat.size()
+                    : Files.size(resolved) == stat.size();
+            if (sizeStable) {
+                long est = estimateBytes(totalUtf8);
+                long overhead = (long) count * 512L;
+                est = est > Long.MAX_VALUE - overhead ? Long.MAX_VALUE : est + overhead;
+                put(key, new AstEntry(null, list, est));
+            }
+            return list;
+        }
+
+        private static ImmutableList<Tree.CompUnit> parseSourceJarUncached(Path resolved)
+                throws IOException {
+            RawZip zip = RawZip.load(resolved, false);
+            ImmutableList.Builder<Tree.CompUnit> out = ImmutableList.builder();
+            for (EntryRef e : zip.entries) {
+                if (e.name.endsWith(".java")) {
+                    out.add(Parser.parse(new SourceFile(e.name, new String(e.read(zip.raw), UTF_8))));
+                }
+            }
+            return out.build();
+        }
+    }
+
     private static final class CtSymCache {
         final LinkedHashMap<Stamp, RawZip> rawZips = new LinkedHashMap<>(4, 0.75f, true);
         final LinkedHashMap<CtSymKey, Optional<ClassPath>> releases = new LinkedHashMap<>(8, 0.75f, true);
@@ -774,22 +999,24 @@ public final class McjNosTurbineWorker {
         return p;
     }
 
-    private static ImmutableList<Tree.CompUnit> parseAll(Path cwd, TurbineOptions opts)
+    private ImmutableList<Tree.CompUnit> parseAll(Path cwd, TurbineOptions opts)
             throws IOException {
         ImmutableList.Builder<Tree.CompUnit> units = ImmutableList.builder();
         for (String source : opts.sources()) {
             Path path = cwd.resolve(source);
-            String content = new String(Files.readAllBytes(path), UTF_8);
-            units.add(Parser.parse(new SourceFile(source, content)));
+            if (astCacheEnabled) {
+                units.add(astCache.getSource(path, source));
+            } else {
+                String content = new String(Files.readAllBytes(path), UTF_8);
+                units.add(Parser.parse(new SourceFile(source, content)));
+            }
         }
         for (String sourceJar : opts.sourceJars()) {
             Path path = cwd.resolve(sourceJar);
-            RawZip zip = RawZip.load(path, false);
-            for (EntryRef e : zip.entries) {
-                if (e.name.endsWith(".java")) {
-                    String content = new String(e.read(zip.raw), UTF_8);
-                    units.add(Parser.parse(new SourceFile(e.name, content)));
-                }
+            if (astCacheEnabled) {
+                units.addAll(astCache.getSourceJar(path));
+            } else {
+                units.addAll(AstCache.parseSourceJarUncached(path));
             }
         }
         return units.build();
@@ -1246,7 +1473,12 @@ public final class McjNosTurbineWorker {
                 String trailer = stats
                         ? "CACHE hits=" + jarCache.hits + " misses=" + jarCache.misses
                         + " evictions=" + jarCache.evictions + " bytes=" + jarCache.bytes
-                        + " ctsym_hits=" + ctSymCache.hits + " ctsym_misses=" + ctSymCache.misses + "\n"
+                        + " ctsym_hits=" + ctSymCache.hits + " ctsym_misses=" + ctSymCache.misses
+                        + (astCacheEnabled
+                                ? " ast_hits=" + astCache.hits + " ast_misses=" + astCache.misses
+                                + " ast_evictions=" + astCache.evictions + " ast_bytes=" + astCache.bytes
+                                : "")
+                        + "\n"
                         : "";
                 boolean newline = stats && err.needsNewline();
                 if ((long) out.size() + err.size() + trailer.length() + (newline ? 1 : 0) > MAX_FRAME - 8) {
@@ -1277,19 +1509,31 @@ public final class McjNosTurbineWorker {
 
     public static void main(String[] args) throws IOException {
         boolean cacheEnabled = true;
+        boolean astCacheEnabled = false;
         boolean stats = false;
         long maxMb = 128;
+        long astMaxMb = 64;
         List<Integer> warmReleases = new ArrayList<>();
         Path readyFile = null;
         String usage = "usage: McjNosTurbineWorker [--warm-release N]... [--cache-max-mb N] "
-                + "[--cache-jars] [--no-cache] [--cache-stats] [--ready-file PATH]";
+                + "[--cache-jars] [--cache-asts] [--ast-cache-max-mb N] [--no-cache] "
+                + "[--cache-stats] [--ready-file PATH]";
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--cache-jars" -> cacheEnabled = true;
-                case "--no-cache" -> cacheEnabled = false;
+                case "--cache-asts" -> astCacheEnabled = true;
+                case "--no-cache" -> {
+                    cacheEnabled = false;
+                    astCacheEnabled = false;
+                }
                 case "--cache-stats" -> stats = true;
                 case "--cache-max-mb" -> {
                     if (++i >= args.length || (maxMb = Long.parseLong(args[i])) <= 0) {
+                        throw new IllegalArgumentException(usage);
+                    }
+                }
+                case "--ast-cache-max-mb" -> {
+                    if (++i >= args.length || (astMaxMb = Long.parseLong(args[i])) <= 0) {
                         throw new IllegalArgumentException(usage);
                     }
                 }
@@ -1305,7 +1549,9 @@ public final class McjNosTurbineWorker {
             }
         }
         long limit = Math.multiplyExact(maxMb, 1L << 20);
-        McjNosTurbineWorker worker = new McjNosTurbineWorker(cacheEnabled, limit);
+        long astLimit = Math.multiplyExact(astMaxMb, 1L << 20);
+        McjNosTurbineWorker worker = new McjNosTurbineWorker(
+                cacheEnabled, limit, astCacheEnabled, astLimit);
         if (!warmReleases.isEmpty()) {
             String javaHome = effectiveJavaHome(null, System.getProperty("java.home"));
             if (javaHome == null && System.getProperty("turbine.ctSymPath") == null) {
