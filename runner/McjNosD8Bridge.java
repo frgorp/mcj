@@ -8,23 +8,21 @@ import com.android.tools.r8.origin.ArchiveEntryOrigin;
 import com.android.tools.r8.origin.Origin;
 import com.android.tools.r8.origin.PathOrigin;
 import java.io.BufferedOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.TimeZone;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -50,19 +48,60 @@ import java.util.zip.ZipOutputStream;
  * Use separate, unpacked tool directories to avoid JVM class loader JAR descriptors.
  * Omit MultiWorker and turbine for D8-only use. Use {@code --tool d8} followed by ordinary
  * D8 arguments for standalone dexing. Fusion requires non-module javac with -proc:none;
- * --javac-out replaces -d and contains only this job's classes, including R. Supply the
- * optional unchanged siblings as --compliment-jar for D8 and explicitly on javac's -cp.
- * --exclude-r moves R and its nested classes to the D8 classpath, not the dex program.
- * All input and output paths must be distinct. Keep tool directories immutable.
+ * optional --javac-out replaces -d and contains only this job's classes, including R
+ * (omit --javac-out for pure in-RAM .class -> .dex handoff with no intermediate JAR).
+ * Supply optional unchanged siblings as --compliment-jar for D8 and explicitly on
+ * javac's -cp. --exclude-r moves R and its nested classes to the D8 classpath, not the
+ * dex program. All input and output paths must be distinct. Keep tool directories
+ * immutable.
  */
 public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
-    // Only constructed on the first D8 request, after checkpoint. The writer
-    // never touches the LRU or the wire and is joined before each reply.
-    private final ExecutorService writer = Executors.newSingleThreadExecutor(task -> {
-        Thread t = new Thread(task, "javac-jar");
-        t.setDaemon(true);
-        return t;
-    });
+    // Lazily started on the first --async-javac-jar request (after checkpoint),
+    // using a daemon Thread + LinkedBlockingQueue so it works identically on stock
+    // JVMs and mcj AOT without Executors.newSingleThreadExecutor(ThreadFactory).
+    // The writer never touches the LRU or the wire and is joined before each reply.
+    private LinkedBlockingQueue<Runnable> writerQueue;
+
+    private synchronized JarWrite submitWrite(Path temp, Map<String, byte[]> classes) {
+        if (writerQueue == null) {
+            var queue = new LinkedBlockingQueue<Runnable>();
+            var thread = new Thread(() -> {
+                for (;;) {
+                    try {
+                        queue.take().run();
+                    } catch (InterruptedException ignored) {
+                        // Daemon thread exits automatically with the worker process.
+                    }
+                }
+            }, "javac-jar");
+            thread.setDaemon(true);
+            thread.start();
+            writerQueue = queue;
+        }
+        var write = new JarWrite();
+        Runnable task = () -> {
+            try {
+                writeJar(temp, classes);
+                write.finish(null);
+            } catch (Throwable t) {
+                write.finish(t);
+            }
+        };
+        boolean interrupted = false;
+        try {
+            for (;;) {
+                try {
+                    writerQueue.put(task);
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+        return write;
+    }
 
     private static boolean isR(String path) {
         String name = path.substring(path.lastIndexOf('/') + 1);
@@ -73,9 +112,13 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
         private final Origin origin;
         private final Map<String, byte[]> classes;
 
-        Provider(Path jar, Map<String, byte[]> classes) {
-            this.origin = new PathOrigin(jar);
+        Provider(Origin origin, Map<String, byte[]> classes) {
+            this.origin = origin;
             this.classes = classes;
+        }
+
+        Provider(Path jar, Map<String, byte[]> classes) {
+            this(new PathOrigin(jar), classes);
         }
 
         @Override public Set<String> getClassDescriptors() { return classes.keySet(); }
@@ -147,8 +190,12 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
 
     private static void writeJar(Path path, Map<String, byte[]> classes) throws IOException {
         // ZipEntry.setTimeLocal at exactly the 1980 sentinel can introduce
-        // extended timestamps. Use local DOS epoch via setTime instead.
-        long epoch = LocalDateTime.of(1980, 1, 1, 0, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        // extended timestamps. Compute 1980-01-01 00:00:00 local via TimeZone
+        // (avoiding ZoneId.systemDefault()/TimeZone.toZoneId()) for setTime.
+        long utcEpoch = 315532800000L; // 1980-01-01T00:00:00Z
+        TimeZone tz = TimeZone.getDefault();
+        long epoch = utcEpoch - tz.getOffset(utcEpoch);
+        epoch = utcEpoch - tz.getOffset(epoch);
         try (var zip = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(path)))) {
             var crc = new CRC32();
             for (var item : classes.entrySet()) { // TreeMap, sorted by entry name
@@ -169,14 +216,21 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
 
     // try-with-resources suppresses a secondary write error on a D8 failure.
     // Never race cleanup with the writer, even if our waiter is interrupted.
-    private record JarWrite(Future<Void> pending) implements AutoCloseable {
-        @Override public void close() throws ExecutionException, InterruptedIOException {
-            if (pending == null) return;
+    private static final class JarWrite implements AutoCloseable {
+        private final CountDownLatch done = new CountDownLatch(1);
+        private volatile Throwable error;
+
+        void finish(Throwable t) {
+            error = t;
+            done.countDown();
+        }
+
+        @Override public void close() throws IOException {
             boolean interrupted = false;
             try {
                 for (;;) {
                     try {
-                        pending.get();
+                        done.await();
                         break;
                     } catch (InterruptedException e) {
                         interrupted = true;
@@ -185,6 +239,11 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
             } finally {
                 if (interrupted) Thread.currentThread().interrupt();
             }
+            Throwable t = error;
+            if (t instanceof IOException io) throw io;
+            if (t instanceof RuntimeException rt) throw rt;
+            if (t instanceof Error err) throw err;
+            if (t != null) throw new IOException(t);
             if (interrupted) throw new InterruptedIOException("interrupted waiting for javac JAR");
         }
     }
@@ -195,7 +254,7 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
         var deps = new ArrayList<Dependency>();
         var builder = parse(cwd, args, deps, outputJar);
         if (builder.isPrintHelp() || builder.isPrintVersion()) {
-            if (outputJar != null) throw new IOException("help/version not supported in fused jobs");
+            if (fusion != null) throw new IOException("help/version not supported in fused jobs");
             if (builder.isPrintHelp()) {
                 var text = new StringBuilder();
                 new ParseFlagPrinter().addFlags(D8Command.getParseFlagsInformation()).appendLinesToBuilder(text);
@@ -204,19 +263,19 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
             return;
         }
         if (fusion != null) {
-            var origin = new PathOrigin(outputJar);
+            var origin = outputJar != null ? new PathOrigin(outputJar) : Origin.unknown();
             var resources = new HashMap<String, byte[]>();
             for (var item : fusion.classes().entrySet()) {
                 String name = item.getKey();
                 if (fusion.excludeR() && isR(name)) resources.put(McjNosToolWorker.descriptor(name), item.getValue());
                 else builder.addClassProgramData(item.getValue(), new ArchiveEntryOrigin(name, origin));
             }
-            if (!resources.isEmpty()) builder.addClasspathResourceProvider(new Provider(outputJar, resources));
+            if (!resources.isEmpty()) builder.addClasspathResourceProvider(new Provider(origin, resources));
             if (fusion.compliment() != null) new Dependency(fusion.compliment(), false).attach(builder, cache);
         }
         for (var dep : deps) dep.attach(builder, cache);
         var command = builder.build();
-        if (fusion == null) {
+        if (outputJar == null) {
             D8.run(command);
             return;
         }
@@ -225,13 +284,15 @@ public final class McjNosD8Bridge implements McjNosToolWorker.DexTool {
         Path parent = outputJar.toAbsolutePath().getParent();
         if (parent == null) throw new IOException("invalid javac output: " + outputJar);
         Files.createDirectories(parent);
-        Path temp = Files.createTempFile(parent, ".javac-", ".tmp");
+        Path temp = File.createTempFile(".javac-", ".tmp", parent.toFile()).toPath();
         try {
-            Future<Void> pending = null;
-            if (fusion.async()) pending = writer.submit(() -> { writeJar(temp, fusion.classes()); return null; });
-            else writeJar(temp, fusion.classes());
-            var write = new JarWrite(pending);
-            try (write) {
+            if (fusion.async()) {
+                var write = submitWrite(temp, fusion.classes());
+                try (write) {
+                    D8.run(command);
+                }
+            } else {
+                writeJar(temp, fusion.classes());
                 D8.run(command);
             }
             try {

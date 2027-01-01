@@ -668,7 +668,7 @@ public final class McjNosToolWorker {
                 default -> throw new IOException("unknown fused option: " + flag);
             }
         }
-        if (output == null) throw new IOException("missing --javac-out");
+        if (output == null && async) throw new IOException("--async-javac-jar requires --javac-out");
         var classes = new TreeMap<String, byte[]>();
         int status = compile(cwd, cp, expand(cwd, args.subList(start + 1, end)), jobCache != null, classes);
         if (status != 0) return status;
@@ -770,7 +770,11 @@ public final class McjNosToolWorker {
                 System.err.println("worker: missing or incompatible tool adapter or JAR: " + e);
                 status = 2;
             } catch (Exception e) {
-                System.err.println("worker: " + e);
+                if (e instanceof java.lang.reflect.InvocationTargetException && e.getCause() != null) {
+                    System.err.println("worker: " + e + ": " + e.getCause());
+                } else {
+                    System.err.println("worker: " + e);
+                }
                 status = 2;
             }
             System.out.flush();
