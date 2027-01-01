@@ -85,3 +85,68 @@
 **Acceptance criteria:**
 - Profile AOT `CustomD8` (`--gc=stw --aot-opt=all`) on a ~1,000-JAR multi-DEX merge (repro: Chromium `chrome_public_apk__final_dex` or a synthetic 1,000-JAR `.dex.jar` merge) vs. OpenJDK 23 `-XX:TieredStopAtLevel=1` (`wall`, `usr`, `sys`, `vol_cs`, `MCJ_GC_STATS=1`, `perf`/`strace` breakdown).
 - Eliminate the ~1,000-JAR merge regression so AOT `CustomD8` matches or beats Stock JDK 23 (`<= 17.8 s` on `chrome_public_apk__final_dex`, target `<= 12 s`), enabling 100% AOT `CustomD8` across all `1,036` Chromium DEX targets without needing an `aot_d8_max_inputs` fallback threshold.
+
+---
+
+## FR-43 (P1): Multi-Tool `McjNosToolWorker` + In-RAM Fused `javac -> D8` Mode on `mcj-nos pool`
+
+**Current status:**
+- `src/nos/pool.cpp` is already tool-agnostic (`R` opaque frames + `--exec` direct-exec workers), and `runner/McjNosToolWorker.java` + `runner/McjNosTurbineWorker.java` now cover `javac` and `turbine` separately.
+- However, `McjNosToolWorker.java` is hardcoded to `javac` only (`ToolProvider.getSystemJavaCompiler()`), forcing builds that run `javac`, `turbine`, and `d8` (including Chromium's 828 1-to-1 `compile_java -> dex` targets where minSdk 29 library `__dex` needs only its own `.javac.jar` + `.compliment.jar`) to maintain 3 separate pools (`~23` workers) with duplicated classpath JAR caches and `.javac.jar` zip -> disk -> re-read round-trips between `javac` and `D8`.
+- Live Chromium prototype proof (`PoolFusedRunner` on `cd7f6c2`, `368 MiB` image, `42.2 ms` restore, `gc=2, ci=2`, single `(fileKey, mtime_ns, size)` `byte[]` `JarCache` shared zero-copy between `javac` and `D8`, with `--exclude-r` keeping `R$*.class` on D8's classpath provider):
+  - `tab_java` 1f (`558` CP JARs): **`41.6 ms`** (`58×` vs Stock `2,415.8 ms`, `3.6×` vs separate FR-40+AOT `149.3 ms`).
+  - `base_java` 1f (`53` CP JARs): **`77.7 ms`** (`28×` vs Stock `2,177.3 ms`, `2.4×` vs separate FR-40+AOT `183.9 ms`).
+  - `chrome_java` 1f (`963` CP JARs): **`171.7 ms`** (`29.5×` vs Stock `5,056.7 ms`, `2.4×` vs separate FR-40+AOT `412.8 ms`).
+  - `chrome_java` 10f (`963` CP JARs): **`316.1 ms`** (`14.6×` vs Stock `4,629.3 ms`, `1.9×` vs separate FR-40+AOT `591.2 ms`).
+  - Achieved **`9/9` 100% SHA-256 parity** across small, medium, and clean `chrome_java` (`1,804` files / `3,708` dex) while collapsing 3 pools (`23 -> ~8–12` workers, ~half RAM).
+
+**Acceptance criteria:**
+- Extend `McjNosToolWorker.java` (or add a unified multi-tool worker on `mcj-nos pool`) with a tool selector supporting `javac`, `turbine`, `d8`, and compound `fuse-javac-d8` sharing a single bounded `(fileKey, mtime_ns, size)` `byte[]` `JarCache`.
+- In `fuse-javac-d8`, hand freshly compiled `.class` bytes directly in RAM from `javac` to `D8` (supporting `--exclude-r` / compliment JARs so `R$*.class` stays on D8's classpath provider, plus optional concurrent background thread writing/patching `.javac.jar` while `D8` runs).
+- Verify 100% SHA-256 parity on both `.javac.jar` and `.dex.jar` (incremental 1-file, 10-file, and clean targets) and `>= 2×` faster incremental `javac + dex` wall latency than separate `javac` + `D8` invocations.
+
+---
+
+## FR-44 (P1): Large-Input Scaling in AOT `CustomD8` (`> 5k` Classes) & AOT `turbine_stw` (`> 1.3k` `.java` Files)
+
+**Current status:**
+- On small-to-medium single-archive inputs, AOT `CustomD8` and AOT `turbine_stw` (`cd7f6c2`, `--gc=stw --aot-opt=all`) crush cold OpenJDK 23 (`2.9–8.5×` wall, `14–33×` less CPU).
+- However, Chromium Phase 8 single-JAR horizontal mega-bundle scaling measurements (`--mcj-gc-arena=1G..2G`, zero FR-41 multi-JAR open overhead) revealed sharp throughput cliffs on large single-archive inputs vs. Stock OpenJDK 23:
+  - **AOT `CustomD8` vs. Stock JDK 23 (`TieredStopAtLevel=1`):**
+    - `2.4k` classes: **`5.02 s`** vs `5.43 s` (`1.08×` — faster)
+    - `6.0k` classes: `17.58 s` vs `11.31 s` (`0.64×`)
+    - `10.2k` classes: **`22.86 s` vs `12.86 s` (`0.56×`)**
+    - `38.9k` classes: **`76.18 s` vs `36.19 s` (`0.48×`)**
+  - **Single-threaded AOT `turbine_stw` vs. Stock JDK 23 / pooled `turbine`:**
+    - `1.3k` `.java` files: `1.60 s` vs `0.86 s` pooled
+    - `5.6k` `.java` files: `5.22 s` vs `3.96 s` Stock / `1.95 s` pooled
+    - `11.7k` `.java` files: **`30.45 s` vs `11.99 s` Stock (`0.39×`)**
+- Likely causes include STW GC arena/mark-sweep overhead as live IR grows into hundreds of MiB (`--gc=stw`) plus AOT virtual-dispatch/collection throughput lagging HotSpot C2/Tiered1 on long single-threaded or mega-archive passes.
+
+**Acceptance criteria:**
+- Profile AOT `CustomD8` (`10k–39k` single-JAR classes) and AOT `turbine_stw` (`5k–12k` `.java` files) with `MCJ_GC_STATS=1` and `perf` against OpenJDK 23 to separate STW GC pause time from hot-loop codegen/runtime overhead.
+- Close the large-input gap so AOT `CustomD8` matches or beats Stock JDK 23 at `10k+` classes (`<= 12.9 s`) and AOT `turbine_stw` / `McjNosTurbineWorker` matches or beats Stock JDK 23 at `5k+` `.java` files (`<= 3.9 s`).
+
+---
+
+## FR-45 (P2): Resilient `mcj-nos` Checkpoint Invalidation & `LC_ALL=C.UTF-8` Default
+
+**Current status:**
+- On Linux hosts with routine package updates, an OS update to `/usr/lib/locale/locale-archive` (observed live on our benchmark host) silently invalidated existing `mcj-nos` checkpoints whose JVM had mmapped `/usr/lib/locale/locale-archive`, causing `mcj-nos pool run` to fail with an opaque `rc=125` (`worker exited`) without identifying the stale backing file.
+- Meanwhile, checkpoints created with `LC_ALL=C.UTF-8` (avoiding `locale-archive` mmap entirely) survived the same host update completely untouched.
+
+**Acceptance criteria:**
+- Default `mcj-nos checkpoint` (or document and offer a flag/default in JVM runners) to `LC_ALL=C.UTF-8` so snapshots avoid mmapping mutable system `/usr/lib/locale/locale-archive` whenever the caller does not require a specific host locale.
+- When `mcj-nos restore` rejects an image due to a modified backing file (size/mtime/inode mismatch), print the exact mismatched path to stderr and propagate a distinct stale-image exit code (`42`, separate from generic worker crash `125`) through `mcj-nos pool` so build wrappers / `--autostart` can automatically re-checkpoint instead of failing or falling back blindly.
+
+---
+
+## FR-46 (P2): Incremental / Cached-AST Mode for Pooled `turbine` (`McjNosTurbineWorker`)
+
+**Current status:**
+- Upstream `turbine.jar` has no partial/incremental mode: even with FR-42's persistent `McjNosTurbineWorker` caching `ct.sym` and classpath JARs, editing a single line in a large target like Chromium's `chrome_java` (`1,624` `.java` files) still forces Turbine to re-parse and re-bind all `1,624` source files (`~1.0 s` on every 1-file edit — and `5–30 s` on coarser multi-thousand-file bundles).
+- Because `McjNosTurbineWorker` already keeps persistent state and `(fileKey, mtime_ns, size)` validation in memory across invocations, caching parsed `Tree.CompUnit` ASTs (or per-source header symbols) keyed by `(fileKey, mtime_ns, size)` inside the persistent worker would skip re-lexing/re-parsing the `99.9%` of unchanged `.java` files on incremental edits.
+
+**Acceptance criteria:**
+- Add an opt-in `(fileKey, mtime_ns, size)`-validated `Tree.CompUnit` AST cache (bounded LRU) in `runner/McjNosTurbineWorker.java` so unchanged `.java` files in repeated invocations skip disk read + lex + parse while always re-running binding/ABI emission for exactness.
+- Verify **100% SHA-256 parity** on `.turbine.jar` and `.gensrc.jar` vs. clean `turbine` across 1-file body edits, signature edits, file additions/deletions, and in-place mutations, and measure wall-clock reduction on `1,600+`-file targets (target: `>= 2×` faster on 1-file incremental edits).
