@@ -504,7 +504,6 @@ struct alignas(64) GcSlab {
     uint64_t drain_bits[kSlabBitmapWords];
     uint32_t draining_count;
     uint8_t free_list_dirty;
-    uint8_t rebuild_word;
 };
 static_assert(offsetof(GcSlab, alloc_bits) == kMcjGcAllocBitsOff, "alloc_bits offset mismatch");
 static_assert(offsetof(GcSlab, mark_bits) == kMcjGcMarkBitsOff, "mark_bits offset mismatch");
@@ -969,12 +968,7 @@ void gc_flush_slot_locked(GcGlobal& g, GcThreadSlot* slot, bool to_lists) {
         }
         slot->cur_slab[sc] = nullptr;
         if (s->free_list_dirty != 0) {
-            // Reset the incremental free-list cursor whenever flushing a dirty slab
-            // (both thread exit and STW GC flushes where a slab sweeps with dead_total == 0)
-            // so aborted bump slots in [rebuild_word * 64, bump_idx) are never simultaneously
-            // reachable via s->free_head and a subsequent gc_rebuild_free_list_chunk scan.
             s->free_head = nullptr;
-            s->rebuild_word = 0;
         }
         if (to_lists) {
             if (s->bump_idx < s->capacity || s->free_head != nullptr || s->free_list_dirty != 0) {
@@ -1048,7 +1042,6 @@ void gc_init_slab_for_class(GcSlab* s, uint32_t sc) noexcept {
     s->live_count = 0;
     s->draining_count = 0;
     s->free_list_dirty = 0;
-    s->rebuild_word = 0;
     s->size_class = static_cast<uint8_t>(sc);
     s->free_head = nullptr;
     // Callers only pass virgin mmap slabs or SLAB_FREE slabs returned from sweep /
@@ -1075,21 +1068,16 @@ GcSlab* gc_carve_virgin_slab_locked(GcGlobal& g) {
     return nullptr;
 }
 
-// Incrementally rebuild a LIFO chunk of free slots (keeping newly linked lines hot
-// in L1d and overlapping write-allocate RFOs with an 8-slot prefetch ring).
-void gc_rebuild_free_list_chunk(GcSlab* s) noexcept {
-    constexpr uint32_t kMinChunk = 128u;
-    constexpr uint32_t kPf = 8u;
-    void* pf[kPf];
-    uint32_t pf_head = 0;
-    uint32_t pf_cnt = 0;
+// Rebuild the partial-slab free list in ascending FIFO order so newly allocated
+// objects preserve forward spatial locality for both mutator access and marking
+// (and avoid frequent slow-path refills from small chunked rebuilds).
+void gc_rebuild_free_list(GcSlab* s) noexcept {
     void* head = nullptr;
-    uint32_t built = 0;
+    void** tail = &head;
     uint32_t words = (s->bump_idx + 63u) >> 6;
-    uint32_t wi = s->rebuild_word;
     uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
     uint32_t ss = s->slot_size;
-    while (wi < words && built < kMinChunk) {
+    for (uint32_t wi = 0; wi < words; ++wi) {
         uint64_t avail = ~s->alloc_bits[wi];
         uint32_t base_idx = wi << 6;
         if (base_idx + 64u > s->bump_idx) {
@@ -1100,33 +1088,13 @@ void gc_rebuild_free_list_chunk(GcSlab* s) noexcept {
             uint32_t b = static_cast<uint32_t>(__builtin_ctzll(avail));
             avail &= avail - 1ULL;
             void* p = data_base + static_cast<size_t>(base_idx | b) * ss;
-            __builtin_prefetch(p, 1, 1);
-            if (pf_cnt == kPf) {
-                void* q = pf[pf_head];
-                *reinterpret_cast<void**>(q) = head;
-                head = q;
-                pf[pf_head] = p;
-                pf_head = (pf_head + 1u) & (kPf - 1u);
-            } else {
-                pf[(pf_head + pf_cnt) & (kPf - 1u)] = p;
-                ++pf_cnt;
-            }
-            ++built;
+            *tail = p;
+            tail = reinterpret_cast<void**>(p);
         }
-        ++wi;
     }
-    while (pf_cnt > 0u) {
-        void* q = pf[pf_head];
-        *reinterpret_cast<void**>(q) = head;
-        head = q;
-        pf_head = (pf_head + 1u) & (kPf - 1u);
-        --pf_cnt;
-    }
+    *tail = nullptr;
     s->free_head = head;
-    s->rebuild_word = static_cast<uint8_t>(wi);
-    if (wi >= words) {
-        s->free_list_dirty = 0;
-    }
+    s->free_list_dirty = 0;
 }
 
 GcLargeObj* gc_find_large_locked(GcGlobal& g, uintptr_t addr) noexcept {
@@ -1461,7 +1429,10 @@ void gc_run_mark_worker(GcGlobal& g, GcMarkWorker& w) {
     const uint32_t n_total = g.mark_total_threads;
     bool active = true;
     uint32_t idle_spins = 0;
-    constexpr uint32_t kPfLen = 16u;
+    // Keep the prefetch FIFO shallow (2 entries): larger widths (8-16) interleave
+    // too many distant subtrees across workers on tree-like heaps, thrashing
+    // per-slab mark_bits cache lines while destroying DFS locality.
+    constexpr uint32_t kPfLen = 2u;
     McjObj* pf[kPfLen];
     uint32_t pf_head = 0u;
     uint32_t pf_cnt = 0u;
@@ -1629,14 +1600,12 @@ void gc_run_sweep_worker(GcGlobal& g, GcMarkWorker& w) {
                 live_bytes += static_cast<size_t>(live) * ss;
                 if (draining > 0) {
                     s->draining_count = draining;
-                    s->rebuild_word = 0;
                     s->store_state_release(SLAB_DRAINING);
                     w.local_draining.push(s);
                 } else if (live == 0) {
                     s->bump_idx = 0;
                     s->free_head = nullptr;
                     s->free_list_dirty = 0;
-                    s->rebuild_word = 0;
                     s->store_state_release(SLAB_FREE);
                     w.local_free.push(s);
                     ++freed_in_seg;
@@ -1644,14 +1613,12 @@ void gc_run_sweep_worker(GcGlobal& g, GcMarkWorker& w) {
                     if (dead_total > 0) {
                         s->free_head = nullptr;
                         s->free_list_dirty = 1;
-                        s->rebuild_word = 0;
                     }
                     s->store_state_release(SLAB_PARTIAL);
                     w.local_partial[s->size_class].push(s);
                 } else {
                     s->free_head = nullptr;
                     s->free_list_dirty = 0;
-                    s->rebuild_word = 0;
                     s->store_state_release(SLAB_FULL);
                     w.local_full.push(s);
                 }
@@ -2291,14 +2258,12 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         live_bytes += static_cast<size_t>(live) * ss;
         if (draining > 0) {
             s->draining_count = draining;
-            s->rebuild_word = 0;
             s->store_state_release(SLAB_DRAINING);
             g.draining_slabs.push_front(s);
         } else if (live == 0) {
             s->bump_idx = 0;
             s->free_head = nullptr;
             s->free_list_dirty = 0;
-            s->rebuild_word = 0;
             s->store_state_release(SLAB_FREE);
             g.free_slabs.push_front(s);
             if (s->arena) ++s->arena->free_count;
@@ -2306,14 +2271,12 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
             if (dead_total > 0) {
                 s->free_head = nullptr;
                 s->free_list_dirty = 1;
-                s->rebuild_word = 0;
             }
             s->store_state_release(SLAB_PARTIAL);
             g.partial_slabs[s->size_class].push_front(s);
         } else {
             s->free_head = nullptr;
             s->free_list_dirty = 0;
-            s->rebuild_word = 0;
             s->store_state_release(SLAB_FULL);
             g.full_slabs.push_front(s);
         }
@@ -2401,7 +2364,6 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
             }
         }
         s->draining_count = 0;
-        s->rebuild_word = 0;
         if (s->live_count == 0) {
             s->bump_idx = 0;
             s->free_head = nullptr;
@@ -2813,23 +2775,6 @@ void* mcj_gc_alloc_slow(size_t size) {
 
     uint32_t sc = mcj_gc_size_class(size);
     uint32_t ss = kMcjGcClassSizes[sc];
-    // Lock-free incremental chunk refill when this thread's active partial slab still has
-    // unlinked bitmap words (avoids acquiring heap_mu and keeps rebuilt slots hot in L1d).
-    if (slot && g_mcj_gc_tls.free_head[sc] == nullptr) {
-        McjGcDeferGuard _gd;
-        GcSlab* cur = slot->cur_slab[sc];
-        if (cur && cur->free_list_dirty != 0 &&
-            (g_mcj_gc_tls.bump_cur[sc] == nullptr ||
-             g_mcj_gc_tls.bump_cur[sc] + ss > g_mcj_gc_tls.bump_end[sc])) {
-            gc_rebuild_free_list_chunk(cur);
-            void* f = cur->free_head;
-            cur->free_head = nullptr;
-            if (f != nullptr) {
-                g_mcj_gc_tls.free_head[sc] = *reinterpret_cast<void**>(f);
-                return f;
-            }
-        }
-    }
     bool did_gc = false;
 
     while (true) {
@@ -2847,7 +2792,6 @@ void* mcj_gc_alloc_slow(size_t size) {
                 old->bump_idx = old->capacity;
                 old->free_head = nullptr;
                 old->free_list_dirty = 0;
-                old->rebuild_word = 0;
                 old->store_state_release(SLAB_FULL);
                 g.full_slabs.push_front(old);
                 slot->cur_slab[sc] = nullptr;
@@ -2877,9 +2821,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                     size_t avail_bytes = static_cast<size_t>(s->capacity - s->live_count) * ss;
                     g.bytes_since_gc.fetch_add(avail_bytes, std::memory_order_relaxed);
                     g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
-                    if (!slot && s->free_list_dirty) {
-                        while (s->free_list_dirty && !s->free_head) gc_rebuild_free_list_chunk(s);
-                    }
+                    if (!slot && s->free_list_dirty) gc_rebuild_free_list(s);
                 } else if ((s = gc_carve_virgin_slab_locked(g)) != nullptr) {
                     gc_init_slab_for_class(s, sc);
                     size_t avail_bytes = static_cast<size_t>(s->capacity) * ss;
@@ -2915,7 +2857,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                     g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(s->bump_idx) * ss;
                     g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(s->capacity) * ss;
                     g_mcj_gc_tls.free_head[sc] = s->free_head;
-                    need_rebuild = (s->free_head == nullptr && s->bump_idx >= s->capacity && s->free_list_dirty != 0);
+                    need_rebuild = (s->free_list_dirty != 0);
                     s->free_head = nullptr;
                     slot->cur_slab[sc] = s;
                 }
@@ -2925,9 +2867,8 @@ void* mcj_gc_alloc_slow(size_t size) {
             // Re-verify slot->cur_slab[sc] == s under McjGcDeferGuard before dereferencing s,
             // in case a STW GC flushed (or unmapped) s in the tiny window after heap_mu unlocked.
             McjGcDeferGuard _gd;
-            if (slot && slot->cur_slab[sc] == s && s->free_head == nullptr &&
-                g_mcj_gc_tls.free_head[sc] == nullptr && s->free_list_dirty) {
-                gc_rebuild_free_list_chunk(s);
+            if (slot && slot->cur_slab[sc] == s && s->free_list_dirty) {
+                gc_rebuild_free_list(s);
                 g_mcj_gc_tls.free_head[sc] = s->free_head;
                 s->free_head = nullptr;
             }
