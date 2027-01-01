@@ -379,12 +379,12 @@ struct LoaderState {
     std::unordered_set<std::string> seen_resources;
     std::unordered_map<std::string, size_t> service_resource_idx; // "META-INF/services/X" -> index in out.resources
     std::unordered_map<std::string, std::unordered_set<std::string>> seen_service_providers;
-    std::unordered_set<std::string> visited_paths;
+    std::unordered_set<std::string> visited_paths, sealed_paths;
     std::queue<std::string> pending_manifest_cp;
     bool captured_primary_manifest = false;
 
-    // Only explicit primary JAR inputs qualify; never promote -cp, manifest
-    // Class-Path, or nested AAR libraries to dynamically accessible plugins.
+    // Only positional or explicitly sealed JARs qualify; never promote -cp,
+    // manifest Class-Path or nested AAR libraries to URL-accessible plugins.
     struct BakeInput {
         std::string label;
         std::string digest;
@@ -412,6 +412,9 @@ struct LoaderState {
         }
         const size_t main = class_index.at(out.main_class);
         out.baked_plugins.clear();
+        // An initial '!' distinguishes service-only seals from legacy baked
+        // indexes (whose first byte is always a hex digest character).
+        if (!extra.sealed_plugins.empty()) out.baked_plugins += '!';
         // NUL-delimited records: digest, plugin classes, empty, pairs of
         // (descriptor path, provider), empty. intern_cstr adds end sentinel.
         auto put = [&](std::string_view s) {
@@ -428,7 +431,10 @@ struct LoaderState {
                 return;
             }
             put(jar.digest);
-            if (include_classes && (main < jar.begin || main >= jar.end)) {
+            if (!extra.sealed_plugins.empty()) {
+                // Never publish a blanket allowlist of all classes in this JAR.
+                for (const auto& entry : jar.services) put(dot_to_slash(entry.second));
+            } else if (include_classes && (main < jar.begin || main >= jar.end)) {
                 for (size_t i = jar.begin; i < jar.end; ++i) put(loaded_classes[i].cls.name);
             }
             put({});
@@ -486,7 +492,8 @@ struct LoaderState {
 
     template <typename Keep>
     void note_bake_owner(std::string_view owner, Keep&& keep) {
-        if (bake_inputs.size() < 2 || extra.bake_mode == AotBakeMode::Disabled || !err.empty()) return;
+        if (!extra.sealed_plugins.empty() || bake_inputs.size() < 2 ||
+            extra.bake_mode == AotBakeMode::Disabled || !err.empty()) return;
         if (owner == "java/util/ServiceLoader") {
             emit_baked_manifest(/*include_classes=*/baked_manifest_has_classes, keep);
             return;
@@ -499,7 +506,8 @@ struct LoaderState {
 
     template <typename Keep>
     void note_bake_call(std::string_view owner, std::string_view name, std::string_view desc, Keep&& keep) {
-        if (bake_inputs.size() < 2 || extra.bake_mode == AotBakeMode::Disabled || !err.empty()) return;
+        if (!extra.sealed_plugins.empty() || bake_inputs.size() < 2 ||
+            extra.bake_mode == AotBakeMode::Disabled || !err.empty()) return;
         if (!saw_dynamic_class_load && is_dynamic_class_load_call(owner, name, desc)) {
             saw_dynamic_class_load = true;
             dynamic_load_reason = slash_to_dot(owner) + "." + std::string(name);
@@ -551,6 +559,7 @@ struct LoaderState {
 
         std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         std::vector<std::string> newly_added;
+        std::unordered_set<std::string> local_providers;
         size_t pos = 0;
         while (pos < text.size()) {
             size_t nl = text.find('\n', pos);
@@ -563,7 +572,10 @@ struct LoaderState {
             if (hash != std::string_view::npos) line = line.substr(0, hash);
             std::string prov = trim(line);
             if (prov.empty()) continue;
-            if (bake) bake->services.emplace_back(resource_path, prov);
+            // A provider can appear in two different URL-scoped descriptors,
+            // even though the merged system registry has only one entry.
+            if (bake && (extra.sealed_plugins.empty() || local_providers.insert(prov).second))
+                bake->services.emplace_back(resource_path, prov);
             std::string prov_internal = dot_to_slash(prov);
             if (seen_service_providers[svc_internal].insert(prov_internal).second) {
                 out.service_providers[svc_internal].push_back(prov_internal);
@@ -571,7 +583,9 @@ struct LoaderState {
             }
         }
 
-        if (opts.embed_resources) {
+        // Sealed service records are part of the static registry even when
+        // other resources are omitted. The system loader reads this merge.
+        if (opts.embed_resources || (bake && !extra.sealed_plugins.empty())) {
             auto it = service_resource_idx.find(resource_path);
             if (it == service_resource_idx.end()) {
                 std::string merged;
@@ -758,14 +772,22 @@ struct LoaderState {
         return true;
     }
 
-    bool load_source_path(const std::string& raw_path, bool is_primary, bool strict_missing) {
+    bool load_source_path(const std::string& raw_path, bool is_primary, bool strict_missing,
+                          bool seal_services = false) {
         if (raw_path.empty()) return true;
 
         std::error_code ec;
         fs::path fp(raw_path);
         fs::path canon = fs::weakly_canonical(fp, ec);
         std::string canon_key = ec ? raw_path : canon.string();
-        if (!visited_paths.insert(canon_key).second) return true;
+        if (!visited_paths.insert(canon_key).second) {
+            if (seal_services && !sealed_paths.count(canon_key)) {
+                err = "--seal-plugins JAR also given as a positional input: " + raw_path;
+                return false;
+            }
+            return true;
+        }
+        if (seal_services) sealed_paths.insert(canon_key);
 
         if (!fs::exists(fp, ec)) {
             if (strict_missing) {
@@ -872,8 +894,8 @@ struct LoaderState {
             }
             std::vector<std::string> manifest_cp;
             BakeInput* bake = nullptr;
-            if (is_primary && opts.bake_plugins && extra.bake_mode != AotBakeMode::Disabled &&
-                opts.inputs.size() > 1 && ends_with(low, ".jar")) {
+            if (seal_services || (extra.sealed_plugins.empty() && is_primary && opts.bake_plugins &&
+                extra.bake_mode != AotBakeMode::Disabled && opts.inputs.size() > 1 && ends_with(low, ".jar"))) {
                 bake = &bake_inputs.emplace_back();
                 bake->label = fs::path(raw_path).filename().string();
                 if (bake->label.empty()) bake->label = raw_path;
@@ -991,6 +1013,8 @@ struct LoaderState {
             }
         };
 
+        // Explicit service roots are independent of the host's visible calls.
+        if (!extra.sealed_plugins.empty()) emit_baked_manifest(false, mark);
         // Seed roots: main_class + --keep patterns
         if (!out.main_class.empty()) mark(out.main_class);
         for (const auto& pat : opts.keep_patterns) {
@@ -2226,6 +2250,10 @@ struct LoaderState {
 
         // Seed roots
         const size_t initial_loaded_count = loaded_classes.size();
+        if (!extra.sealed_plugins.empty()) {
+            CallerGuard cg(cur_caller_key, cur_caller_reason, kRootCaller, "--seal-plugins");
+            emit_baked_manifest(false, keep_baked);
+        }
         if (keep_all_non_jmod) {
             CallerGuard cg(cur_caller_key, cur_caller_reason, kRootCaller, "--all-classes/--open-world");
             for (size_t i = 0; i < initial_loaded_count; ++i) {
@@ -2618,6 +2646,11 @@ bool load_aot_program(const AotLoadOptions& opts,
     for (const auto& inp : opts.inputs) {
         if (!state.load_source_path(inp, true, true)) return false;
     }
+    // Sealed providers participate in ordinary linking but never supply the
+    // host manifest or opt unrelated positional dependencies into full baking.
+    for (const auto& jar : extra.sealed_plugins) {
+        if (!state.load_source_path(jar, false, true, true)) return false;
+    }
     // 2b. Follow transitive manifest Class-Path entries from primary JARs (before -cp)
     drain_manifest_cp();
 
@@ -2646,6 +2679,10 @@ bool load_aot_program(const AotLoadOptions& opts,
     }
 
     // 5. Tree-shake or keep all classes
+    if (out.main_class.empty() && !extra.sealed_plugins.empty()) {
+        err_out = "--seal-plugins requires a main class";
+        return false;
+    }
     if (out.main_class.empty()) state.bake_inputs.clear();
     bool do_shake = opts.tree_shake && !opts.all_classes &&
                     (!out.main_class.empty() || !opts.keep_patterns.empty());
@@ -2659,7 +2696,9 @@ bool load_aot_program(const AotLoadOptions& opts,
         // Keep 100% of non-jmod classes/methods while loading & shaking .jmod classes on demand.
         state.tree_shake_methods_rta(/*keep_all_non_jmod=*/true);
     } else {
-        if (state.bake_inputs.size() >= 2) {
+        if (!extra.sealed_plugins.empty()) {
+            state.emit_baked_manifest(false, [](const auto&) {});
+        } else if (state.bake_inputs.size() >= 2) {
             auto noop = [](const auto&) {};
             for (const auto& e : state.loaded_classes) {
                 if (state.baked_urls) break;

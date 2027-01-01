@@ -71,6 +71,7 @@ struct AotLoadExtra {
     std::unordered_set<std::string>* jmod_classes_out = nullptr;
     std::unordered_map<std::string, std::string>* jmod_native_callers_out = nullptr; // "owner#name#desc" -> chain
     size_t* jmod_classes_loaded_out = nullptr;
+    std::vector<std::string> sealed_plugins; // Explicit provider-only JARs, in service discovery order.
 };
 
 // Parse a JAR META-INF/MANIFEST.MF (handling CRLF/LF/CR and 72-byte continuation lines)

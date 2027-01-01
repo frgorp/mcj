@@ -168,7 +168,8 @@ McjObj* read_file_as_bais(const std::filesystem::path& p) {
 
 // Search URLClassLoader (and any parent URLClassLoaders in parent-first order)
 // for a resource before falling back to embedded host resources.
-McjObj* lookup_url_classloader_resource(McjObj* self, const std::string& raw_path, bool as_stream) {
+McjObj* lookup_url_classloader_resource(McjObj* self, const std::string& raw_path, bool as_stream,
+                                        McjObj* all_urls = nullptr) {
     if (!is_url_classloader(self)) return nullptr;
     McjGcKeep k_self(self);
     std::string key = raw_path;
@@ -242,7 +243,9 @@ McjObj* lookup_url_classloader_resource(McjObj* self, const std::string& raw_pat
                     fs::path abs_p = fs::absolute(target, ec);
                     std::string s = ec ? target.string() : abs_p.string();
                     try {
-                        return make_url_from_spec("file://" + s);
+                        auto* url = make_url_from_spec("file://" + s);
+                        if (!all_urls) return url;
+                        rt_Collection_add(all_urls, url);
                     } catch (...) {
                         continue;
                     }
@@ -270,7 +273,9 @@ McjObj* lookup_url_classloader_resource(McjObj* self, const std::string& raw_pat
                     } else {
                         fs::path abs_p = fs::absolute(path, ec);
                         std::string s = ec ? path : abs_p.string();
-                        return make_url_from_spec("jar:file://" + s + "!/" + key);
+                        auto* url = make_url_from_spec("jar:file://" + s + "!/" + key);
+                        if (!all_urls) return url;
+                        rt_Collection_add(all_urls, url);
                     }
                 } catch (...) {
                     continue;
@@ -818,6 +823,29 @@ McjObj* rt_ClassLoader_getSystemClassLoader() {
     static McjClassLoaderObj* cl = nullptr;
     if (!cl) cl = new McjClassLoaderObj();
     return cl;
+}
+
+McjObj* rt_ClassLoader_getResources(McjObj* self, McjObj* name_obj) {
+    McjGcKeep keep_loader(mcj_check_null(self));
+    auto name = static_cast<McjString*>(mcj_check_null(name_obj))->to_utf8();
+    auto* urls = mcj_new_ArrayList();
+    McjGcKeep keep_urls(urls);
+    lookup_url_classloader_resource(self, name, false, urls);
+    if (static_cast<McjListBase*>(urls)->items.empty()) {
+        if (auto* url = lookup_resource_url(name)) rt_Collection_add(urls, url);
+    }
+    return rt_Iterable_iterator(urls);
+}
+
+// A sealed executable has one flat service registry, not distinct JPMS layers.
+McjObj* rt_ServiceLoader_load_layer(McjObj* /*layer*/, McjObj* service) {
+    return rt_ServiceLoader_load_1(service);
+}
+
+McjObj* rt_ServiceLoader_findFirst(McjObj* self) {
+    McjGcKeep keep(mcj_check_null(self));
+    const auto& items = static_cast<McjListBase*>(self)->items;
+    return rt_Optional_ofNullable(items.empty() ? nullptr : items.front());
 }
 
 McjObj* rt_ClassLoader_getResourceAsStream(McjObj* self, McjObj* name_obj) {

@@ -4512,10 +4512,15 @@ McjObj* rt_File_toURI(McjObj* self) {
 #ifdef MCJ_BAKED_PLUGINS
 // Strings are views into the compiler's private NUL-delimited index; no
 // resource ZIP, dynamic linker, subprocess or writable cache is needed.
+// Service-only manifests carry a non-hex prefix. Both encodings use the
+// same runtime archive; ordinary baked diagnostics remain unchanged.
+static bool sealed_services_only() { return *mcj_baked_plugins() == '!'; }
+
 static const std::vector<McjBakedJar>& baked_jars() {
     static const auto jars = [] {
         std::vector<McjBakedJar> result;
         const char* p = mcj_baked_plugins();
+        if (sealed_services_only()) ++p;
         auto take = [&] {
             std::string_view value(p);
             p += value.size() + 1;
@@ -4553,6 +4558,10 @@ static void resolve_baked_jars(McjUrlClassLoaderObj* loader) {
             const auto& jars = baked_jars();
             auto it = std::find_if(jars.begin(), jars.end(), [&](const auto& jar) { return jar.digest == digest; });
             if (it == jars.end()) {
+                if (sealed_services_only()) {
+                    mcj_throw_cnfe((std::string("Unsealed plugin JAR: ") + (url ? url->spec : "invalid URL") +
+                                    "; rebuild with --seal-plugins <jar>").c_str());
+                }
                 mcj_throw_cnfe((std::string("JAR not baked into sealed executable: ") +
                                 (url ? url->spec : "invalid URL")).c_str());
             }

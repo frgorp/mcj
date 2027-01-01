@@ -1870,6 +1870,7 @@ void rt_URLClassLoader_addURL(McjObj* self, McjObj* url);
 #endif
 McjObj* rt_ClassLoader_getSystemClassLoader();
 McjObj* rt_ClassLoader_getResourceAsStream(McjObj* self, McjObj* name);
+McjObj* rt_ClassLoader_getResources(McjObj* self, McjObj* name);
 McjObj* rt_ClassLoader_getSystemResourceAsStream(McjObj* name);
 McjObj* rt_ClassLoader_loadClass(McjObj* self, McjObj* name);
 
@@ -2924,6 +2925,8 @@ McjObj* rt_Spliterators_spliteratorUnknownSize(McjObj* it, int32_t chars);
 McjObj* rt_StreamSupport_stream(McjObj* spl, int32_t parallel);
 McjObj* rt_ServiceLoader_load_1(McjObj* service);
 McjObj* rt_ServiceLoader_load_2(McjObj* service, McjObj* cl);
+McjObj* rt_ServiceLoader_load_layer(McjObj* layer, McjObj* service);
+McjObj* rt_ServiceLoader_findFirst(McjObj* self);
 McjObj* rt_CHM_keySetView(McjObj* self);
 McjObj* rt_CHM_newKeySet();
 McjObj* rt_CHM_newKeySet_I(int32_t initial_cap);

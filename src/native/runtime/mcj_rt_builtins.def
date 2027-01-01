@@ -2432,6 +2432,8 @@ MCJ_BUILTIN_METHOD("java/lang/Class", "desiredAssertionStatus", "()Z", "rt_Class
 MCJ_BUILTIN_METHOD("java/lang/Class", "getPackageName", "()Ljava/lang/String;", "rt_Class_getPackageName", MCJ_BM_VIRTUAL)
 
 MCJ_BUILTIN_METHOD("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;", "rt_ClassLoader_getSystemClassLoader", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/ClassLoader", "getPlatformClassLoader", "()Ljava/lang/ClassLoader;", "rt_ClassLoader_getSystemClassLoader", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/ClassLoader", "getResources", "(Ljava/lang/String;)Ljava/util/Enumeration;", "rt_ClassLoader_getResources", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/ClassLoader", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;", "rt_ClassLoader_getResourceAsStream", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/ClassLoader", "getSystemResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;", "rt_ClassLoader_getSystemResourceAsStream", MCJ_BM_STATIC)
 MCJ_BUILTIN_METHOD("java/lang/ClassLoader", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", "rt_ClassLoader_loadClass", MCJ_BM_VIRTUAL)
@@ -4112,6 +4114,9 @@ MCJ_BUILTIN_METHOD("java/util/logging/Logger", "finest", "(Ljava/lang/String;)V"
 
 MCJ_BUILTIN_METHOD("java/util/ServiceLoader", "load", "(Ljava/lang/Class;)Ljava/util/ServiceLoader;", "rt_ServiceLoader_load_1", MCJ_BM_STATIC)
 MCJ_BUILTIN_METHOD("java/util/ServiceLoader", "load", "(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;", "rt_ServiceLoader_load_2", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/ServiceLoader", "loadInstalled", "(Ljava/lang/Class;)Ljava/util/ServiceLoader;", "rt_ServiceLoader_load_1", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/ServiceLoader", "load", "(Ljava/lang/ModuleLayer;Ljava/lang/Class;)Ljava/util/ServiceLoader;", "rt_ServiceLoader_load_layer", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/ServiceLoader", "findFirst", "()Ljava/util/Optional;", "rt_ServiceLoader_findFirst", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/ServiceLoader", "iterator", "()Ljava/util/Iterator;", "rt_Iterable_iterator", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/Spliterator", "hasCharacteristics", "(I)Z", "rt_Spliterator_hasCharacteristics", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/Spliterator", "characteristics", "()I", "rt_Spliterator_characteristics", MCJ_BM_VIRTUAL)

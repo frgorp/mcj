@@ -53,6 +53,7 @@ void print_usage() {
         "  --target <arch>            AOT target: host (default) or android-arm64 (NDK)\n"
         "  --shared                   AOT-compile as shared library (.so) instead of executable\n"
         "  --open-world, --allow-plugins  mcj aot: trusted Linux plugin host (retains all classes)\n"
+        "  --seal-plugins <jar>       Seal declared service providers, not the whole JAR (repeatable)\n"
         "  --bake-plugins             Force-retain secondary positional JARs for URLClassLoader lookups\n"
         "  --no-bake-plugins          Do not bind URL/service lookups to sealed input JARs\n"
         "  --jdk-home <path>          mcj aot: JDK root (with jmods/*.jmod) for on-demand pure-Java JDK classes\n"
@@ -485,6 +486,7 @@ int run_aot_subcommand(int argc, char** argv) {
     std::vector<std::string> cp_entries;
     std::vector<std::string> keep_patterns;
     bool all_classes = false;
+    std::vector<std::string> sealed_plugins;
     bool bake_plugins = true;
     mcj::AotBakeMode bake_mode = mcj::AotBakeMode::Auto;
     std::string jdk_home;
@@ -514,6 +516,15 @@ int run_aot_subcommand(int argc, char** argv) {
         else if (a == "--main" && i + 1 < args.size()) opts.main_class = args[++i];
         else if (a == "--target" && i + 1 < args.size()) opts.target = args[++i];
         else if (a == "--shared") opts.shared_lib = true;
+        else if (a == "--seal-plugins") {
+            std::error_code ec;
+            if (++i >= args.size() || !mcj::ends_with(args[i], ".jar") || !fs::is_regular_file(args[i], ec)) {
+                std::cerr << "mcj aot: --seal-plugins expects an existing plugin JAR: "
+                          << (i < args.size() ? args[i] : "<missing>") << "\n";
+                return 1;
+            }
+            sealed_plugins.push_back(args[i]);
+        }
         else if (a == "--bake-plugins") { bake_plugins = true; bake_mode = mcj::AotBakeMode::Explicit; }
         else if (a == "--no-bake-plugins") { bake_plugins = false; bake_mode = mcj::AotBakeMode::Disabled; }
         else if (a == "--jdk-home" && i + 1 < args.size()) jdk_home = args[++i];
@@ -575,6 +586,11 @@ int run_aot_subcommand(int argc, char** argv) {
     }
 
     const bool plugin = !opts.plugin_hosts.empty();
+    if (!sealed_plugins.empty() && (opts.allow_plugins || plugin || opts.shared_lib ||
+                                    bake_mode != mcj::AotBakeMode::Auto)) {
+        std::cerr << "mcj aot: --seal-plugins requires a closed-world executable without bake overrides\n";
+        return 1;
+    }
     if (opts.allow_plugins || plugin || !opts.host_manifest.empty()) {
         if (opts.target != "host" || opts.opt_flags.thinlto || opts.emit_llvm_only ||
             opts.allow_plugins == plugin || opts.shared_lib != plugin) {
@@ -672,6 +688,7 @@ int run_aot_subcommand(int argc, char** argv) {
     size_t jmod_loaded = 0;
     mcj::AotLoadExtra load_extra;
     load_extra.jdk_home = jdk_home;
+    load_extra.sealed_plugins = std::move(sealed_plugins);
     load_extra.bake_mode = load_opts.bake_plugins ? bake_mode : mcj::AotBakeMode::Disabled;
     if (!jdk_home.empty()) {
         load_extra.jmod_classes_out = &jmod_classes;
@@ -712,7 +729,9 @@ int run_aot_subcommand(int argc, char** argv) {
     opts.max_loc_per_tu = max_loc_per_tu;
     opts.no_obj_cache = no_obj_cache;
     opts.all_classes = all_classes || opts.shared_lib;
-    opts.embed_resources = embed_resources;
+    // With --no-resources the loader still supplies the sealed service index
+    // needed by the system ClassLoader, but no unrelated resources.
+    opts.embed_resources = embed_resources || !load_extra.sealed_plugins.empty();
     opts.keep_patterns = keep_patterns;
     opts.classpath = cp_entries;
     opts.verbose = verbose;
