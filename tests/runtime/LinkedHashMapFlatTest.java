@@ -34,7 +34,7 @@ public final class LinkedHashMapFlatTest {
         @Override public String toString() { return "K" + id; }
     }
 
-    private static final class LruMap<K, V> extends LinkedHashMap<K, V> {
+    private static class LruMap<K, V> extends LinkedHashMap<K, V> {
         final int maxSize;
         int evicted;
         K lastEvictedKey;
@@ -44,8 +44,16 @@ public final class LinkedHashMapFlatTest {
             this.maxSize = maxSize;
             this.tag = tag;
         }
+        LruMap(Map<K, V> src, int maxSize, String tag) {
+            super(src);
+            this.maxSize = maxSize;
+            this.tag = tag;
+        }
         @Override
         protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+            // Dereference final subclass field so calling removeEldestEntry before
+            // subclass field initialization (clone / copy-ctor) fails immediately.
+            check(tag != null && tag.length() >= 0, "tag initialized");
             if (size() > maxSize) {
                 evicted++;
                 lastEvictedKey = eldest.getKey();
@@ -59,6 +67,12 @@ public final class LinkedHashMapFlatTest {
         long extra = 123456789L;
         String note;
         PlainSubMap(String note) { this.note = note; }
+    }
+
+    private static final class LruMapCloneOverride<K, V> extends LruMap<K, V> {
+        LruMapCloneOverride(int maxSize, String tag) { super(maxSize, tag); }
+        @Override
+        public Object clone() { return super.clone(); }
     }
 
     private static void check(boolean cond, String msg) {
@@ -414,12 +428,126 @@ public final class LinkedHashMapFlatTest {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private static void testLruCloneCopyCtorAndReentrantCme() {
+        // Copy-ctor on LruMap must not fire removeEldestEntry before subclass fields init.
+        LinkedHashMap<String, Integer> seed = new LinkedHashMap<>();
+        seed.put("a", 1); seed.put("b", 2); seed.put("c", 3); seed.put("d", 4);
+        LruMap<String, Integer> copied = new LruMap<>(seed, 2, "copy");
+        check(copied.evicted == 0, "copy-ctor no evict");
+        check("copy".equals(copied.tag) && copied.maxSize == 2, "copy-ctor fields");
+        check(keys(copied).equals(Arrays.asList("a", "b", "c", "d")), "copy-ctor order: " + keys(copied));
+        copied.put("e", 5);
+        check(copied.evicted == 1 && "a".equals(copied.lastEvictedKey), "copy-ctor post-put evict");
+        check(keys(copied).equals(Arrays.asList("b", "c", "d", "e")), "copy-ctor post-put order");
+
+        // Copy-ctor from non-McjMapBase map (iterator fallback, evict=false).
+        LruMap<String, Integer> fromSingleton = new LruMap<>(Collections.singletonMap("s", 9), 1, "one");
+        check(fromSingleton.evicted == 0 && fromSingleton.size() == 1 && fromSingleton.get("s") == 9,
+              "copy-ctor singleton");
+        fromSingleton.put("t", 10);
+        check(fromSingleton.evicted == 1 && "s".equals(fromSingleton.lastEvictedKey), "singleton post-put evict");
+
+        // clone() on LruMap must not fire removeEldestEntry before subclass fields are copied.
+        LruMap<String, Integer> lru = new LruMap<>(3, "orig");
+        lru.put("x", 1); lru.put("y", 2); lru.put("z", 3); lru.put("w", 4);
+        check(lru.evicted == 1 && "x".equals(lru.lastEvictedKey), "lru pre-clone evict");
+        LruMap<String, Integer> cloned = (LruMap<String, Integer>) lru.clone();
+        check(cloned.evicted == 1 && "orig".equals(cloned.tag) && cloned.maxSize == 3, "clone fields");
+        check(keys(cloned).equals(Arrays.asList("y", "z", "w")), "clone order: " + keys(cloned));
+        cloned.put("q", 5);
+        check(cloned.evicted == 2 && "y".equals(cloned.lastEvictedKey), "clone post-put evict");
+        check(keys(cloned).equals(Arrays.asList("z", "w", "q")), "clone post-put order");
+        check(lru.evicted == 1 && keys(lru).equals(Arrays.asList("y", "z", "w")), "clone independent");
+
+        // clone() override calling super.clone() exercises mcjc_clone_subobj -> clone_subobj_map.
+        LruMapCloneOverride<String, Integer> lruOv = new LruMapCloneOverride<>(2, "ov");
+        lruOv.put("m", 1); lruOv.put("n", 2);
+        LruMapCloneOverride<String, Integer> clonedOv = (LruMapCloneOverride<String, Integer>) lruOv.clone();
+        check(clonedOv.evicted == 0 && "ov".equals(clonedOv.tag) && clonedOv.maxSize == 2, "cloneOv fields");
+        check(keys(clonedOv).equals(Arrays.asList("m", "n")), "cloneOv order");
+        clonedOv.put("p", 3);
+        check(clonedOv.evicted == 1 && "m".equals(clonedOv.lastEvictedKey), "cloneOv post-put evict");
+        check(lruOv.size() == 2 && lruOv.evicted == 0, "cloneOv independent");
+
+        // Re-entrant forEach triggering flat_rehash throws CME (no UAF/crash).
+        LinkedHashMap<String, Integer> fe = new LinkedHashMap<>();
+        fe.put("a", 1); fe.put("b", 2); fe.put("c", 3);
+        boolean threw = false;
+        try {
+            fe.forEach((k, v) -> {
+                if ("a".equals(k)) {
+                    for (int i = 0; i < 32; i++) fe.put("grow_" + i, i);
+                }
+            });
+        } catch (ConcurrentModificationException e) {
+            threw = true;
+        }
+        check(threw, "forEach rehash CME");
+        check(fe.size() == 35 && fe.get("grow_31") == 31, "forEach map intact");
+
+        // Re-entrant forEach mutating on last element throws CME.
+        LinkedHashMap<String, Integer> feLast = new LinkedHashMap<>();
+        feLast.put("a", 1); feLast.put("b", 2);
+        threw = false;
+        try {
+            feLast.forEach((k, v) -> { if ("b".equals(k)) feLast.put("c", 3); });
+        } catch (ConcurrentModificationException e) {
+            threw = true;
+        }
+        check(threw, "forEach last-elem CME");
+
+        // Re-entrant accessOrder forEach calling get(non-tail) throws CME.
+        LinkedHashMap<String, Integer> feAo = new LinkedHashMap<>(4, 0.75f, true);
+        feAo.put("a", 1); feAo.put("b", 2);
+        threw = false;
+        try {
+            feAo.forEach((k, v) -> { if ("a".equals(k)) feAo.get("a"); });
+        } catch (ConcurrentModificationException e) {
+            threw = true;
+        }
+        check(threw, "forEach accessOrder CME");
+
+        // Re-entrant replaceAll triggering flat_rehash throws CME and leaves table valid.
+        LinkedHashMap<String, Integer> ra = new LinkedHashMap<>();
+        ra.put("a", 1); ra.put("b", 2); ra.put("c", 3);
+        threw = false;
+        try {
+            ra.replaceAll((k, v) -> {
+                if ("a".equals(k)) {
+                    for (int i = 0; i < 32; i++) ra.put("rg_" + i, i);
+                }
+                return v + 100;
+            });
+        } catch (ConcurrentModificationException e) {
+            threw = true;
+        }
+        check(threw, "replaceAll rehash CME");
+        Integer rg31 = ra.get("rg_31");
+        check(ra.size() == 35 && rg31 != null && (rg31 == 31 || rg31 == 131), "replaceAll map intact");
+
+        // Re-entrant replaceAll removing on last element throws CME.
+        LinkedHashMap<String, Integer> raLast = new LinkedHashMap<>();
+        raLast.put("a", 1); raLast.put("b", 2);
+        threw = false;
+        try {
+            raLast.replaceAll((k, v) -> {
+                if ("b".equals(k)) raLast.remove("a");
+                return v + 1;
+            });
+        } catch (ConcurrentModificationException e) {
+            threw = true;
+        }
+        check(threw, "replaceAll last-elem CME");
+    }
+
     public static void main(String[] args) {
         testBasicAndNulls();
         testAccessOrderAndLru();
         testCollisionsTombstonesRehash();
         testIteratorsSequencedAndCme();
         testClonePutAllSetsAndEnumSet();
+        testLruCloneCopyCtorAndReentrantCme();
         testGcStress();
         System.out.println("LINKED_HASH_MAP_FLAT_OK");
     }

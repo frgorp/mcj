@@ -7,6 +7,8 @@
 
 // Pure LLVM IR C-ABI shims (zero security/OpenSSL dependencies so libcrypto stays lazy-linked).
 
+extern "C" void mcj_map_put_all_noevict(McjObj* self, McjObj* other);
+
 namespace {
 
 inline size_t align_up_8(size_t n) { return (n + 7u) & ~size_t(7u); }
@@ -151,7 +153,7 @@ McjObj* clone_subobj_map(const McjObj* src) {
     const McjClassInfo* ci = src->klass;
     size_t sz = ci->instance_size > sizeof(McjMapBase) ? ci->instance_size : sizeof(McjMapBase);
     McjObj* dst = alloc_subobj_impl<McjMapBase>(ci, sz);
-    rt_Map_putAll(dst, const_cast<McjObj*>(src));
+    mcj_map_put_all_noevict(dst, const_cast<McjObj*>(src));
     size_t tail_off = align_up_8(sizeof(McjMapBase));
     if (sz > tail_off) {
         std::memcpy(reinterpret_cast<uint8_t*>(dst) + tail_off,
