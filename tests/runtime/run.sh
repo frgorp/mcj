@@ -54,6 +54,7 @@ run_case ListGcDtorTest LIST_GC_DTOR_OK
 run_case ListVecGcTest LIST_VEC_GC_OK
 run_case Fr48ClassLoaderTest FR48_CLASSLOADER_OK
 run_case Fr48RegexTest FR48_REGEX_OK
+run_case Fr49ArenaTrimTest FR49_ARENA_TRIM_OK
 
 # Fr48Jdk15StreamTest uses JDK 15–16 APIs (String.translateEscapes, Stream.toList);
 # TurbineStdlibJdk21Test, LinkedHashMapFlatTest, ColFastPathTest, and JdkStubsTest
