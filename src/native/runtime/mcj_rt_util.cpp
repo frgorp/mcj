@@ -74,13 +74,379 @@ static inline bool java_eq(McjObj* a, McjObj* b) {
     return a->j_equals(b);
 }
 
-struct JavaTreeCmp {
-    McjObj* const* cmp_ptr = nullptr;
-    bool operator()(McjObj* a, McjObj* b) const {
-        return cmp_objs(a, b, cmp_ptr ? *cmp_ptr : nullptr) < 0;
+// Chunked 3-way red-black tree for promoted MapMode::TREE (> kTreeSmallMax entries).
+// Replaces std::map to eliminate per-node malloc/free, cmp_ptr indirection, and redundant
+// binary-predicate comparisons, and allows linear chunk scanning during STW GC marking.
+struct RbTreeMap {
+    struct Node {
+        Node* left = nullptr;
+        Node* right = nullptr;
+        Node* parent = nullptr;
+        McjObj* key = nullptr;
+        McjObj* val = nullptr;
+        bool red = false;
+    };
+    using iterator = Node*;
+    static constexpr uint32_t kChunkCap = 128u;
+    struct Chunk {
+        Chunk* next = nullptr;
+        uint32_t used = 0u;
+        Node nodes[kChunkCap];
+    };
+
+    Node* root = nullptr;
+    Chunk* chunks = nullptr;
+    Node* free_list = nullptr;
+    McjObj* cmp = nullptr;
+    size_t sz = 0u;
+
+    explicit RbTreeMap(McjObj* comparator) noexcept : cmp(comparator) {}
+    ~RbTreeMap() { clear(); }
+    RbTreeMap(const RbTreeMap&) = delete;
+    RbTreeMap& operator=(const RbTreeMap&) = delete;
+
+    size_t size() const noexcept { return sz; }
+    bool empty() const noexcept { return sz == 0u; }
+
+    static inline Node* minimum(Node* p) noexcept {
+        if (p) { while (p->left) p = p->left; }
+        return p;
+    }
+    static inline Node* maximum(Node* p) noexcept {
+        if (p) { while (p->right) p = p->right; }
+        return p;
+    }
+    static inline Node* successor(Node* t) noexcept {
+        if (!t) return nullptr;
+        if (t->right) return minimum(t->right);
+        Node* p = t->parent;
+        Node* ch = t;
+        while (p && ch == p->right) { ch = p; p = p->parent; }
+        return p;
+    }
+    static inline Node* predecessor(Node* t) noexcept {
+        if (!t) return nullptr;
+        if (t->left) return maximum(t->left);
+        Node* p = t->parent;
+        Node* ch = t;
+        while (p && ch == p->left) { ch = p; p = p->parent; }
+        return p;
+    }
+    Node* begin() const noexcept { return minimum(root); }
+    Node* last() const noexcept { return maximum(root); }
+
+    static inline bool color_of(const Node* n) noexcept { return n && n->red; }
+    static inline void set_color(Node* n, bool red) noexcept { if (n) n->red = red; }
+    static inline Node* parent_of(const Node* n) noexcept { return n ? n->parent : nullptr; }
+    static inline Node* left_of(const Node* n) noexcept { return n ? n->left : nullptr; }
+    static inline Node* right_of(const Node* n) noexcept { return n ? n->right : nullptr; }
+
+    void rotate_left(Node* p) noexcept {
+        if (!p) return;
+        Node* r = p->right;
+        p->right = r->left;
+        if (r->left) r->left->parent = p;
+        r->parent = p->parent;
+        if (!p->parent) root = r;
+        else if (p->parent->left == p) p->parent->left = r;
+        else p->parent->right = r;
+        r->left = p;
+        p->parent = r;
+    }
+    void rotate_right(Node* p) noexcept {
+        if (!p) return;
+        Node* l = p->left;
+        p->left = l->right;
+        if (l->right) l->right->parent = p;
+        l->parent = p->parent;
+        if (!p->parent) root = l;
+        else if (p->parent->right == p) p->parent->right = l;
+        else p->parent->left = l;
+        l->right = p;
+        p->parent = l;
+    }
+    void fix_after_insertion(Node* x) noexcept {
+        x->red = true;
+        while (x && x != root && x->parent->red) {
+            if (parent_of(x) == left_of(parent_of(parent_of(x)))) {
+                Node* y = right_of(parent_of(parent_of(x)));
+                if (color_of(y)) {
+                    set_color(parent_of(x), false);
+                    set_color(y, false);
+                    set_color(parent_of(parent_of(x)), true);
+                    x = parent_of(parent_of(x));
+                } else {
+                    if (x == right_of(parent_of(x))) {
+                        x = parent_of(x);
+                        rotate_left(x);
+                    }
+                    set_color(parent_of(x), false);
+                    set_color(parent_of(parent_of(x)), true);
+                    rotate_right(parent_of(parent_of(x)));
+                }
+            } else {
+                Node* y = left_of(parent_of(parent_of(x)));
+                if (color_of(y)) {
+                    set_color(parent_of(x), false);
+                    set_color(y, false);
+                    set_color(parent_of(parent_of(x)), true);
+                    x = parent_of(parent_of(x));
+                } else {
+                    if (x == left_of(parent_of(x))) {
+                        x = parent_of(x);
+                        rotate_right(x);
+                    }
+                    set_color(parent_of(x), false);
+                    set_color(parent_of(parent_of(x)), true);
+                    rotate_left(parent_of(parent_of(x)));
+                }
+            }
+        }
+        root->red = false;
+    }
+    void fix_after_deletion(Node* x) noexcept {
+        while (x != root && !color_of(x)) {
+            if (x == left_of(parent_of(x))) {
+                Node* sib = right_of(parent_of(x));
+                if (color_of(sib)) {
+                    set_color(sib, false);
+                    set_color(parent_of(x), true);
+                    rotate_left(parent_of(x));
+                    sib = right_of(parent_of(x));
+                }
+                if (!color_of(left_of(sib)) && !color_of(right_of(sib))) {
+                    set_color(sib, true);
+                    x = parent_of(x);
+                } else {
+                    if (!color_of(right_of(sib))) {
+                        set_color(left_of(sib), false);
+                        set_color(sib, true);
+                        rotate_right(sib);
+                        sib = right_of(parent_of(x));
+                    }
+                    set_color(sib, color_of(parent_of(x)));
+                    set_color(parent_of(x), false);
+                    set_color(right_of(sib), false);
+                    rotate_left(parent_of(x));
+                    x = root;
+                }
+            } else {
+                Node* sib = left_of(parent_of(x));
+                if (color_of(sib)) {
+                    set_color(sib, false);
+                    set_color(parent_of(x), true);
+                    rotate_right(parent_of(x));
+                    sib = left_of(parent_of(x));
+                }
+                if (!color_of(right_of(sib)) && !color_of(left_of(sib))) {
+                    set_color(sib, true);
+                    x = parent_of(x);
+                } else {
+                    if (!color_of(left_of(sib))) {
+                        set_color(right_of(sib), false);
+                        set_color(sib, true);
+                        rotate_left(sib);
+                        sib = left_of(parent_of(x));
+                    }
+                    set_color(sib, color_of(parent_of(x)));
+                    set_color(parent_of(x), false);
+                    set_color(left_of(sib), false);
+                    rotate_right(parent_of(x));
+                    x = root;
+                }
+            }
+        }
+        set_color(x, false);
+    }
+
+    // Caller guarantees k != nullptr when cmp == nullptr, and keeps owner & k GC-pinned.
+    [[gnu::noinline]] Node* find(McjObj* k, const uint32_t& mod_count) const {
+        McjObj* const cptr = cmp;
+        while (true) {
+            const uint32_t mc = mod_count;
+            Node* p = root;
+            bool restarted = false;
+            if (!cptr) {
+                while (p) {
+                    const int32_t c = k->j_compareTo(p->key);
+                    if (mod_count != mc) [[unlikely]] { restarted = true; break; }
+                    if (c < 0) p = p->left;
+                    else if (c > 0) p = p->right;
+                    else return p;
+                }
+            } else {
+                while (p) {
+                    const int32_t c = cptr->j_compare(k, p->key);
+                    if (mod_count != mc) [[unlikely]] { restarted = true; break; }
+                    if (c < 0) p = p->left;
+                    else if (c > 0) p = p->right;
+                    else return p;
+                }
+            }
+            if (!restarted) return nullptr;
+        }
+    }
+
+    template <bool Upper>
+    Node* bound(McjObj* k, const uint32_t& mod_count) const {
+        McjObj* const cptr = cmp;
+        while (true) {
+            const uint32_t mc = mod_count;
+            Node* p = root;
+            Node* res = nullptr;
+            bool restarted = false;
+            if (!cptr) {
+                while (p) {
+                    const int32_t c = k->j_compareTo(p->key);
+                    if (mod_count != mc) [[unlikely]] { restarted = true; break; }
+                    if (Upper ? (c < 0) : (c <= 0)) { res = p; p = p->left; }
+                    else p = p->right;
+                }
+            } else {
+                while (p) {
+                    const int32_t c = cptr->j_compare(k, p->key);
+                    if (mod_count != mc) [[unlikely]] { restarted = true; break; }
+                    if (Upper ? (c < 0) : (c <= 0)) { res = p; p = p->left; }
+                    else p = p->right;
+                }
+            }
+            if (!restarted) return res;
+        }
+    }
+    Node* lower_bound(McjObj* k, const uint32_t& mod_count) const { return bound<false>(k, mod_count); }
+    Node* upper_bound(McjObj* k, const uint32_t& mod_count) const { return bound<true>(k, mod_count); }
+
+    [[gnu::noinline]] Node* link_new_node(Node* parent, int32_t cmp_res, McjObj* k, McjObj* v,
+                                          uint32_t& mod_count) {
+        Chunk* fresh_chunk = (!free_list && (!chunks || chunks->used == kChunkCap)) ? new Chunk() : nullptr;
+        McjGcDeferGuard _gd;
+        Node* e = nullptr;
+        if (free_list) {
+            e = free_list;
+            free_list = e->left;
+        } else {
+            if (fresh_chunk) {
+                fresh_chunk->next = chunks;
+                chunks = fresh_chunk;
+            }
+            e = &chunks->nodes[chunks->used];
+            e->key = k;
+            e->val = v;
+            ++chunks->used;
+        }
+        e->left = nullptr;
+        e->right = nullptr;
+        e->parent = parent;
+        e->key = k;
+        e->val = v;
+        e->red = false;
+        if (!parent) {
+            root = e;
+        } else {
+            if (cmp_res < 0) parent->left = e;
+            else parent->right = e;
+            fix_after_insertion(e);
+        }
+        ++sz;
+        ++mod_count;
+        return e;
+    }
+
+    // Returns {existing_node, false} or {new_node, true}. Restarts if compareTo mutates mod_count.
+    // Caller guarantees k != nullptr when cmp == nullptr, and keeps owner, k, v GC-pinned.
+    [[gnu::noinline]] std::pair<Node*, bool> insert(McjObj* k, McjObj* v, uint32_t& mod_count) {
+        McjObj* const cptr = cmp;
+        while (true) {
+            const uint32_t mc = mod_count;
+            Node* t = root;
+            if (!t) return {link_new_node(nullptr, 0, k, v, mod_count), true};
+            Node* p = nullptr;
+            int32_t c = 0;
+            bool restarted = false;
+            if (!cptr) {
+                do {
+                    p = t;
+                    c = k->j_compareTo(t->key);
+                    if (mod_count != mc) [[unlikely]] { restarted = true; break; }
+                    if (c < 0) t = t->left;
+                    else if (c > 0) t = t->right;
+                    else return {t, false};
+                } while (t);
+            } else {
+                do {
+                    p = t;
+                    c = cptr->j_compare(k, t->key);
+                    if (mod_count != mc) [[unlikely]] { restarted = true; break; }
+                    if (c < 0) t = t->left;
+                    else if (c > 0) t = t->right;
+                    else return {t, false};
+                } while (t);
+            }
+            if (!restarted) return {link_new_node(p, c, k, v, mod_count), true};
+        }
+    }
+
+    // Caller must hold McjGcDeferGuard. If p has two children, its key/val are replaced by its
+    // successor s (matching OpenJDK TreeMap.deleteEntry); if *next_it_opt == s, it is updated to p.
+    [[gnu::noinline]] void erase(Node* p, Node** next_it_opt = nullptr) noexcept {
+        --sz;
+        if (p->left && p->right) {
+            Node* s = successor(p);
+            p->key = s->key;
+            p->val = s->val;
+            if (next_it_opt && *next_it_opt == s) *next_it_opt = p;
+            p = s;
+        }
+        Node* rep = p->left ? p->left : p->right;
+        if (rep) {
+            rep->parent = p->parent;
+            if (!p->parent) root = rep;
+            else if (p == p->parent->left) p->parent->left = rep;
+            else p->parent->right = rep;
+            p->left = p->right = p->parent = nullptr;
+            if (!p->red) fix_after_deletion(rep);
+        } else if (!p->parent) {
+            root = nullptr;
+        } else {
+            if (!p->red) fix_after_deletion(p);
+            if (p->parent) {
+                if (p == p->parent->left) p->parent->left = nullptr;
+                else if (p == p->parent->right) p->parent->right = nullptr;
+                p->parent = nullptr;
+            }
+        }
+        p->key = nullptr;
+        p->val = nullptr;
+        p->left = free_list;
+        p->right = nullptr;
+        p->parent = nullptr;
+        free_list = p;
+    }
+
+    void clear() noexcept {
+        Chunk* c = chunks;
+        root = nullptr;
+        chunks = nullptr;
+        free_list = nullptr;
+        sz = 0u;
+        while (c) {
+            Chunk* nxt = c->next;
+            delete c;
+            c = nxt;
+        }
+    }
+
+    void trace(McjGcVisitor& v) const {
+        for (const Chunk* c = chunks; c; c = c->next) {
+            const uint32_t u = c->used;
+            for (uint32_t i = 0u; i < u; ++i) {
+                if (c->nodes[i].key) v.visit(c->nodes[i].key);
+                if (c->nodes[i].val) v.visit(c->nodes[i].val);
+            }
+        }
     }
 };
-using TreeMapStd = std::map<McjObj*, McjObj*, JavaTreeCmp>;
+using TreeMapStd = RbTreeMap;
 
 // Forward declarations for Map / Set / PriorityQueue / LBQ interop
 thread_local int tl_col_rec_depth = 0;
@@ -580,9 +946,9 @@ enum class MapMode : uint8_t { HASH, LINKED, TREE, IDENTITY };
 static_assert(static_cast<uint8_t>(MapMode::HASH) == 0u && static_cast<uint8_t>(MapMode::LINKED) == 1u,
               "MapMode::HASH/LINKED must remain 0/1 for range checks");
 
+static McjObj* const kCachedBoolTrue = mcj_bool_true();
 [[gnu::always_inline]] static inline McjObj* cached_bool_true() noexcept {
-    static McjObj* const t = mcj_bool_true();
-    return t;
+    return kCachedBoolTrue;
 }
 
 struct McjMapImpl {
@@ -643,14 +1009,14 @@ struct McjMapImpl {
         alignas(64) mutable std::recursive_mutex mu;
     };
 
-    McjObj* comparator = nullptr;
-    McjObj* defaults = nullptr; // for Properties
     union {
         const McjClassInfo* enum_elem_type;           // MapMode::TREE (EnumSet) only
         uint64_t flat_seq;                            // MapMode::IDENTITY seqlock (even = stable, odd = writing)
         struct { int32_t head; int32_t tail; } linked; // MapMode::LINKED only (-1 = empty)
         ChmShard* chm_shards;                         // MapMode::HASH (is_sharded()) only; owned by compute_state
     };
+    McjObj* comparator = nullptr;
+    McjObj* defaults = nullptr; // for Properties
     mutable std::recursive_mutex mu;
 
     // Per-key-hash compute serialization for ConcurrentHashMap/ConcurrentSkipListMap
@@ -673,17 +1039,15 @@ struct McjMapImpl {
 
     // Promoted ordered storage (allocated lazily ONLY for MapMode::TREE with > kTreeSmallMax entries).
     struct TreeData {
-        using Val = std::pair<McjObj* const, McjObj*>;
-        TreeMapStd entries;
-        explicit TreeData(McjObj* const* cmp_ptr) : entries(JavaTreeCmp{cmp_ptr}) {}
+        RbTreeMap entries;
+        explicit TreeData(McjObj* cmp) noexcept : entries(cmp) {}
     };
     std::unique_ptr<TreeData> tree;
 
-    explicit McjMapImpl(MapMode m) : mode(m) {
-        if (m == MapMode::IDENTITY) flat_seq = 0u;
-        else if (m == MapMode::LINKED) { linked.head = -1; linked.tail = -1; }
-        else if (m == MapMode::HASH) chm_shards = nullptr;
-        else enum_elem_type = nullptr;
+    explicit McjMapImpl(MapMode m) noexcept(std::is_nothrow_default_constructible_v<std::recursive_mutex>)
+        : mode(m) {
+        if (m == MapMode::LINKED) { linked.head = -1; linked.tail = -1; }
+        else flat_seq = 0u;
     }
     ~McjMapImpl() = default;
 
@@ -1695,7 +2059,6 @@ struct McjMapImpl {
             const TreeSlot* ts = tree_slots();
             const uint32_t mc = mod_count;
             uint32_t lo = 0u, hi = flat_len;
-            bool matched_hi = false;
             bool restarted = false;
             while (lo < hi) {
                 uint32_t mid = lo + ((hi - lo) >> 1);
@@ -1705,14 +2068,16 @@ struct McjMapImpl {
                 if (flat_table != tb || mod_count != mc) { restarted = true; break; }
                 if (c < 0) {
                     lo = mid + 1u;
-                } else {
+                } else if (c > 0) {
                     hi = mid;
-                    matched_hi = (c == 0);
+                } else {
+                    pos_out = mid;
+                    return 1;
                 }
             }
             if (!restarted) {
                 pos_out = lo;
-                return matched_hi ? 1 : 0;
+                return 0;
             }
         }
     }
@@ -1752,11 +2117,10 @@ struct McjMapImpl {
         const TreeSlot* ts = tree_slots();
         const uint32_t len = flat_len;
         const uint32_t mc = mod_count;
-        auto fresh = std::make_unique<TreeData>(&comparator);
+        auto fresh = std::make_unique<TreeData>(comparator);
+        uint32_t fresh_mc = 0u;
         for (uint32_t i = 0; i < len; ++i) {
-            // Pass prvalue value_type&& so overload resolution selects std::map::insert(value_type&&)
-            // -> _M_insert_unique, avoiding hint-based insertion issues with overflowing comparators.
-            (void)fresh->entries.insert(TreeData::Val{ts[i].key, ts[i].val});
+            (void)fresh->entries.insert(ts[i].key, ts[i].val, fresh_mc);
             if (tree || flat_table != tb || mod_count != mc) return false;
         }
         {
@@ -1813,15 +2177,11 @@ struct McjMapImpl {
         const bool prev = (kind == 2 || kind == 3);
         while (true) {
             if (tree) {
-                auto tit = upper ? tree->entries.upper_bound(k) : tree->entries.lower_bound(k);
-                if (prev) {
-                    if (tit == tree->entries.begin()) return false;
-                    --tit;
-                } else if (tit == tree->entries.end()) {
-                    return false;
-                }
-                if (k_out) *k_out = tit->first;
-                if (v_out) *v_out = tit->second;
+                auto* n = upper ? tree->entries.upper_bound(k, mod_count) : tree->entries.lower_bound(k, mod_count);
+                if (prev) n = n ? RbTreeMap::predecessor(n) : tree->entries.last();
+                if (!n) return false;
+                if (k_out) *k_out = n->key;
+                if (v_out) *v_out = n->val;
                 return true;
             }
             if (!flat_slots || flat_len == 0u) return false;
@@ -1842,10 +2202,10 @@ struct McjMapImpl {
 
     bool tree_first(McjObj** k_out, McjObj** v_out) const noexcept {
         if (tree) {
-            if (tree->entries.empty()) return false;
-            auto it = tree->entries.begin();
-            if (k_out) *k_out = it->first;
-            if (v_out) *v_out = it->second;
+            auto* n = tree->entries.begin();
+            if (!n) return false;
+            if (k_out) *k_out = n->key;
+            if (v_out) *v_out = n->val;
             return true;
         }
         if (!flat_slots || flat_len == 0u) return false;
@@ -1857,10 +2217,10 @@ struct McjMapImpl {
 
     bool tree_last(McjObj** k_out, McjObj** v_out) const noexcept {
         if (tree) {
-            if (tree->entries.empty()) return false;
-            auto it = std::prev(tree->entries.end());
-            if (k_out) *k_out = it->first;
-            if (v_out) *v_out = it->second;
+            auto* n = tree->entries.last();
+            if (!n) return false;
+            if (k_out) *k_out = n->key;
+            if (v_out) *v_out = n->val;
             return true;
         }
         if (!flat_slots || flat_len == 0u) return false;
@@ -1878,13 +2238,13 @@ struct McjMapImpl {
         while (true) {
             if (tree) {
                 const uint32_t mc = mod_count;
-                auto it = has_from ? tree->entries.lower_bound(from) : tree->entries.begin();
+                auto* it = has_from ? tree->entries.lower_bound(from, mod_count) : tree->entries.begin();
                 if (mod_count != mc) mcj_throw_cme();
-                auto end = has_to ? tree->entries.lower_bound(to) : tree->entries.end();
+                auto* end = has_to ? tree->entries.lower_bound(to, mod_count) : nullptr;
                 if (mod_count != mc) mcj_throw_cme();
                 for (; it != end; ) {
-                    auto nxt = std::next(it);
-                    fn(it->first, it->second);
+                    auto* nxt = RbTreeMap::successor(it);
+                    fn(it->key, it->val);
                     if (!tree || mod_count != mc) mcj_throw_cme();
                     it = nxt;
                 }
@@ -1922,10 +2282,11 @@ struct McjMapImpl {
         }
         if (!comparator && !k) mcj_throw_npe();
         McjGcKeep _ko(owner_obj()), _kk(k);
+        if (tree) return tree->entries.find(k, mod_count) != nullptr;
         uint32_t pos = 0u;
         int r = tree_find_small(k, pos);
         if (r >= 0) return r == 1;
-        return tree && tree->entries.find(k) != tree->entries.end();
+        return tree && tree->entries.find(k, mod_count) != nullptr;
     }
 
     McjObj* get_flat_hash_nonempty(McjObj* k, bool* found = nullptr) const {
@@ -1958,27 +2319,29 @@ struct McjMapImpl {
         }
         if (!comparator && !k) mcj_throw_npe();
         McjGcKeep _ko(owner_obj()), _kk(k);
-        uint32_t pos = 0u;
-        int r = tree_find_small(k, pos);
-        if (r >= 0) {
-            if (r == 1) {
-                if (found) *found = true;
-                return tree_slots()[pos].val;
-            }
-            if (found) *found = false;
-            return nullptr;
-        }
         if (!tree) {
-            if (found) *found = false;
-            return nullptr;
+            uint32_t pos = 0u;
+            int r = tree_find_small(k, pos);
+            if (r >= 0) {
+                if (r == 1) {
+                    if (found) *found = true;
+                    return tree_slots()[pos].val;
+                }
+                if (found) *found = false;
+                return nullptr;
+            }
+            if (!tree) {
+                if (found) *found = false;
+                return nullptr;
+            }
         }
-        auto it = tree->entries.find(k);
-        if (it == tree->entries.end()) {
+        auto* n = tree->entries.find(k, mod_count);
+        if (!n) {
             if (found) *found = false;
             return nullptr;
         }
         if (found) *found = true;
-        return it->second;
+        return n->val;
     }
 
     McjObj* get_val_access(McjObj* k, bool* found = nullptr) {
@@ -2023,21 +2386,23 @@ struct McjMapImpl {
         }
         if (!comparator && !k) mcj_throw_npe();
         McjGcKeep _ko(owner_obj()), _kk(k), _kv(new_val);
-        uint32_t pos = 0u;
-        int r = tree_find_small(k, pos);
-        if (r >= 0) {
-            if (r == 0) return false;
-            if (check_null_val && !allow_null_val && !new_val) mcj_throw_npe();
-            if (old_out) *old_out = tree_slots()[pos].val;
-            tree_slots()[pos].val = new_val;
-            return true;
+        if (!tree) {
+            uint32_t pos = 0u;
+            int r = tree_find_small(k, pos);
+            if (r >= 0) {
+                if (r == 0) return false;
+                if (check_null_val && !allow_null_val && !new_val) mcj_throw_npe();
+                if (old_out) *old_out = tree_slots()[pos].val;
+                tree_slots()[pos].val = new_val;
+                return true;
+            }
+            if (!tree) return false;
         }
-        if (!tree) return false;
-        auto it = tree->entries.find(k);
-        if (it == tree->entries.end()) return false;
+        auto* n = tree->entries.find(k, mod_count);
+        if (!n) return false;
         if (check_null_val && !allow_null_val && !new_val) mcj_throw_npe();
-        if (old_out) *old_out = it->second;
-        it->second = new_val;
+        if (old_out) *old_out = n->val;
+        n->val = new_val;
         return true;
     }
 
@@ -2061,25 +2426,27 @@ struct McjMapImpl {
         }
         if (!comparator && !k) mcj_throw_npe();
         McjGcKeep _ko(owner_obj()), _kk(k), _kov(old_v), _knv(new_v);
-        uint32_t pos = 0u;
-        int r = tree_find_small(k, pos);
-        if (r >= 0) {
-            if (r == 0 || !java_eq(tree_slots()[pos].val, old_v)) return false;
-            if (!allow_null_val && !new_v) mcj_throw_npe();
-            r = tree_find_small(k, pos);
-            if (r == 1) {
-                tree_slots()[pos].val = new_v;
-                return true;
+        if (!tree) {
+            uint32_t pos = 0u;
+            int r = tree_find_small(k, pos);
+            if (r >= 0) {
+                if (r == 0 || !java_eq(tree_slots()[pos].val, old_v)) return false;
+                if (!allow_null_val && !new_v) mcj_throw_npe();
+                r = tree_find_small(k, pos);
+                if (r == 1) {
+                    tree_slots()[pos].val = new_v;
+                    return true;
+                }
+                if (r == 0) return false;
             }
-            if (r == 0) return false;
+            if (!tree) return false;
         }
-        if (!tree) return false;
-        auto it = tree->entries.find(k);
-        if (it == tree->entries.end() || !java_eq(it->second, old_v)) return false;
+        auto* n = tree->entries.find(k, mod_count);
+        if (!n || !java_eq(n->val, old_v)) return false;
         if (!allow_null_val && !new_v) mcj_throw_npe();
-        it = tree->entries.find(k);
-        if (it == tree->entries.end()) return false;
-        it->second = new_v;
+        n = tree->entries.find(k, mod_count);
+        if (!n) return false;
+        n->val = new_v;
         return true;
     }
 
@@ -2189,8 +2556,9 @@ struct McjMapImpl {
         }
         return add_identity_set_slow(e, h, 1u, UINT32_MAX);
     }
-    // Single-attempt lock-free probe + validated-seq miss-slot reuse for IdentityHashMap-backed sets
-    // (caller pins owning McjSetBase, backing McjMapBase, and e, and verifies !unmodifiable).
+    // Single-attempt lock-free probe + validated-seq miss-slot reuse for IdentityHashMap-backed
+    // sets (caller pins backing McjMapBase and e, and verifies !unmodifiable). Tombstones and
+    // seqlock races outline to add_identity_set_retry so the hot loop avoids tracking first_tomb.
     [[gnu::always_inline]] inline int32_t add_identity_set_locked(McjObj* e) {
         const uint32_t h = compute_identity_flat_hash(e);
         const uint64_t s1 = __atomic_load_n(&flat_seq, __ATOMIC_ACQUIRE);
@@ -2208,15 +2576,15 @@ struct McjMapImpl {
                 const uint32_t cap = __atomic_load_n(&flat_cap, __ATOMIC_RELAXED);
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (__atomic_load_n(&flat_seq, __ATOMIC_RELAXED) == s1 && tbl && cap != 0u) [[likely]] {
-                    const FlatSlot* end = tbl + cap;
-                    const FlatSlot* sl = tbl + (h & (cap - 1u));
-                    const FlatSlot* first_tomb = nullptr;
-                    for (uint32_t probe = 0; probe < cap; ++probe) {
+                    const uint32_t mask = cap - 1u;
+                    uint32_t idx = h & mask;
+                    for (uint32_t probe = 0u; probe < cap; ++probe) {
+                        const FlatSlot* sl = tbl + idx;
                         const uint8_t st = __atomic_load_n(&sl->state, __ATOMIC_RELAXED);
                         if (st == 0u) {
                             std::atomic_thread_fence(std::memory_order_acquire);
                             if (__atomic_load_n(&flat_seq, __ATOMIC_RELAXED) == s1) [[likely]] {
-                                ins_off = slot_byte_off(tbl, first_tomb ? first_tomb : sl);
+                                ins_off = slot_byte_off(tbl, sl);
                                 miss_ok = true;
                             }
                             break;
@@ -2231,10 +2599,10 @@ struct McjMapImpl {
                                 }
                                 break;
                             }
-                        } else if (st == 2u && !first_tomb) {
-                            first_tomb = sl;
+                        } else {
+                            break;
                         }
-                        if (++sl == end) [[unlikely]] sl = tbl;
+                        idx = (idx + 1u) & mask;
                     }
                 }
             }
@@ -2442,17 +2810,14 @@ struct McjMapImpl {
             if (tree->entries.empty()) {
                 (void)cmp_objs(k, k, comparator);
             }
-            // Pass prvalue value_type&& so overload resolution selects std::map::insert(value_type&&)
-            // -> _M_insert_unique, avoiding hint-based insertion issues with overflowing comparators.
-            auto [tit, inserted] = tree->entries.insert(TreeData::Val{k, v});
+            auto [node, inserted] = tree->entries.insert(k, v, mod_count);
             if (!inserted) {
-                McjObj* old = tit->second;
+                McjObj* old = node->val;
                 if (existed) *existed = true;
                 if (only_if_absent_or_null && old != nullptr) return old;
-                tit->second = v;
+                node->val = v;
                 return old;
             }
-            ++mod_count;
             if (existed) *existed = false;
             return nullptr;
         }
@@ -2474,11 +2839,11 @@ struct McjMapImpl {
         return put_tree(k, v, existed, only_if_absent_or_null);
     }
 
-    McjObj* remove_tree_iter(TreeMapStd::iterator tit) {
+    McjObj* remove_tree_iter(RbTreeMap::Node* node, RbTreeMap::Node** next_it_opt = nullptr) {
         if (unmodifiable) mcj_throw_uoe();
-        McjObj* old = tit->second;
-        // Erase directly by iterator without invoking JavaTreeCmp (safe for non-asymmetric comparators).
-        { McjGcDeferGuard _gd; tree->entries.erase(tit); }
+        McjObj* old = node->val;
+        // Erase directly by node without invoking comparator (safe for non-asymmetric comparators).
+        { McjGcDeferGuard _gd; tree->entries.erase(node, next_it_opt); }
         ++mod_count;
         return old;
     }
@@ -2505,29 +2870,31 @@ struct McjMapImpl {
         }
         if (!comparator && !k) mcj_throw_npe();
         McjGcKeep _ko(owner_obj()), _kk(k);
-        uint32_t pos = 0u;
-        int r = tree_find_small(k, pos);
-        if (r >= 0) {
-            if (r == 0) {
+        if (!tree) {
+            uint32_t pos = 0u;
+            int r = tree_find_small(k, pos);
+            if (r >= 0) {
+                if (r == 0) {
+                    if (existed) *existed = false;
+                    return nullptr;
+                }
+                McjObj* old = tree_slots()[pos].val;
+                tree_remove_at(pos);
+                if (existed) *existed = true;
+                return old;
+            }
+            if (!tree) {
                 if (existed) *existed = false;
                 return nullptr;
             }
-            McjObj* old = tree_slots()[pos].val;
-            tree_remove_at(pos);
-            if (existed) *existed = true;
-            return old;
         }
-        if (!tree) {
-            if (existed) *existed = false;
-            return nullptr;
-        }
-        auto tit = tree->entries.find(k);
-        if (tit == tree->entries.end()) {
+        auto* n = tree->entries.find(k, mod_count);
+        if (!n) {
             if (existed) *existed = false;
             return nullptr;
         }
         if (existed) *existed = true;
-        return remove_tree_iter(tit);
+        return remove_tree_iter(n);
     }
 
     bool remove_if_eq(McjObj* k, McjObj* v) {
@@ -2545,20 +2912,22 @@ struct McjMapImpl {
         }
         if (!comparator && !k) mcj_throw_npe();
         McjGcKeep _ko(owner_obj()), _kk(k), _kv(v);
-        uint32_t pos = 0u;
-        int r = tree_find_small(k, pos);
-        if (r >= 0) {
-            if (r == 0 || !java_eq(tree_slots()[pos].val, v)) return false;
-            r = tree_find_small(k, pos);
-            if (r == 1) return tree_remove_at(pos);
-            if (r == 0) return false;
+        if (!tree) {
+            uint32_t pos = 0u;
+            int r = tree_find_small(k, pos);
+            if (r >= 0) {
+                if (r == 0 || !java_eq(tree_slots()[pos].val, v)) return false;
+                r = tree_find_small(k, pos);
+                if (r == 1) return tree_remove_at(pos);
+                if (r == 0) return false;
+            }
+            if (!tree) return false;
         }
-        if (!tree) return false;
-        auto tit = tree->entries.find(k);
-        if (tit == tree->entries.end() || !java_eq(tit->second, v)) return false;
-        tit = tree->entries.find(k);
-        if (tit == tree->entries.end()) return false;
-        remove_tree_iter(tit);
+        auto* n = tree->entries.find(k, mod_count);
+        if (!n || !java_eq(n->val, v)) return false;
+        n = tree->entries.find(k, mod_count);
+        if (!n) return false;
+        remove_tree_iter(n);
         return true;
     }
 
@@ -2650,7 +3019,7 @@ struct McjMapImpl {
             return;
         }
         if (tree) {
-            for (const auto& kv : tree->entries) fn(kv.first, kv.second);
+            for (auto* it = tree->entries.begin(); it; it = RbTreeMap::successor(it)) fn(it->key, it->val);
         } else if (flat_slots && flat_len > 0u) {
             const TreeSlot* ts = tree_slots();
             for (uint32_t i = 0; i < flat_len; ++i) fn(ts[i].key, ts[i].val);
@@ -2699,9 +3068,9 @@ struct McjMapImpl {
         if (tree) {
             McjGcKeep _ko(owner_obj());
             const uint32_t mc = mod_count;
-            for (auto it = tree->entries.begin(); it != tree->entries.end(); ) {
-                auto nxt = std::next(it);
-                fn(it->first, it->second);
+            for (auto* it = tree->entries.begin(); it; ) {
+                auto* nxt = RbTreeMap::successor(it);
+                fn(it->key, it->val);
                 if (!tree || mod_count != mc) mcj_throw_cme();
                 it = nxt;
             }
@@ -2762,9 +3131,9 @@ struct McjMapImpl {
         if (tree) {
             McjGcKeep _ko(owner_obj());
             const uint32_t mc = mod_count;
-            for (auto it = tree->entries.begin(); it != tree->entries.end(); ) {
-                auto nxt = std::next(it);
-                bool hit = fn(it->first, it->second);
+            for (auto* it = tree->entries.begin(); it; ) {
+                auto* nxt = RbTreeMap::successor(it);
+                bool hit = fn(it->key, it->val);
                 if (!tree || mod_count != mc) mcj_throw_cme();
                 if (hit) return true;
                 it = nxt;
@@ -2816,15 +3185,15 @@ struct McjMapImpl {
         if (tree) {
             McjGcKeep _ko(owner_obj());
             const uint32_t mc = mod_count;
-            for (auto it = tree->entries.begin(); it != tree->entries.end(); ) {
-                auto nxt = std::next(it);
-                McjObj* key = it->first;
-                McjObj* orig_v = it->second;
+            for (auto* it = tree->entries.begin(); it; ) {
+                auto* nxt = RbTreeMap::successor(it);
+                McjObj* key = it->key;
+                McjObj* orig_v = it->val;
                 McjGcKeep _kk(key), _kv(orig_v);
                 McjObj* new_v = orig_v;
                 fn(key, new_v);
                 if (!tree || mod_count != mc) mcj_throw_cme();
-                it->second = new_v;
+                it->val = new_v;
                 it = nxt;
             }
         } else if (flat_slots && flat_len > 0u) {
@@ -2881,10 +3250,7 @@ struct McjMapImpl {
             return;
         }
         if (tree) {
-            for (const auto& kv : tree->entries) {
-                if (kv.first) v.visit(kv.first);
-                if (kv.second) v.visit(kv.second);
-            }
+            tree->entries.trace(v);
         } else {
             if (flat_table) v.visit(flat_table);
             if (flat_slots && flat_len > 0u) {
@@ -2991,9 +3357,11 @@ McjObj* McjFastIter::j_next() {
     if ((kind == Kind::FLAT_KEYS || kind == Kind::FLAT_VALS) && !reversed) [[likely]] {
         auto* impl = static_cast<McjMapBase*>(container)->impl;
         const uint32_t cap = impl->flat_cap;
-        const auto* slots = impl->flat_slots;
         const uint32_t idx = cursor;
-        if (impl->mod_count != expected_mod || idx >= cap || !slots) [[unlikely]] return j_next_slow();
+        if (impl->mod_count != expected_mod || idx >= cap) [[unlikely]] return j_next_slow();
+        const auto* slots = impl->flat_slots;
+        const auto& cur = slots[idx];
+        McjObj* res = (kind == Kind::FLAT_KEYS) ? cur.key : cur.val;
         last_ret = static_cast<int32_t>(idx);
         if (impl->is_linked()) {
             int32_t nxt = McjMapImpl::links_of(slots, cap)[idx].next;
@@ -3003,7 +3371,7 @@ McjObj* McjFastIter::j_next() {
             while (i < cap && slots[i].state != 1u) ++i;
             cursor = i < cap ? i : McjMapImpl::kFlatEnd;
         }
-        return (kind == Kind::FLAT_KEYS) ? slots[idx].key : slots[idx].val;
+        return res;
     }
     return j_next_slow();
 }
@@ -3020,12 +3388,12 @@ McjObj* McjVecIterator_next_impl(McjVecIterator* it) {
     if (it->use_map_it) {
         auto* impl = it->live_map->impl;
         if (it->check_map_mod && impl->mod_count != it->expected_mod) mcj_throw_cme();
-        if (it->map_it_at_end || !impl->tree || it->map_it == impl->tree->entries.end()) mcj_throw_nsee();
-        auto cur = it->map_it;
-        McjObj* k = cur->first;
-        McjObj* v = cur->second;
-        ++it->map_it;
-        it->map_it_at_end = (it->map_it == impl->tree->entries.end());
+        if (it->map_it_at_end || !impl->tree || !it->map_it) mcj_throw_nsee();
+        auto* cur = it->map_it;
+        McjObj* k = cur->key;
+        McjObj* v = cur->val;
+        it->map_it = RbTreeMap::successor(cur);
+        it->map_it_at_end = (it->map_it == nullptr);
         it->last_map_it = cur;
         it->has_last_map_it = true;
         it->last_map_key = k;
@@ -3094,7 +3462,7 @@ struct McjMapKeySetObj : McjSetBase {
                 it->live_map = backing;
                 if (backing->impl->tree) {
                     it->map_it = backing->impl->tree->entries.begin();
-                    it->map_it_at_end = (it->map_it == backing->impl->tree->entries.end());
+                    it->map_it_at_end = (it->map_it == nullptr);
                     it->use_map_it = true;
                 }
                 it->is_map_keys = true;
@@ -3171,7 +3539,7 @@ struct McjMapEntrySetObj : McjSetBase {
             it->live_map = backing;
             if (backing->impl->tree) {
                 it->map_it = backing->impl->tree->entries.begin();
-                it->map_it_at_end = (it->map_it == backing->impl->tree->entries.end());
+                it->map_it_at_end = (it->map_it == nullptr);
                 it->use_map_it = true;
             }
             it->is_map_entries = true;
@@ -3256,7 +3624,7 @@ struct McjMapValuesObj : McjObj {
             it->live_map = backing;
             if (backing->impl->tree) {
                 it->map_it = backing->impl->tree->entries.begin();
-                it->map_it_at_end = (it->map_it == backing->impl->tree->entries.end());
+                it->map_it_at_end = (it->map_it == nullptr);
                 it->use_map_it = true;
             }
             it->is_map_values = true;
@@ -3616,49 +3984,96 @@ template <> struct McjGcTrivialPayload<McjMapEntrySetObj> : std::true_type {};
 template <> struct McjGcTrivialPayload<McjMapValuesObj> : std::true_type {};
 #endif
 
-McjMapBase::McjMapBase(const McjClassInfo* k) : McjObj(k) {
+[[gnu::noinline]] static void map_base_init_slow(McjMapBase* self, const McjClassInfo* k) {
     MapMode m = MapMode::HASH;
     bool no_null_k = false, no_null_v = false, sync = false, conc = false;
-    if (k == &MCJ_CLS_java_util_LinkedHashMap) {
-        m = MapMode::LINKED;
-    } else if (k == &MCJ_CLS_java_util_TreeMap) {
-        m = MapMode::TREE;
-    } else if (k != &MCJ_CLS_java_util_HashMap) {
-        for (const McjClassInfo* p = k; p; p = p->super_class) {
-            if (p->cls_id == MCJ_CID_CONCURRENT_SKIP_LIST_MAP) {
-                m = MapMode::TREE; no_null_k = true; no_null_v = true; sync = true; conc = true; break;
-            }
-            if (p->cls_id == MCJ_CID_LINKEDHASHMAP) { m = MapMode::LINKED; break; }
-            if (p->cls_id == MCJ_CID_TREEMAP) { m = MapMode::TREE; break; }
-            if (p->cls_id == MCJ_CID_IDENTITYHASHMAP) {
-                // Serialize IdentityHashMap for JLS §17.4 memory safety: it never invokes user
-                // hashCode/equals (no re-entrancy or deadlock risk), and real-world JARs (e.g.
-                // R8 8.6.2 shaking.b4.a -> Collections.newSetFromMap(new IdentityHashMap<>()))
-                // can race on add(), which on OpenJDK is memory-safe (GC'd Object[]) but in C++
-                // would double-free the rehashed backing table.
-                m = MapMode::IDENTITY; sync = true; break;
-            }
-            if (p->cls_id == MCJ_CID_CONCURRENT_HASHMAP) {
-                // 16-stripe sharded flat table with per-shard seqlock reads; no coarse impl->mu.
-                no_null_k = true; no_null_v = true; sync = false; conc = true; break;
-            }
-            if (p->cls_id == MCJ_CID_HASHTABLE || p->cls_id == MCJ_CID_PROPERTIES) {
-                no_null_k = true; no_null_v = true; sync = true; break;
-            }
-            if (p->cls_id == MCJ_CID_ENUM_MAP) {
-                no_null_k = true; break;
-            }
+    for (const McjClassInfo* p = k; p; p = p->super_class) {
+        if (p->cls_id == MCJ_CID_CONCURRENT_SKIP_LIST_MAP) {
+            m = MapMode::TREE; no_null_k = true; no_null_v = true; sync = true; conc = true; break;
         }
+        if (p->cls_id == MCJ_CID_LINKEDHASHMAP) { m = MapMode::LINKED; break; }
+        if (p->cls_id == MCJ_CID_TREEMAP) { m = MapMode::TREE; break; }
+        if (p->cls_id == MCJ_CID_IDENTITYHASHMAP) { m = MapMode::IDENTITY; sync = true; break; }
+        if (p->cls_id == MCJ_CID_CONCURRENT_HASHMAP) {
+            // 16-stripe sharded flat table with per-shard seqlock reads; no coarse impl->mu.
+            no_null_k = true; no_null_v = true; conc = true; break;
+        }
+        if (p->cls_id == MCJ_CID_HASHTABLE || p->cls_id == MCJ_CID_PROPERTIES) {
+            no_null_k = true; no_null_v = true; sync = true; break;
+        }
+        if (p->cls_id == MCJ_CID_ENUM_MAP) { no_null_k = true; break; }
     }
+    std::unique_ptr<McjMapImpl::ComputeState> cs;
+    if (conc) cs = std::make_unique<McjMapImpl::ComputeState>();
+    auto* imp = ::new (self->impl_storage) McjMapImpl(m);
+    imp->allow_null_key = !no_null_k;
+    imp->allow_null_val = !no_null_v;
+    imp->synchronized_ops = sync;
+    imp->is_concurrent = conc;
+    imp->compute_state = std::move(cs);
+    self->impl = imp;
+}
+
+McjMapBase::McjMapBase(const McjClassInfo* k) : McjObj(k) {
     static_assert(sizeof(McjMapImpl) <= McjMapBase::kInlineImplSize,
                   "McjMapImpl exceeds McjMapBase::kInlineImplSize");
     static_assert(alignof(McjMapImpl) <= 8u, "McjMapImpl alignment exceeds impl_storage");
-    impl = ::new (impl_storage) McjMapImpl(m);
-    impl->allow_null_key = !no_null_k;
-    impl->allow_null_val = !no_null_v;
-    impl->synchronized_ops = sync;
-    impl->is_concurrent = conc;
-    if (conc) impl->compute_state = std::make_unique<McjMapImpl::ComputeState>();
+    MapMode m;
+    bool sync = false;
+    if (k == &MCJ_CLS_java_util_IdentityHashMap) {
+        // Serialize IdentityHashMap for JLS §17.4 memory safety: it never invokes user
+        // hashCode/equals (no re-entrancy or deadlock risk), and callers can concurrently add to
+        // Collections.newSetFromMap(new IdentityHashMap<>()) without external synchronization.
+        m = MapMode::IDENTITY;
+        sync = true;
+    } else if (k == &MCJ_CLS_java_util_HashMap) {
+        m = MapMode::HASH;
+    } else if (k == &MCJ_CLS_java_util_LinkedHashMap) {
+        m = MapMode::LINKED;
+    } else if (k == &MCJ_CLS_java_util_TreeMap) {
+        m = MapMode::TREE;
+    } else {
+        map_base_init_slow(this, k);
+        return;
+    }
+    auto* imp = ::new (impl_storage) McjMapImpl(m);
+    imp->synchronized_ops = sync;
+    impl = imp;
+}
+
+#if MCJ_GC_MODE != 0
+[[gnu::noinline]] static McjMapBase* mcj_alloc_map_slow(const McjClassInfo* cls) {
+    return mcj_alloc<McjMapBase>(cls);
+}
+#endif
+
+// Leaf TLS allocation fast path for the four standard non-concurrent map classes
+// (HashMap, IdentityHashMap, LinkedHashMap, TreeMap): avoids atomic lock-or on the
+// freshly allocated unpublished object, EH padding, and dynamic gc_needs_dtor checks.
+template <const McjClassInfo* Cls>
+[[gnu::always_inline]] static inline McjMapBase* mcj_alloc_map_fast() {
+#if MCJ_GC_MODE == 0
+    return mcj_alloc<McjMapBase>(Cls);
+#else
+    if constexpr (std::is_nothrow_default_constructible_v<std::recursive_mutex> &&
+                  std::is_trivially_destructible_v<std::recursive_mutex>) {
+        constexpr size_t kSz = sizeof(McjMapBase);
+        static_assert(kSz <= kMcjGcMaxSmall, "McjMapBase exceeds max small GC class");
+        constexpr uint32_t kSc = mcj_gc_size_class(kSz);
+        static_assert(kMcjGcClassSizes[kSc] % alignof(McjMapBase) == 0u,
+                      "size class must preserve McjMapBase alignment");
+        {
+            McjGcDeferGuard defer_guard;
+            if (void* mem = mcj_gc_try_alloc_tls_sc(kSc)) [[likely]] {
+                auto* obj = ::new (mem) McjMapBase(Cls);
+                obj->gc_bits_set_init(MCJ_GC_MANAGED);
+                mcj_gc_publish_small_sc(obj, kSc, false);
+                return obj;
+            }
+        }
+    }
+    return mcj_alloc_map_slow(Cls);
+#endif
 }
 McjMapBase::~McjMapBase() {
     if (impl) {
@@ -3800,6 +4215,18 @@ static bool is_cow_set(const McjClassInfo* k) {
 }
 
 McjSetBase::McjSetBase(const McjClassInfo* k) : McjObj(k) {
+    if (k == &MCJ_CLS_java_util_HashSet) {
+        backing = mcj_alloc_map_fast<&MCJ_CLS_java_util_HashMap>();
+        return;
+    }
+    if (k == &MCJ_CLS_java_util_LinkedHashSet) {
+        backing = mcj_alloc_map_fast<&MCJ_CLS_java_util_LinkedHashMap>();
+        return;
+    }
+    if (k == &MCJ_CLS_java_util_TreeSet) {
+        backing = mcj_alloc_map_fast<&MCJ_CLS_java_util_TreeMap>();
+        return;
+    }
     const McjClassInfo* mcls = &MCJ_CLS_java_util_HashMap;
     bool sync = false;
     for (const McjClassInfo* p = k; p; p = p->super_class) {
@@ -3883,7 +4310,7 @@ McjObj* McjSetBase::j_iterator() {
         it->live_map = backing;
         if (backing->impl->tree) {
             it->map_it = backing->impl->tree->entries.begin();
-            it->map_it_at_end = (it->map_it == backing->impl->tree->entries.end());
+            it->map_it_at_end = (it->map_it == nullptr);
             it->use_map_it = true;
         }
         it->is_map_keys = true;
@@ -3975,9 +4402,9 @@ McjObj* mcj_new_Stack() {
     return v;
 }
 McjObj* mcj_new_PriorityQueue() { return mcj_alloc<McjPriorityQueueObj>(); }
-McjObj* mcj_new_HashMap() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_HashMap); }
-McjObj* mcj_new_LinkedHashMap() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_LinkedHashMap); }
-McjObj* mcj_new_TreeMap() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_TreeMap); }
+McjObj* mcj_new_HashMap() { return mcj_alloc_map_fast<&MCJ_CLS_java_util_HashMap>(); }
+McjObj* mcj_new_LinkedHashMap() { return mcj_alloc_map_fast<&MCJ_CLS_java_util_LinkedHashMap>(); }
+McjObj* mcj_new_TreeMap() { return mcj_alloc_map_fast<&MCJ_CLS_java_util_TreeMap>(); }
 McjObj* mcj_new_Hashtable() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_Hashtable); }
 McjObj* mcj_new_EnumMap() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_EnumMap); }
 void rt_EnumMap_init_Cls(McjObj* self, McjObj* key_type) {
@@ -3995,7 +4422,7 @@ McjObj* rt_Hashtable_elements(McjObj* self) {
     return rt_Map_values(self)->j_iterator();
 }
 McjObj* mcj_new_Properties() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_Properties); }
-McjObj* mcj_new_IdentityHashMap() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_IdentityHashMap); }
+McjObj* mcj_new_IdentityHashMap() { return mcj_alloc_map_fast<&MCJ_CLS_java_util_IdentityHashMap>(); }
 McjObj* mcj_new_WeakHashMap() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_WeakHashMap); }
 McjObj* mcj_new_ConcurrentHashMap() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_concurrent_ConcurrentHashMap); }
 McjObj* mcj_new_ConcurrentLinkedQueue() {
@@ -4131,7 +4558,7 @@ void rt_Iterator_remove(McjObj* self) {
         if (it->check_map_mod && impl->mod_count != it->expected_mod) mcj_throw_cme();
         if (it->use_map_it && it->has_last_map_it && impl->mod_count == it->expected_mod) {
             if (!impl->tree) mcj_throw_cme();
-            impl->remove_tree_iter(it->last_map_it);
+            impl->remove_tree_iter(it->last_map_it, &it->map_it);
         } else {
             McjObj* k = nullptr;
             if (it->use_map_it) {
@@ -4146,8 +4573,8 @@ void rt_Iterator_remove(McjObj* self) {
             impl->remove_key(k, &existed);
             if (!existed && impl->mode == MapMode::TREE) {
                 if (impl->tree) {
-                    for (auto tit = impl->tree->entries.begin(); tit != impl->tree->entries.end(); ++tit) {
-                        if (tit->first == k) {
+                    for (auto* tit = impl->tree->entries.begin(); tit; tit = RbTreeMap::successor(tit)) {
+                        if (tit->key == k) {
                             impl->remove_tree_iter(tit);
                             break;
                         }
@@ -4578,7 +5005,7 @@ int32_t rt_Collection_containsAll(McjObj* self, McjObj* col) {
 }
 [[gnu::noinline]] static int32_t rt_Collection_add_set_sync(McjSetBase* s, McjObj* e) {
     McjMapBase* backing = s->backing;
-    McjGcKeep _ks(s), _kb(backing), _ke(e);
+    McjGcKeep _kb(backing), _ke(e);
     McjMapImpl* imp = backing->impl;
     if (imp->mode == MapMode::IDENTITY && !imp->unmodifiable) [[likely]] {
         return imp->add_identity_set_locked(e);
@@ -4800,7 +5227,7 @@ int32_t rt_Collection_addAll(McjObj* self, McjObj* col) {
             McjGcKeep _kd(dst), _ks(src);
             auto* si = src->backing->impl;
             if (!si->flat_slots || si->flat_len == 0u) return 0;
-            if (dst->backing->impl->is_flat() && dst->backing->impl->flat_len == 0u) {
+            if (dst->backing->impl->is_flat() && !dst->backing->impl->unmodifiable && dst->backing->impl->flat_len == 0u) {
                 uint64_t want = (static_cast<uint64_t>(si->flat_len) * 4u + 2u) / 3u;
                 dst->backing->impl->reserve(static_cast<int32_t>(std::min<uint64_t>(want, 65536u)));
             }
@@ -5939,6 +6366,11 @@ int32_t rt_Map_isEmpty(McjObj* self) {
         }
         if (static_cast<uint8_t>(imp->mode) > 1u) {
             McjGcKeep _km(m);
+            if (imp->mode == MapMode::TREE && imp->tree) {
+                if (!imp->comparator && !k) [[unlikely]] mcj_throw_npe();
+                McjGcKeep _kk(k);
+                return imp->tree->entries.find(k, imp->mod_count) != nullptr ? 1 : 0;
+            }
             return imp->contains_key(k) ? 1 : 0;
         }
         if (!imp->allow_null_key && !k) [[unlikely]] mcj_throw_npe();
@@ -6035,6 +6467,12 @@ int32_t rt_Map_containsValue(McjObj* self, McjObj* v) {
         }
         if (static_cast<uint8_t>(imp->mode) > 1u || imp->access_order) {
             McjGcKeep _km(m);
+            if (imp->mode == MapMode::TREE && imp->tree) {
+                if (!imp->comparator && !k) [[unlikely]] mcj_throw_npe();
+                McjGcKeep _kk(k);
+                auto* n = imp->tree->entries.find(k, imp->mod_count);
+                return n ? n->val : nullptr;
+            }
             return imp->get_val_access(k);
         }
         if (!imp->allow_null_key && !k) [[unlikely]] mcj_throw_npe();
@@ -6164,6 +6602,12 @@ McjObj* rt_Map_get(McjObj* self, McjObj* k) {
         }
         if (static_cast<uint8_t>(imp->mode) > 1u || imp->access_order) {
             McjGcKeep _km(m), _kd(def);
+            if (imp->mode == MapMode::TREE && imp->tree) {
+                if (!imp->comparator && !k) [[unlikely]] mcj_throw_npe();
+                McjGcKeep _kk(k);
+                auto* n = imp->tree->entries.find(k, imp->mod_count);
+                return n ? n->val : def;
+            }
             bool found = false;
             McjObj* v = imp->get_val_access(k, &found);
             return found ? v : def;
@@ -6824,12 +7268,12 @@ McjObj* rt_Map_pollFirstEntry(McjObj* self) {
         McjObj* k = nullptr;
         McjObj* v = nullptr;
         if (m->impl->tree) {
-            auto tit = m->impl->tree->entries.begin();
-            if (tit == m->impl->tree->entries.end()) return nullptr;
-            k = tit->first;
-            v = tit->second;
+            auto* n = m->impl->tree->entries.begin();
+            if (!n) return nullptr;
+            k = n->key;
+            v = n->val;
             McjGcKeep _mcj_kk(k), _mcj_kv(v);
-            m->impl->remove_tree_iter(tit);
+            m->impl->remove_tree_iter(n);
             return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
         }
         if (!m->impl->flat_slots || m->impl->flat_len == 0u) return nullptr;
@@ -6855,12 +7299,12 @@ McjObj* rt_Map_pollLastEntry(McjObj* self) {
         McjObj* k = nullptr;
         McjObj* v = nullptr;
         if (m->impl->tree) {
-            if (m->impl->tree->entries.empty()) return nullptr;
-            auto tit = std::prev(m->impl->tree->entries.end());
-            k = tit->first;
-            v = tit->second;
+            auto* n = m->impl->tree->entries.last();
+            if (!n) return nullptr;
+            k = n->key;
+            v = n->val;
             McjGcKeep _mcj_kk(k), _mcj_kv(v);
-            m->impl->remove_tree_iter(tit);
+            m->impl->remove_tree_iter(n);
             return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
         }
         if (!m->impl->flat_slots || m->impl->flat_len == 0u) return nullptr;
@@ -7203,8 +7647,8 @@ McjObj* rt_Collection_descendingIterator(McjObj* self) {
                         vit->snapshot.push_back_unchecked(s->backing->impl->flat_slots[i].key);
                     }
                 } else if (s->backing->impl->tree) {
-                    for (auto it = s->backing->impl->tree->entries.rbegin(); it != s->backing->impl->tree->entries.rend(); ++it) {
-                        vit->snapshot.push_back_unchecked(it->first);
+                    for (auto* it = s->backing->impl->tree->entries.last(); it; it = RbTreeMap::predecessor(it)) {
+                        vit->snapshot.push_back_unchecked(it->key);
                     }
                 } else if (s->backing->impl->is_tree() && s->backing->impl->flat_slots) {
                     const auto* ts = s->backing->impl->tree_slots();

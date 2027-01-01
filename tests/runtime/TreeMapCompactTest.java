@@ -578,6 +578,78 @@ public final class TreeMapCompactTest {
         }
     }
 
+    private static void testMultiChunkAndIterRemove() {
+        // Cross multiple 128-node chunks, exercise two-child iterator remove, free-list reuse,
+        // getOrDefault with present null values, navigable bounds, and descending iteration.
+        TreeMap<Integer, String> tm = new TreeMap<>();
+        for (int i = 0; i < 320; i++) {
+            int k = (i * 197 + 13) % 320;
+            tm.put(k, (k % 11 == 0) ? null : ("v" + k));
+        }
+        check(tm.size() == 320, "mc size 320");
+        check(tm.getOrDefault(0, "DEF") == null && tm.containsKey(0), "mc null val god");
+        check("DEF".equals(tm.getOrDefault(999, "DEF")), "mc miss god");
+        check(Integer.valueOf(0).equals(tm.firstKey()) && Integer.valueOf(319).equals(tm.lastKey()), "mc ends");
+        check(Integer.valueOf(159).equals(tm.lowerKey(160)) && Integer.valueOf(161).equals(tm.higherKey(160)), "mc lh");
+        check(tm.lowerKey(0) == null && tm.higherKey(319) == null, "mc lh edge");
+
+        // Remove every other key via keySet iterator (hits many two-child internal nodes)
+        Iterator<Integer> it = tm.keySet().iterator();
+        int expected = 0;
+        while (it.hasNext()) {
+            int k = it.next();
+            check(k == expected, "mc iter order " + k + " vs " + expected);
+            if ((k & 1) == 0) it.remove();
+            expected++;
+        }
+        check(expected == 320 && tm.size() == 160, "mc post-iter-remove size");
+
+        // Re-insert even keys (reuses free-list slots across chunks)
+        for (int i = 0; i < 320; i += 2) {
+            check(tm.put(i, "r" + i) == null, "mc reinsert " + i);
+        }
+        check(tm.size() == 320 && "r128".equals(tm.get(128)), "mc post-reinsert");
+
+        // Descending iterator across promoted TreeSet > 256
+        TreeSet<Integer> ts = new TreeSet<>(tm.keySet());
+        Iterator<Integer> dit = ts.descendingIterator();
+        int prev = 320;
+        int cnt = 0;
+        while (dit.hasNext()) {
+            int v = dit.next();
+            check(v == prev - 1, "mc desc " + v);
+            prev = v;
+            cnt++;
+        }
+        check(cnt == 320 && prev == 0, "mc desc count");
+
+        // Drain via pollFirstEntry / pollLastEntry alternating
+        int lo = 0, hi = 319;
+        boolean front = true;
+        while (!tm.isEmpty()) {
+            Map.Entry<Integer, String> e = front ? tm.pollFirstEntry() : tm.pollLastEntry();
+            check(e != null, "mc poll non-null");
+            if (front) { check(e.getKey() == lo, "mc pollFirst " + lo); lo++; }
+            else { check(e.getKey() == hi, "mc pollLast " + hi); hi--; }
+            front = !front;
+        }
+        check(lo == hi + 1, "mc poll drained");
+
+        // Custom null-allowing comparator across > 128 entries
+        TreeMap<Integer, String> nt = new TreeMap<>(new Comparator<Integer>() {
+            @Override public int compare(Integer a, Integer b) {
+                if (a == b) return 0;
+                if (a == null) return -1;
+                if (b == null) return 1;
+                return Integer.compare(a, b);
+            }
+        });
+        nt.put(null, "NULL");
+        for (int i = 1; i <= 200; i++) nt.put(i, "n" + i);
+        check(nt.size() == 201 && "NULL".equals(nt.get(null)) && nt.firstKey() == null, "mc null cmp");
+        check("NULL".equals(nt.remove(null)) && nt.size() == 200 && Integer.valueOf(1).equals(nt.firstKey()), "mc null rm");
+    }
+
     public static void main(String[] args) {
         testEmptyAndNpe();
         testSizesAndPromotion();
@@ -587,6 +659,7 @@ public final class TreeMapCompactTest {
         testReentrantForEachAndReplaceAll();
         testEnumSet();
         testCloneAndMapOps();
+        testMultiChunkAndIterRemove();
         testGcStress();
         System.out.println("TREE_MAP_COMPACT_OK");
     }
