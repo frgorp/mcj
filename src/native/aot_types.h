@@ -66,6 +66,7 @@ struct AotOptFlags {
     bool aggressive_inline = false;
     bool native_cpu = false;
     bool lazy_frame = false;
+    bool inline_fast_ops = false;
 
     constexpr uint32_t mask() const;
 };
@@ -86,6 +87,7 @@ inline constexpr AotOptPass kAotOptPasses[] = {
     {"aggressive-inline", &AotOptFlags::aggressive_inline, "Raise LLVM inlining thresholds"},
     {"native-cpu", &AotOptFlags::native_cpu, "Generate code for this CPU (-march=native, host only)"},
     {"lazy-frame", &AotOptFlags::lazy_frame, "Defer stack frame push to cold throw paths in leaf-call methods"},
+    {"inline-fast-ops", &AotOptFlags::inline_fast_ops, "Inline fast paths for array, div/rem, and direct type-check ops"},
 };
 
 inline constexpr uint32_t AotOptFlags::mask() const {

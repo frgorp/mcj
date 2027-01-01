@@ -160,6 +160,7 @@ struct AotPassStats {
     std::atomic<size_t> direct{0}, bimorphic{0}, getters{0}, intervals{0}, cached_dispatchers{0};
     std::atomic<size_t> nonnull_this{0}, alloc_returns{0}, cold_edges{0};
     std::atomic<size_t> frames_elided{0}, frames_lazy{0}, bitmap_sites{0}, flat_tables{0}, flat_bytes{0}, flat_capped{0};
+    std::atomic<size_t> inline_arrays{0}, inline_divs{0}, inline_casts{0}, inline_instanceofs{0};
 };
 
 // Whole-program AOT analysis & dispatch context shared across aot_compiler, aot_dispatch, aot_indy, aot_llvm*.

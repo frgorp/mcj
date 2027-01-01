@@ -1689,7 +1689,7 @@ void AotContext::analyze_nothrow() {
                     (op >= 0x85 && op <= 0xa7) || op == 0xaa || op == 0xab ||
                     (op >= 0xac && op <= 0xb1) || op == 0xc6 || op == 0xc7 || op == 0xc8) {
                     // Pure loads/stores, constants, stack ops, non-div arithmetic, branches, returns.
-                } else if (op == 0xc4) {
+                } else if (op == 0xc4 && len >= 4) {
                     uint8_t sub = bc[pc + 1];
                     safe = (sub >= 0x15 && sub <= 0x19) || (sub >= 0x36 && sub <= 0x3a) || sub == 0x84;
                 } else if (op >= 0x12 && op <= 0x14) {
@@ -1835,7 +1835,7 @@ void AotContext::analyze_lazy_frame() {
                     if (p + 8 > bc.size()) { safe = false; break; }
                     int32_t np = rd_s32(bc, p + 4);
                     if (np < 0 || p + 8 + size_t(np) * 8 > bc.size()) safe = false;
-                } else if (op == 0xc4) {
+                } else if (op == 0xc4 && len >= 4) {
                     uint8_t sub = bc[pc + 1];
                     safe = (sub >= 0x15 && sub <= 0x19) || (sub >= 0x36 && sub <= 0x3a) || sub == 0x84;
                 } else if (op >= 0x12 && op <= 0x14) {

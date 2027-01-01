@@ -935,6 +935,160 @@ std::string LlvmTuEmitter::finish() const {
 // Type Adaptation & Direct MethodHandle Calls (for IndyLambda / condy)
 // ============================================================================
 
+namespace {
+
+constexpr uint32_t kDefaultOffObjKlass = 8; // offsetof(McjObj, klass) on LP64 targets
+constexpr uint32_t kDefaultOffCiClsId = 0;  // offsetof(McjClassInfo, cls_id)
+
+std::string emit_class_id_at(LlvmTuEmitter& em, uint32_t off_obj_klass, uint32_t off_ci_cls_id,
+                             const std::string& obj, bool immutable_klass) {
+    auto kp = em.next_reg(), klass = em.next_reg(), cp = em.next_reg(), id = em.next_reg();
+    em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
+              << "  " << klass << " = load ptr, ptr " << kp << ", align 8"
+              << (immutable_klass ? em.immutable_load() : "") << "\n"
+              << "  " << cp << " = getelementptr inbounds i8, ptr " << klass << ", i64 " << off_ci_cls_id << "\n"
+              << "  " << id << " = load i32, ptr " << cp << ", align 4" << em.immutable_load() << "\n";
+    return id;
+}
+
+// User classes occupy a contiguous ID range. The matrix includes interfaces,
+// but not arrays, runtime objects, generated lambdas, or annotation proxies.
+// Such receivers must still take the general runtime path, not return false.
+// When `cast` is true, `slot` is unused and `obj` is verified in place.
+bool emit_class_test_at(LlvmTuEmitter& em, const AotContext& ctx,
+                        uint32_t off_obj_klass, uint32_t off_ci_cls_id,
+                        const std::string& name, const std::string& obj, const std::string& ci,
+                        const std::string& slot, bool cast, const std::string& lp) {
+    // A plugin's class IDs are assigned at registration, not by this TU.
+    if (ctx.is_plugin()) return false;
+    auto range = ctx.class_range(name);
+    int32_t target = ctx.user_cid(name);
+    bool builtin_jmod_iface = (name == "java/time/temporal/TemporalAccessor" ||
+                               name == "java/time/temporal/Temporal" ||
+                               name == "java/time/temporal/TemporalAdjuster" ||
+                               name == "java/time/temporal/TemporalAmount" ||
+                               name == "java/time/chrono/ChronoLocalDateTime");
+    bool bitmap = !ctx.subtype_bits().empty() && target && !ctx.find_builtin_class(name) && !builtin_jmod_iface;
+    if (!range.count && !bitmap) return false;
+    auto suffix = std::to_string(em.next_tu_id());
+    auto done = "type_done_" + suffix, test = "type_test_" + suffix;
+    auto miss = "type_miss_" + suffix, in_range = "type_row_" + suffix;
+    if (!cast) store_slot(em, slot, "I", "0");
+    auto is_null = em.next_reg();
+    em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
+              << "  br i1 " << is_null << ", label %" << done << ", label %" << test << "\n"
+              << test << ":\n";
+    auto id = emit_class_id_at(em, off_obj_klass, off_ci_cls_id, obj, /*immutable_klass=*/false);
+    auto offset = em.next_reg(), match = em.next_reg();
+    if (range.count) {
+        // Preorder intervals are cheaper for classes and cover both bounds
+        // with one unsigned comparison. Interfaces have no such interval.
+        ctx.stats.intervals.fetch_add(1, std::memory_order_relaxed);
+        em.body() << "  " << offset << " = sub i32 " << id << ", " << range.first << "\n"
+                  << "  " << match << " = icmp ult i32 " << offset << ", " << range.count << "\n";
+    } else {
+        ctx.stats.bitmap_sites.fetch_add(1, std::memory_order_relaxed);
+        size_t col = target - AotContext::first_user_cid;
+        auto bound = em.next_reg(), row = em.next_reg(), index = em.next_reg();
+        auto ptr = em.next_reg(), byte = em.next_reg(), bit = em.next_reg();
+        em.decl_global("mcj_subtypes", "[" + std::to_string(ctx.subtype_bits().size()) + " x i8]", true);
+        em.body() << "  " << offset << " = sub i32 " << id << ", " << AotContext::first_user_cid << "\n"
+                  << "  " << bound << " = icmp ult i32 " << offset << ", " << ctx.topo_order().size() << "\n"
+                  << "  br i1 " << bound << ", label %" << in_range << ", label %" << miss << "\n"
+                  << in_range << ":\n"
+                  << "  " << row << " = mul i32 " << offset << ", " << ctx.subtype_stride() << "\n"
+                  << "  " << index << " = add i32 " << row << ", " << col / 8 << "\n"
+                  << "  " << ptr << " = getelementptr inbounds i8, ptr @mcj_subtypes, i32 " << index << "\n"
+                  << "  " << byte << " = load i8, ptr " << ptr << ", align 1" << em.immutable_load() << "\n"
+                  << "  " << bit << " = and i8 " << byte << ", " << (1u << (col % 8)) << "\n"
+                  << "  " << match << " = icmp ne i8 " << bit << ", 0\n";
+    }
+    if (cast) {
+        // The original runtime constructs and throws ClassCastException.
+        em.body() << "  br i1 " << match << ", label %" << done << ", label %" << miss
+                  << em.cold_edge(false) << "\n" << miss << ":\n";
+        em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
+        llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
+    } else {
+        auto result = em.next_reg();
+        em.body() << "  " << result << " = zext i1 " << match << " to i32\n";
+        store_slot(em, slot, "I", result);
+        if (!range.count) {
+            em.body() << "  br label %" << done << "\n" << miss << ":\n";
+            em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr", false, false, true);
+            store_slot(em, slot, "I",
+                       llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp, false, true));
+        }
+    }
+    em.body() << "  br label %" << done << "\n" << done << ":\n";
+    return true;
+}
+
+// Inline null / exact-class checkcast fast path; mcjc_checkcast returns obj unchanged on success.
+void emit_direct_checkcast(LlvmTuEmitter& em, uint32_t off_obj_klass,
+                           const std::string& obj, const std::string& ci,
+                           const std::string& lp) {
+    std::string id = std::to_string(em.next_tu_id());
+    std::string bb_chk = "cc_chk_" + id, bb_miss = "cc_miss_" + id, bb_done = "cc_done_" + id;
+    std::string is_null = em.next_reg(), kp = em.next_reg();
+    std::string klass = em.next_reg(), eq = em.next_reg();
+    em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
+              << "  br i1 " << is_null << ", label %" << bb_done << ", label %" << bb_chk << "\n"
+              << bb_chk << ":\n"
+              << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
+              << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
+              << "  " << eq << " = icmp eq ptr " << klass << ", " << ci << "\n"
+              << "  br i1 " << eq << ", label %" << bb_done << ", label %" << bb_miss
+              << em.cold_edge(false) << "\n"
+              << bb_miss << ":\n";
+    em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
+    llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
+    em.body() << "  br label %" << bb_done << "\n"
+              << bb_done << ":\n";
+}
+
+void emit_direct_instanceof(LlvmTuEmitter& em, const AotContext& ctx,
+                            uint32_t off_obj_klass, const std::string& cn,
+                            const std::string& obj, const std::string& ci,
+                            const std::string& slot, const std::string& lp) {
+    if (cn == "java/lang/Object") {
+        std::string nn = em.next_reg(), r = em.next_reg();
+        em.body() << "  " << nn << " = icmp ne ptr " << obj << ", null\n"
+                  << "  " << r << " = zext i1 " << nn << " to i32\n";
+        store_slot(em, slot, "I", r);
+        return;
+    }
+    const bool is_final = ctx.is_final_builtin_class(cn) || (cn.size() == 2 && cn[0] == '[');
+    std::string id = std::to_string(em.next_tu_id());
+    std::string bb_chk = "iof_chk_" + id, bb_done = "iof_done_" + id;
+    store_slot(em, slot, "I", "0");
+    std::string is_null = em.next_reg();
+    em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
+              << "  br i1 " << is_null << ", label %" << bb_done << ", label %" << bb_chk << "\n"
+              << bb_chk << ":\n";
+    std::string kp = em.next_reg(), klass = em.next_reg(), eq = em.next_reg();
+    em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
+              << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
+              << "  " << eq << " = icmp eq ptr " << klass << ", " << ci << "\n";
+    if (is_final) {
+        std::string r = em.next_reg();
+        em.body() << "  " << r << " = zext i1 " << eq << " to i32\n";
+        store_slot(em, slot, "I", r);
+    } else {
+        std::string bb_miss = "iof_miss_" + id;
+        store_slot(em, slot, "I", "1");
+        em.body() << "  br i1 " << eq << ", label %" << bb_done << ", label %" << bb_miss << "\n"
+                  << bb_miss << ":\n";
+        em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr", false, false, true);
+        store_slot(em, slot, "I",
+                   llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp, false, true));
+    }
+    em.body() << "  br label %" << bb_done << "\n"
+              << bb_done << ":\n";
+}
+
+} // namespace
+
 std::string llvm_emit_type_adapt(LlvmTuEmitter& em, const AotContext& ctx,
                                  const std::string& val_reg,
                                  const std::string& from_desc,
@@ -1033,6 +1187,22 @@ std::string llvm_emit_type_adapt(LlvmTuEmitter& em, const AotContext& ctx,
     // Reference -> Reference
     if (to_desc == "Ljava/lang/Object;") return val_reg;
     std::string target = desc_to_internal_type(to_desc);
+    if (ctx.opts.inline_fast_ops && !ctx.open_world && !llvm_direct_ci_sym(ctx, target).empty()) {
+        std::string from_cls = desc_to_internal_type(from_desc);
+        if (!from_cls.empty() && from_cls[0] != '[' &&
+            (ctx.is_subclass_of(from_cls, target) || ctx.is_subinterface_of(from_cls, target) ||
+             ctx.class_has_superiface(from_cls, target))) {
+            ctx.stats.inline_casts.fetch_add(1, std::memory_order_relaxed);
+            return val_reg;
+        }
+        std::string ci = llvm_emit_ci_ptr(em, ctx, target, unwind_lpad);
+        ctx.stats.inline_casts.fetch_add(1, std::memory_order_relaxed);
+        if (!emit_class_test_at(em, ctx, kDefaultOffObjKlass, kDefaultOffCiClsId,
+                                target, val_reg, ci, "", true, unwind_lpad)) {
+            emit_direct_checkcast(em, kDefaultOffObjKlass, val_reg, ci, unwind_lpad);
+        }
+        return val_reg;
+    }
     std::string ci = llvm_emit_ci_ptr(em, ctx, target, unwind_lpad);
     em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
     return llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + val_reg + ", ptr " + ci, unwind_lpad);
@@ -1202,83 +1372,15 @@ uint32_t getter_offset(const AotContext& ctx, const LlvmLayoutTable& lay,
 }
 
 std::string emit_class_id(LlvmTuEmitter& em, const LlvmLayoutTable& lay, const std::string& obj) {
-    auto kp = em.next_reg(), klass = em.next_reg(), cp = em.next_reg(), id = em.next_reg();
-    em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << lay.target().off_obj_klass << "\n"
-              << "  " << klass << " = load ptr, ptr " << kp << ", align 8\n"
-              << "  " << cp << " = getelementptr inbounds i8, ptr " << klass << ", i64 " << lay.target().off_ci_cls_id << "\n"
-              << "  " << id << " = load i32, ptr " << cp << ", align 4" << em.immutable_load() << "\n";
-    return id;
+    return emit_class_id_at(em, lay.target().off_obj_klass, lay.target().off_ci_cls_id,
+                            obj, /*immutable_klass=*/false);
 }
 
-// User classes occupy a contiguous ID range. The matrix includes interfaces,
-// but not arrays, runtime objects, generated lambdas, or annotation proxies.
-// Such receivers must still take the general runtime path, not return false.
 bool emit_class_test(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
                      const std::string& name, const std::string& obj, const std::string& ci,
                      const std::string& slot, bool cast, const std::string& lp) {
-    // A plugin's class IDs are assigned at registration, not by this TU.
-    if (ctx.is_plugin()) return false;
-    auto range = ctx.class_range(name);
-    int32_t target = ctx.user_cid(name);
-    bool builtin_jmod_iface = (name == "java/time/temporal/TemporalAccessor" ||
-                               name == "java/time/temporal/Temporal" ||
-                               name == "java/time/temporal/TemporalAdjuster" ||
-                               name == "java/time/temporal/TemporalAmount" ||
-                               name == "java/time/chrono/ChronoLocalDateTime");
-    bool bitmap = !ctx.subtype_bits().empty() && target && !ctx.find_builtin_class(name) && !builtin_jmod_iface;
-    if (!range.count && !bitmap) return false;
-    auto suffix = std::to_string(em.next_tu_id());
-    auto done = "type_done_" + suffix, test = "type_test_" + suffix;
-    auto miss = "type_miss_" + suffix, in_range = "type_row_" + suffix;
-    if (!cast) store_slot(em, slot, "I", "0");
-    auto is_null = em.next_reg();
-    em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
-              << "  br i1 " << is_null << ", label %" << done << ", label %" << test << "\n"
-              << test << ":\n";
-    auto id = emit_class_id(em, lay, obj);
-    auto offset = em.next_reg(), match = em.next_reg();
-    if (range.count) {
-        // Preorder intervals are cheaper for classes and cover both bounds
-        // with one unsigned comparison. Interfaces have no such interval.
-        ctx.stats.intervals.fetch_add(1, std::memory_order_relaxed);
-        em.body() << "  " << offset << " = sub i32 " << id << ", " << range.first << "\n"
-                  << "  " << match << " = icmp ult i32 " << offset << ", " << range.count << "\n";
-    } else {
-        ctx.stats.bitmap_sites.fetch_add(1, std::memory_order_relaxed);
-        size_t col = target - AotContext::first_user_cid;
-        auto bound = em.next_reg(), row = em.next_reg(), index = em.next_reg();
-        auto ptr = em.next_reg(), byte = em.next_reg(), bit = em.next_reg();
-        em.decl_global("mcj_subtypes", "[" + std::to_string(ctx.subtype_bits().size()) + " x i8]", true);
-        em.body() << "  " << offset << " = sub i32 " << id << ", " << AotContext::first_user_cid << "\n"
-                  << "  " << bound << " = icmp ult i32 " << offset << ", " << ctx.topo_order().size() << "\n"
-                  << "  br i1 " << bound << ", label %" << in_range << ", label %" << miss << "\n"
-                  << in_range << ":\n"
-                  << "  " << row << " = mul i32 " << offset << ", " << ctx.subtype_stride() << "\n"
-                  << "  " << index << " = add i32 " << row << ", " << col / 8 << "\n"
-                  << "  " << ptr << " = getelementptr inbounds i8, ptr @mcj_subtypes, i32 " << index << "\n"
-                  << "  " << byte << " = load i8, ptr " << ptr << ", align 1" << em.immutable_load() << "\n"
-                  << "  " << bit << " = and i8 " << byte << ", " << (1u << (col % 8)) << "\n"
-                  << "  " << match << " = icmp ne i8 " << bit << ", 0\n";
-    }
-    if (cast) {
-        // The original runtime constructs and throws ClassCastException.
-        em.body() << "  br i1 " << match << ", label %" << done << ", label %" << miss
-                  << em.cold_edge(false) << "\n" << miss << ":\n";
-        em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
-        llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp);
-    } else {
-        auto result = em.next_reg();
-        em.body() << "  " << result << " = zext i1 " << match << " to i32\n";
-        store_slot(em, slot, "I", result);
-        if (!range.count) {
-            em.body() << "  br label %" << done << "\n" << miss << ":\n";
-            em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr", false, false, true);
-            store_slot(em, slot, "I",
-                       llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp, false, true));
-        }
-    }
-    em.body() << "  br label %" << done << "\n" << done << ":\n";
-    return true;
+    return emit_class_test_at(em, ctx, lay.target().off_obj_klass, lay.target().off_ci_cls_id,
+                              name, obj, ci, slot, cast, lp);
 }
 
 // Emit an invoke opcode (0xB6..0xB9); returns true if instruction terminated the block (always-throw).
@@ -2097,8 +2199,8 @@ std::string emit_jni_call(LlvmTuEmitter& em, const AotContext& ctx, const Parsed
     return "%extended";
 }
 
-// Inline array and div/rem helpers used by lazy-frame methods so null, bounds,
-// divide-by-zero, and slow array-store paths stay cold without pushing frames.
+// Inline array and div/rem helpers used by lazy-frame and inline-fast-ops
+// methods so null, bounds, divide-by-zero, and slow array-store paths stay cold.
 constexpr int32_t kMcjCidArrZ = 40; // MCJ_CID_ARR_Z in src/native/runtime/mcj_rt.h
 
 // Keep the owning array object pointer live in a register past the element access so
@@ -2119,10 +2221,10 @@ void emit_gc_keep_store(LlvmTuEmitter& em, const std::string& arr, const std::st
               << ", ptr " << elem_ptr << ") nounwind memory(inaccessiblemem: readwrite, argmem: read)\n";
 }
 
-void emit_lazy_array_bounds(LlvmTuEmitter& em, const LlvmLayoutTable& lay,
-                            const std::string& arr, const std::string& idx,
-                            const std::string& lp, std::string& data_out,
-                            std::string& idx64_out) {
+void emit_inline_array_bounds(LlvmTuEmitter& em, const LlvmLayoutTable& lay,
+                              const std::string& arr, const std::string& idx,
+                              const std::string& lp, std::string& data_out,
+                              std::string& idx64_out) {
     const uint32_t len_off = lay.target().base_user_offset[MCJ_BK_OBJ]; // offsetof(McjArrayBase, length)
     const uint32_t data_off = (len_off + 4u + 7u) & ~7u;                // offsetof(Mcj*Array, elems.ptr)
     emit_null_check(em, arr, "Null array", lp);
@@ -2145,22 +2247,18 @@ void emit_lazy_array_bounds(LlvmTuEmitter& em, const LlvmLayoutTable& lay,
               << "  " << idx64_out << " = zext i32 " << idx << " to i64\n";
 }
 
-std::string emit_lazy_class_id(LlvmTuEmitter& em, const LlvmLayoutTable& lay, const std::string& obj) {
-    std::string kp = em.next_reg(), klass = em.next_reg(), cp = em.next_reg(), id = em.next_reg();
-    em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << lay.target().off_obj_klass << "\n"
-              << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
-              << "  " << cp << " = getelementptr inbounds i8, ptr " << klass << ", i64 " << lay.target().off_ci_cls_id << "\n"
-              << "  " << id << " = load i32, ptr " << cp << ", align 4" << em.immutable_load() << "\n";
-    return id;
+std::string emit_inline_class_id(LlvmTuEmitter& em, const LlvmLayoutTable& lay, const std::string& obj) {
+    return emit_class_id_at(em, lay.target().off_obj_klass, lay.target().off_ci_cls_id,
+                            obj, /*immutable_klass=*/true);
 }
 
-std::string emit_lazy_array_load(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint8_t op,
-                                 const std::string& arr, const std::string& idx,
-                                 const std::string& lp) {
+std::string emit_inline_array_load(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint8_t op,
+                                   const std::string& arr, const std::string& idx,
+                                   const std::string& lp) {
     std::string data, idx64;
-    emit_lazy_array_bounds(em, lay, arr, idx, lp, data, idx64);
+    emit_inline_array_bounds(em, lay, arr, idx, lp, data, idx64);
     if (op == 0x33) { // baload: shared between boolean[] (0/1) and byte[] (sign-extended)
-        std::string cid = emit_lazy_class_id(em, lay, arr);
+        std::string cid = emit_inline_class_id(em, lay, arr);
         std::string ep = em.next_reg(), raw = em.next_reg();
         em.body() << "  " << ep << " = getelementptr inbounds i8, ptr " << data << ", i64 " << idx64 << "\n"
                   << "  " << raw << " = load i8, ptr " << ep << ", align 1\n";
@@ -2197,11 +2295,11 @@ std::string emit_lazy_array_load(LlvmTuEmitter& em, const LlvmLayoutTable& lay, 
     return res;
 }
 
-void emit_lazy_array_store(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint8_t op,
-                           const std::string& arr, const std::string& idx,
-                           const std::string& val, const std::string& lp) {
+void emit_inline_array_store(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint8_t op,
+                             const std::string& arr, const std::string& idx,
+                             const std::string& val, const std::string& lp) {
     std::string data, idx64;
-    emit_lazy_array_bounds(em, lay, arr, idx, lp, data, idx64);
+    emit_inline_array_bounds(em, lay, arr, idx, lp, data, idx64);
     if (op == 0x53) { // aastore: null / Object[] / exact component fast path
         std::string id = std::to_string(em.next_tu_id());
         std::string bb_chk = "aas_chk_" + id, bb_store = "aas_st_" + id;
@@ -2240,7 +2338,7 @@ void emit_lazy_array_store(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint8_
         return;
     }
     if (op == 0x54) { // bastore: boolean[] masks low bit, byte[] truncates
-        std::string cid = emit_lazy_class_id(em, lay, arr);
+        std::string cid = emit_inline_class_id(em, lay, arr);
         std::string is_bool = em.next_reg(), masked = em.next_reg();
         std::string chosen = em.next_reg(), bv = em.next_reg(), ep = em.next_reg();
         em.body() << "  " << is_bool << " = icmp eq i32 " << cid << ", " << kMcjCidArrZ << "\n"
@@ -2274,10 +2372,10 @@ void emit_lazy_array_store(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint8_
     emit_gc_keep_store(em, arr, ep);
 }
 
-std::string emit_lazy_div_rem(LlvmTuEmitter& em, const char* ty, const char* inst,
-                              const char* min_lit, bool is_rem,
-                              const std::string& a, const std::string& b,
-                              const std::string& lp) {
+std::string emit_inline_div_rem(LlvmTuEmitter& em, const char* ty, const char* inst,
+                                const char* min_lit, bool is_rem,
+                                const std::string& a, const std::string& b,
+                                const std::string& lp) {
     std::string id = std::to_string(em.next_tu_id());
     std::string bb_dz = "dz_" + id, bb_chk = "dchk_" + id;
     std::string bb_do = "ddo_" + id, bb_done = "ddone_" + id;
@@ -2531,6 +2629,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     bool lazy = ctx.opts.nothrow_frame && ctx.opts.lazy_frame && !ctx.open_world &&
                 any_can_throw && !trivial_getter && !safe && !is_sync && !has_ex &&
                 ctx.lazy_frame_method(m);
+    bool inline_ops = lazy || (ctx.opts.inline_fast_ops && !ctx.open_world);
     bool has_frame = (any_can_throw && !trivial_getter && !safe && !lazy) || is_sync || has_ex;
     bool has_meta = has_frame || lazy;
     if (safe && any_can_throw && !trivial_getter) ctx.stats.frames_elided.fetch_add(1, std::memory_order_relaxed);
@@ -2852,8 +2951,9 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string arr = load_slot(em, S(sp - 2), "Ljava/lang/Object;");
                 std::string idx = load_slot(em, S(sp - 1), "I");
                 std::string r;
-                if (lazy) {
-                    r = emit_lazy_array_load(em, lay, op, arr, idx, lp);
+                if (inline_ops) {
+                    if (!lazy) ctx.stats.inline_arrays.fetch_add(1, std::memory_order_relaxed);
+                    r = emit_inline_array_load(em, lay, op, arr, idx, lp);
                 } else {
                     std::string rty = llvm_type_for_desc(al.desc);
                     em.decl_fn(al.fn, rty, "ptr, i32");
@@ -2888,8 +2988,9 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string arr = load_slot(em, S(vsp - 2), "Ljava/lang/Object;");
                 std::string idx = load_slot(em, S(vsp - 1), "I");
                 std::string val = load_slot(em, S(vsp), as.desc);
-                if (lazy) {
-                    emit_lazy_array_store(em, lay, op, arr, idx, val, lp);
+                if (inline_ops) {
+                    if (!lazy) ctx.stats.inline_arrays.fetch_add(1, std::memory_order_relaxed);
+                    emit_inline_array_store(em, lay, op, arr, idx, val, lp);
                 } else {
                     std::string vty = llvm_type_for_desc(as.desc);
                     em.decl_fn(as.fn, "void", "ptr, i32, " + vty);
@@ -2952,8 +3053,9 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
             case 0x6C: {
                 std::string a = load_slot(em, S(sp - 2), "I"), b = load_slot(em, S(sp - 1), "I");
-                if (lazy) {
-                    store_slot(em, S(sp - 2), "I", emit_lazy_div_rem(em, "i32", "sdiv", "-2147483648", false, a, b, lp));
+                if (inline_ops) {
+                    if (!lazy) ctx.stats.inline_divs.fetch_add(1, std::memory_order_relaxed);
+                    store_slot(em, S(sp - 2), "I", emit_inline_div_rem(em, "i32", "sdiv", "-2147483648", false, a, b, lp));
                 } else {
                     em.need_idiv();
                     store_slot(em, S(sp - 2), "I", llvm_emit_call(em, "i32", "__mcj_idiv", "i32 " + a + ", i32 " + b, lp));
@@ -2962,8 +3064,9 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
             case 0x70: {
                 std::string a = load_slot(em, S(sp - 2), "I"), b = load_slot(em, S(sp - 1), "I");
-                if (lazy) {
-                    store_slot(em, S(sp - 2), "I", emit_lazy_div_rem(em, "i32", "srem", "-2147483648", true, a, b, lp));
+                if (inline_ops) {
+                    if (!lazy) ctx.stats.inline_divs.fetch_add(1, std::memory_order_relaxed);
+                    store_slot(em, S(sp - 2), "I", emit_inline_div_rem(em, "i32", "srem", "-2147483648", true, a, b, lp));
                 } else {
                     em.need_irem();
                     store_slot(em, S(sp - 2), "I", llvm_emit_call(em, "i32", "__mcj_irem", "i32 " + a + ", i32 " + b, lp));
@@ -3003,9 +3106,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
             case 0x6D: {
                 std::string a = load_slot(em, S(sp - 4), "J"), b = load_slot(em, S(sp - 2), "J");
-                if (lazy) {
+                if (inline_ops) {
+                    if (!lazy) ctx.stats.inline_divs.fetch_add(1, std::memory_order_relaxed);
                     store_slot(em, S(sp - 4), "J",
-                               emit_lazy_div_rem(em, "i64", "sdiv", "-9223372036854775808", false, a, b, lp));
+                               emit_inline_div_rem(em, "i64", "sdiv", "-9223372036854775808", false, a, b, lp));
                 } else {
                     em.need_ldiv();
                     store_slot(em, S(sp - 4), "J", llvm_emit_call(em, "i64", "__mcj_ldiv", "i64 " + a + ", i64 " + b, lp));
@@ -3014,9 +3118,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
             case 0x71: {
                 std::string a = load_slot(em, S(sp - 4), "J"), b = load_slot(em, S(sp - 2), "J");
-                if (lazy) {
+                if (inline_ops) {
+                    if (!lazy) ctx.stats.inline_divs.fetch_add(1, std::memory_order_relaxed);
                     store_slot(em, S(sp - 4), "J",
-                               emit_lazy_div_rem(em, "i64", "srem", "-9223372036854775808", true, a, b, lp));
+                               emit_inline_div_rem(em, "i64", "srem", "-9223372036854775808", true, a, b, lp));
                 } else {
                     em.need_lrem();
                     store_slot(em, S(sp - 4), "J", llvm_emit_call(em, "i64", "__mcj_lrem", "i64 " + a + ", i64 " + b, lp));
@@ -3397,7 +3502,8 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
             case 0xBE: { // arraylength
                 std::string arr = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
-                if (lazy) {
+                if (inline_ops) {
+                    if (!lazy) ctx.stats.inline_arrays.fetch_add(1, std::memory_order_relaxed);
                     emit_null_check(em, arr, "Null array", lp);
                     std::string lp_ptr = em.next_reg(), len_r = em.next_reg();
                     em.body() << "  " << lp_ptr << " = getelementptr inbounds i8, ptr " << arr
@@ -3420,29 +3526,15 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             case 0xC0: { // checkcast
                 std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
                 std::string obj = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
-                if (lazy && cn == "java/lang/Object") break;
+                if (inline_ops && cn == "java/lang/Object") {
+                    if (!lazy) ctx.stats.inline_casts.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
                 std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
                 if (emit_class_test(em, ctx, lay, cn, obj, ci, S(sp - 1), true, lp)) break;
-                if (lazy) {
-                    std::string id = std::to_string(em.next_tu_id());
-                    std::string bb_chk = "cc_chk_" + id, bb_miss = "cc_miss_" + id, bb_done = "cc_done_" + id;
-                    std::string is_null = em.next_reg(), kp = em.next_reg();
-                    std::string klass = em.next_reg(), eq = em.next_reg();
-                    em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
-                              << "  br i1 " << is_null << ", label %" << bb_done << ", label %" << bb_chk << "\n"
-                              << bb_chk << ":\n"
-                              << "  " << kp << " = getelementptr inbounds i8, ptr " << obj
-                              << ", i64 " << lay.target().off_obj_klass << "\n"
-                              << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
-                              << "  " << eq << " = icmp eq ptr " << klass << ", " << ci << "\n"
-                              << "  br i1 " << eq << ", label %" << bb_done << ", label %" << bb_miss
-                              << em.cold_edge(false) << "\n"
-                              << bb_miss << ":\n";
-                    em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
-                    store_slot(em, S(sp - 1), "Ljava/lang/Object;",
-                               llvm_emit_call(em, "ptr", "mcjc_checkcast", "ptr " + obj + ", ptr " + ci, lp));
-                    em.body() << "  br label %" << bb_done << "\n"
-                              << bb_done << ":\n";
+                if (inline_ops && !llvm_direct_ci_sym(ctx, cn).empty()) {
+                    if (!lazy) ctx.stats.inline_casts.fetch_add(1, std::memory_order_relaxed);
+                    emit_direct_checkcast(em, lay.target().off_obj_klass, obj, ci, lp);
                     break;
                 }
                 em.decl_fn("mcjc_checkcast", "ptr", "ptr, ptr");
@@ -3455,6 +3547,11 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string obj = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
                 std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
                 if (emit_class_test(em, ctx, lay, cn, obj, ci, S(sp - 1), false, lp)) break;
+                if (inline_ops && !llvm_direct_ci_sym(ctx, cn).empty()) {
+                    ctx.stats.inline_instanceofs.fetch_add(1, std::memory_order_relaxed);
+                    emit_direct_instanceof(em, ctx, lay.target().off_obj_klass, cn, obj, ci, S(sp - 1), lp);
+                    break;
+                }
                 em.decl_fn("mcjc_instanceof", "i32", "ptr, ptr", false, false, true);
                 store_slot(em, S(sp - 1), "I",
                            llvm_emit_call(em, "i32", "mcjc_instanceof", "ptr " + obj + ", ptr " + ci, lp, false, true));
