@@ -1247,7 +1247,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                   << "  unreachable\n"
                   << "disp:\n"
                   << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
-                  << "  %klass = load ptr, ptr %kp, align 8\n"
+                  << "  %klass = load ptr, ptr %kp, align 8" << em.immutable_load() << "\n"
                   << "  %cidp = getelementptr inbounds i8, ptr %klass, i64 " << lay.target().off_ci_cls_id << "\n"
                   << "  %cid = load i32, ptr %cidp, align 4" << em.immutable_load() << "\n";
 
@@ -1450,7 +1450,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             }
             em.body() << ") noinline cold uwtable {\nentry:\n"
                       << "  %kp = getelementptr inbounds i8, ptr %self, i64 " << lay.target().off_obj_klass << "\n"
-                      << "  %klass = load ptr, ptr %kp, align 8\n"
+                      << "  %klass = load ptr, ptr %kp, align 8" << em.immutable_load() << "\n"
                       << "  %cidp = getelementptr inbounds i8, ptr %klass, i64 " << lay.target().off_ci_cls_id << "\n"
                       << "  %cid = load i32, ptr %cidp, align 4" << em.immutable_load() << "\n"
                       << "  %index = and i32 %cid, " << (cache_slots - 1) << "\n"

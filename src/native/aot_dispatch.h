@@ -198,6 +198,7 @@ public:
         const ParsedClass* primary = nullptr;
         const ParsedClass* secondary = nullptr;
         int32_t secondary_cid = 0;
+        int32_t secondary_count = 1;
         int32_t guard_cid = 0; // speculative single-receiver target, else dispatch
     };
     CallTargets virtual_targets(const std::string& owner, const std::string& name,

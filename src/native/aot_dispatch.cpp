@@ -648,10 +648,9 @@ AotContext::CallTargets AotContext::analyze_virtual_targets(const std::string& o
         }
     }
     auto found = concrete_subtypes_of_.find(owner);
-    if (found == concrete_subtypes_of_.end() || found->second.size() > 16) return {};
+    if (found == concrete_subtypes_of_.end() || found->second.empty()) return {};
     // Consider all retained concrete classes, even those reached only through
     // reflection. Missing or uncompiled targets require the normal dispatcher.
-    CallTargets targets;
     const auto& candidates = found->second;
     // For tiny monomorphic host calls a single exact-ID guard lets us inline
     // getters and use a direct call on hits. Unknown receivers still route to
@@ -664,21 +663,43 @@ AotContext::CallTargets AotContext::analyze_virtual_targets(const std::string& o
         for (const auto& m : impl->methods) {
             if (m.name == name && m.descriptor == desc && m.has_code &&
                 m.code.bytecode.size() <= 16 && is_method_compiled(*impl, m))
-                return {impl, nullptr, 0, user_cid(c->name)};
+                return {impl, nullptr, 0, 1, user_cid(c->name)};
         }
         return {};
     }
+    const ParsedClass *impl0 = nullptr, *impl1 = nullptr;
+    size_t cnt0 = 0, cnt1 = 0;
+    int32_t min0 = INT32_MAX, max0 = INT32_MIN, min1 = INT32_MAX, max1 = INT32_MIN;
     for (const auto* c : candidates) {
         auto* impl = resolve_virtual_impl(c->name, scope, name, desc);
         if (!is_sig_compiled(impl, name, desc)) return {};
-        if (!targets.primary) targets.primary = impl;
-        if (targets.primary != impl) {
-            if (candidates.size() != 2) return {};
-            targets.secondary = impl;
-            targets.secondary_cid = user_cid(c->name);
+        int32_t cid = user_cid(c->name);
+        if (cid <= 0) return {};
+        if (!impl0 || impl == impl0) {
+            impl0 = impl; ++cnt0; min0 = std::min(min0, cid); max0 = std::max(max0, cid);
+        } else if (!impl1 || impl == impl1) {
+            impl1 = impl; ++cnt1; min1 = std::min(min1, cid); max1 = std::max(max1, cid);
+        } else {
+            return {};
         }
     }
-    return targets;
+    if (!impl0) return {};
+    if (!impl1) return {impl0};
+    // Emit a single CID-range guard only when no candidate of the other impl falls inside [lo, hi].
+    const bool disjoint = (max0 < min1 || max1 < min0);
+    auto is_clean_range = [&](const ParsedClass* target_impl, int32_t lo, int32_t hi, size_t cnt) {
+        if (disjoint || cnt == 1) return true;
+        for (const auto* c : candidates) {
+            int32_t cid = user_cid(c->name);
+            if (cid >= lo && cid <= hi && resolve_virtual_impl(c->name, scope, name, desc) != target_impl) return false;
+        }
+        return true;
+    };
+    bool ok1 = is_clean_range(impl1, min1, max1, cnt1);
+    bool ok0 = is_clean_range(impl0, min0, max0, cnt0);
+    if (ok1 && (!ok0 || cnt1 <= cnt0)) return {impl0, impl1, min1, max1 - min1 + 1, 0};
+    if (ok0) return {impl1, impl0, min0, max0 - min0 + 1, 0};
+    return {};
 }
 
 // User native methods have a generated body despite having no Code attribute.
@@ -1428,6 +1449,12 @@ void AotContext::build_dispatch_tables() {
         if ((lam.impl_ref_kind == 5 || lam.impl_ref_kind == 9) && !is_final_builtin_class(lam.impl_owner)) {
             MethodSigKey sig{lam.impl_name, lam.impl_desc};
             std::string pp_owner = resolve_declared_pkg_private_owner(lam.impl_owner, lam.impl_name, lam.impl_desc);
+            if (opts.devirt && !find_private_method_owner(lam.impl_owner, lam.impl_name, lam.impl_desc) &&
+                find_class(lam.impl_owner)) {
+                auto [it, fresh] = call_targets_.try_emplace(ScopedVdispKey{lam.impl_owner, lam.impl_name, lam.impl_desc});
+                if (fresh) it->second = analyze_virtual_targets(lam.impl_owner, lam.impl_name, lam.impl_desc, pp_owner);
+                if (it->second.primary && !it->second.guard_cid) continue;
+            }
             if (!pp_owner.empty()) {
                 ScopedVdispKey sk{pp_owner, lam.impl_name, lam.impl_desc};
                 vdisp_keys_.insert(sk);
@@ -1807,13 +1834,11 @@ void AotContext::analyze_lazy_frame() {
         return false;
     };
     for (const auto* cls : topo_order_) {
-        const bool is_iface = (cls->access_flags & ACC_INTERFACE) != 0;
         for (const auto& m : cls->methods) {
             if (nothrow_.contains(&m) || !m.has_code || m.code.bytecode.empty() || !m.code.exceptions.empty() ||
                 (m.access_flags & (ACC_SYNCHRONIZED | ACC_NATIVE)) || m.name == "<clinit>" ||
                 !is_method_compiled(*cls, m)) continue;
             const auto& bc = m.code.bytecode;
-            const bool is_static = (m.access_flags & ACC_STATIC) != 0;
             bool safe = true;
             for (size_t pc = 0; safe && pc < bc.size();) {
                 size_t len = aot_jvm_insn_len(bc, pc);
@@ -1840,15 +1865,16 @@ void AotContext::analyze_lazy_frame() {
                     safe = (sub >= 0x15 && sub <= 0x19) || (sub >= 0x36 && sub <= 0x3a) || sub == 0x84;
                 } else if (op >= 0x12 && op <= 0x14) {
                     size_t idx = op == 0x12 ? bc[pc + 1] : ((size_t(bc[pc + 1]) << 8) | bc[pc + 2]);
-                    safe = idx < cls->cp.size() && cls->cp[idx].tag >= CP_INTEGER && cls->cp[idx].tag <= CP_DOUBLE;
+                    safe = idx < cls->cp.size() &&
+                           ((cls->cp[idx].tag >= CP_INTEGER && cls->cp[idx].tag <= CP_DOUBLE) ||
+                            (op != 0x14 && cls->cp[idx].tag == CP_STRING));
                 } else if (op == 0xc0 || op == 0xc1) {
                     std::string cn = cls->cp_class((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
                     safe = has_direct_ci(cn);
                 } else if (op == 0xb2 || op == 0xb3) {
                     auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
                     std::string resolved;
-                    safe = resolve_field(ref.owner, ref.name, ref.desc, true, resolved) &&
-                           (clinit_is_noop(resolved) || (!is_static && !is_iface && resolved == cls->name));
+                    safe = resolve_field(ref.owner, ref.name, ref.desc, true, resolved);
                 } else if (op == 0xb4 || op == 0xb5) {
                     auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
                     std::string resolved;
@@ -1858,8 +1884,7 @@ void AotContext::analyze_lazy_frame() {
                     if (aot_jni_loader(ref.owner, ref.name, ref.desc)) {
                         safe = false;
                     } else if (const ParsedClass* target = resolve_static_impl(ref.owner, ref.name, ref.desc)) {
-                        safe = (clinit_is_noop(target->name) || (!is_static && !is_iface && target->name == cls->name)) &&
-                               is_nothrow_target(target, ref.name, ref.desc);
+                        safe = is_nothrow_target(target, ref.name, ref.desc);
                     } else {
                         safe = find_builtin_method(ref.owner, ref.name, ref.desc, true, false) != nullptr &&
                                is_pure_nothrow_static_builtin(ref.owner, ref.name, ref.desc);

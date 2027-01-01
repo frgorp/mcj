@@ -49,6 +49,23 @@ void emit_clinit_if_needed(LlvmTuEmitter& em, const AotContext& ctx,
     if (ctx.clinit_is_noop(cls_name)) return;
     std::string cln = aot_clinit_name(cls_name);
     em.decl_fn(cln, "void", "");
+    if (!em.lazy_meta_sym().empty() && ctx.find_class(cls_name) != nullptr) {
+        // Keep McjStackFrame push/pop on the cold initialization slow path.
+        std::string st = aot_clinit_state_name(cls_name);
+        em.decl_global(st, "%McjClinitState");
+        std::string gid = std::to_string(em.next_tu_id());
+        std::string v = em.next_reg(), done = em.next_reg();
+        std::string bb_slow = "cl_s_" + gid, bb_done = "cl_d_" + gid;
+        em.body() << "  " << v << " = load atomic i32, ptr @" << st << " acquire, align 4\n"
+                  << "  " << done << " = icmp eq i32 " << v << ", 2\n"
+                  << "  br i1 " << done << ", label %" << bb_done << ", label %" << bb_slow
+                  << em.cold_edge(false) << "\n"
+                  << bb_slow << ":\n";
+        llvm_emit_call(em, "void", cln, "", unwind_lpad);
+        em.body() << "  br label %" << bb_done << "\n"
+                  << bb_done << ":\n";
+        return;
+    }
     llvm_emit_call(em, "void", cln, "", unwind_lpad);
 }
 
@@ -220,8 +237,11 @@ std::string emit_cached_str_literal(LlvmTuEmitter& em, const std::string& s, con
     std::string gsym = "@.sc." + gid;
     em.add_module_global(gsym + " = internal global ptr null, align 8");
     std::string v0 = em.next_reg(), ok = em.next_reg();
-    std::string bb_init = "sc_i_" + gid, bb_done = "sc_d_" + gid;
-    em.body() << "  " << v0 << " = load atomic ptr, ptr " << gsym << " acquire, align 8\n"
+    std::string bb_entry = "sc_e_" + gid, bb_init = "sc_i_" + gid;
+    std::string bb_pub = "sc_p_" + gid, bb_done = "sc_d_" + gid;
+    em.body() << "  br label %" << bb_entry << "\n"
+              << bb_entry << ":\n"
+              << "  " << v0 << " = load atomic ptr, ptr " << gsym << " acquire, align 8\n"
               << "  " << ok << " = icmp ne ptr " << v0 << ", null\n"
               << "  br i1 " << ok << ", label %" << bb_done << ", label %" << bb_init << em.cold_edge(false) << "\n"
               << bb_init << ":\n";
@@ -230,12 +250,18 @@ std::string emit_cached_str_literal(LlvmTuEmitter& em, const std::string& s, con
     em.body() << "  call void @mcjc_register_static_root(ptr " << gsym << ")\n";
     std::string v1 = llvm_emit_call(em, "ptr", "mcjc_str_literal",
                                     "ptr " + cs + ", i64 " + std::to_string(s.size()), unwind_lpad);
-    std::string cx = em.next_reg();
+    std::string cx = em.next_reg(), prev = em.next_reg(), won = em.next_reg(), vpub = em.next_reg();
     em.body() << "  " << cx << " = cmpxchg ptr " << gsym << ", ptr null, ptr " << v1 << " acq_rel acquire\n"
+              << "  " << prev << " = extractvalue { ptr, i1 } " << cx << ", 0\n"
+              << "  " << won << " = extractvalue { ptr, i1 } " << cx << ", 1\n"
+              << "  " << vpub << " = select i1 " << won << ", ptr " << v1 << ", ptr " << prev << "\n"
+              << "  br label %" << bb_pub << "\n"
+              << bb_pub << ":\n"
               << "  br label %" << bb_done << "\n"
               << bb_done << ":\n";
     std::string vf = em.next_reg();
-    em.body() << "  " << vf << " = load atomic ptr, ptr " << gsym << " acquire, align 8\n";
+    em.body() << "  " << vf << " = phi ptr [ " << v0 << ", %" << bb_entry
+              << " ], [ " << vpub << ", %" << bb_pub << " ]\n";
     return vf;
 }
 
@@ -941,11 +967,10 @@ constexpr uint32_t kDefaultOffObjKlass = 8; // offsetof(McjObj, klass) on LP64 t
 constexpr uint32_t kDefaultOffCiClsId = 0;  // offsetof(McjClassInfo, cls_id)
 
 std::string emit_class_id_at(LlvmTuEmitter& em, uint32_t off_obj_klass, uint32_t off_ci_cls_id,
-                             const std::string& obj, bool immutable_klass) {
+                             const std::string& obj) {
     auto kp = em.next_reg(), klass = em.next_reg(), cp = em.next_reg(), id = em.next_reg();
     em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
-              << "  " << klass << " = load ptr, ptr " << kp << ", align 8"
-              << (immutable_klass ? em.immutable_load() : "") << "\n"
+              << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
               << "  " << cp << " = getelementptr inbounds i8, ptr " << klass << ", i64 " << off_ci_cls_id << "\n"
               << "  " << id << " = load i32, ptr " << cp << ", align 4" << em.immutable_load() << "\n";
     return id;
@@ -978,15 +1003,25 @@ bool emit_class_test_at(LlvmTuEmitter& em, const AotContext& ctx,
     em.body() << "  " << is_null << " = icmp eq ptr " << obj << ", null\n"
               << "  br i1 " << is_null << ", label %" << done << ", label %" << test << "\n"
               << test << ":\n";
-    auto id = emit_class_id_at(em, off_obj_klass, off_ci_cls_id, obj, /*immutable_klass=*/false);
-    auto offset = em.next_reg(), match = em.next_reg();
-    if (range.count) {
+    auto match = em.next_reg();
+    if (range.count == 1 && !ci.empty()) {
+        // Sealed leaf user class has a unique McjClassInfo; skip loading klass->cls_id.
+        ctx.stats.intervals.fetch_add(1, std::memory_order_relaxed);
+        auto kp = em.next_reg(), klass = em.next_reg();
+        em.body() << "  " << kp << " = getelementptr inbounds i8, ptr " << obj << ", i64 " << off_obj_klass << "\n"
+                  << "  " << klass << " = load ptr, ptr " << kp << ", align 8" << em.immutable_load() << "\n"
+                  << "  " << match << " = icmp eq ptr " << klass << ", " << ci << "\n";
+    } else if (range.count) {
         // Preorder intervals are cheaper for classes and cover both bounds
         // with one unsigned comparison. Interfaces have no such interval.
+        auto id = emit_class_id_at(em, off_obj_klass, off_ci_cls_id, obj);
+        auto offset = em.next_reg();
         ctx.stats.intervals.fetch_add(1, std::memory_order_relaxed);
         em.body() << "  " << offset << " = sub i32 " << id << ", " << range.first << "\n"
                   << "  " << match << " = icmp ult i32 " << offset << ", " << range.count << "\n";
     } else {
+        auto id = emit_class_id_at(em, off_obj_klass, off_ci_cls_id, obj);
+        auto offset = em.next_reg();
         ctx.stats.bitmap_sites.fetch_add(1, std::memory_order_relaxed);
         size_t col = target - AotContext::first_user_cid;
         auto bound = em.next_reg(), row = em.next_reg(), index = em.next_reg();
@@ -1331,6 +1366,62 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
         }
     }
 
+    if (ctx.opts.devirt && !ctx.is_final_builtin_class(owner)) {
+        if (auto targets = ctx.virtual_targets(owner, name, desc); targets.primary) {
+            emit_null_check(em, recv, "Null receiver", unwind_lpad);
+            auto args = build_args(recv, 1);
+            auto param_sig = llvm_params_sig(mp, true);
+            (targets.secondary ? ctx.stats.bimorphic : ctx.stats.direct).fetch_add(1, std::memory_order_relaxed);
+            auto call_impl = [&](const ParsedClass* impl) -> std::string {
+                std::string fn = aot_fn_name(impl->name, name, desc);
+                bool nw = is_compiled_method_nothrow(ctx, *impl, name, desc);
+                em.decl_fn(fn, ret_ty, param_sig, false, false, nw);
+                return llvm_emit_call(em, ret_ty, fn, args, unwind_lpad, false, nw);
+            };
+            if (!targets.guard_cid && !targets.secondary) {
+                return finish_ret(call_impl(targets.primary));
+            }
+            auto cid = emit_class_id_at(em, lay.target().off_obj_klass, lay.target().off_ci_cls_id, recv);
+            auto match = em.next_reg();
+            auto id = std::to_string(em.next_tu_id());
+            std::string p_bb = "mh_p_" + id, pe_bb = "mh_pe_" + id;
+            std::string a_bb = "mh_a_" + id, ae_bb = "mh_ae_" + id, j_bb = "mh_j_" + id;
+            if (targets.guard_cid) {
+                em.body() << "  " << match << " = icmp eq i32 " << cid << ", " << targets.guard_cid << "\n"
+                          << "  br i1 " << match << ", label %" << p_bb << ", label %" << a_bb
+                          << em.cold_edge(false) << "\n";
+            } else if (targets.secondary_count <= 1) {
+                em.body() << "  " << match << " = icmp eq i32 " << cid << ", " << targets.secondary_cid << "\n"
+                          << "  br i1 " << match << ", label %" << a_bb << ", label %" << p_bb << "\n";
+            } else {
+                auto off = em.next_reg();
+                em.body() << "  " << off << " = sub i32 " << cid << ", " << targets.secondary_cid << "\n"
+                          << "  " << match << " = icmp ult i32 " << off << ", " << targets.secondary_count << "\n"
+                          << "  br i1 " << match << ", label %" << a_bb << ", label %" << p_bb << "\n";
+            }
+            em.body() << p_bb << ":\n";
+            std::string vp = call_impl(targets.primary);
+            em.body() << "  br label %" << pe_bb << "\n" << pe_bb << ":\n  br label %" << j_bb << "\n"
+                      << a_bb << ":\n";
+            std::string va;
+            if (targets.guard_cid) {
+                std::string scope = ctx.resolve_declared_pkg_private_owner(owner, name, desc);
+                auto vd = aot_vdisp_name(scope, name, desc);
+                em.decl_fn(vd, ret_ty, param_sig);
+                va = llvm_emit_call(em, ret_ty, vd, args, unwind_lpad);
+            } else {
+                va = call_impl(targets.secondary);
+            }
+            em.body() << "  br label %" << ae_bb << "\n" << ae_bb << ":\n  br label %" << j_bb << "\n"
+                      << j_bb << ":\n";
+            if (ret_ty == "void") return "";
+            auto joined = em.next_reg();
+            em.body() << "  " << joined << " = phi " << ret_ty << " [ " << vp << ", %" << pe_bb
+                      << " ], [ " << va << ", %" << ae_bb << " ]\n";
+            return finish_ret(joined);
+        }
+    }
+
     std::string scope_pkg;
     if (ctx.needs_vdisp(owner, name, desc, scope_pkg)) {
         std::string vd = aot_vdisp_name(scope_pkg, name, desc);
@@ -1372,8 +1463,7 @@ uint32_t getter_offset(const AotContext& ctx, const LlvmLayoutTable& lay,
 }
 
 std::string emit_class_id(LlvmTuEmitter& em, const LlvmLayoutTable& lay, const std::string& obj) {
-    return emit_class_id_at(em, lay.target().off_obj_klass, lay.target().off_ci_cls_id,
-                            obj, /*immutable_klass=*/false);
+    return emit_class_id_at(em, lay.target().off_obj_klass, lay.target().off_ci_cls_id, obj);
 }
 
 bool emit_class_test(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
@@ -1578,8 +1668,14 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         } else {
             auto cid = emit_class_id(em, lay, recv), match = em.next_reg();
             auto id = std::to_string(em.next_tu_id());
-            em.body() << "  " << match << " = icmp eq i32 " << cid << ", " << targets.secondary_cid << "\n"
-                      << "  br i1 " << match << ", label %alt_" << id << ", label %primary_" << id << "\n"
+            if (targets.secondary_count <= 1) {
+                em.body() << "  " << match << " = icmp eq i32 " << cid << ", " << targets.secondary_cid << "\n";
+            } else {
+                auto off = em.next_reg();
+                em.body() << "  " << off << " = sub i32 " << cid << ", " << targets.secondary_cid << "\n"
+                          << "  " << match << " = icmp ult i32 " << off << ", " << targets.secondary_count << "\n";
+            }
+            em.body() << "  br i1 " << match << ", label %alt_" << id << ", label %primary_" << id << "\n"
                       << "primary_" << id << ":\n";
             direct(targets.primary);
             em.body() << "  br label %join_" << id << "\nalt_" << id << ":\n";
@@ -2248,8 +2344,7 @@ void emit_inline_array_bounds(LlvmTuEmitter& em, const LlvmLayoutTable& lay,
 }
 
 std::string emit_inline_class_id(LlvmTuEmitter& em, const LlvmLayoutTable& lay, const std::string& obj) {
-    return emit_class_id_at(em, lay.target().off_obj_klass, lay.target().off_ci_cls_id,
-                            obj, /*immutable_klass=*/true);
+    return emit_class_id_at(em, lay.target().off_obj_klass, lay.target().off_ci_cls_id, obj);
 }
 
 std::string emit_inline_array_load(LlvmTuEmitter& em, const LlvmLayoutTable& lay, uint8_t op,
