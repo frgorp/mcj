@@ -161,14 +161,16 @@ without a retry storm. Direct `--exec` workers and restored workers that fail
 after starting still return 125. Each client receives the tool's exit status and exact output bytes.
 
 Default endpoint: `IMAGE/.pool/control.sock` (0600). The server holds an
-exclusive `flock` on the private 0700 directory itself, checks peer UIDs and
-removes the socket and PID file on exit. If the default name would exceed the
-Unix socket limit, all commands use `/tmp/mcj-nos-<uid>/<hash>/control.sock`
-(owned directories, mode 0700). The hash uses the canonical image or state
-path, independent of `XDG_RUNTIME_DIR`. Alternatively pass the same
-`--socket /short/private/worker.sock` to every command, in a dedicated private
-directory exclusive to this image. After an unclean exit, startup can replace
-an owned, private socket with no listener and its private PID file.
+exclusive `flock` on a persistent private 0600 `<socket>.lock` file inside the
+owned 0700 parent directory, checks peer UIDs, and removes the socket and PID
+file on exit (keeping `<socket>.lock` across restarts to avoid lock/unlink
+races). If the default name would exceed the Unix socket limit, all commands use
+`/tmp/mcj-nos-<uid>/<hash>/control.sock` (owned directories, mode 0700). The
+hash uses the canonical image or state path, independent of `XDG_RUNTIME_DIR`.
+Alternatively pass the same `--socket /short/private/worker.sock` to every
+command, in an owned private 0700 directory (multiple pools with distinct
+`--socket` paths may share that directory). After an unclean exit, startup can
+replace an owned, private socket with no listener and its private PID file.
 
 ### Binary protocol
 
