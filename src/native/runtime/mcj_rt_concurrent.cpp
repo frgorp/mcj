@@ -1428,7 +1428,10 @@ static inline void exec_lock(std::mutex& mu) {
 }
 
 struct McjExecutorObj : McjObj {
-    static constexpr int32_t kMaxSpinners = 8;
+    // Let a few workers cover the join-to-submit gap without all racing
+    // for the queue on the first submission of the next wave.
+    static constexpr int32_t kMaxSpinners = 4;
+    static constexpr int kIdleSpins = 2048;
     std::mutex mu;
 #if defined(__linux__) || defined(__ANDROID__)
     // Single-word futex sequence avoids pthread_cond_t's internal lock & double-futex
@@ -1577,7 +1580,7 @@ static void spawn_executor_worker(McjExecutorObj* ex) {
                            sp, sp + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                 }
                 if (sp < McjExecutorObj::kMaxSpinners) {
-                    for (int i = 0; i < 1024; ++i) {
+                    for (int i = 0; i < McjExecutorObj::kIdleSpins; ++i) {
                         if (ex->pending_tasks.load(std::memory_order_acquire) > 0 ||
                             ex->shutdown_atomic.load(std::memory_order_acquire)) {
                             break;
@@ -1732,6 +1735,18 @@ McjObj* rt_Future_get(McjObj* self) {
     McjGcKeep _kf(f);
     if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
     uint8_t st = f->state.load(std::memory_order_acquire);
+    // A submitter joining a wave often arrives just before publication. Give
+    // short tasks a bounded chance to finish without registering a waiter.
+    // Workers must instead help queued tasks immediately (including nesting).
+    if (st < 2 && !tl_cur_executor) {
+        for (int i = 0; i < 1024; ++i) {
+            exec_cpu_relax();
+            st = f->state.load(std::memory_order_acquire);
+            if (st >= 2) break;
+        }
+        if (mcj_rt_internal::thread_is_interrupted() &&
+            mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+    }
     if (st >= 2) {
         if (st == 3) mcj_throw_ise("Task was cancelled");
         if (f->exception) throw_execution_exception(f->exception);
