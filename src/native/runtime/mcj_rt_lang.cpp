@@ -1,6 +1,7 @@
 #include "mcj_rt.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -24,10 +25,37 @@ bool gc_is_live(McjObj* obj);
 // ===========================================================================
 namespace {
 
-static std::u16string decode_mutf8_to_u16(const char* s, size_t len) {
-    std::u16string out;
-    out.reserve(len);
+static inline size_t scan_ascii_prefix(const uint8_t* u, size_t len) noexcept {
     size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        std::memcpy(&w, u + i, 8);
+        if (w & 0x8080808080808080ULL) break;
+        i += 8;
+    }
+    while (i < len && u[i] < 0x80u) ++i;
+    return i;
+}
+
+static inline void widen_ascii(char16_t* dst, const uint8_t* src, size_t n) noexcept {
+    for (size_t k = 0; k < n; ++k) dst[k] = static_cast<char16_t>(src[k]);
+}
+
+static std::u16string decode_mutf8_to_u16(const char* s, size_t len) {
+    if (len == 0) return {};
+    const auto* u = reinterpret_cast<const uint8_t*>(s);
+    size_t i = scan_ascii_prefix(u, len);
+    std::u16string out;
+    if (i == len) {
+        out.resize(len);
+        widen_ascii(out.data(), u, len);
+        return out;
+    }
+    out.reserve(len);
+    if (i > 0) {
+        out.resize(i);
+        widen_ascii(out.data(), u, i);
+    }
     while (i < len) {
         uint8_t b0 = static_cast<uint8_t>(s[i]);
         if (b0 < 0x80) {
@@ -66,9 +94,20 @@ static std::u16string decode_mutf8_to_u16(const char* s, size_t len) {
 }
 
 static std::u16string decode_utf8_to_u16(const char* s, size_t len) {
+    if (len == 0) return {};
+    const auto* u = reinterpret_cast<const uint8_t*>(s);
+    size_t i = scan_ascii_prefix(u, len);
     std::u16string out;
+    if (i == len) {
+        out.resize(len);
+        widen_ascii(out.data(), u, len);
+        return out;
+    }
     out.reserve(len);
-    size_t i = 0;
+    if (i > 0) {
+        out.resize(i);
+        widen_ascii(out.data(), u, i);
+    }
     while (i < len) {
         uint8_t b0 = static_cast<uint8_t>(s[i]);
         if (b0 < 0x80) {
@@ -114,9 +153,33 @@ static std::u16string decode_utf8_to_u16(const char* s, size_t len) {
 }
 
 static std::string encode_u16_to_utf8(const std::u16string& u16) {
+    const size_t n = u16.size();
+    if (n == 0) return {};
+    const char16_t* src = u16.data();
+    size_t i = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (i + 4 <= n) {
+        uint64_t w;
+        std::memcpy(&w, src + i, 8);
+        if (w & 0xFF80FF80FF80FF80ULL) break;
+        i += 4;
+    }
+#endif
+    while (i < n && static_cast<uint16_t>(src[i]) < 0x80u) ++i;
     std::string out;
-    out.reserve(u16.size());
-    for (size_t i = 0; i < u16.size(); ++i) {
+    if (i == n) {
+        out.resize(n);
+        char* dst = out.data();
+        for (size_t k = 0; k < n; ++k) dst[k] = static_cast<char>(static_cast<uint16_t>(src[k]));
+        return out;
+    }
+    out.reserve(n);
+    if (i > 0) {
+        out.resize(i);
+        char* dst = out.data();
+        for (size_t k = 0; k < i; ++k) dst[k] = static_cast<char>(static_cast<uint16_t>(src[k]));
+    }
+    for (; i < n; ++i) {
         uint32_t c = static_cast<uint16_t>(u16[i]);
         if (c >= 0xD800 && c <= 0xDBFF && i + 1 < u16.size()) {
             uint32_t lo = static_cast<uint16_t>(u16[i + 1]);
@@ -395,19 +458,28 @@ std::string McjString::to_utf8() const {
 bool McjString::j_equals(McjObj* other) {
     if (this == other) return true;
     if (!other || other->klass->cls_id != MCJ_CID_STRING) return false;
-    return data == static_cast<McjString*>(other)->data;
+    const auto* o = static_cast<const McjString*>(other);
+    const size_t n = data.size();
+    if (n != o->data.size()) return false;
+    if (__atomic_load_n(&hash_computed, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&o->hash_computed, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&cached_hash, __ATOMIC_RELAXED) != __atomic_load_n(&o->cached_hash, __ATOMIC_RELAXED)) {
+        return false;
+    }
+    if (n == 0) return true;
+    return std::memcmp(data.data(), o->data.data(), n * sizeof(char16_t)) == 0;
 }
 
 int32_t McjString::j_hashCode() {
-    if (!hash_computed) {
+    if (!__atomic_load_n(&hash_computed, __ATOMIC_ACQUIRE)) {
         uint32_t h = 0;
         for (char16_t c : data) {
             h = h * 31u + static_cast<uint16_t>(c);
         }
-        cached_hash = static_cast<int32_t>(h);
-        hash_computed = true;
+        __atomic_store_n(&cached_hash, static_cast<int32_t>(h), __ATOMIC_RELAXED);
+        __atomic_store_n(&hash_computed, true, __ATOMIC_RELEASE);
     }
-    return cached_hash;
+    return __atomic_load_n(&cached_hash, __ATOMIC_RELAXED);
 }
 
 int32_t McjString::j_compareTo(McjObj* other) {
@@ -432,13 +504,23 @@ uint16_t McjString::j_charSequenceCharAt(int32_t idx) {
     return static_cast<uint16_t>(data[static_cast<size_t>(idx)]);
 }
 
+static inline McjString* empty_str_singleton() {
+    static std::atomic<McjString*> g_empty{nullptr};
+    McjString* s = g_empty.load(std::memory_order_acquire);
+    if (!s) [[unlikely]] {
+        s = mcj_str_literal("", 0);
+        g_empty.store(s, std::memory_order_release);
+    }
+    return s;
+}
+
 McjString* mcj_str_from_mutf8(const char* mutf8, size_t len) {
-    if (!mutf8 || len == 0) return mcj_alloc<McjString>();
+    if (!mutf8 || len == 0) return empty_str_singleton();
     return mcj_alloc<McjString>(decode_mutf8_to_u16(mutf8, len));
 }
 
 McjString* mcj_str_from_utf8(const char* utf8, size_t len) {
-    if (!utf8 || len == 0) return mcj_alloc<McjString>();
+    if (!utf8 || len == 0) return empty_str_singleton();
     return mcj_alloc<McjString>(decode_utf8_to_u16(utf8, len));
 }
 
@@ -516,11 +598,17 @@ void gc_sweep_intern_pool_erase_dead_locked() {
 } // namespace mcj_rt_internal
 
 McjString* mcj_str_concat(McjString* const* parts, int32_t n) {
-    if (!parts || n <= 0) return mcj_alloc<McjString>();
+    if (!parts || n <= 0) return empty_str_singleton();
     size_t total = 0;
     for (int32_t i = 0; i < n; ++i) {
-        total += parts[i] ? parts[i]->data.size() : 4;
+        size_t add = parts[i] ? parts[i]->data.size() : 4u;
+        if (add > static_cast<size_t>(INT32_MAX) - total) {
+            mcj_throw_oom("Required length exceeds implementation limit");
+        }
+        total += add;
     }
+    if (total == 0) return empty_str_singleton();
+    if (n == 1 && parts[0]) return parts[0];
     std::u16string out;
     out.reserve(total);
     for (int32_t i = 0; i < n; ++i) {
@@ -925,7 +1013,9 @@ McjObj* rt_String_substring_II(McjObj* self, int32_t begin, int32_t end) {
         mcj_throw_sioobe(begin < 0 ? begin : (end > n ? end : end - begin), n);
     }
     if (begin == 0 && end == n) return s;
-    return mcj_alloc<McjString>(s->data.substr(static_cast<size_t>(begin), static_cast<size_t>(end - begin)));
+    if (begin == end) return empty_str_singleton();
+    return mcj_alloc<McjString>(std::u16string(
+        s->data.data() + static_cast<size_t>(begin), static_cast<size_t>(end - begin)));
 }
 McjObj* rt_String_concat(McjObj* self, McjObj* str) {
     auto* s = static_cast<McjString*>(mcj_check_null(self));
@@ -1355,6 +1445,7 @@ McjObj* rt_String_valueOf_D(double v) { return mcj_val_str_d(v); }
 // 3. StringBuilder / StringBuffer / CharSequence
 // ===========================================================================
 McjString* McjStringBuilder::j_toString() {
+    if (buf.empty()) return empty_str_singleton();
     return mcj_alloc<McjString>(buf);
 }
 uint16_t McjStringBuilder::j_charSequenceCharAt(int32_t idx) {
@@ -1367,6 +1458,29 @@ uint16_t McjStringBuilder::j_charSequenceCharAt(int32_t idx) {
 static inline void sync_sb_dtor(McjStringBuilder* sb) noexcept {
 #if MCJ_GC_MODE != 0
     if (sb->gc_needs_dtor()) [[unlikely]] mcj_gc_mark_needs_dtor(sb);
+#else
+    (void)sb;
+#endif
+}
+
+static inline void sb_reserve_grow(McjStringBuilder* sb, size_t extra) {
+    const size_t cur = sb->buf.size();
+    if (extra > static_cast<size_t>(INT32_MAX) - cur) {
+        mcj_throw_oom("Required length exceeds implementation limit");
+    }
+    const size_t need = cur + extra;
+    const size_t cap = sb->buf.capacity();
+    if (need > cap) {
+        size_t target = (cap < 32u) ? 64u : (cap * 2u);
+        if (target < need) target = need;
+        if (target > static_cast<size_t>(INT32_MAX)) target = static_cast<size_t>(INT32_MAX);
+        sb->buf.reserve(target);
+    }
+}
+
+static inline void sb_sync_dtor_if_grown(McjStringBuilder* sb, [[maybe_unused]] bool was_heap) noexcept {
+#if MCJ_GC_MODE != 0
+    if (!was_heap && sb->gc_needs_dtor()) [[unlikely]] mcj_gc_mark_needs_dtor(sb);
 #else
     (void)sb;
 #endif
@@ -1434,14 +1548,24 @@ McjObj* rt_SB_append_Obj(McjObj* self, McjObj* o) {
 }
 McjObj* rt_SB_append_S(McjObj* self, McjObj* s) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
-    sb->buf += s ? static_cast<McjString*>(s)->data : u"null";
-    sync_sb_dtor(sb);
+    const char16_t* ptr = s ? static_cast<McjString*>(s)->data.data() : u"null";
+    const size_t extra = s ? static_cast<McjString*>(s)->data.size() : 4u;
+    const bool was_heap = sb->gc_needs_dtor();
+    sb_reserve_grow(sb, extra);
+    sb->buf.append(ptr, extra);
+    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_append_CS(McjObj* self, McjObj* cs) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
-    sb->buf += obj_to_u16(cs);
-    sync_sb_dtor(sb);
+    if (!cs) return rt_SB_append_S(self, nullptr);
+    if (cs->klass->cls_id == MCJ_CID_STRING) return rt_SB_append_S(self, cs);
+    McjGcKeep _ksb(sb);
+    std::u16string u = (cs == self) ? sb->buf : obj_to_u16(cs);
+    const bool was_heap = sb->gc_needs_dtor();
+    sb_reserve_grow(sb, u.size());
+    sb->buf.append(u);
+    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_repeat_CS_I(McjObj* self, McjObj* cs, int32_t count) {
@@ -1492,32 +1616,60 @@ McjObj* rt_SB_append_C_arr_II(McjObj* self, McjObj* arr, int32_t off, int32_t le
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     auto* a = static_cast<McjCharArray*>(mcj_check_null(arr));
     if (off < 0 || len < 0 || static_cast<int64_t>(off) + len > a->length) mcj_throw_ioobe();
-    for (int32_t i = 0; i < len; ++i) sb->buf.push_back(static_cast<char16_t>(a->elems[static_cast<size_t>(off + i)]));
-    sync_sb_dtor(sb);
+    if (len == 0) return sb;
+    const bool was_heap = sb->gc_needs_dtor();
+    const size_t n = static_cast<size_t>(len);
+    const size_t cur = sb->buf.size();
+    sb_reserve_grow(sb, n);
+    sb->buf.resize(cur + n);
+    std::memcpy(sb->buf.data() + cur, a->elems.data() + static_cast<size_t>(off), n * sizeof(char16_t));
+    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_append_Z(McjObj* self, int32_t v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
-    sb->buf += v ? u"true" : u"false";
-    sync_sb_dtor(sb);
+    const char16_t* ptr = v ? u"true" : u"false";
+    const size_t extra = v ? 4u : 5u;
+    const bool was_heap = sb->gc_needs_dtor();
+    sb_reserve_grow(sb, extra);
+    sb->buf.append(ptr, extra);
+    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_append_C(McjObj* self, int32_t v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    const bool was_heap = sb->gc_needs_dtor();
+    sb_reserve_grow(sb, 1u);
     sb->buf.push_back(static_cast<char16_t>(v & 0xFFFF));
-    sync_sb_dtor(sb);
+    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_append_I(McjObj* self, int32_t v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
-    sb->buf += mcj_val_str_i(v)->data;
-    sync_sb_dtor(sb);
+    char tmp[16];
+    auto [end, ec] = std::to_chars(tmp, tmp + sizeof(tmp), v);
+    (void)ec;
+    const size_t n = static_cast<size_t>(end - tmp);
+    const bool was_heap = sb->gc_needs_dtor();
+    const size_t cur = sb->buf.size();
+    sb_reserve_grow(sb, n);
+    sb->buf.resize(cur + n);
+    widen_ascii(sb->buf.data() + cur, reinterpret_cast<const uint8_t*>(tmp), n);
+    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_append_J(McjObj* self, int64_t v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
-    sb->buf += mcj_val_str_j(v)->data;
-    sync_sb_dtor(sb);
+    char tmp[24];
+    auto [end, ec] = std::to_chars(tmp, tmp + sizeof(tmp), v);
+    (void)ec;
+    const size_t n = static_cast<size_t>(end - tmp);
+    const bool was_heap = sb->gc_needs_dtor();
+    const size_t cur = sb->buf.size();
+    sb_reserve_grow(sb, n);
+    sb->buf.resize(cur + n);
+    widen_ascii(sb->buf.data() + cur, reinterpret_cast<const uint8_t*>(tmp), n);
+    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_append_F(McjObj* self, float v) {
@@ -1535,14 +1687,17 @@ McjObj* rt_SB_append_D(McjObj* self, double v) {
 McjObj* rt_SB_appendCodePoint(McjObj* self, int32_t cp) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     if (cp < 0 || cp > 0x10FFFF) mcj_throw_iae("Invalid code point");
+    const bool was_heap = sb->gc_needs_dtor();
     if (cp < 0x10000) {
+        sb_reserve_grow(sb, 1u);
         sb->buf.push_back(static_cast<char16_t>(cp));
     } else {
         uint32_t u = static_cast<uint32_t>(cp - 0x10000);
+        sb_reserve_grow(sb, 2u);
         sb->buf.push_back(static_cast<char16_t>(0xD800 + (u >> 10)));
         sb->buf.push_back(static_cast<char16_t>(0xDC00 + (u & 0x3FF)));
     }
-    sync_sb_dtor(sb);
+    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_delete(McjObj* self, int32_t start, int32_t end) {

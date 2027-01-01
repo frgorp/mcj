@@ -1253,51 +1253,170 @@ void rt_BOS_init_I(McjObj* self, McjObj* out, int32_t sz) {
     b->out = static_cast<McjOutputStream*>(out);
     b->cap = static_cast<size_t>(sz);
 }
+static inline bool dos_try_write_baos_raw(McjOutputStream* self, const uint8_t* data, int32_t len) {
+    if (self->klass != &MCJ_CLS_java_io_DataOutputStream) return false;
+    auto* dos = static_cast<McjDataOutputStream*>(self);
+    if (!dos->out || dos->out->klass != &MCJ_CLS_java_io_ByteArrayOutputStream) return false;
+    auto* baos = static_cast<McjByteArrayOS*>(dos->out);
+    if (len > 0) {
+        if (baos->count < 0) mcj_throw_aioobe(baos->count, baos->buf ? baos->buf->length : 0);
+        int64_t need = static_cast<int64_t>(baos->count) + static_cast<int64_t>(len);
+        if (need > INT32_MAX) mcj_throw_oom("Requested array size exceeds VM limit");
+        McjGcKeep _ks(self), _kb(baos);
+        baos->baos_ensure_capacity(static_cast<int32_t>(need));
+        std::memcpy(baos->buf->elems.data() + baos->count, data, static_cast<size_t>(len));
+        baos->count = static_cast<int32_t>(need);
+    }
+    int64_t next = static_cast<int64_t>(dos->written) + static_cast<int64_t>(len);
+    dos->written = (next > INT32_MAX || next < 0) ? INT32_MAX : static_cast<int32_t>(next);
+    return true;
+}
 void rt_DOS_init(McjObj* self, McjObj* out) { static_cast<McjFilterOutputStream*>(mcj_check_null(self))->out = static_cast<McjOutputStream*>(out); }
 void rt_DOS_writeBoolean(McjObj* self, int32_t v) { rt_OutputStream_write_I(self, v ? 1 : 0); }
 void rt_DOS_writeByte(McjObj* self, int32_t v) { rt_OutputStream_write_I(self, v & 0xFF); }
-void rt_DOS_writeShort(McjObj* self, int32_t v) { rt_OutputStream_write_I(self, (v >> 8) & 0xFF); rt_OutputStream_write_I(self, v & 0xFF); }
+void rt_DOS_writeShort(McjObj* self, int32_t v) {
+    auto* os = static_cast<McjOutputStream*>(mcj_check_null(self));
+    uint8_t b[2] = { static_cast<uint8_t>((v >> 8) & 0xFF), static_cast<uint8_t>(v & 0xFF) };
+    if (dos_try_write_baos_raw(os, b, 2)) return;
+    os->os_write(b[0]);
+    os->os_write(b[1]);
+}
 void rt_DOS_writeChar(McjObj* self, int32_t v) { rt_DOS_writeShort(self, v); }
 void rt_DOS_writeInt(McjObj* self, int32_t v) {
+    auto* os = static_cast<McjOutputStream*>(mcj_check_null(self));
     uint32_t u = static_cast<uint32_t>(v);
-    rt_OutputStream_write_I(self, int32_t((u >> 24) & 0xFF));
-    rt_OutputStream_write_I(self, int32_t((u >> 16) & 0xFF));
-    rt_OutputStream_write_I(self, int32_t((u >> 8) & 0xFF));
-    rt_OutputStream_write_I(self, int32_t(u & 0xFF));
+    uint8_t b[4] = {
+        static_cast<uint8_t>((u >> 24) & 0xFFu),
+        static_cast<uint8_t>((u >> 16) & 0xFFu),
+        static_cast<uint8_t>((u >> 8) & 0xFFu),
+        static_cast<uint8_t>(u & 0xFFu),
+    };
+    if (dos_try_write_baos_raw(os, b, 4)) return;
+    for (uint8_t x : b) os->os_write(x);
 }
 void rt_DOS_writeLong(McjObj* self, int64_t v) {
+    auto* os = static_cast<McjOutputStream*>(mcj_check_null(self));
     uint64_t u = static_cast<uint64_t>(v);
-    rt_DOS_writeInt(self, static_cast<int32_t>(u >> 32));
-    rt_DOS_writeInt(self, static_cast<int32_t>(u & 0xFFFFFFFFULL));
+    uint8_t b[8] = {
+        static_cast<uint8_t>((u >> 56) & 0xFFu),
+        static_cast<uint8_t>((u >> 48) & 0xFFu),
+        static_cast<uint8_t>((u >> 40) & 0xFFu),
+        static_cast<uint8_t>((u >> 32) & 0xFFu),
+        static_cast<uint8_t>((u >> 24) & 0xFFu),
+        static_cast<uint8_t>((u >> 16) & 0xFFu),
+        static_cast<uint8_t>((u >> 8) & 0xFFu),
+        static_cast<uint8_t>(u & 0xFFu),
+    };
+    if (dos_try_write_baos_raw(os, b, 8)) return;
+    for (uint8_t x : b) os->os_write(x);
 }
 void rt_DOS_writeFloat(McjObj* self, float v) { rt_DOS_writeInt(self, rt_Float_floatToIntBits(v)); }
 void rt_DOS_writeDouble(McjObj* self, double v) { rt_DOS_writeLong(self, rt_Double_doubleToLongBits(v)); }
 void rt_DOS_writeBytes(McjObj* self, McjObj* s) {
     auto* str = static_cast<McjString*>(mcj_check_null(s));
-    McjGcKeep _kself(self), _ks(str);
-    for (char16_t c : str->data) rt_OutputStream_write_I(self, c & 0xFF);
+    auto* os = static_cast<McjOutputStream*>(mcj_check_null(self));
+    McjGcKeep _kself(os), _ks(str);
+    const char16_t* u16 = str->data.data();
+    const size_t n = str->data.size();
+    if (os->klass == &MCJ_CLS_java_io_DataOutputStream) {
+        uint8_t chunk[512];
+        size_t off = 0;
+        while (off < n) {
+            size_t k = std::min(n - off, sizeof(chunk));
+            for (size_t i = 0; i < k; ++i) chunk[i] = static_cast<uint8_t>(u16[off + i] & 0xFFu);
+            if (!dos_try_write_baos_raw(os, chunk, static_cast<int32_t>(k))) {
+                for (size_t i = off; i < n; ++i) os->os_write(u16[i] & 0xFF);
+                return;
+            }
+            off += k;
+        }
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) os->os_write(u16[i] & 0xFF);
+}
+static size_t encode_mutf8_tail(const char16_t* u16, size_t start, size_t n, uint8_t* dst, size_t p) {
+    for (size_t j = start; j < n; ++j) {
+        uint16_t c = static_cast<uint16_t>(u16[j]);
+        if (c >= 0x0001u && c <= 0x007Fu) {
+            dst[p++] = static_cast<uint8_t>(c);
+        } else if (c > 0x07FFu) {
+            dst[p++] = static_cast<uint8_t>(0xE0u | ((c >> 12) & 0x0Fu));
+            dst[p++] = static_cast<uint8_t>(0x80u | ((c >> 6) & 0x3Fu));
+            dst[p++] = static_cast<uint8_t>(0x80u | (c & 0x3Fu));
+        } else {
+            dst[p++] = static_cast<uint8_t>(0xC0u | ((c >> 6) & 0x1Fu));
+            dst[p++] = static_cast<uint8_t>(0x80u | (c & 0x3Fu));
+        }
+    }
+    return p;
 }
 void rt_DOS_writeUTF(McjObj* self, McjObj* s) {
     auto* str = static_cast<McjString*>(mcj_check_null(s));
-    McjGcKeep _kself(self), _ks(str);
-    const auto& u16 = str->data;
-    std::vector<uint8_t> enc;
-    for (char16_t ch : u16) {
-        uint16_t c = static_cast<uint16_t>(ch);
-        if (c >= 0x0001 && c <= 0x007F) {
-            enc.push_back(static_cast<uint8_t>(c));
-        } else if (c > 0x07FF) {
-            enc.push_back(static_cast<uint8_t>(0xE0 | ((c >> 12) & 0x0F)));
-            enc.push_back(static_cast<uint8_t>(0x80 | ((c >> 6) & 0x3F)));
-            enc.push_back(static_cast<uint8_t>(0x80 | (c & 0x3F)));
-        } else {
-            enc.push_back(static_cast<uint8_t>(0xC0 | ((c >> 6) & 0x1F)));
-            enc.push_back(static_cast<uint8_t>(0x80 | (c & 0x3F)));
+    auto* out_self = static_cast<McjOutputStream*>(mcj_check_null(self));
+    McjGcKeep _kself(out_self), _ks(str);
+    const char16_t* u16 = str->data.data();
+    const size_t n = str->data.size();
+    if (n > 65535u) mcj_throw_utf_data_format("encoded string too long");
+
+    constexpr size_t kStackPayload = 512u;
+    uint8_t stack_buf[2u + kStackPayload];
+    std::vector<uint8_t> heap_buf;
+    uint8_t* dst = stack_buf;
+    size_t utflen = 0;
+
+    if (n <= kStackPayload) {
+        // Single-pass fast path for non-NUL ASCII strings fitting on the stack.
+        size_t i = 0;
+        for (; i < n; ++i) {
+            uint16_t c = static_cast<uint16_t>(u16[i]);
+            if (c == 0u || c > 0x007Fu) break;
+            stack_buf[2u + i] = static_cast<uint8_t>(c);
         }
+        if (i == n) {
+            utflen = n;
+        } else {
+            utflen = i;
+            for (size_t j = i; j < n; ++j) {
+                uint16_t c = static_cast<uint16_t>(u16[j]);
+                if (c >= 0x0001u && c <= 0x007Fu) utflen += 1u;
+                else if (c > 0x07FFu) utflen += 3u;
+                else utflen += 2u;
+            }
+            if (utflen > 65535u) mcj_throw_utf_data_format("encoded string too long");
+            if (utflen > kStackPayload) {
+                heap_buf.resize(2u + utflen);
+                if (i > 0) std::memcpy(heap_buf.data() + 2u, stack_buf + 2u, i);
+                dst = heap_buf.data();
+            }
+            encode_mutf8_tail(u16, i, n, dst, 2u + i);
+        }
+    } else {
+        for (size_t j = 0; j < n; ++j) {
+            uint16_t c = static_cast<uint16_t>(u16[j]);
+            if (c >= 0x0001u && c <= 0x007Fu) utflen += 1u;
+            else if (c > 0x07FFu) utflen += 3u;
+            else utflen += 2u;
+        }
+        if (utflen > 65535u) mcj_throw_utf_data_format("encoded string too long");
+        heap_buf.resize(2u + utflen);
+        dst = heap_buf.data();
+        encode_mutf8_tail(u16, 0u, n, dst, 2u);
     }
-    if (enc.size() > 65535) mcj_throw_utf_data_format("encoded string too long");
-    rt_DOS_writeShort(self, static_cast<int32_t>(enc.size()));
-    for (uint8_t b : enc) rt_OutputStream_write_I(self, b);
+
+    dst[0] = static_cast<uint8_t>((utflen >> 8) & 0xFFu);
+    dst[1] = static_cast<uint8_t>(utflen & 0xFFu);
+    const int32_t total = static_cast<int32_t>(2u + utflen);
+    if (dos_try_write_baos_raw(out_self, dst, total)) return;
+    if (out_self->klass == &MCJ_CLS_java_io_ObjectOutputStream) {
+        // Preserve BlockDataOutputStream copy=true buffering semantics (no eager
+        // direct flush when pos == 0 && total >= 1024) without allocating a byte[].
+        for (int32_t k = 0; k < total; ++k) out_self->os_write(dst[k]);
+        return;
+    }
+    auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, total);
+    McjGcKeep _ka(arr);
+    std::memcpy(arr->elems.data(), dst, static_cast<size_t>(total));
+    out_self->os_write_buf(arr, 0, total);
 }
 int32_t rt_DOS_size(McjObj* self) { return static_cast<McjDataOutputStream*>(mcj_check_null(self))->written; }
 int32_t rt_DOS_get_written(McjObj* self) { return static_cast<McjDataOutputStream*>(mcj_check_null(self))->written; }
