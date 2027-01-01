@@ -3049,6 +3049,98 @@ void test_util_vptr_and_map_fastpaths() {
 
 } // namespace
 
+extern "C" void* mcjc_direct_buffer_address(McjObj* obj);
+
+namespace {
+void test_large_byte_buffer() {
+    const int32_t sizes[] = { 65535, 65536, 65549, 131072, 1048576, 4194304, 16 * 1024 * 1024 + 3 };
+    constexpr int32_t kNumSizes = static_cast<int32_t>(sizeof(sizes) / sizeof(sizes[0]));
+    auto* live = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, kNumSizes * 2);
+    McjGcKeep _klive(live);
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    int32_t slot = 0;
+    for (int32_t sz : sizes) {
+        McjObj* hb = rt_ByteBuffer_allocate(sz);
+        McjGcKeep _kh(hb);
+        mcj_aastore(live, slot++, hb);
+        CHECK(rt_Buffer_hasArray(hb) == 1);
+        CHECK(rt_Buffer_capacity(hb) == sz);
+        auto* arr = static_cast<McjByteArray*>(rt_ByteBuffer_array(hb));
+        CHECK(arr->length == sz);
+        CHECK(rt_ByteBuffer_get_I(hb, 0) == 0);
+        CHECK(rt_ByteBuffer_get_I(hb, sz / 2) == 0);
+        CHECK(rt_ByteBuffer_get_I(hb, sz - 1) == 0);
+        rt_ByteBuffer_put_IB(hb, 0, 0x5A);
+        rt_ByteBuffer_put_IB(hb, sz - 1, 0x3C);
+        CHECK(static_cast<uint8_t>(arr->elems[0]) == 0x5A);
+        CHECK(static_cast<uint8_t>(arr->elems[static_cast<size_t>(sz - 1)]) == 0x3C);
+        uintptr_t p0 = reinterpret_cast<uintptr_t>(arr->elems.data());
+        ranges.emplace_back(p0, p0 + static_cast<size_t>(sz));
+
+        McjObj* db = rt_ByteBuffer_allocateDirect(sz);
+        McjGcKeep _kd(db);
+        mcj_aastore(live, slot++, db);
+        CHECK(rt_Buffer_hasArray(db) == 0);
+        CHECK(rt_Buffer_capacity(db) == sz);
+        void* dptr = mcjc_direct_buffer_address(db);
+        CHECK(dptr != nullptr);
+        CHECK((reinterpret_cast<uintptr_t>(dptr) & 15u) == 0u);
+        CHECK(rt_ByteBuffer_get_I(db, 0) == 0);
+        CHECK(rt_ByteBuffer_get_I(db, sz / 2) == 0);
+        CHECK(rt_ByteBuffer_get_I(db, sz - 1) == 0);
+        rt_ByteBuffer_put_IB(db, sz - 1, 0x7E);
+        CHECK(rt_ByteBuffer_get_I(db, sz - 1) == 0x7E);
+        uintptr_t p1 = reinterpret_cast<uintptr_t>(dptr);
+        ranges.emplace_back(p1, p1 + static_cast<size_t>(sz));
+    }
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_ByteBuffer_allocate(-1));
+    CHECK_THROWS(MCJ_CID_ILLEGAL_ARGUMENT_EXCEPTION, rt_ByteBuffer_allocateDirect(-1));
+    // Verify all live consecutive large allocations (spanning slab growth > 2 MiB & >= 16 MiB) stay disjoint.
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        CHECK(ranges[i - 1].second <= ranges[i].first);
+    }
+    // Concurrent large allocations across 4 threads stay zero-initialized and disjoint while live.
+    constexpr int kThreads = 4;
+    constexpr int32_t kSz = 512 * 1024 + 17;
+    auto* t_live = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, kThreads * 2);
+    McjGcKeep _ktlive(t_live);
+    std::vector<std::pair<uintptr_t, uintptr_t>> t_ranges(kThreads * 2);
+    std::atomic<int> errs{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+#if MCJ_GC_MODE != 0
+            mcj_gc_register_current_thread();
+            struct Unreg { ~Unreg() { mcj_gc_unregister_current_thread(); } } _unreg;
+#endif
+            McjObj* a = rt_ByteBuffer_allocate(kSz);
+            McjGcKeep _ka(a);
+            t_live->elems[static_cast<size_t>(t * 2)] = a;
+            McjObj* b = rt_ByteBuffer_allocateDirect(kSz);
+            McjGcKeep _kb(b);
+            t_live->elems[static_cast<size_t>(t * 2 + 1)] = b;
+            if (rt_ByteBuffer_get_I(a, 0) != 0 || rt_ByteBuffer_get_I(a, kSz - 1) != 0 ||
+                rt_ByteBuffer_get_I(b, 0) != 0 || rt_ByteBuffer_get_I(b, kSz - 1) != 0) {
+                errs.fetch_add(1);
+            }
+            auto* aa = static_cast<McjByteArray*>(rt_ByteBuffer_array(a));
+            uintptr_t pa = reinterpret_cast<uintptr_t>(aa->elems.data());
+            uintptr_t pb = reinterpret_cast<uintptr_t>(mcjc_direct_buffer_address(b));
+            t_ranges[static_cast<size_t>(t * 2)] = {pa, pa + static_cast<size_t>(kSz)};
+            t_ranges[static_cast<size_t>(t * 2 + 1)] = {pb, pb + static_cast<size_t>(kSz)};
+        });
+    }
+    for (auto& th : workers) th.join();
+    CHECK(errs.load() == 0);
+    std::sort(t_ranges.begin(), t_ranges.end());
+    for (size_t i = 1; i < t_ranges.size(); ++i) {
+        CHECK(t_ranges[i - 1].second <= t_ranges[i].first);
+    }
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     mcj_rt_init(argc, argv);
     try {
@@ -3071,6 +3163,7 @@ int main(int argc, char** argv) {
         test_phase_b4();
         test_phase_b5();
         test_util_vptr_and_map_fastpaths();
+        test_large_byte_buffer();
     } catch (McjObj* ex) {
         mcj_print_uncaught_exception(ex);
         return 2;

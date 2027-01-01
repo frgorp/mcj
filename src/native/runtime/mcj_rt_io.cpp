@@ -12,6 +12,9 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#if MCJ_GC_MODE == 0 && (defined(__linux__) || defined(__ANDROID__))
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -1817,14 +1820,101 @@ int32_t rt_Buffer_arrayOffset(McjObj* self) {
     return b->offset;
 }
 
+namespace {
+#if MCJ_GC_MODE == 0 && (defined(__linux__) || defined(__ANDROID__))
+// In --gc=none mode, McjArrayStorage(cap) calls posix_memalign + memset(0),
+// eagerly double-zeroing every page before I/O (e.g. FileChannel.read) overwrites
+// it, and then frees each block at shutdown. Serve large ByteBuffers (>= 64 KiB)
+// from growing thread-local demand-zeroed anonymous mmap slabs (2 MiB -> 16 MiB),
+// touching one byte per page on allocation so page faults happen in parallel
+// outside caller I/O locks (such as FileChannelDataSource's synchronized read)
+// without a full user-space memset or allocator lock contention. Unused slab tails
+// remain untouched (0 RSS), and slabs are reclaimed by the OS on process exit
+// (never unmapped from a static destructor so detached threads cannot fault during
+// teardown).
+struct BbAnonSlab {
+    uint8_t* cur = nullptr;
+    uint8_t* end = nullptr;
+    size_t next_bytes = 2u * 1024u * 1024u;
+};
+constinit thread_local BbAnonSlab g_bb_anon_slab{nullptr, nullptr, 2u * 1024u * 1024u};
+
+static size_t bb_page_size() noexcept {
+    static const size_t kPage = []() {
+        long ps = ::sysconf(_SC_PAGESIZE);
+        if (ps >= 16) {
+            size_t u = static_cast<size_t>(ps);
+            if ((u & (u - 1u)) == 0u) return u;
+        }
+        return size_t(4096);
+    }();
+    return kPage;
+}
+
+static void* bb_mmap_zero(size_t map_sz) noexcept {
+    void* p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (p == MAP_FAILED) ? nullptr : p;
+}
+
+static McjByteArray* alloc_byte_buffer_array(int32_t cap) {
+    constexpr int32_t kAnonThreshold = 64 * 1024;
+    constexpr size_t kMaxSlabBytes = 16u * 1024u * 1024u;
+    if (cap >= kAnonThreshold) {
+        const size_t ps = bb_page_size();
+        const size_t req = static_cast<size_t>(cap);
+        const size_t rounded = (req + ps - 1u) & ~(ps - 1u);
+        if (rounded >= req) {
+            auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, 0);
+            void* p = nullptr;
+            BbAnonSlab& s = g_bb_anon_slab;
+            if (s.cur && static_cast<size_t>(s.end - s.cur) >= rounded) {
+                p = s.cur;
+                s.cur += rounded;
+            } else if (rounded >= kMaxSlabBytes) {
+                p = bb_mmap_zero(rounded);
+            } else {
+                size_t slab_sz = (s.next_bytes >= rounded) ? s.next_bytes : rounded;
+                slab_sz = (slab_sz + ps - 1u) & ~(ps - 1u);
+                if (slab_sz >= rounded) {
+                    p = bb_mmap_zero(slab_sz);
+                    if (p) {
+                        auto* base = static_cast<uint8_t*>(p);
+                        s.cur = base + rounded;
+                        s.end = base + slab_sz;
+                        if (s.next_bytes < kMaxSlabBytes) s.next_bytes *= 2u;
+                    } else {
+                        p = bb_mmap_zero(rounded);
+                    }
+                }
+            }
+            if (p) {
+                volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+                for (size_t off = 0; off < req; off += ps) vp[off] = 0;
+                arr->elems.ptr = static_cast<int8_t*>(p);
+                arr->elems.count = req;
+                arr->length = cap;
+                return arr;
+            }
+        }
+    }
+    return mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, cap);
+}
+#else
+static McjByteArray* alloc_byte_buffer_array(int32_t cap) {
+    return mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, cap);
+}
+#endif
+} // namespace
+
 McjObj* rt_ByteBuffer_allocate(int32_t cap) {
     if (cap < 0) mcj_throw_iae("capacity < 0");
-    auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, cap);
+    auto* arr = alloc_byte_buffer_array(cap);
     return mcj_alloc<McjByteBufferObj>(arr, 0, cap, false);
 }
 McjObj* rt_ByteBuffer_allocateDirect(int32_t cap) {
     if (cap < 0) mcj_throw_iae("capacity < 0");
-    auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, cap);
+    auto* arr = alloc_byte_buffer_array(cap);
     return mcj_alloc<McjByteBufferObj>(arr, 0, cap, true);
 }
 extern "C" void* mcjc_direct_buffer_address(McjObj* obj) {
