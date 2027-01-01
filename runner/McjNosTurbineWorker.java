@@ -40,6 +40,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -1027,9 +1028,7 @@ public final class McjNosTurbineWorker {
         if (opts.output().isEmpty() && opts.gensrcOutput().isEmpty() && opts.resourceOutput().isEmpty()) {
             return false;
         }
-        if (!opts.processors().isEmpty() || !opts.processorPath().isEmpty()
-                || !opts.builtinProcessors().isEmpty() || opts.system().isPresent()
-                || opts.profile().isPresent()) {
+        if (opts.system().isPresent() || opts.profile().isPresent()) {
             return false;
         }
         // Check reduced classpath mode inputs exist before committing to cached path.
@@ -1062,11 +1061,20 @@ public final class McjNosTurbineWorker {
         if (classpath == null) return false;
 
         ImmutableList<Tree.CompUnit> units = parseAll(cwd, opts);
-        Processing.ProcessorInfo procInfo = Processing.ProcessorInfo.create(
-                ImmutableList.of(), null, ImmutableMap.of(),
-                opts.languageVersion().sourceVersion());
-        Binder.BindingResult bound = Binder.bind(
-                units, classpath, procInfo, bootclasspath, Optional.empty());
+        // Reuse JobClassPath even with processors: resolving the entire CLI for
+        // Main.compile would write absolute paths into TurbineTransitiveJar and
+        // jdeps. Only the processor loader needs resolved paths, not the binder.
+        ClassLoader loader = Processing.processorLoader(
+                resolveList(cwd, opts.processorPath()), opts.builtinProcessors());
+        // An empty processor path borrows Turbine's own application loader.
+        URLClassLoader owned = !opts.processorPath().isEmpty() && loader instanceof URLClassLoader urls
+                ? urls : null;
+        Binder.BindingResult bound;
+        try (owned) {
+            var processors = Processing.initializeProcessors(opts.languageVersion().sourceVersion(),
+                    opts.javacOpts(), opts.processors(), loader);
+            bound = Binder.bind(units, classpath, processors, bootclasspath, Optional.empty());
+        }
 
         if (opts.outputDeps().isPresent() || opts.headerCompilationOutput().isPresent()
                 || opts.output().isPresent() || opts.outputManifest().isPresent()) {

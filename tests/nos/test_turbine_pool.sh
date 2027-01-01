@@ -293,6 +293,53 @@ def parse_stats(err):
     assert m, f"missing CACHE trailer in {err!r}"
     return tuple(map(int, m.groups())), err[:m.start()] + err[m.end():]
 
+def check_processor_paths(w):
+    # The worker process runs outside the job directory. A cold Turbine CLI
+    # sees the relative JAR name, which is part of the transitive classfile.
+    (cwd / 'Generate.java').write_text('''
+import java.util.Set;
+import javax.annotation.processing.*;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.TypeElement;
+@SupportedAnnotationTypes("*") @SupportedSourceVersion(SourceVersion.RELEASE_17)
+public class Generate extends AbstractProcessor {
+    private boolean done;
+    public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment round) {
+        if (!done) {
+            done = true;
+            try (var w = processingEnv.getFiler().createSourceFile("app.Generated").openWriter()) {
+                w.write("package app; public class Generated extends lib.Base {}");
+            } catch (java.io.IOException e) { throw new RuntimeException(e); }
+        }
+        return false;
+    }
+}
+''')
+    subprocess.run([f'{jdk}/bin/javac', '--release', '17', '-d', 'processor', 'Generate.java'],
+                   cwd=cwd, env=clean_env, check=True)
+    (cwd / 'processor.jar').write_bytes(make_jar([
+        ('Generate.class', (cwd / 'processor/Generate.class').read_bytes())]))
+    # Use the same cached bytes under different logical names, then repeat.
+    for jar in ('direct_a.jar', str(cwd / 'direct_a.jar'), 'direct_a.jar'):
+        args = ['--processors', 'Generate', '--processorpath', 'processor.jar',
+                '--classpath', jar, '--sources', 'src/OnlyA.java', '--javacopts', '--release', '17', '--',
+                '--output', 'out/ap.jar', '--output_deps', 'out/ap.jdeps', '--gensrc_output', 'out/ap.srcjar']
+        subprocess.run([f'{jdk}/bin/java', '-cp', turbine, 'com.google.turbine.main.Main', *args],
+                       cwd=cwd, env=clean_env, check=True)
+        with zipfile.ZipFile(cwd / 'out/ap.jar') as z:
+            assert 'app/Generated.class' in z.namelist()
+            stub = z.read('META-INF/TRANSITIVE/lib/Base.turbine')
+            assert b'TurbineTransitiveJar' in stub and jar.encode() in stub
+        files = [cwd / f'out/ap.{ext}' for ext in ('jar', 'jdeps', 'srcjar')]
+        expected = [sha(f) for f in files]
+        for f in files:
+            f.unlink()
+        status, out, err = w.call(args)
+        assert status == 0 and not out and not parse_stats(err)[1], (status, out, err)
+        assert [sha(f) for f in files] == expected, jar
+        w.check_idle_fds()
+
+
 def run_suite(label, base_cmd, allowed_jars):
     print(f"=== Running suite: {label} ===")
     w = Worker(
@@ -416,6 +463,10 @@ def run_suite(label, base_cmd, allowed_jars):
             assert sev[3] <= (1 << 20), (jar, sev)
             w.check_idle_fds()
         assert sev[2] > 0, f"expected LRU evictions, got {sev}"
+
+        # This script's AOT binary has no sealed processors; the JVM can load the fixture.
+        if label == 'jvm':
+            check_processor_paths(w)
 
         # 6. Fallback (--help) matches Main.main exit code and does not corrupt framing.
         st, so, se = w.call(["--help"])
