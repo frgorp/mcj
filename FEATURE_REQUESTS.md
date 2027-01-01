@@ -47,3 +47,43 @@ Real Chromium `chrome_public_apk` verification on `ffe50a8` (`--aot-opt=all`, `9
 - `javac_worker_stw` / `javac_ep_worker_stw` support stateless 1-shot CLI execution without `mcj-nos pool`.
 - `apksigner` (`--gc=none`) `sign --v4-signing-enabled true` passes on 823 MB `ChromePublic.apk` with exact APK + `.idsig` SHA-256 parity (or cleanly rejects unsupported mode if intentional).
 - `turbine_worker_stw` resolves `ClassLoader.<init>(ClassLoader)` in `Processing.processorLoader` (removing the `NoSuchMethodError`).
+
+---
+
+## FR-49 (P0): Close Last 2 Real-Chromium Blockers (`String.stripIndent`, Regex Lookbehind) & Bound Pool RSS
+
+All 5 items in FR-48 were verified **FIXED** on `4ce57b5` (`--aot-opt=all`, `98.6%` idle):
+- `javac_worker_stw`: `path_utils_java` (`1f`) `175.1 ms` `--oneshot` (`5.62×`) / `95.0 ms` warm pool (`10.37×`), `base_java` (`46f`) `383.7 ms` (`4.29×`) / `266.6 ms` (`6.18×`), `chrome_java` `1f` (`IntentHandler.java`, `963` CP JARs) `809.2 ms` (`2.67×`) / `149.2 ms` (`14.47×`) — **all 100% `.class` SHA-256 exact**.
+- `turbine_stw`: `base_java` `51.9 ms` (`12.44×`, exact), `ui_no_rv` `171.8 ms` (`5.72×`, exact).
+- `turbine_ap_worker_stw` (sealed 10 MIP JARs): real `chrome_java` (`1,624f`, `16` srcjars, `646` CP JARs) `1,383.0 ms` warm (`1.81×` vs JDK 23 `2,502.6 ms`), **`2,873/2,873` `.class` exact**.
+- `apksigner` (`--gc=none`): 131 MB `ChromePublic_incremental.apk` `sign --v4-signing-enabled true` `671.4 ms` (`2.10×`, APK + `.idsig` exact), full 823 MB `ChromePublic.apk` `rc=0`.
+
+Only the following gaps remain:
+
+1. **P0 — Missing `java.lang.String.stripIndent()` (`src/native/runtime/mcj_rt_builtins.def`):**
+   - Sole remaining blocker for real Chromium full-target AOT `javac` (`chrome_java` `1,804f` clean in both `javac_worker_stw` and `javac_ap_worker_stw`, and any `.java` file using text blocks `"""..."""`).
+   - Error: `java.lang.NoSuchMethodError: java/lang/String.stripIndent()Ljava/lang/String;` at `com.sun.tools.javac.parser.JavaTokenizer.readToken(JavaTokenizer.java)`.
+   - Implement Java 15+ `String.stripIndent()` per JLS/Javadoc (strip common leading whitespace across non-blank lines, trailing whitespace per line, normalize `\r\n`/`\r` to `\n`).
+
+2. **P0 — `java.util.regex.Pattern` `'(?...)'` zero-width assertion (lookbehind) in Error Prone (`javac_ep_worker_stw`):**
+   - Sole remaining blocker for real Chromium `javac_ep_worker_stw` (`path_utils_java` clean & negative, `base_java` `46f`; synthetic `Buggy.java` already passes at `147.1 ms` `--oneshot` / `65.3 ms` warm pool, `exact_stderr=True`).
+   - Repro (triggered by `TimeUnitMismatch` / `ArgumentSelectionDefectChecker`):
+     - `java.lang.ExceptionInInitializerError` at `com.google.errorprone.bugpatterns.time.TimeUnitMismatch.unitSuggestedByName(TimeUnitMismatch.java)`
+     - `Caused by: java.util.regex.PatternSyntaxException: Invalid '(?...)' zero-width assertion in regular expression` at `com.google.common.base.Splitter.onPattern(Splitter.java)` <- `com.google.errorprone.names.NamingConventions.<clinit>(NamingConventions.java)`.
+   - Support lookbehind zero-width assertions (`(?<=...)`, `(?<!...)`) in `mcj`'s `java.util.regex.Pattern` engine (or whatever `(?...)` construct `NamingConventions.<clinit>` compiles via `Splitter.onPattern`).
+
+3. **P1 — Total-RSS bounding / `madvise(MADV_DONTNEED)` arena release for long-lived `--exec` STW pool workers:**
+   - Measured on `turbine_worker_stw` (`W=8`) during real `chrome_public_apk` builds: **`1.46 GiB`/worker (`11.7 GiB` across `W=8`)** after `base_sig`, and `6.5 GiB` during clean builds, even with `--mcj-gc-arena=100M` (and `213.1` vs `213.0` vs `203.9 MiB` across `cache=256M/ast=128M`, `cache=64M/ast=32M`, `cache=64M/no-ast` on 3×(`base_java`+`ui_no_rv`)).
+   - `--mcj-gc-arena` bounds *per-arena* allocation size, not cumulative multi-arena retention across jobs.
+   - Request either a total-heap/RSS cap flag or returning empty/unused STW arenas to the OS (`madvise(MADV_DONTNEED)` / `munmap`) between pool requests so `W=8` stays under `~2–3 GiB` total RSS on dev laptops.
+
+4. **P2 — `turbine_ap_worker_stw` `META-INF/TRANSITIVE/*.turbine` proto determinism on `chrome_java`:**
+   - On real `chrome_java`, `3,803/3,803` ZIP entry names and `2,873/2,873` `.class` entries match JDK 23 verbatim (`cls_exact=True`).
+   - Only `META-INF/TRANSITIVE/*.turbine` proto bytes differ (e.g., `android/appwidget/AppWidgetProvider.turbine`, `org/chromium/chrome/browser/tab/TabObserver.turbine`, `android/content/BroadcastReceiver.turbine`).
+   - Ensure deterministic serialization order / contents for `META-INF/TRANSITIVE/*.turbine` so the whole JAR SHA-256 matches JDK 23.
+
+**Acceptance criteria:**
+- `javac_worker_stw` and `javac_ap_worker_stw` compile real Chromium `chrome_java` (`1,804f`, `963` CP JARs) cleanly (both `--oneshot` and `--exec` pool) with `100%` `.class` SHA-256 parity vs JDK 23.
+- `javac_ep_worker_stw` passes real Chromium `path_utils_java` and `base_java` with Chromium's exact `errorprone.py` flags (both clean pass and negative diagnostic parity vs JDK 23).
+- `turbine_worker_stw` (`W=8`) returns unused STW arenas between jobs (or obeys a total-RSS cap), keeping `W=8` well below `11.7 GiB` across `base_sig`.
+- `turbine_ap_worker_stw` produces whole-JAR SHA-256 parity (including `META-INF/TRANSITIVE/*.turbine`) on `chrome_java`.
