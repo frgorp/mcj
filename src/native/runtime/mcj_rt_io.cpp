@@ -419,6 +419,7 @@ struct McjBufferBase : McjObj {
     bool read_only = false;
     bool is_direct = false;
     bool big_endian = true;
+    bool has_backing_array = false;
     McjBufferBase(const McjClassInfo* k, int32_t c) : McjObj(k), lim(c), cap(c) {}
 };
 
@@ -429,6 +430,7 @@ struct McjByteBufferObj : McjBufferBase {
         : McjBufferBase(&MCJ_CLS_java_nio_ByteBuffer, c), hb(arr), raw_ptr(raw) {
         offset = off;
         is_direct = direct;
+        has_backing_array = (!direct && arr != nullptr);
     }
     // Typed views store absolute byte offsets; ByteBuffer indices are slice-relative.
     uint8_t* backing() const { return hb ? reinterpret_cast<uint8_t*>(hb->elems.data()) : raw_ptr; }
@@ -446,10 +448,11 @@ struct McjCharBufferObj : McjBufferBase {
     McjCharArray* hb = nullptr;
     McjByteBufferObj* byte_view = nullptr;
     int32_t byte_offset = 0;
-    McjCharBufferObj(McjCharArray* arr, int32_t off, int32_t c, bool ro)
+    McjCharBufferObj(McjCharArray* arr, int32_t off, int32_t c, bool ro, bool array_backed = true)
         : McjBufferBase(&MCJ_CLS_java_nio_CharBuffer, c), hb(arr) {
         offset = off;
         read_only = ro;
+        has_backing_array = (array_backed && arr != nullptr);
     }
     McjCharBufferObj(McjByteBufferObj* bb, int32_t boff, int32_t c, bool be)
         : McjBufferBase(&MCJ_CLS_java_nio_CharBuffer, c), byte_view(bb), byte_offset(boff) {
@@ -502,11 +505,12 @@ struct McjIntBufferObj : McjBufferBase {
         : McjBufferBase(&MCJ_CLS_java_nio_IntBuffer, c), hb(arr) {
         offset = off;
         read_only = ro;
+        has_backing_array = (arr != nullptr);
     }
     McjIntBufferObj(McjByteBufferObj* bb, int32_t boff, int32_t c, bool be)
         : McjBufferBase(&MCJ_CLS_java_nio_IntBuffer, c), byte_view(bb), byte_offset(boff) {
         big_endian = be;
-        is_direct = true; // hide backing int[] array for view buffer
+        is_direct = bb->is_direct;
         read_only = bb->read_only;
     }
     int32_t get_at(int32_t i) const {
@@ -1812,12 +1816,12 @@ int32_t rt_Buffer_hasRemaining(McjObj* self) { return rt_Buffer_remaining(self) 
 int32_t rt_Buffer_isReadOnly(McjObj* self) { return static_cast<McjBufferBase*>(mcj_check_null(self))->read_only ? 1 : 0; }
 int32_t rt_Buffer_hasArray(McjObj* self) {
     auto* b = static_cast<McjBufferBase*>(mcj_check_null(self));
-    // Match OpenJDK: direct buffers have hasArray() == false
-    return (!b->read_only && !b->is_direct) ? 1 : 0;
+    return (b->has_backing_array && !b->read_only) ? 1 : 0;
 }
 int32_t rt_Buffer_arrayOffset(McjObj* self) {
     auto* b = static_cast<McjBufferBase*>(mcj_check_null(self));
-    if (b->read_only || b->is_direct) mcj_throw_uoe();
+    if (!b->has_backing_array) mcj_throw_uoe();
+    if (b->read_only) mcj_throw(mcj_new_ReadOnlyBufferException());
     return b->offset;
 }
 
@@ -2001,8 +2005,8 @@ McjObj* rt_CharBuffer_put_CB(McjObj* self, McjObj* src_obj) {
 }
 McjObj* rt_ByteBuffer_array(McjObj* self) {
     auto* b = static_cast<McjByteBufferObj*>(mcj_check_null(self));
-    if (b->is_direct) mcj_throw_uoe();
-    if (b->read_only) mcj_throw_uoe("ReadOnlyBufferException");
+    if (!b->has_backing_array) mcj_throw_uoe();
+    if (b->read_only) mcj_throw(mcj_new_ReadOnlyBufferException());
     return b->hb;
 }
 McjObj* rt_ByteBuffer_order(McjObj* self) { return static_cast<McjByteBufferObj*>(mcj_check_null(self))->big_endian ? mcj_byte_order_big() : mcj_byte_order_little(); }
@@ -2117,15 +2121,19 @@ McjObj* rt_CharBuffer_wrap_C(McjObj* arr) {
 }
 McjObj* rt_CharBuffer_wrap_CS(McjObj* cs) {
     auto* s = mcj_val_str_r(mcj_check_null(cs));
+    McjGcKeep _ks(s);
     auto* a = static_cast<McjCharArray*>(rt_String_toCharArray(s));
-    return mcj_alloc<McjCharBufferObj>(a, 0, a->length, true);
+    McjGcKeep _ka(a);
+    return mcj_alloc<McjCharBufferObj>(a, 0, a->length, true, /*array_backed=*/false);
 }
 McjObj* rt_CharBuffer_wrap_CSII(McjObj* cs, int32_t start, int32_t end) {
     auto* s = mcj_val_str_r(mcj_check_null(cs));
+    McjGcKeep _ks(s);
     int32_t n = s->length();
     if (start < 0 || end < start || end > n) mcj_throw_ioobe();
     auto* a = static_cast<McjCharArray*>(rt_String_toCharArray(s));
-    auto* b = mcj_alloc<McjCharBufferObj>(a, 0, n, true);
+    McjGcKeep _ka(a);
+    auto* b = mcj_alloc<McjCharBufferObj>(a, 0, n, true, /*array_backed=*/false);
     b->pos = start;
     b->lim = end;
     return b;
@@ -2197,7 +2205,8 @@ McjObj* rt_CharBuffer_put_S(McjObj* self, McjObj* s) {
 }
 McjObj* rt_CharBuffer_array(McjObj* self) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
-    if (b->read_only || !b->hb) mcj_throw_uoe();
+    if (!b->has_backing_array) mcj_throw_uoe();
+    if (b->read_only) mcj_throw(mcj_new_ReadOnlyBufferException());
     return b->hb;
 }
 McjObj* rt_CharBuffer_order(McjObj* self) {
@@ -2205,29 +2214,50 @@ McjObj* rt_CharBuffer_order(McjObj* self) {
 }
 McjObj* rt_CharBuffer_slice(McjObj* self) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
-    if (b->hb) return mcj_alloc<McjCharBufferObj>(b->hb, b->offset + b->pos, b->lim - b->pos, b->read_only);
-    return mcj_alloc<McjCharBufferObj>(b->byte_view, b->byte_offset + b->pos * 2, b->lim - b->pos, b->big_endian);
+    McjGcKeep _kb(b);
+    McjCharBufferObj* d = b->hb
+        ? mcj_alloc<McjCharBufferObj>(b->hb, b->offset + b->pos, b->lim - b->pos, b->read_only, b->has_backing_array)
+        : mcj_alloc<McjCharBufferObj>(b->byte_view, b->byte_offset + b->pos * 2, b->lim - b->pos, b->big_endian);
+    d->read_only = b->read_only;
+    d->big_endian = b->big_endian;
+    return d;
 }
 McjObj* rt_CharBuffer_slice_II(McjObj* self, int32_t index, int32_t length) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
     if (index < 0 || length < 0 || index > b->lim - length) mcj_throw_ioobe("slice out of bounds");
-    if (b->hb) return mcj_alloc<McjCharBufferObj>(b->hb, b->offset + index, length, b->read_only);
-    return mcj_alloc<McjCharBufferObj>(b->byte_view, b->byte_offset + index * 2, length, b->big_endian);
+    McjGcKeep _kb(b);
+    McjCharBufferObj* d = b->hb
+        ? mcj_alloc<McjCharBufferObj>(b->hb, b->offset + index, length, b->read_only, b->has_backing_array)
+        : mcj_alloc<McjCharBufferObj>(b->byte_view, b->byte_offset + index * 2, length, b->big_endian);
+    d->read_only = b->read_only;
+    d->big_endian = b->big_endian;
+    return d;
 }
 McjObj* rt_CharBuffer_duplicate(McjObj* self) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
-    McjCharBufferObj* d = b->hb ? mcj_alloc<McjCharBufferObj>(b->hb, b->offset, b->cap, b->read_only)
-                                : mcj_alloc<McjCharBufferObj>(b->byte_view, b->byte_offset, b->cap, b->big_endian);
+    McjGcKeep _kb(b);
+    McjCharBufferObj* d = b->hb
+        ? mcj_alloc<McjCharBufferObj>(b->hb, b->offset, b->cap, b->read_only, b->has_backing_array)
+        : mcj_alloc<McjCharBufferObj>(b->byte_view, b->byte_offset, b->cap, b->big_endian);
     d->pos = b->pos; d->lim = b->lim; d->mark = b->mark;
+    d->read_only = b->read_only;
+    d->big_endian = b->big_endian;
+    return d;
+}
+McjObj* rt_CharBuffer_asReadOnlyBuffer(McjObj* self) {
+    auto* d = static_cast<McjCharBufferObj*>(rt_CharBuffer_duplicate(self));
+    d->read_only = true;
     return d;
 }
 McjObj* rt_CharBuffer_subSequence(McjObj* self, int32_t start, int32_t end) {
     auto* b = static_cast<McjCharBufferObj*>(mcj_check_null(self));
     int32_t rem = b->lim - b->pos;
     if (start < 0 || end < start || end > rem) mcj_throw_ioobe();
+    McjGcKeep _kb(b);
     auto* d = static_cast<McjCharBufferObj*>(rt_CharBuffer_duplicate(self));
     d->pos = b->pos + start;
     d->lim = b->pos + end;
+    d->mark = -1;
     return d;
 }
 McjObj* rt_ByteBuffer_asCharBuffer(McjObj* self) {
@@ -2282,8 +2312,8 @@ McjObj* rt_IntBuffer_put_II(McjObj* self, int32_t idx, int32_t v) {
 }
 McjObj* rt_IntBuffer_array(McjObj* self) {
     auto* b = static_cast<McjIntBufferObj*>(mcj_check_null(self));
+    if (!b->has_backing_array) mcj_throw_uoe();
     if (b->read_only) mcj_throw(mcj_new_ReadOnlyBufferException());
-    if (!b->hb || b->is_direct) mcj_throw_uoe();
     return b->hb;
 }
 McjObj* rt_IntBuffer_order(McjObj* self) {
@@ -2291,14 +2321,26 @@ McjObj* rt_IntBuffer_order(McjObj* self) {
 }
 McjObj* rt_IntBuffer_slice(McjObj* self) {
     auto* b = static_cast<McjIntBufferObj*>(mcj_check_null(self));
-    if (b->hb) return mcj_alloc<McjIntBufferObj>(b->hb, b->offset + b->pos, b->lim - b->pos, b->read_only);
-    return mcj_alloc<McjIntBufferObj>(b->byte_view, b->byte_offset + b->pos * 4, b->lim - b->pos, b->big_endian);
+    McjGcKeep _kb(b);
+    McjIntBufferObj* d = b->hb ? mcj_alloc<McjIntBufferObj>(b->hb, b->offset + b->pos, b->lim - b->pos, b->read_only)
+                               : mcj_alloc<McjIntBufferObj>(b->byte_view, b->byte_offset + b->pos * 4, b->lim - b->pos, b->big_endian);
+    d->read_only = b->read_only;
+    d->big_endian = b->big_endian;
+    return d;
 }
 McjObj* rt_IntBuffer_duplicate(McjObj* self) {
     auto* b = static_cast<McjIntBufferObj*>(mcj_check_null(self));
+    McjGcKeep _kb(b);
     McjIntBufferObj* d = b->hb ? mcj_alloc<McjIntBufferObj>(b->hb, b->offset, b->cap, b->read_only)
                                : mcj_alloc<McjIntBufferObj>(b->byte_view, b->byte_offset, b->cap, b->big_endian);
     d->pos = b->pos; d->lim = b->lim; d->mark = b->mark;
+    d->read_only = b->read_only;
+    d->big_endian = b->big_endian;
+    return d;
+}
+McjObj* rt_IntBuffer_asReadOnlyBuffer(McjObj* self) {
+    auto* d = static_cast<McjIntBufferObj*>(rt_IntBuffer_duplicate(self));
+    d->read_only = true;
     return d;
 }
 McjObj* rt_IntBuffer_put_arr_II(McjObj* self, McjObj* src, int32_t off, int32_t len) {
@@ -2584,6 +2626,7 @@ struct McjPrimBufferObj : McjBufferBase {
         : McjBufferBase(Cls, c), hb(arr) {
         offset = off;
         read_only = ro;
+        has_backing_array = (arr != nullptr);
     }
     McjPrimBufferObj(McjByteBufferObj* bb, int32_t boff, int32_t c, bool be)
         : McjBufferBase(Cls, c), byte_view(bb), byte_offset(boff) {
@@ -2699,7 +2742,8 @@ using McjDoubleBuf = McjPrimBufferObj<double, McjDoubleArray, &MCJ_CLS_java_nio_
     } \
     McjObj* rt_##Name##Buffer_array(McjObj* self) { \
         auto* b = static_cast<BufT*>(mcj_check_null(self)); \
-        if (b->read_only || !b->hb) mcj_throw_uoe(); \
+        if (!b->has_backing_array) mcj_throw_uoe(); \
+        if (b->read_only) mcj_throw(mcj_new_ReadOnlyBufferException()); \
         return b->hb; \
     } \
     McjObj* rt_##Name##Buffer_order(McjObj* self) { \
@@ -2707,14 +2751,22 @@ using McjDoubleBuf = McjPrimBufferObj<double, McjDoubleArray, &MCJ_CLS_java_nio_
     } \
     McjObj* rt_##Name##Buffer_slice(McjObj* self) { \
         auto* b = static_cast<BufT*>(mcj_check_null(self)); \
-        if (b->hb) return mcj_alloc<BufT>(b->hb, b->offset + b->pos, b->lim - b->pos, b->read_only); \
-        return mcj_alloc<BufT>(b->byte_view, b->byte_offset + (b->pos << (Shift)), b->lim - b->pos, b->big_endian); \
+        McjGcKeep _kb(b); \
+        BufT* d = b->hb ? mcj_alloc<BufT>(b->hb, b->offset + b->pos, b->lim - b->pos, b->read_only) \
+                        : mcj_alloc<BufT>(b->byte_view, b->byte_offset + (b->pos << (Shift)), b->lim - b->pos, b->big_endian); \
+        d->read_only = b->read_only; d->big_endian = b->big_endian; return d; \
     } \
     McjObj* rt_##Name##Buffer_duplicate(McjObj* self) { \
         auto* b = static_cast<BufT*>(mcj_check_null(self)); \
+        McjGcKeep _kb(b); \
         BufT* d = b->hb ? mcj_alloc<BufT>(b->hb, b->offset, b->cap, b->read_only) \
                         : mcj_alloc<BufT>(b->byte_view, b->byte_offset, b->cap, b->big_endian); \
-        d->pos = b->pos; d->lim = b->lim; d->mark = b->mark; return d; \
+        d->pos = b->pos; d->lim = b->lim; d->mark = b->mark; \
+        d->read_only = b->read_only; d->big_endian = b->big_endian; return d; \
+    } \
+    McjObj* rt_##Name##Buffer_asReadOnlyBuffer(McjObj* self) { \
+        auto* d = static_cast<BufT*>(rt_##Name##Buffer_duplicate(self)); \
+        d->read_only = true; return d; \
     }
 
 MCJ_DEFINE_PRIM_BUF_API(Short, McjShortBuf, McjShortArray, int16_t, int32_t, 9, 1, MCJ_CLS_ARR_S)

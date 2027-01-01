@@ -2493,6 +2493,12 @@ McjObj* rt_AccessController_doPrivileged(McjObj* action);
 
 // IO / NIO / URL
 McjObj* rt_ByteBuffer_asReadOnlyBuffer(McjObj* self);
+McjObj* rt_CharBuffer_asReadOnlyBuffer(McjObj* self);
+McjObj* rt_IntBuffer_asReadOnlyBuffer(McjObj* self);
+McjObj* rt_ShortBuffer_asReadOnlyBuffer(McjObj* self);
+McjObj* rt_LongBuffer_asReadOnlyBuffer(McjObj* self);
+McjObj* rt_FloatBuffer_asReadOnlyBuffer(McjObj* self);
+McjObj* rt_DoubleBuffer_asReadOnlyBuffer(McjObj* self);
 McjObj* rt_File_getCanonicalFile(McjObj* self);
 McjObj* mcj_standard_copy_option(int32_t ord);
 McjObj* rt_Files_move(McjObj* src, McjObj* dst, McjObj* opts);

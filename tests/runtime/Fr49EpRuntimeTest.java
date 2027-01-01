@@ -1,3 +1,11 @@
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.DoubleBuffer;
+import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
+import java.nio.LongBuffer;
+import java.nio.ReadOnlyBufferException;
+import java.nio.ShortBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -250,9 +258,142 @@ public class Fr49EpRuntimeTest {
         check(Pattern.compile("(?<=^)a\\Z").matcher("a\n").find(), "\\Z before LF");
     }
 
+    private static void testReadOnlyBuffers() {
+        // 1. CharBuffer.wrap(char[]) -> asReadOnlyBuffer()
+        char[] arr = new char[] {'a', 'b', 'c', 'd', 'e', 'f'};
+        CharBuffer cb = CharBuffer.wrap(arr, 1, 4); // pos=1, lim=5, cap=6 ("bcde")
+        cb.mark();
+        cb.position(2); // "cde"
+        CharBuffer ro = cb.asReadOnlyBuffer();
+        check(!cb.isReadOnly() && cb.hasArray(), "parent writable");
+        check(ro.isReadOnly() && !ro.hasArray() && !ro.isDirect(), "ro flags");
+        checkEq(ro.position(), 2, "ro pos");
+        checkEq(ro.limit(), 5, "ro lim");
+        checkEq(ro.capacity(), 6, "ro cap");
+        checkEq(ro.length(), 3, "ro length");
+        checkEq(ro.toString(), "cde", "ro toString");
+        checkEq(ro.charAt(0), 'c', "ro charAt(0)");
+        checkEq(ro.charAt(2), 'e', "ro charAt(2)");
+
+        // Independent mark/position/limit.
+        ro.reset();
+        checkEq(ro.position(), 1, "ro reset pos");
+        checkEq(cb.position(), 2, "parent pos unchanged");
+        ro.limit(4);
+        checkEq(cb.limit(), 5, "parent lim unchanged");
+        ro.position(2);
+
+        // Shared content visibility when parent / backing array is mutated.
+        cb.put(3, 'Z');
+        checkEq(ro.toString(), "cZ", "ro sees parent mutation");
+        checkEq(ro.get(3), 'Z', "ro.get sees parent mutation");
+
+        // subSequence, slice, duplicate preserve read-only and reset mark on subSequence.
+        CharBuffer sub = ro.subSequence(0, 1);
+        check(sub.isReadOnly() && !sub.hasArray(), "sub read-only");
+        checkEq(sub.toString(), "c", "sub toString");
+        CharBuffer sl = ro.slice();
+        check(sl.isReadOnly() && !sl.hasArray(), "slice read-only");
+        checkEq(sl.toString(), "cZ", "slice toString");
+        CharBuffer dup = ro.duplicate();
+        check(dup.isReadOnly() && !dup.hasArray(), "dup read-only");
+        checkEq(dup.toString(), "cZ", "dup toString");
+
+        // Mutating ops and array/arrayOffset throw ReadOnlyBufferException on array-backed RO buffer.
+        boolean threw;
+        threw = false; try { ro.put('x'); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ro.put(c)");
+        threw = false; try { ro.put(0, 'x'); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ro.put(i,c)");
+        threw = false; try { ro.put(new char[] {'x'}); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ro.put(char[])");
+        threw = false; try { ro.put("x"); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ro.put(String)");
+        threw = false; try { ro.put(CharBuffer.wrap("x")); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ro.put(CharBuffer)");
+        threw = false; try { ro.compact(); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ro.compact");
+        threw = false; try { ro.array(); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ro.array");
+        threw = false; try { ro.arrayOffset(); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ro.arrayOffset");
+
+        // 2. CharBuffer.allocate(n) -> asReadOnlyBuffer()
+        CharBuffer alloc = CharBuffer.allocate(4);
+        alloc.put("hi");
+        alloc.flip();
+        CharBuffer allocRo = alloc.asReadOnlyBuffer();
+        check(allocRo.isReadOnly() && !allocRo.hasArray(), "allocRo flags");
+        checkEq(allocRo.toString(), "hi", "allocRo toString");
+        alloc.put(0, 'H');
+        checkEq(allocRo.toString(), "Hi", "allocRo sees mutation");
+
+        // 3. CharBuffer.wrap(CharSequence) (e.g. StringBuilder) -> asReadOnlyBuffer()
+        StringBuilder sb = new StringBuilder("class Final {}");
+        CharBuffer csRo = CharBuffer.wrap(sb).asReadOnlyBuffer();
+        check(csRo.isReadOnly() && !csRo.hasArray() && !csRo.isDirect(), "csRo flags");
+        checkEq(csRo.toString(), "class Final {}", "csRo toString");
+        checkEq(csRo.subSequence(6, 11).toString(), "Final", "csRo subSequence");
+        threw = false; try { csRo.put('!'); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "csRo.put");
+        threw = false;
+        try { csRo.array(); } catch (ReadOnlyBufferException e) {
+            throw new AssertionError("expected plain UOE, got ReadOnlyBufferException");
+        } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "csRo.array throws UOE");
+
+        // 4. ByteBuffer-backed CharBuffer view -> asReadOnlyBuffer() -> slice()/duplicate() stay read-only.
+        ByteBuffer bb = ByteBuffer.allocate(8);
+        CharBuffer view = bb.asCharBuffer();
+        view.put(0, 'Q');
+        check(!view.hasArray() && !view.isDirect() && !view.isReadOnly(), "view flags");
+        CharBuffer viewRo = view.asReadOnlyBuffer();
+        check(viewRo.isReadOnly() && !viewRo.hasArray() && !viewRo.isDirect(), "viewRo flags");
+        check(viewRo.slice().isReadOnly(), "viewRo.slice stays read-only");
+        check(viewRo.duplicate().isReadOnly(), "viewRo.duplicate stays read-only");
+        checkEq(viewRo.get(0), 'Q', "viewRo.get(0)");
+        threw = false; try { viewRo.slice().put(0, 'W'); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "viewRo.slice.put");
+        threw = false;
+        try { viewRo.array(); } catch (ReadOnlyBufferException e) {
+            throw new AssertionError("expected plain UOE on viewRo.array");
+        } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "viewRo.array throws UOE");
+
+        // ByteBuffer direct + heap asReadOnlyBuffer & isDirect.
+        ByteBuffer bbRo = bb.asReadOnlyBuffer();
+        check(bbRo.isReadOnly() && !bbRo.hasArray() && !bbRo.isDirect(), "bbRo flags");
+        threw = false; try { bbRo.array(); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "bbRo.array");
+        threw = false; try { bbRo.arrayOffset(); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "bbRo.arrayOffset");
+        ByteBuffer dirRo = ByteBuffer.allocateDirect(4).asReadOnlyBuffer();
+        check(dirRo.isReadOnly() && !dirRo.hasArray() && dirRo.isDirect(), "dirRo flags");
+        threw = false;
+        try { dirRo.array(); } catch (ReadOnlyBufferException e) {
+            throw new AssertionError("expected plain UOE on dirRo.array");
+        } catch (UnsupportedOperationException e) { threw = true; }
+        check(threw, "dirRo.array throws UOE");
+
+        // 5. Sibling primitive buffers asReadOnlyBuffer().
+        ShortBuffer sbRo = ShortBuffer.wrap(new short[] {7}).asReadOnlyBuffer();
+        check(sbRo.isReadOnly() && !sbRo.hasArray() && sbRo.get(0) == 7, "ShortBuffer ro");
+        threw = false; try { sbRo.put(0, (short) 8); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ShortBuffer ro put");
+        threw = false; try { sbRo.array(); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "ShortBuffer ro array");
+
+        IntBuffer ib = IntBuffer.wrap(new int[] {11, 22});
+        IntBuffer ibRo = ib.asReadOnlyBuffer();
+        check(ibRo.isReadOnly() && !ibRo.hasArray() && !ibRo.isDirect() && ibRo.get(1) == 22, "IntBuffer ro");
+        ib.put(1, 33);
+        checkEq(ibRo.get(1), 33, "IntBuffer ro sees mutation");
+        threw = false; try { ibRo.put(0, 9); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "IntBuffer ro put");
+        threw = false; try { ibRo.array(); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "IntBuffer ro array");
+
+        LongBuffer lbRo = LongBuffer.wrap(new long[] {99L}).asReadOnlyBuffer();
+        check(lbRo.isReadOnly() && !lbRo.hasArray() && lbRo.get(0) == 99L, "LongBuffer ro");
+        threw = false; try { lbRo.put(0, 1L); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "LongBuffer ro put");
+
+        FloatBuffer fbRo = FloatBuffer.wrap(new float[] {1.5f}).asReadOnlyBuffer();
+        check(fbRo.isReadOnly() && !fbRo.hasArray() && fbRo.get(0) == 1.5f, "FloatBuffer ro");
+        threw = false; try { fbRo.put(0, 2.5f); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "FloatBuffer ro put");
+
+        DoubleBuffer dbRo = DoubleBuffer.wrap(new double[] {2.5}).asReadOnlyBuffer();
+        check(dbRo.isReadOnly() && !dbRo.hasArray() && dbRo.get(0) == 2.5, "DoubleBuffer ro");
+        threw = false; try { dbRo.put(0, 3.5); } catch (ReadOnlyBufferException e) { threw = true; } check(threw, "DoubleBuffer ro put");
+    }
+
     public static void main(String[] args) {
         testFormatExceptions();
         testNavigableSetAndMap();
+        testReadOnlyBuffers();
         System.out.println("FR49_EP_RUNTIME_OK");
     }
 }

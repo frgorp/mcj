@@ -2020,6 +2020,7 @@ MCJ_BUILTIN_METHOD("java/nio/ByteOrder", "toString", "()Ljava/lang/String;", "rt
     MCJ_BUILTIN_METHOD(cls, "remaining", "()I", "rt_Buffer_remaining", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(cls, "hasRemaining", "()Z", "rt_Buffer_hasRemaining", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(cls, "isReadOnly", "()Z", "rt_Buffer_isReadOnly", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "isDirect", "()Z", "rt_Buffer_isDirect", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(cls, "hasArray", "()Z", "rt_Buffer_hasArray", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(cls, "arrayOffset", "()I", "rt_Buffer_arrayOffset", MCJ_BM_VIRTUAL)
 
@@ -2808,6 +2809,7 @@ MCJ_BUILTIN_METHOD("java/util/stream/Collectors", "joining", "(Ljava/lang/CharSe
 MCJ_BUILTIN_METHOD("java/io/ByteArrayOutputStream", "toString", "(I)Ljava/lang/String;", "rt_BAOS_toString_I", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "slice", "()Ljava/nio/CharBuffer;", "rt_CharBuffer_slice", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "duplicate", "()Ljava/nio/CharBuffer;", "rt_CharBuffer_duplicate", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "asReadOnlyBuffer", "()Ljava/nio/CharBuffer;", "rt_CharBuffer_asReadOnlyBuffer", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/ByteBuffer", "asIntBuffer", "()Ljava/nio/IntBuffer;", "rt_ByteBuffer_asIntBuffer", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "allocate", "(I)Ljava/nio/IntBuffer;", "rt_IntBuffer_allocate", MCJ_BM_STATIC)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "wrap", "([I)Ljava/nio/IntBuffer;", "rt_IntBuffer_wrap_I", MCJ_BM_STATIC)
@@ -2830,6 +2832,7 @@ MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "hasRemaining", "()Z", "rt_Buffer_hasRe
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "hasArray", "()Z", "rt_Buffer_hasArray", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "arrayOffset", "()I", "rt_Buffer_arrayOffset", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "isReadOnly", "()Z", "rt_Buffer_isReadOnly", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "isDirect", "()Z", "rt_Buffer_isDirect", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "get", "()I", "rt_IntBuffer_get", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "get", "(I)I", "rt_IntBuffer_get_I", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "put", "(I)Ljava/nio/IntBuffer;", "rt_IntBuffer_put_I", MCJ_BM_VIRTUAL)
@@ -2838,6 +2841,7 @@ MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "array", "()[I", "rt_IntBuffer_array", 
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "order", "()Ljava/nio/ByteOrder;", "rt_IntBuffer_order", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "slice", "()Ljava/nio/IntBuffer;", "rt_IntBuffer_slice", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "duplicate", "()Ljava/nio/IntBuffer;", "rt_IntBuffer_duplicate", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/IntBuffer", "asReadOnlyBuffer", "()Ljava/nio/IntBuffer;", "rt_IntBuffer_asReadOnlyBuffer", MCJ_BM_VIRTUAL)
 
 // BigInteger exact narrowings
 MCJ_BUILTIN_METHOD("java/math/BigInteger", "byteValueExact", "()B", "rt_BigInteger_byteValueExact", MCJ_BM_VIRTUAL)
@@ -3144,7 +3148,6 @@ MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "order", "()Ljava/nio/ByteOrder;", "rt
 MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "slice", "(II)Ljava/nio/CharBuffer;", "rt_CharBuffer_slice_II", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "subSequence", "(II)Ljava/nio/CharBuffer;", "rt_CharBuffer_subSequence", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "subSequence", "(II)Ljava/lang/CharSequence;", "rt_CharBuffer_subSequence", MCJ_BM_VIRTUAL)
-MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "isDirect", "()Z", "rt_Buffer_isDirect", MCJ_BM_VIRTUAL)
 
 #define MCJ_PRIM_BUF_DEF(Name, Cls, P, PA) \
     MCJ_BUILTIN_METHOD("java/nio/ByteBuffer", "as" #Name "Buffer", "()L" Cls ";", "rt_ByteBuffer_as" #Name "Buffer", MCJ_BM_VIRTUAL) \
@@ -3183,7 +3186,8 @@ MCJ_BUILTIN_METHOD("java/nio/CharBuffer", "isDirect", "()Z", "rt_Buffer_isDirect
     MCJ_BUILTIN_METHOD(Cls, "array", "()" PA, "rt_" #Name "Buffer_array", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(Cls, "order", "()Ljava/nio/ByteOrder;", "rt_" #Name "Buffer_order", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(Cls, "slice", "()L" Cls ";", "rt_" #Name "Buffer_slice", MCJ_BM_VIRTUAL) \
-    MCJ_BUILTIN_METHOD(Cls, "duplicate", "()L" Cls ";", "rt_" #Name "Buffer_duplicate", MCJ_BM_VIRTUAL)
+    MCJ_BUILTIN_METHOD(Cls, "duplicate", "()L" Cls ";", "rt_" #Name "Buffer_duplicate", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(Cls, "asReadOnlyBuffer", "()L" Cls ";", "rt_" #Name "Buffer_asReadOnlyBuffer", MCJ_BM_VIRTUAL)
 MCJ_PRIM_BUF_DEF(Short, "java/nio/ShortBuffer", "S", "[S")
 MCJ_PRIM_BUF_DEF(Long, "java/nio/LongBuffer", "J", "[J")
 MCJ_PRIM_BUF_DEF(Float, "java/nio/FloatBuffer", "F", "[F")
