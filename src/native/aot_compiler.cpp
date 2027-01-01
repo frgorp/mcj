@@ -747,6 +747,7 @@ bool compile_program_to_native(
                   << ((ctx.opts.unwind_frames && !ctx.open_world)
                           ? ("; unwind-frames: guards=" + std::to_string(st.unwind_guards) +
                              " vdisp_guards=" + std::to_string(st.unwind_vdisp_guards) +
+                             " split_vdisps=" + std::to_string(st.unwind_split_vdisps) +
                              " notail=" + std::to_string(st.unwind_notail) +
                              " noinline=" + std::to_string(st.unwind_noinline))
                           : std::string())

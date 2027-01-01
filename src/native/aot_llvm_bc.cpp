@@ -1731,7 +1731,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
             std::string scope = ctx.resolve_declared_pkg_private_owner(o, n, dc);
             auto vd = aot_vdisp_name(scope, n, dc);
             em.decl_fn(vd, ret_ty, llvm_params_sig(mp, true));
-            bool nt = g_force_notail || ctx.is_guarded_vdisp(scope, n, dc);
+            bool nt = g_force_notail || ctx.is_guarded_vdisp(scope, n, dc) ||
+                      (builtin_call_needs_notail(mp) &&
+                       ctx.find_builtin_method(o, n, dc, false, false) != nullptr);
             NotailCallScope nt_scope(nt);
             if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
             store_ret(llvm_emit_call(em, ret_ty, vd, args, unwind_lpad));
@@ -1762,7 +1764,9 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     if (ctx.needs_vdisp(o, n, dc, scope_pkg)) {
         std::string vd = aot_vdisp_name(scope_pkg, n, dc);
         em.decl_fn(vd, ret_ty, llvm_params_sig(mp, true));
-        bool nt = g_force_notail || ctx.is_guarded_vdisp(scope_pkg, n, dc);
+        bool nt = g_force_notail || ctx.is_guarded_vdisp(scope_pkg, n, dc) ||
+                  (builtin_call_needs_notail(mp) &&
+                   ctx.find_builtin_method(o, n, dc, false, false) != nullptr);
         NotailCallScope nt_scope(nt);
         if (nt) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
         store_ret(llvm_emit_call(em, ret_ty, vd, load_args_ir(true, false), unwind_lpad));
@@ -2812,9 +2816,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     uint32_t scc_id = (unwind && !trivial_getter && !is_native) ? ctx.recursive_scc_id(m) : 0;
     bool is_reflective = unwind && !trivial_getter && !is_native && ctx.is_reflective_caller(m);
     bool stack_sensitive = unwind && !trivial_getter && !is_native && ctx.is_stack_sensitive(m);
+    bool split_target = unwind && !trivial_getter && !is_native && ctx.is_split_vdisp_target(m);
     if (safe && any_can_throw && !trivial_getter) ctx.stats.frames_elided.fetch_add(1, std::memory_order_relaxed);
     if (lazy) ctx.stats.frames_lazy.fetch_add(1, std::memory_order_relaxed);
-    if (stack_sensitive) ctx.stats.unwind_noinline.fetch_add(1, std::memory_order_relaxed);
+    if (stack_sensitive || split_target) ctx.stats.unwind_noinline.fetch_add(1, std::memory_order_relaxed);
     bool need_personality = has_frame || lazy || is_sync || has_ex;
 
     // Emit McjMethodMeta + LineNumberTable as private TU globals when has_meta
@@ -2870,7 +2875,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         }
     }
     fn_hdr << ") " << (unwind ? "local_unnamed_addr " : "") << "uwtable";
-    if (stack_sensitive) {
+    if (stack_sensitive || split_target) {
         fn_hdr << " noinline";
     }
     if (safe && !has_frame && !is_sync && !has_ex && !is_native && !need_guard) {

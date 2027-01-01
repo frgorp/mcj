@@ -2,6 +2,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +61,34 @@ public class AotHotLoopTest {
         }
     }
 
+    // 3b. Split-vdisp tail-recursive cycles (flat_vtable: 4 user Iterator impls;
+    // switch: 2 user ArrayList.size impls), keeping vdisp inlineable/unguarded.
+    static final class CyclicIter implements Iterator<Object> {
+        Iterator<Object> next;
+        @Override public boolean hasNext() { return stepHasNext(next); }
+        @Override public Object next() { return next.next(); }
+    }
+    static boolean stepHasNext(Iterator<Object> it) { return it.hasNext(); }
+    static final class LeafIterA implements Iterator<Object> {
+        @Override public boolean hasNext() { return false; }
+        @Override public Object next() { return "a"; }
+    }
+    static final class LeafIterB implements Iterator<Object> {
+        @Override public boolean hasNext() { return true; }
+        @Override public Object next() { return "b"; }
+    }
+    static final class LeafIterC implements Iterator<Object> {
+        @Override public boolean hasNext() { return false; }
+        @Override public Object next() { return "c"; }
+    }
+    static final class CyclicList extends ArrayList<Object> {
+        List<Object> peer;
+        @Override public int size() { return peer.size(); }
+    }
+    static final class LeafList extends ArrayList<Object> {
+        @Override public int size() { return 1; }
+    }
+
     static void runSoeSuite(String tag) {
         boolean caught = false;
         try {
@@ -89,6 +118,55 @@ public class AotHotLoopTest {
             caught = true;
         }
         check(caught, tag + "/lambda-v2v did not throw SOE");
+
+        // 3b. Split-vdisp flat_vtable & switch-arm SOE + non-recursive leaves.
+        @SuppressWarnings("unchecked")
+        Iterator<Object>[] leaves = new Iterator[] { new LeafIterA(), new LeafIterB(), new LeafIterC() };
+        check(!leaves[0].hasNext() && leaves[1].hasNext() && !leaves[2].hasNext(), tag + "/leaf-iter-hasNext");
+        check("a".equals(leaves[0].next()) && "b".equals(leaves[1].next()) && "c".equals(leaves[2].next()),
+                tag + "/leaf-iter-next");
+        CyclicIter ci = new CyclicIter();
+        ci.next = ci;
+        caught = false;
+        try {
+            if (ci.hasNext()) sink += 1L;
+        } catch (StackOverflowError e) {
+            caught = true;
+        }
+        check(caught, tag + "/split-vdisp-hasNext did not throw SOE");
+        caught = false;
+        try {
+            if (ci.next() != null) sink += 1L;
+        } catch (StackOverflowError e) {
+            caught = true;
+        }
+        check(caught, tag + "/split-vdisp-next did not throw SOE");
+
+        List<Object> ll = new LeafList();
+        check(ll.size() == 1, tag + "/leaf-list-size");
+        CyclicList cl = new CyclicList();
+        cl.peer = cl;
+        caught = false;
+        try {
+            sink = ((List<Object>) cl).size();
+        } catch (StackOverflowError e) {
+            caught = true;
+        }
+        check(caught, tag + "/split-vdisp-size did not throw SOE");
+
+        // 3c. Split-vdisp with lambda SAM target (Iterable.iterator()).
+        @SuppressWarnings("unchecked")
+        Iterable<Object>[] itBox = new Iterable[2];
+        itBox[0] = () -> itBox[0].iterator();
+        itBox[1] = () -> Collections.emptyIterator();
+        check(!itBox[1].iterator().hasNext(), tag + "/split-vdisp-iter-leaf");
+        caught = false;
+        try {
+            if (itBox[0].iterator().hasNext()) sink += 1L;
+        } catch (StackOverflowError e) {
+            caught = true;
+        }
+        check(caught, tag + "/split-vdisp-iter-lambda did not throw SOE");
 
         // 4. Builtin callback recursion without any user List.forEach override
         // (exercises synthetic extra_cb signature node).

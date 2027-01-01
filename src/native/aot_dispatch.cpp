@@ -1725,6 +1725,17 @@ bool AotContext::is_guarded_vdisp(const std::string& scope_pkg, const std::strin
     return is_guarded_vdisp(static_cast<size_t>(it - vdisp_list_.begin()));
 }
 
+bool AotContext::is_split_vdisp_target(const ParsedClass& cls, std::string_view name,
+                                       std::string_view desc) const {
+    if (split_vdisp_targets_.empty()) return false;
+    for (const auto& cm : cls.methods) {
+        if (cm.name == name && cm.descriptor == desc) {
+            return split_vdisp_targets_.contains(&cm);
+        }
+    }
+    return false;
+}
+
 const char* AotContext::callback_interface_sig(std::string_view pd, const char*& desc_out) {
     if (pd.size() < 4 || pd.front() != 'L' || pd.back() != ';') return nullptr;
     std::string_view iname = pd.substr(1, pd.size() - 2);
@@ -2053,6 +2064,9 @@ void AotContext::analyze_unwind_frames() {
     reflective_callers_.clear();
     stack_sensitive_.clear();
     guarded_vdisp_.clear();
+    split_vdisp_.clear();
+    split_vdisp_targets_.clear();
+    split_vdisp_lambdas_.clear();
     if (open_world) return;
 
     std::vector<const ParsedClass*> m_cls;
@@ -2335,7 +2349,9 @@ void AotContext::analyze_unwind_frames() {
     tstack.reserve(256);
     dfs.reserve(256);
     guarded_vdisp_.assign(n_vdisp, 0);
+    std::vector<uint32_t> scc1(n_all_nodes, 0);
     uint32_t timer = 0;
+    uint32_t next_scc1_id = 0;
 
     for (uint32_t start = 0; start < n_all_nodes; ++start) {
         if (dfn[start] != 0) continue;
@@ -2373,7 +2389,9 @@ void AotContext::analyze_unwind_frames() {
                         if (w == u) break;
                     }
                     if (scc.size() > 1 || self_loop[u]) {
+                        uint32_t sid1 = ++next_scc1_id;
                         for (uint32_t w : scc) {
+                            scc1[w] = sid1;
                             if (w >= n_methods && w < n_methods + n_vdisp) {
                                 guarded_vdisp_[w - n_methods] = 1;
                             }
@@ -2384,10 +2402,87 @@ void AotContext::analyze_unwind_frames() {
         }
     }
 
-    // 4. Pass 2: Iterative Tarjan SCC on residual G' = G \ guarded_vdisp.
+    // 3b. Split builtin-backed, callback-free vdisp hubs with bounded
+    // intra-SCC user fan-out (and at most a small number of lambda SAM
+    // targets, e.g. Iterable.iterator(), excluding large functional-interface
+    // hubs like accept/apply). Leaving the hub inlineable and unguarded avoids
+    // a call + stack check on every builtin fast-path hit, while marking each
+    // intra-SCC compiled user target and each lambda SAM/bridge target
+    // noinline + stack-guarded and calling it with `notail` from the hub
+    // ensures every cycle crossing the hub executes a guard with a real frame
+    // regardless of inlining. Both guarded and split hubs are removed from G'.
+    constexpr size_t kMaxSplitOut = 128;
+    constexpr size_t kMaxSplitLambdas = 32;
+    split_vdisp_.assign(n_vdisp, 0);
+    if (!uses_proxy_) {
+        std::vector<uint32_t> intra_m;
+        for (uint32_t vi = 0; vi < n_vdisp; ++vi) {
+            if (!guarded_vdisp_[vi] || cs_vdisp[vi]) continue;
+            const auto& vk = vdisp_list_[vi];
+            if (vk.name == "getCallerClass" && vk.desc == "()Ljava/lang/Class;") continue;
+            if (find_all_builtin_virtuals(vk.name, vk.desc).empty()) continue;
+            bool has_cb = false;
+            for (const auto& pd : parse_method_param_descs(vk.desc)) {
+                const char* cd = nullptr;
+                if (callback_interface_sig(pd, cd)) { has_cb = true; break; }
+            }
+            if (has_cb) continue;
+            MethodSigKey sig{vk.name, vk.desc};
+            const std::vector<std::pair<size_t, size_t>>* lams = nullptr;
+            if (vk.scope_pkg.empty()) {
+                if (auto lit = sig_indy_lambdas_.find(sig); lit != sig_indy_lambdas_.end()) {
+                    lams = &lit->second;
+                }
+            }
+            const size_t n_lams = lams ? lams->size() : 0;
+            if (n_lams > kMaxSplitLambdas) continue;
+            const uint32_t vn = n_methods + vi;
+            const uint32_t sid1 = scc1[vn];
+            intra_m.clear();
+            bool ok = true;
+            auto consider_cls = [&](const ParsedClass* def) {
+                if (!ok) return;
+                uint32_t v = find_method_id(def, sig.name, sig.desc);
+                if (v == UINT32_MAX || scc1[v] != sid1) return;
+                if (std::find(intra_m.begin(), intra_m.end(), v) != intra_m.end()) return;
+                if (intra_m.size() + n_lams >= kMaxSplitOut) {
+                    ok = false;
+                    return;
+                }
+                intra_m.push_back(v);
+            };
+            if (auto sdit = sig_defining_classes_.find(sig); sdit != sig_defining_classes_.end()) {
+                for (const ParsedClass* def : sdit->second) consider_cls(def);
+            }
+            if (vk.scope_pkg.empty()) {
+                if (auto ldit = sig_indy_defaults_.find(sig); ldit != sig_indy_defaults_.end()) {
+                    for (const auto& [li, def_cls] : ldit->second) {
+                        (void)li;
+                        consider_cls(def_cls);
+                    }
+                }
+            }
+            if (!ok || (intra_m.empty() && n_lams == 0)) continue;
+            guarded_vdisp_[vi] = 0;
+            split_vdisp_[vi] = 1;
+            for (uint32_t v : intra_m) {
+                stack_guard_.insert(m_ptr[v]);
+                split_vdisp_targets_.insert(m_ptr[v]);
+            }
+            if (lams) {
+                for (const auto& [li, bi] : *lams) {
+                    split_vdisp_lambdas_.insert(split_lambda_key(li, bi));
+                }
+            }
+        }
+    }
+
+    // 4. Pass 2: Iterative Tarjan SCC on residual G' = G \ (guarded ∪ split).
     // Remaining cycles lie strictly inside methods + extra_cb nodes.
     auto is_removed = [&](uint32_t x) -> bool {
-        return x >= n_methods && x < n_methods + n_vdisp && guarded_vdisp_[x - n_methods] != 0;
+        if (x < n_methods || x >= n_methods + n_vdisp) return false;
+        uint32_t vi = x - n_methods;
+        return guarded_vdisp_[vi] != 0 || split_vdisp_[vi] != 0;
     };
     std::fill(dfn.begin(), dfn.end(), 0);
     std::fill(low.begin(), low.end(), 0);

@@ -746,7 +746,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
         }
 
         // Emit SAM method and bridges FIRST so hooks can reference them
-        auto emit_sam = [&](const std::string& fn, const std::string& call_desc) {
+        auto emit_sam = [&](const std::string& fn, const std::string& call_desc, size_t bridge_idx) {
             em.mark_defined_fn(fn);
             em.reset_regs();
             auto call_params = parse_method_param_descs(call_desc);
@@ -754,6 +754,8 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             auto inst_params = parse_method_param_descs(lam.instantiated_desc);
             auto impl_params = parse_method_param_descs(lam.impl_desc);
             bool impl_has_recv = (lam.impl_ref_kind == 5 || lam.impl_ref_kind == 7 || lam.impl_ref_kind == 9);
+            bool guard_sam = ctx.opts.unwind_frames && !ctx.open_world &&
+                             ctx.is_split_vdisp_lambda(li, bridge_idx);
 
             em.body() << "define " << (!ctx.open_world ? "hidden " : "")
                       << llvm_type_for_desc(call_ret) << " @" << fn
@@ -761,7 +763,17 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             for (size_t i = 0; i < call_params.size(); ++i) {
                 em.body() << ", " << llvm_type_for_desc(call_params[i]) << " %a" << i;
             }
-            em.body() << ") " << (!ctx.open_world ? "local_unnamed_addr " : "") << "uwtable {\nentry:\n";
+            em.body() << ") " << (!ctx.open_world ? "local_unnamed_addr " : "") << "uwtable"
+                      << (guard_sam ? " noinline" : "") << " {\nentry:\n";
+            if (guard_sam) {
+                em.decl_fn("llvm.stacksave.p0", "ptr", "", false, false, true);
+                em.decl_fn("mcjc_stack_check", "void", "ptr");
+                std::string sp_reg = em.next_reg();
+                em.body() << "  " << sp_reg << " = call ptr @llvm.stacksave.p0()\n"
+                          << "  call void @mcjc_stack_check(ptr " << sp_reg << ")\n";
+                ctx.stats.unwind_guards.fetch_add(1, std::memory_order_relaxed);
+                ctx.stats.unwind_noinline.fetch_add(1, std::memory_order_relaxed);
+            }
 
             std::vector<std::string> raw_regs;
             std::vector<std::string> raw_descs;
@@ -799,9 +811,9 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             else em.body() << "  ret " << llvm_type_for_desc(call_ret) << " " << res << "\n}\n\n";
         };
 
-        emit_sam(aot_lambda_sam_fn_name(lam.id, SIZE_MAX), lam.sam_desc);
+        emit_sam(aot_lambda_sam_fn_name(lam.id, SIZE_MAX), lam.sam_desc, SIZE_MAX);
         for (size_t bi = 0; bi < lam.bridges.size(); ++bi) {
-            emit_sam(aot_lambda_sam_fn_name(lam.id, bi), lam.bridges[bi].desc);
+            emit_sam(aot_lambda_sam_fn_name(lam.id, bi), lam.bridges[bi].desc, bi);
         }
 
         // Hook table for IndyLambda (supports direct hooks, Callable/PrivilegedAction, and
@@ -1086,15 +1098,17 @@ struct VdispCase {
     uint32_t attr_off = 0;
     bool attr_is_array = false;
     std::string anno_internal;
+    bool notail = false;
 };
 
 void emit_dispatch_tail(LlvmTuEmitter& em, const std::string& rty, const std::string& callee,
-                        const std::string& args) {
+                        const std::string& args, bool notail = false) {
+    const char* kind = notail ? "notail call " : "tail call ";
     if (rty == "void") {
-        em.body() << "  tail call void " << callee << "(" << args << ")\n  ret void\n";
+        em.body() << "  " << kind << "void " << callee << "(" << args << ")\n  ret void\n";
     } else {
         std::string rv = em.next_reg();
-        em.body() << "  " << rv << " = tail call " << rty << " " << callee << "(" << args << ")\n"
+        em.body() << "  " << rv << " = " << kind << rty << " " << callee << "(" << args << ")\n"
                   << "  ret " << rty << " " << rv << "\n";
     }
 }
@@ -1167,7 +1181,8 @@ void emit_dynamic_fallback(LlvmTuEmitter& em, const AotContext& ctx, const Scope
 // Only ordinary calls have a uniform ABI. Leave annotation proxy actions in
 // the switch, reached on either an out-of-range ID or a hole in the table.
 bool try_emit_flat_vtable(LlvmTuEmitter& em, const AotContext& ctx, size_t vi,
-                          const std::vector<VdispCase>& cases, const std::string& rty, const std::string& args) {
+                          const std::vector<VdispCase>& cases, const std::string& rty,
+                          const std::string& args, bool notail_call = false) {
     constexpr size_t kMinTargets = 4;
     if (!ctx.opts.flat_vtable || cases.size() < kMinTargets) return false;
     // Inherited implementations may cover many classes with one target.
@@ -1210,7 +1225,8 @@ bool try_emit_flat_vtable(LlvmTuEmitter& em, const AotContext& ctx, size_t vi,
               << "  %found = icmp ne ptr %target, null\n"
               << "  br i1 %found, label %flat_call, label %fallback" << em.cold_edge(false) << "\n"
               << "flat_call:\n";
-    emit_dispatch_tail(em, rty, "%target", args);
+    emit_dispatch_tail(em, rty, "%target", args, notail_call);
+    if (notail_call) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
     em.body() << "fallback:\n";
     return true;
 }
@@ -1232,6 +1248,8 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         em.reset_regs();
         const bool plugin = ctx.is_plugin();
         const bool guard_vd = ctx.is_guarded_vdisp(vi);
+        const bool split_vd = ctx.is_split_vdisp(vi);
+        if (split_vd) ctx.stats.unwind_split_vdisps.fetch_add(1, std::memory_order_relaxed);
         // Dispatchers are implementation-local wrappers and never exported.
         em.body() << "define hidden " << rty << " @" << vd_sym << "(ptr %self";
         for (size_t i = 0; i < params.size(); ++i) {
@@ -1306,7 +1324,8 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 if (!seen_cids.insert(cid).second) continue;
                 std::string fn = aot_fn_name(impl->name, vk.name, vk.desc);
                 em.decl_fn(fn, rty, param_sig);
-                cases.push_back({cid, "c_" + std::to_string(cid), fn, 0, 0, 0, false, ""});
+                bool nt = split_vd && ctx.is_split_vdisp_target(*impl, vk.name, vk.desc);
+                cases.push_back({cid, "c_" + std::to_string(cid), fn, 0, 0, 0, false, "", nt});
             }
         }
 
@@ -1317,7 +1336,8 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     if (!seen_cids.insert(lam.cls_id).second) continue;
                     std::string fn = aot_lambda_sam_fn_name(lam.id, bi);
                     em.decl_fn(fn, rty, param_sig);
-                    cases.push_back({lam.cls_id, "c_" + std::to_string(lam.cls_id), fn, 0, lam.id, 0, false, ""});
+                    bool nt = split_vd && ctx.is_split_vdisp_lambda(li, bi);
+                    cases.push_back({lam.cls_id, "c_" + std::to_string(lam.cls_id), fn, 0, lam.id, 0, false, "", nt});
                 }
             }
             if (auto ldit = ctx.sig_indy_defaults().find(sig_key); ldit != ctx.sig_indy_defaults().end()) {
@@ -1326,19 +1346,20 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     if (!seen_cids.insert(lam.cls_id).second) continue;
                     std::string fn = aot_fn_name(def_impl->name, vk.name, vk.desc);
                     em.decl_fn(fn, rty, param_sig);
-                    cases.push_back({lam.cls_id, "c_" + std::to_string(lam.cls_id), fn, 0, lam.id, 0, false, ""});
+                    bool nt = split_vd && ctx.is_split_vdisp_target(*def_impl, vk.name, vk.desc);
+                    cases.push_back({lam.cls_id, "c_" + std::to_string(lam.cls_id), fn, 0, lam.id, 0, false, "", nt});
                 }
             }
         }
 
-        if (!plugin && try_emit_flat_vtable(em, ctx, vi, cases, rty, call_args)) cases.clear();
+        if (!plugin && try_emit_flat_vtable(em, ctx, vi, cases, rty, call_args, split_vd)) cases.clear();
 
         if (vk.scope_pkg.empty()) {
             if (!ctx.anno_types().empty()) {
                 if (vk.name == "annotationType" && vk.desc == "()Ljava/lang/Class;") {
                     for (const auto& at : ctx.anno_types()) {
                         if (!seen_cids.insert(at.cls_id).second) continue;
-                        cases.push_back({at.cls_id, "c_" + std::to_string(at.cls_id), "", 1, at.id, 0, false, at.internal_name});
+                        cases.push_back({at.cls_id, "c_" + std::to_string(at.cls_id), "", 1, at.id, 0, false, at.internal_name, false});
                     }
                 } else if (auto ait = ctx.sig_anno_attrs().find(sig_key); ait != ctx.sig_anno_attrs().end()) {
                     for (const auto& [ati, ai] : ait->second) {
@@ -1347,7 +1368,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                         if (!seen_cids.insert(at.cls_id).second) continue;
                         uint32_t off = lay.anno_layout(at.id).attr_offsets[ai];
                         bool is_arr = !attr.ret_desc.empty() && attr.ret_desc[0] == '[';
-                        cases.push_back({at.cls_id, "c_" + std::to_string(at.cls_id), "", 2, at.id, off, is_arr, ""});
+                        cases.push_back({at.cls_id, "c_" + std::to_string(at.cls_id), "", 2, at.id, off, is_arr, "", false});
                     }
                 }
             }
@@ -1377,7 +1398,8 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         for (const auto& ci : cases) {
             em.body() << ci.label << ":\n";
             if (ci.kind == 0) {
-                emit_dispatch_tail(em, rty, "@" + ci.target_fn, call_args);
+                emit_dispatch_tail(em, rty, "@" + ci.target_fn, call_args, ci.notail);
+                if (ci.notail) ctx.stats.unwind_notail.fetch_add(1, std::memory_order_relaxed);
             } else if (ci.kind == 1) {
                 std::string tg = "g_anno_target_ci_" + std::to_string(ci.synthetic_id);
                 em.decl_global(tg, "ptr", false);

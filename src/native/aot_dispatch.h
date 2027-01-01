@@ -161,7 +161,7 @@ struct AotPassStats {
     std::atomic<size_t> nonnull_this{0}, alloc_returns{0}, cold_edges{0};
     std::atomic<size_t> frames_elided{0}, frames_lazy{0}, bitmap_sites{0}, flat_tables{0}, flat_bytes{0}, flat_capped{0};
     std::atomic<size_t> inline_arrays{0}, inline_divs{0}, inline_casts{0}, inline_instanceofs{0};
-    std::atomic<size_t> unwind_guards{0}, unwind_vdisp_guards{0}, unwind_notail{0}, unwind_noinline{0};
+    std::atomic<size_t> unwind_guards{0}, unwind_vdisp_guards{0}, unwind_split_vdisps{0}, unwind_notail{0}, unwind_noinline{0};
 };
 
 // Whole-program AOT analysis & dispatch context shared across aot_compiler, aot_dispatch, aot_indy, aot_llvm*.
@@ -192,6 +192,12 @@ public:
     bool is_stack_sensitive(const ParsedMethod& method) const { return stack_sensitive_.contains(&method); }
     bool is_guarded_vdisp(size_t vi) const { return vi < guarded_vdisp_.size() && guarded_vdisp_[vi] != 0; }
     bool is_guarded_vdisp(const std::string& scope_pkg, const std::string& name, const std::string& desc) const;
+    bool is_split_vdisp(size_t vi) const { return vi < split_vdisp_.size() && split_vdisp_[vi] != 0; }
+    bool is_split_vdisp_target(const ParsedMethod& method) const { return split_vdisp_targets_.contains(&method); }
+    bool is_split_vdisp_target(const ParsedClass& cls, std::string_view name, std::string_view desc) const;
+    bool is_split_vdisp_lambda(size_t li, size_t bi) const {
+        return split_vdisp_lambdas_.contains(split_lambda_key(li, bi));
+    }
     bool clinit_is_noop(const std::string& cls_name) const { return clinit_noop_.contains(cls_name); }
     bool clinit_covered_by(const ParsedClass& caller, const std::string& target_name) const;
     bool is_assertion_disabled_field(const std::string& owner, const std::string& name) const;
@@ -353,6 +359,12 @@ private:
     std::unordered_set<const ParsedMethod*> reflective_callers_;
     std::unordered_set<const ParsedMethod*> stack_sensitive_;
     std::vector<uint8_t> guarded_vdisp_;
+    std::vector<uint8_t> split_vdisp_;
+    std::unordered_set<const ParsedMethod*> split_vdisp_targets_;
+    std::unordered_set<uint64_t> split_vdisp_lambdas_;
+    static uint64_t split_lambda_key(size_t li, size_t bi) {
+        return (static_cast<uint64_t>(li) << 32) | (bi == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(bi));
+    }
     std::unordered_set<std::string> clinit_noop_;
     std::unordered_set<std::string> has_own_clinit_;
     std::unordered_set<std::string> assertion_disabled_fields_;
