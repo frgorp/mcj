@@ -1448,7 +1448,7 @@ public final class McjNosTurbineWorker {
         }
     }
 
-    private void serve(boolean stats) throws IOException {
+    private void serve(boolean stats, boolean autoTrim) throws IOException {
         InputStream rawIn = System.in;
         PrintStream rawOut = System.out;
         PrintStream rawErr = System.err;
@@ -1459,10 +1459,21 @@ public final class McjNosTurbineWorker {
         System.setIn(new ByteArrayInputStream(new byte[0]));
         System.setOut(new PrintStream(out, true, UTF_8));
         System.setErr(new PrintStream(err, true, UTF_8));
+        Runtime rt = autoTrim ? Runtime.getRuntime() : null;
+        long trimThresh = 0L;
+        long prevTot = 0L;
+        int jobsSinceTrim = 0;
+        if (rt != null) {
+            long cacheBudget = cacheEnabled ? Math.min(jarCache.limit, 1L << 30) * 2L : 0L;
+            long want = Math.max(256L << 20, cacheBudget);
+            trimThresh = Math.min(want, rt.maxMemory());
+            prevTot = rt.totalMemory();
+        }
 
         try {
             int first;
             while ((first = in.read()) != -1) {
+                long jobT0 = autoTrim ? System.nanoTime() : 0L;
                 int size = (first << 24) | (in.readUnsignedByte() << 16) | in.readUnsignedShort();
                 if (size < 0 || size > MAX_FRAME) throw new IOException("bad request length");
                 byte[] frame = new byte[size];
@@ -1507,6 +1518,21 @@ public final class McjNosTurbineWorker {
                 out.writeTo(wire);
                 err.writeTo(wire);
                 wire.flush();
+                if (rt != null) {
+                    frame = null;
+                    long curTot = rt.totalMemory();
+                    long jobNs = System.nanoTime() - jobT0;
+                    jobsSinceTrim++;
+                    if (curTot > trimThresh
+                            && (jobNs >= 150_000_000L
+                                || curTot > prevTot + (64L << 20)
+                                || (jobsSinceTrim >= 16 && rt.freeMemory() > (64L << 20)))) {
+                        System.gc();
+                        curTot = rt.totalMemory();
+                        jobsSinceTrim = 0;
+                    }
+                    prevTot = curTot;
+                }
             }
         } finally {
             System.setIn(rawIn);
@@ -1574,6 +1600,6 @@ public final class McjNosTurbineWorker {
         if (readyFile != null) {
             Files.write(readyFile, new byte[0]);
         }
-        worker.serve(stats);
+        worker.serve(stats, readyFile == null);
     }
 }
