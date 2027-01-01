@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -13,6 +14,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 bool mcj_monitor_is_held_by_current_thread(McjObj* obj);
 
@@ -1344,10 +1351,27 @@ static inline void exec_cpu_relax() noexcept {
 #endif
 }
 
+static inline void exec_lock(std::mutex& mu) {
+    if (mu.try_lock()) [[likely]] return;
+    for (int i = 0; i < 64; ++i) {
+        exec_cpu_relax();
+        if (mu.try_lock()) return;
+    }
+    mu.lock();
+}
+
 struct McjExecutorObj : McjObj {
-    static constexpr int32_t kMaxSpinners = 2;
+    static constexpr int32_t kMaxSpinners = 8;
     std::mutex mu;
+#if defined(__linux__) || defined(__ANDROID__)
+    // Single-word futex sequence avoids pthread_cond_t's internal lock & double-futex
+    // wakeup overhead on high-rate short-task fanouts.
+    std::atomic<uint32_t> wake_seq{0};
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) &&
+                  alignof(std::atomic<uint32_t>) == alignof(uint32_t));
+#else
     std::condition_variable cv;
+#endif
     std::condition_variable term_cv;
     std::deque<McjExecutorTask> tasks;
     std::vector<std::thread> workers;
@@ -1361,6 +1385,28 @@ struct McjExecutorObj : McjObj {
     std::atomic<size_t> pending_tasks{0};
     std::atomic<bool> shutdown_atomic{false};
 
+    void bump_wake_locked() noexcept {
+#if defined(__linux__) || defined(__ANDROID__)
+        wake_seq.fetch_add(1u, std::memory_order_release);
+#endif
+    }
+    void notify_one_unlocked() noexcept {
+#if defined(__linux__) || defined(__ANDROID__)
+        (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&wake_seq),
+                        FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+#else
+        cv.notify_one();
+#endif
+    }
+    void notify_all_unlocked() noexcept {
+#if defined(__linux__) || defined(__ANDROID__)
+        (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&wake_seq),
+                        FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+#else
+        cv.notify_all();
+#endif
+    }
+
     explicit McjExecutorObj(int32_t n)
         : McjObj(&MCJ_CLS_java_util_concurrent_ExecutorService), max_workers(n) {
         ensure_thread_gc_hook();
@@ -1371,8 +1417,9 @@ struct McjExecutorObj : McjObj {
             std::lock_guard<std::mutex> lk(mu);
             shutdown_flag = true;
             shutdown_atomic.store(true, std::memory_order_release);
+            bump_wake_locked();
         }
-        cv.notify_all();
+        notify_all_unlocked();
         for (auto& w : workers) {
             if (w.joinable()) w.detach();
         }
@@ -1463,7 +1510,7 @@ static void spawn_executor_worker(McjExecutorObj* ex) {
                            sp, sp + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                 }
                 if (sp < McjExecutorObj::kMaxSpinners) {
-                    for (int i = 0; i < 256; ++i) {
+                    for (int i = 0; i < 1024; ++i) {
                         if (ex->pending_tasks.load(std::memory_order_acquire) > 0 ||
                             ex->shutdown_atomic.load(std::memory_order_acquire)) {
                             break;
@@ -1474,10 +1521,21 @@ static void spawn_executor_worker(McjExecutorObj* ex) {
                 }
             }
             {
-                std::unique_lock<std::mutex> lk(ex->mu);
+                exec_lock(ex->mu);
+                std::unique_lock<std::mutex> lk(ex->mu, std::adopt_lock);
                 while (ex->tasks.empty() && !ex->shutdown_flag) {
                     ++ex->idle_workers;
+#if defined(__linux__) || defined(__ANDROID__)
+                    uint32_t seq = ex->wake_seq.load(std::memory_order_relaxed);
+                    std::mutex* mp = lk.release();
+                    mp->unlock();
+                    (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&ex->wake_seq),
+                                    FUTEX_WAIT_PRIVATE, seq, nullptr, nullptr, 0);
+                    exec_lock(*mp);
+                    lk = std::unique_lock<std::mutex>(*mp, std::adopt_lock);
+#else
                     ex->cv.wait(lk);
+#endif
                     --ex->idle_workers;
                     if (ex->pending_wakes > 0) --ex->pending_wakes;
                 }
@@ -1516,7 +1574,8 @@ static McjObj* enqueue_task(McjObj* self, McjObj* runnable, McjObj* callable, bo
     McjFutureObj* fut = make_future ? mcj_alloc<McjFutureObj>() : nullptr;
     bool wake = false;
     {
-        std::lock_guard<std::mutex> lk(ex->mu);
+        exec_lock(ex->mu);
+        std::lock_guard<std::mutex> lk(ex->mu, std::adopt_lock);
         if (ex->shutdown_flag) mcj_throw_ise("ExecutorService has been shut down");
         { McjGcDeferGuard _gd; ex->tasks.push_back(McjExecutorTask{runnable, callable, fut}); }
         size_t qsz = ex->tasks.size();
@@ -1529,10 +1588,11 @@ static McjObj* enqueue_task(McjObj* self, McjObj* runnable, McjObj* callable, bo
         if (ex->idle_workers > ex->pending_wakes &&
             static_cast<size_t>(spin + ex->pending_wakes) < qsz) {
             ++ex->pending_wakes;
+            ex->bump_wake_locked();
             wake = true;
         }
     }
-    if (wake) ex->cv.notify_one();
+    if (wake) ex->notify_one_unlocked();
     return fut;
 }
 
@@ -1564,8 +1624,9 @@ void rt_ExecutorService_shutdown(McjObj* self) {
             ex->term_cv.notify_all();
         }
         wake = (ex->idle_workers > 0);
+        if (wake) ex->bump_wake_locked();
     }
-    if (wake) ex->cv.notify_all();
+    if (wake) ex->notify_all_unlocked();
 }
 int32_t rt_ExecutorService_awaitTermination(McjObj* self, int64_t timeout, McjObj* unit) {
     auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
@@ -1830,17 +1891,20 @@ McjObj* rt_ExecutorService_shutdownNow(McjObj* self) {
     {
         std::lock_guard<std::mutex> lk(ex->mu);
         ex->shutdown_flag = true;
+        ex->shutdown_atomic.store(true, std::memory_order_release);
         while (!ex->tasks.empty()) {
             McjObj* r = ex->tasks.front().runnable;
             { McjGcDeferGuard _gd; ex->tasks.pop_front(); }
             if (r) rt_Collection_add(drained, r);
         }
+        ex->pending_tasks.store(0, std::memory_order_release);
         if (ex->active_workers == 0) {
             ex->terminated = true;
             ex->term_cv.notify_all();
         }
+        ex->bump_wake_locked();
     }
-    ex->cv.notify_all();
+    ex->notify_all_unlocked();
     return drained;
 }
 

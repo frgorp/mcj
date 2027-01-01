@@ -196,6 +196,52 @@ bool parse_c_int_or_char_literal(std::string_view sv, int64_t& out) {
     return true;
 }
 
+std::string emit_cached_str_literal(LlvmTuEmitter& em, const std::string& s, const std::string& unwind_lpad) {
+    // Thread-safe lazy cached string literal (atomic load fast path + register-before-publish).
+    std::string cs = em.intern_cstr(s);
+    std::string gid = std::to_string(em.next_tu_id());
+    std::string gsym = "@.sc." + gid;
+    em.add_module_global(gsym + " = internal global ptr null, align 8");
+    std::string v0 = em.next_reg(), ok = em.next_reg();
+    std::string bb_init = "sc_i_" + gid, bb_done = "sc_d_" + gid;
+    em.body() << "  " << v0 << " = load atomic ptr, ptr " << gsym << " acquire, align 8\n"
+              << "  " << ok << " = icmp ne ptr " << v0 << ", null\n"
+              << "  br i1 " << ok << ", label %" << bb_done << ", label %" << bb_init << em.cold_edge(false) << "\n"
+              << bb_init << ":\n";
+    em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
+    em.decl_fn("mcjc_register_static_root", "void", "ptr", false, false, true);
+    em.body() << "  call void @mcjc_register_static_root(ptr " << gsym << ")\n";
+    std::string v1 = llvm_emit_call(em, "ptr", "mcjc_str_literal",
+                                    "ptr " + cs + ", i64 " + std::to_string(s.size()), unwind_lpad);
+    std::string cx = em.next_reg();
+    em.body() << "  " << cx << " = cmpxchg ptr " << gsym << ", ptr null, ptr " << v1 << " acq_rel acquire\n"
+              << "  br label %" << bb_done << "\n"
+              << bb_done << ":\n";
+    std::string vf = em.next_reg();
+    em.body() << "  " << vf << " = load atomic ptr, ptr " << gsym << " acquire, align 8\n";
+    return vf;
+}
+
+std::string emit_new_subobj_call(LlvmTuEmitter& em, const std::string& ci,
+                                 int32_t base_kind, uint32_t total_size,
+                                 const std::string& unwind_lpad) {
+    if (base_kind == MCJ_BK_OBJ && total_size <= 128u) {
+        const char* fn =
+            (total_size <= 32u) ? "mcjc_new_obj_32" :
+            (total_size <= 48u) ? "mcjc_new_obj_48" :
+            (total_size <= 64u) ? "mcjc_new_obj_64" :
+            (total_size <= 80u) ? "mcjc_new_obj_80" :
+            (total_size <= 96u) ? "mcjc_new_obj_96" :
+            (total_size <= 112u) ? "mcjc_new_obj_112" : "mcjc_new_obj_128";
+        em.decl_fn(fn, "ptr", "ptr");
+        return llvm_emit_call(em, "ptr", fn, "ptr " + ci, unwind_lpad);
+    }
+    em.decl_fn("mcjc_new_subobj", "ptr", "ptr, i32, i64");
+    return llvm_emit_call(em, "ptr", "mcjc_new_subobj",
+                          "ptr " + ci + ", i32 " + std::to_string(base_kind) +
+                          ", i64 " + std::to_string(total_size), unwind_lpad);
+}
+
 void emit_throw_no_such_field(LlvmTuEmitter& em, const std::string& detail, const std::string& unwind_lpad) {
     em.decl_fn("mcj_new_NoSuchFieldError", "ptr", "");
     em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
@@ -733,7 +779,8 @@ std::string LlvmTuEmitter::finish() const {
         out << "declare ";
         // Only these helpers allocate a new object on every successful call.
         // Builtin factories may intern or cache their results.
-        if (ctx_.opts.ir_meta && (name == "mcjc_new_subobj" || name == "mcjc_new_prim_array" ||
+        if (ctx_.opts.ir_meta && (name == "mcjc_new_subobj" || name.starts_with("mcjc_new_obj_") ||
+                                 name == "mcjc_new_prim_array" ||
                                  name == "mcjc_new_obj_array" || name == "mcjc_multianewarray")) {
             out << "noalias nonnull ";
             ctx_.stats.alloc_returns.fetch_add(1, std::memory_order_relaxed);
@@ -990,19 +1037,13 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
             em.decl_fn(cln, "void", "");
             llvm_emit_call(em, "void", cln, "", unwind_lpad);
             std::string ci = llvm_emit_ci_ptr(em, ctx, owner, unwind_lpad);
-            em.decl_fn("mcjc_new_subobj", "ptr", "ptr, i32, i64");
-            obj_reg = llvm_emit_call(em, "ptr", "mcjc_new_subobj",
-                                     "ptr " + ci + ", i32 " + std::to_string(cl->base_kind) +
-                                     ", i64 " + std::to_string(cl->total_size), unwind_lpad);
+            obj_reg = emit_new_subobj_call(em, ci, cl->base_kind, cl->total_size, unwind_lpad);
         } else if (const auto* bc = ctx.find_builtin_class(owner); bc && !bc->alloc_fn.empty()) {
             em.decl_fn(bc->alloc_fn, "ptr", "");
             obj_reg = llvm_emit_call(em, "ptr", bc->alloc_fn, "", unwind_lpad);
         } else {
             std::string ci = llvm_emit_ci_ptr(em, ctx, owner, unwind_lpad);
-            em.decl_fn("mcjc_new_subobj", "ptr", "ptr, i32, i64");
-            obj_reg = llvm_emit_call(em, "ptr", "mcjc_new_subobj",
-                                     "ptr " + ci + ", i32 0, i64 " +
-                                     std::to_string(lay.target().base_user_offset[MCJ_BK_OBJ]), unwind_lpad);
+            obj_reg = emit_new_subobj_call(em, ci, MCJ_BK_OBJ, lay.target().base_user_offset[MCJ_BK_OBJ], unwind_lpad);
         }
         if (const ParsedClass* impl = ctx.find_class(owner)) {
             bool has_init = false;
@@ -1446,10 +1487,7 @@ bool emit_llvm_invokedynamic(LlvmTuEmitter& em, const AotContext& ctx, const Llv
     if (bm.owner == "java/lang/invoke/StringConcatFactory") {
         std::vector<std::string> part_regs;
         auto push_str_lit = [&](const std::string& s) {
-            std::string cs = em.intern_cstr(s);
-            em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
-            part_regs.push_back(llvm_emit_call(em, "ptr", "mcjc_str_literal",
-                                               "ptr " + cs + ", i64 " + std::to_string(s.size()), unwind_lpad));
+            part_regs.push_back(emit_cached_str_literal(em, s, unwind_lpad));
         };
 
         if (bm.name == "makeConcatWithConstants" && !bm.args.empty()) {
@@ -1505,9 +1543,7 @@ bool emit_llvm_invokedynamic(LlvmTuEmitter& em, const AotContext& ctx, const Llv
         }
 
         if (part_regs.empty()) {
-            std::string cs = em.intern_cstr("");
-            em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
-            std::string r = llvm_emit_call(em, "ptr", "mcjc_str_literal", "ptr " + cs + ", i64 0", unwind_lpad);
+            std::string r = emit_cached_str_literal(em, "", unwind_lpad);
             store_slot(em, "%S_" + std::to_string(base), "Ljava/lang/String;", r);
         } else {
             std::string buf = "%sc_parts_" + std::to_string(em.next_tu_id());
@@ -1584,10 +1620,7 @@ bool emit_llvm_invokedynamic(LlvmTuEmitter& em, const AotContext& ctx, const Llv
             if (auto dl = simple.rfind('$'); dl != std::string::npos) simple = simple.substr(dl + 1);
             std::vector<std::string> part_regs;
             auto push_lit = [&](const std::string& s) {
-                std::string cs = em.intern_cstr(s);
-                em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
-                part_regs.push_back(llvm_emit_call(em, "ptr", "mcjc_str_literal",
-                                                   "ptr " + cs + ", i64 " + std::to_string(s.size()), unwind_lpad));
+                part_regs.push_back(emit_cached_str_literal(em, s, unwind_lpad));
             };
             push_lit(simple + "[");
             for (size_t i = 0; i < comps.size(); ++i) {
@@ -1774,11 +1807,7 @@ bool emit_llvm_invokedynamic(LlvmTuEmitter& em, const AotContext& ctx, const Llv
                 em.body() << "  " << ok << " = icmp ne i32 " << m << ", 0\n"
                           << "  br i1 " << ok << ", label %" << bb_hit << ", label %" << bb_nxt << "\n";
             } else if (le.tag == 8) {
-                std::string sv = cls.cp_utf8(le.idx1);
-                std::string cs = em.intern_cstr(sv);
-                em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
-                std::string ls = llvm_emit_call(em, "ptr", "mcjc_str_literal",
-                                                "ptr " + cs + ", i64 " + std::to_string(sv.size()), unwind_lpad);
+                std::string ls = emit_cached_str_literal(em, cls.cp_utf8(le.idx1), unwind_lpad);
                 std::string eq;
                 if (bm.name == "enumSwitch") {
                     em.decl_fn("rt_Enum_name", "ptr", "ptr");
@@ -1847,10 +1876,7 @@ bool emit_llvm_invokedynamic(LlvmTuEmitter& em, const AotContext& ctx, const Llv
                                           << bb_en << ":\n";
                                 em.decl_fn("rt_Enum_name", "ptr", "ptr");
                                 std::string en = llvm_emit_call(em, "ptr", "rt_Enum_name", "ptr " + tgt, unwind_lpad);
-                                std::string cs = em.intern_cstr(enum_const);
-                                em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
-                                std::string ls = llvm_emit_call(em, "ptr", "mcjc_str_literal",
-                                                                "ptr " + cs + ", i64 " + std::to_string(enum_const.size()), unwind_lpad);
+                                std::string ls = emit_cached_str_literal(em, enum_const, unwind_lpad);
                                 em.decl_fn("rt_String_equals", "i32", "ptr, ptr");
                                 std::string eq = llvm_emit_call(em, "i32", "rt_String_equals",
                                                                 "ptr " + en + ", ptr " + ls, unwind_lpad);
@@ -2475,30 +2501,8 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                     } else if (e.tag == 4) {
                         store_slot(em, S(sp), "F", llvm_float_bits_const(static_cast<uint32_t>(e.raw_bits)));
                     } else if (e.tag == 8) {
-                        // Thread-safe lazy cached string literal (atomic load fast path + register-before-publish)
-                        std::string s = cls.cp_utf8(e.idx1);
-                        std::string cs = em.intern_cstr(s);
-                        std::string gid = std::to_string(em.next_tu_id());
-                        std::string gsym = "@.sc." + gid;
-                        em.add_module_global(gsym + " = internal global ptr null, align 8");
-                        std::string v0 = em.next_reg(), ok = em.next_reg();
-                        std::string bb_init = "sc_i_" + gid, bb_done = "sc_d_" + gid;
-                        em.body() << "  " << v0 << " = load atomic ptr, ptr " << gsym << " acquire, align 8\n"
-                                  << "  " << ok << " = icmp ne ptr " << v0 << ", null\n"
-                                  << "  br i1 " << ok << ", label %" << bb_done << ", label %" << bb_init << em.cold_edge(false) << "\n"
-                                  << bb_init << ":\n";
-                        em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
-                        em.decl_fn("mcjc_register_static_root", "void", "ptr", false, false, true);
-                        em.body() << "  call void @mcjc_register_static_root(ptr " << gsym << ")\n";
-                        std::string v1 = llvm_emit_call(em, "ptr", "mcjc_str_literal",
-                                                        "ptr " + cs + ", i64 " + std::to_string(s.size()), lp);
-                        std::string cx = em.next_reg();
-                        em.body() << "  " << cx << " = cmpxchg ptr " << gsym << ", ptr null, ptr " << v1 << " acq_rel acquire\n"
-                                  << "  br label %" << bb_done << "\n"
-                                  << bb_done << ":\n";
-                        std::string vf = em.next_reg();
-                        em.body() << "  " << vf << " = load atomic ptr, ptr " << gsym << " acquire, align 8\n";
-                        store_slot(em, S(sp), "Ljava/lang/String;", vf);
+                        store_slot(em, S(sp), "Ljava/lang/String;",
+                                   emit_cached_str_literal(em, cls.cp_utf8(e.idx1), lp));
                     } else if (e.tag == 7) {
                         std::string ci = llvm_emit_ci_ptr(em, ctx, cls.cp_utf8(e.idx1), lp);
                         em.decl_fn("mcjc_get_class_obj", "ptr", "ptr");
@@ -2933,9 +2937,13 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
                 std::string fo;
                 if (ctx.resolve_field(o, n, dc, true, fo)) {
-                    std::string cln = aot_clinit_name(fo);
-                    em.decl_fn(cln, "void", "");
-                    llvm_emit_call(em, "void", cln, "", lp);
+                    // Per JVMS §5.5, cls is already initialized (or being initialized on this
+                    // thread) before any instance method/<init> of cls executes.
+                    if (is_static || fo != cls.name) {
+                        std::string cln = aot_clinit_name(fo);
+                        em.decl_fn(cln, "void", "");
+                        llvm_emit_call(em, "void", cln, "", lp);
+                    }
                     std::string sf = aot_sfield_name(fo, n, dc);
                     std::string ty = llvm_type_for_desc(dc);
                     em.decl_global(sf, ty, false);
@@ -2956,9 +2964,13 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 int vsp = is_wide_desc(dc) ? (sp - 2) : (sp - 1);
                 std::string fo;
                 if (ctx.resolve_field(o, n, dc, true, fo)) {
-                    std::string cln = aot_clinit_name(fo);
-                    em.decl_fn(cln, "void", "");
-                    llvm_emit_call(em, "void", cln, "", lp);
+                    // Per JVMS §5.5, cls is already initialized (or being initialized on this
+                    // thread) before any instance method/<init> of cls executes.
+                    if (is_static || fo != cls.name) {
+                        std::string cln = aot_clinit_name(fo);
+                        em.decl_fn(cln, "void", "");
+                        llvm_emit_call(em, "void", cln, "", lp);
+                    }
                     std::string sf = aot_sfield_name(fo, n, dc);
                     std::string ty = llvm_type_for_desc(dc);
                     em.decl_global(sf, ty, false);
@@ -3038,23 +3050,19 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
                 std::string r;
                 if (const auto* cl = lay.find_class_layout(cn)) {
-                    std::string cln = aot_clinit_name(cn);
-                    em.decl_fn(cln, "void", "");
-                    llvm_emit_call(em, "void", cln, "", lp);
+                    if (is_static || cn != cls.name) {
+                        std::string cln = aot_clinit_name(cn);
+                        em.decl_fn(cln, "void", "");
+                        llvm_emit_call(em, "void", cln, "", lp);
+                    }
                     std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
-                    em.decl_fn("mcjc_new_subobj", "ptr", "ptr, i32, i64");
-                    r = llvm_emit_call(em, "ptr", "mcjc_new_subobj",
-                                       "ptr " + ci + ", i32 " + std::to_string(cl->base_kind) +
-                                       ", i64 " + std::to_string(cl->total_size), lp);
+                    r = emit_new_subobj_call(em, ci, cl->base_kind, cl->total_size, lp);
                 } else if (const auto* bc_spec = ctx.find_builtin_class(cn); bc_spec && !bc_spec->alloc_fn.empty()) {
                     em.decl_fn(bc_spec->alloc_fn, "ptr", "");
                     r = llvm_emit_call(em, "ptr", bc_spec->alloc_fn, "", lp);
                 } else {
                     std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
-                    em.decl_fn("mcjc_new_subobj", "ptr", "ptr, i32, i64");
-                    r = llvm_emit_call(em, "ptr", "mcjc_new_subobj",
-                                       "ptr " + ci + ", i32 0, i64 " +
-                                       std::to_string(lay.target().base_user_offset[MCJ_BK_OBJ]), lp);
+                    r = emit_new_subobj_call(em, ci, MCJ_BK_OBJ, lay.target().base_user_offset[MCJ_BK_OBJ], lp);
                 }
                 store_slot(em, S(sp), "Ljava/lang/Object;", r);
                 break;

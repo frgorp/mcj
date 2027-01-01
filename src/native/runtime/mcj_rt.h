@@ -839,7 +839,9 @@ struct [[maybe_unused]] McjGcKeep {
     }
     void* f = g_mcj_gc_tls.free_head[sc];
     if (f != nullptr) [[likely]] {
-        g_mcj_gc_tls.free_head[sc] = *reinterpret_cast<void**>(f);
+        void* next = *reinterpret_cast<void**>(f);
+        if (next != nullptr) __builtin_prefetch(next, 1, 1);
+        g_mcj_gc_tls.free_head[sc] = next;
         return f;
     }
     return mcj_gc_alloc_slow(size);
@@ -932,6 +934,20 @@ struct McjObj {
     virtual McjObj* j_get();
     virtual void mcj_trace(McjGcVisitor& v);
 };
+
+// Pure pointer-address mix for System.identityHashCode / IdentityHashMap.
+// Both --gc=stw (slab mark-sweep) and --gc=none (TLAB) are strictly non-moving,
+// so the address is immutable for the object's lifetime and hashing it directly
+// avoids cache-line loads/dirtying on identity-keyed map probes and rehashes.
+inline uint32_t mcj_identity_hash_ptr(const void* obj) noexcept {
+    if (!obj) return 0u;
+    uint64_t x = reinterpret_cast<uintptr_t>(obj);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    uint32_t h = static_cast<uint32_t>(x & 0x7fffffffULL);
+    return h ? h : 1u;
+}
 
 #if MCJ_GC_MODE != 0
 // Inline-tail array allocation for --gc=stw:
@@ -2923,6 +2939,13 @@ void mcjc_register_inherited_annotation(const McjClassInfo* ann_type);
 const void* mcjc_mcjobj_ptr_typeinfo();
 
 McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_size);
+McjObj* mcjc_new_obj_32(const McjClassInfo* ci);
+McjObj* mcjc_new_obj_48(const McjClassInfo* ci);
+McjObj* mcjc_new_obj_64(const McjClassInfo* ci);
+McjObj* mcjc_new_obj_80(const McjClassInfo* ci);
+McjObj* mcjc_new_obj_96(const McjClassInfo* ci);
+McjObj* mcjc_new_obj_112(const McjClassInfo* ci);
+McjObj* mcjc_new_obj_128(const McjClassInfo* ci);
 McjObj* mcjc_clone_subobj(const McjObj* src);
 
 void mcjc_frame_push(McjStackFrame* f, const McjMethodMeta* meta, const int32_t* pc);

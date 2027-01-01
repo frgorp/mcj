@@ -558,7 +558,7 @@ struct McjMapImpl {
         return shs;
     }
     bool try_get_identity_lockfree(McjObj* k, bool& found_out, McjObj*& val_out) const noexcept {
-        const uint32_t h = compute_flat_hash(k);
+        const uint32_t h = compute_identity_flat_hash(k);
         for (int attempt = 0; attempt < 4; ++attempt) {
             uint64_t s1 = __atomic_load_n(&flat_seq, __ATOMIC_ACQUIRE);
             if (s1 & 1u) { cpu_relax(); continue; }
@@ -583,8 +583,7 @@ struct McjMapImpl {
                 for (uint32_t probe = 0; probe < cap; ++probe) {
                     uint8_t st = __atomic_load_n(&tbl[idx].state, __ATOMIC_RELAXED);
                     if (st == 0u) break;
-                    if (st == 1u && __atomic_load_n(&tbl[idx].hash, __ATOMIC_RELAXED) == h &&
-                        __atomic_load_n(&tbl[idx].key, __ATOMIC_RELAXED) == k) {
+                    if (st == 1u && __atomic_load_n(&tbl[idx].key, __ATOMIC_RELAXED) == k) {
                         val = __atomic_load_n(&tbl[idx].val, __ATOMIC_RELAXED);
                         found = true;
                         break;
@@ -943,11 +942,16 @@ struct McjMapImpl {
     }
     inline bool empty() const noexcept { return size() == 0u; }
 
+    static inline uint32_t compute_identity_flat_hash(McjObj* k) noexcept {
+        if (!k) return 0u;
+        uint32_t h = mcj_identity_hash_ptr(k);
+        return h ^ (h >> 16);
+    }
+
     inline uint32_t compute_flat_hash(McjObj* k) const {
         if (!k) return 0u;
-        uint32_t h = (mode == MapMode::IDENTITY)
-                         ? static_cast<uint32_t>(rt_System_identityHashCode(k))
-                         : static_cast<uint32_t>(k->j_hashCode());
+        if (mode == MapMode::IDENTITY) return compute_identity_flat_hash(k);
+        uint32_t h = static_cast<uint32_t>(k->j_hashCode());
         return h ^ (h >> 16);
     }
 
@@ -1166,12 +1170,77 @@ struct McjMapImpl {
         return true;
     }
 
+    McjObj* put_identity(McjObj* k, McjObj* v, bool* existed, bool only_if_absent_or_null) {
+        const uint32_t h = compute_identity_flat_hash(k);
+        FlatSlot* tbl = flat_slots;
+        uint32_t cap = flat_cap;
+        if (cap == 0u) {
+            flat_rehash(8u);
+            tbl = flat_slots;
+            uint32_t dst = h & (flat_cap - 1u);
+            {
+                McjGcDeferGuard _gd;
+                SeqWriteGuard _sw(&flat_seq);
+                slot_store(tbl[dst], k, v, h, 1u);
+                ++flat_len;
+                ++flat_used;
+                ++mod_count;
+            }
+            if (existed) *existed = false;
+            return nullptr;
+        }
+        uint32_t mask = cap - 1u;
+        uint32_t idx = h & mask;
+        uint32_t first_tomb = cap;
+        for (uint32_t probe = 0; probe < cap; ++probe) {
+            uint8_t st = tbl[idx].state;
+            if (st == 0u) break;
+            if (st == 2u) {
+                if (first_tomb == cap) first_tomb = idx;
+            } else if (tbl[idx].key == k) {
+                McjObj* old = tbl[idx].val;
+                if (existed) *existed = true;
+                if (old == v || (only_if_absent_or_null && old != nullptr)) return old;
+                {
+                    McjGcDeferGuard _gd;
+                    SeqWriteGuard _sw(&flat_seq);
+                    __atomic_store_n(&tbl[idx].val, v, __ATOMIC_RELAXED);
+                }
+                return old;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        uint32_t dst = (first_tomb != cap) ? first_tomb : idx;
+        bool was_empty = (tbl[dst].state == 0u);
+        if (static_cast<uint64_t>(flat_len) * 4u >= static_cast<uint64_t>(cap) * 3u ||
+            (was_empty && static_cast<uint64_t>(flat_used + 1u) * 8u > static_cast<uint64_t>(cap) * 7u)) {
+            uint32_t next_cap = (flat_len * 2u < cap) ? cap : (cap << 1);
+            flat_rehash(next_cap);
+            tbl = flat_slots;
+            mask = flat_cap - 1u;
+            dst = h & mask;
+            while (tbl[dst].state == 1u) dst = (dst + 1u) & mask;
+            was_empty = true;
+        }
+        {
+            McjGcDeferGuard _gd;
+            SeqWriteGuard _sw(&flat_seq);
+            slot_store(tbl[dst], k, v, h, 1u);
+            ++flat_len;
+            if (was_empty) ++flat_used;
+            ++mod_count;
+        }
+        if (existed) *existed = false;
+        return nullptr;
+    }
+
     McjObj* put(McjObj* k, McjObj* v, bool* existed = nullptr, bool only_if_absent_or_null = false) {
         McjGcKeep _kk(k), _kv(v);
         if (unmodifiable) mcj_throw_uoe();
         if (!allow_null_key && !k) mcj_throw_npe();
         if (!allow_null_val && !v) mcj_throw_npe();
         if (is_sharded()) return sharded_put(k, v, existed, only_if_absent_or_null);
+        if (mode == MapMode::IDENTITY) return put_identity(k, v, existed, only_if_absent_or_null);
         if (is_flat()) {
             uint32_t h = compute_flat_hash(k);
             const bool ident = (mode == MapMode::IDENTITY);
@@ -3003,9 +3072,20 @@ int32_t rt_Collection_add(McjObj* self, McjObj* e) {
         McjObj* volatile _ks = s;
         McjObj* volatile _kb = s->backing;
         if (s->unmodifiable) mcj_throw_uoe();
-        std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
-        if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
-        int32_t res = (s->backing->impl->put(e, mcj_bool_true()) != nullptr) ? 0 : 1;
+        McjMapImpl* imp = s->backing->impl;
+        if (imp->mode == MapMode::IDENTITY && !imp->unmodifiable &&
+            (s->synchronized_ops || imp->synchronized_ops)) {
+            McjGcKeep _ke(e);
+            bool found = false;
+            McjObj* val = nullptr;
+            if (imp->try_get_identity_lockfree(e, found, val) && found && val != nullptr) {
+                (void)_ks; (void)_kb;
+                return 0;
+            }
+        }
+        std::unique_lock<std::recursive_mutex> lk(imp->mu, std::defer_lock);
+        if (s->synchronized_ops || imp->synchronized_ops) lk.lock();
+        int32_t res = (imp->put(e, mcj_bool_true()) != nullptr) ? 0 : 1;
         (void)_ks; (void)_kb;
         return res;
     }
@@ -3031,9 +3111,20 @@ int32_t rt_Collection_add(McjObj* self, McjObj* e) {
         McjObj* volatile _ks = s;
         McjObj* volatile _kb = s->backing;
         if (s->unmodifiable) mcj_throw_uoe();
-        std::unique_lock<std::recursive_mutex> lk(s->backing->impl->mu, std::defer_lock);
-        if (s->synchronized_ops || s->backing->impl->synchronized_ops) lk.lock();
-        int32_t res = (s->backing->impl->put(e, mcj_bool_true()) != nullptr) ? 0 : 1;
+        McjMapImpl* imp = s->backing->impl;
+        if (imp->mode == MapMode::IDENTITY && !imp->unmodifiable &&
+            (s->synchronized_ops || imp->synchronized_ops)) {
+            McjGcKeep _ke(e);
+            bool found = false;
+            McjObj* val = nullptr;
+            if (imp->try_get_identity_lockfree(e, found, val) && found && val != nullptr) {
+                (void)_ks; (void)_kb;
+                return 0;
+            }
+        }
+        std::unique_lock<std::recursive_mutex> lk(imp->mu, std::defer_lock);
+        if (s->synchronized_ops || imp->synchronized_ops) lk.lock();
+        int32_t res = (imp->put(e, mcj_bool_true()) != nullptr) ? 0 : 1;
         (void)_ks; (void)_kb;
         return res;
     }
@@ -4198,6 +4289,13 @@ McjObj* rt_Map_putIfAbsent(McjObj* self, McjObj* k, McjObj* v) {
         McjObj* cur = rt_Map_get(self, k);
         if (cur == nullptr) cur = rt_Map_put(self, k, v);
         return cur;
+    }
+    if (m->impl->mode == MapMode::IDENTITY && !m->impl->unmodifiable &&
+        m->impl->synchronized_ops && (m->impl->allow_null_val || v != nullptr)) {
+        McjGcKeep _km(m), _kk(k), _kv(v);
+        bool found = false;
+        McjObj* val = nullptr;
+        if (m->impl->try_get_identity_lockfree(k, found, val) && found && val != nullptr) return val;
     }
     MCJ_MAP_LOCK(m);
     return m->impl->put(k, v, nullptr, /*only_if_absent_or_null=*/true);
