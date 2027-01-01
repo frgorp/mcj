@@ -20,6 +20,7 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.util.ServiceLoader;
 public class Host {
+    public interface Injected {}
     static void show(ServiceLoader<Plugin> plugins) {
         for (Plugin p : plugins) System.out.println(p.value());
     }
@@ -39,6 +40,25 @@ public class Host {
         try {
             if (args[1].equals("services")) {
                 show(ServiceLoader.load(Plugin.class, urls));
+            } else if (args[1].equals("stream")) {
+                var plugins = ServiceLoader.load(Plugin.class, urls);
+                for (Class<?> c : plugins.stream().map(ServiceLoader.Provider::type).toList())
+                    System.out.println(c.getName());
+                for (Plugin p : plugins.stream().map(ServiceLoader.Provider::get).toList())
+                    System.out.println(p.value());
+                var injected = ServiceLoader.load(Injected.class, urls).stream()
+                        .map(ServiceLoader.Provider::type).findFirst().get();
+                var ctors = injected.getDeclaredConstructors();
+                if (ctors.length != 2) throw new AssertionError("missing constructor");
+                for (var ctor : ctors) {
+                    var parameter = ctor.getParameters()[0];
+                    if (parameter.getAnnotations().length != 0 || parameter.getAnnotation(Deprecated.class) != null)
+                        throw new AssertionError("unexpected annotations");
+                    if (parameter.getType() == String.class) {
+                        System.out.println(parameter.getName());
+                        System.out.println(ctor.newInstance("injected"));
+                    }
+                }
             } else if (args[1].equals("enumerate")) {
                 var resources = urls.getResources("META-INF/services/com.example.Plugin");
                 System.out.println(resources.hasMoreElements() && resources.nextElement() != null
@@ -77,7 +97,17 @@ public class $cls implements Plugin {
 }
 JAVA
 done
-javac --release 17 -cp "$t/host" -d "$t/a" "$t"/{Zebra,Alpha,Unregistered}.java
+cat >"$t/NeedsArgs.java" <<'JAVA'
+package com.example;
+public class NeedsArgs implements Host.Injected {
+    private final String s;
+    public NeedsArgs(String s) { this.s = s; }
+    public NeedsArgs(int n) { this.s = "unexpected"; }
+    public String toString() { return s; }
+}
+JAVA
+javac --release 17 -cp "$t/host" -d "$t/a" "$t"/{Zebra,Alpha,Unregistered,NeedsArgs}.java
+printf 'com.example.NeedsArgs\n' >"$t/a/META-INF/services/com.example.Host\$Injected"
 javac --release 17 -cp "$t/host" -d "$t/b" "$t/Middle.java"
 javac --release 17 -cp "$t/host" -d "$t/other" "$t/Other.java"
 # Deliberately non-alphabetical, with duplicates within and across JARs.
@@ -125,6 +155,7 @@ for app in "$t/app" "$t/minimal"; do
     check $'Zebra\nAlpha' "$app" "$t/moved-a.jar" services
     check true "$app" "$t/moved-a.jar" resource com.example.Zebra com.example.Middle
     check true "$app" "$t/moved-a.jar" enumerate
+    check $'com.example.Zebra\ncom.example.Alpha\nZebra\nAlpha\narg0\ninjected' "$app" "$t/moved-a.jar" stream
     check com.example.Middle "$app" "$t/moved-b.jar" load com.example.Middle
     check com.example.Zebra "$app" "$t/moved-a.jar" forName com.example.Zebra
 done
@@ -137,4 +168,36 @@ for op in load forName services; do
     fi
 done
 [[ ! -e $MCJ_PLUGIN_CACHE ]]
+# Minimal compiler module: no META-INF/services, only a Module.provides entry.
+# This tests discovery without pulling in unrelated host-JDK native methods.
+mkdir -p "$t/jdk/jmods" "$t/module/classes"
+cat >"$t/module-info.java" <<'JAVA'
+module jdk.compiler {
+    exports com.sun.tools.javac.platform;
+    provides com.sun.tools.javac.platform.PlatformProvider with com.sun.tools.javac.platform.JDKPlatformProvider;
+}
+JAVA
+cat >"$t/PlatformProvider.java" <<'JAVA'
+package com.sun.tools.javac.platform;
+public interface PlatformProvider {}
+JAVA
+cat >"$t/JDKPlatformProvider.java" <<'JAVA'
+package com.sun.tools.javac.platform;
+public class JDKPlatformProvider implements PlatformProvider {}
+JAVA
+cat >"$t/ModuleProbe.java" <<'JAVA'
+import java.util.ServiceLoader;
+import com.sun.tools.javac.platform.PlatformProvider;
+public class ModuleProbe {
+    public static void main(String[] args) {
+        for (PlatformProvider p : ServiceLoader.load(PlatformProvider.class))
+            System.out.println(p.getClass().getName());
+    }
+}
+JAVA
+javac --release 17 -d "$t/module/classes" "$t"/{module-info,PlatformProvider,JDKPlatformProvider}.java
+jar cf "$t/jdk/jmods/jdk.compiler.jmod" -C "$t/module" classes
+javac --release 8 -cp "$t/module/classes" -d "$t/consumer" "$t/ModuleProbe.java"
+"$mcj" aot -O1 -j8 --jdk-home "$t/jdk" --shake-methods --main ModuleProbe "$t/consumer" -o "$t/probe"
+check com.sun.tools.javac.platform.JDKPlatformProvider "$t/probe"
 echo 'PASS: sealed plugin services'

@@ -550,7 +550,8 @@ struct LoaderState {
         loaded_classes.push_back({std::move(pc), is_primary, /*from_jmod=*/false});
     }
 
-    void add_service_file(const std::string& resource_path, const std::vector<uint8_t>& bytes, BakeInput* bake) {
+    void add_service_file(const std::string& resource_path, const std::vector<uint8_t>& bytes,
+                          BakeInput* bake, bool from_module = false) {
         constexpr std::string_view kSvcPrefix = "META-INF/services/";
         if (!starts_with(resource_path, kSvcPrefix)) return;
         std::string svc_raw = resource_path.substr(kSvcPrefix.size());
@@ -585,7 +586,7 @@ struct LoaderState {
 
         // Sealed service records are part of the static registry even when
         // other resources are omitted. The system loader reads this merge.
-        if (opts.embed_resources || (bake && !extra.sealed_plugins.empty())) {
+        if (opts.embed_resources || ((bake || from_module) && !extra.sealed_plugins.empty())) {
             auto it = service_resource_idx.find(resource_path);
             if (it == service_resource_idx.end()) {
                 std::string merged;
@@ -604,6 +605,29 @@ struct LoaderState {
                     dst.push_back('\n');
                 }
             }
+        }
+    }
+
+    // The class reader skips Module attributes. Mirror jdk.compiler's four
+    // `provides` declarations (java.compiler declares none), but only publish
+    // a service once reached and only if this JDK ships its implementation.
+    // Use the same merged system registry as JARs, not a plugin URL scope.
+    void add_compiler_service(const std::string& service) {
+        static constexpr std::pair<const char*, const char*> providers[] = {
+            {"com/sun/tools/javac/platform/PlatformProvider", "com/sun/tools/javac/platform/JDKPlatformProvider"},
+            {"javax/tools/JavaCompiler", "com/sun/tools/javac/api/JavacTool"},
+            {"javax/tools/Tool", "com/sun/tools/javac/api/JavacTool"},
+            {"java/util/spi/ToolProvider", "com/sun/tools/javac/main/JavacToolProvider"},
+        };
+        for (const auto& [iface, impl] : providers) {
+            if (service != iface) continue;
+            auto it = jmod_index->classes.find(impl);
+            if (it == jmod_index->classes.end()) continue;
+            const auto& path = jmod_index->archive_paths[it->second.archive_idx];
+            if (fs::path(path).filename() != "jdk.compiler.jmod") continue;
+            std::string provider = slash_to_dot(impl);
+            add_service_file("META-INF/services/" + slash_to_dot(service),
+                             {provider.begin(), provider.end()}, nullptr, /*from_module=*/true);
         }
     }
 
@@ -996,6 +1020,7 @@ struct LoaderState {
         std::function<void(const std::string&)> mark;
         auto trigger_services = [&](const std::string& cls_name) {
             if (cls_name.empty() || !triggered_services.insert(cls_name).second) return;
+            if (jmod_index) add_compiler_service(cls_name);
             auto it = out.service_providers.find(cls_name);
             if (it != out.service_providers.end()) {
                 for (const auto& prov : it->second) mark(prov);
@@ -1874,20 +1899,20 @@ struct LoaderState {
         std::function<void(uint32_t, uint32_t)> mark_virtual_dispatch_id;
         std::function<void(uint32_t)> mark_all_methods_of_id;
 
+        auto mark_services = [&](const std::string& name) {
+            if (jmod_index) add_compiler_service(name);
+            auto it = out.service_providers.find(name);
+            if (it == out.service_providers.end()) return;
+            for (const auto& provider : it->second) {
+                mark_all_methods_of_id(resolve_or_load_node(provider));
+            }
+        };
+
         auto mark_class = [&](const std::string& name) {
             if (name.empty()) return;
             uint32_t id = resolve_or_load_node(name);
-            if (id != kInvalidId) {
-                mark_class_id(id);
-            } else {
-                auto sit = out.service_providers.find(name);
-                if (sit != out.service_providers.end()) {
-                    for (const auto& prov : sit->second) {
-                        uint32_t pid = find_node(prov);
-                        if (pid != kInvalidId) mark_all_methods_of_id(pid);
-                    }
-                }
-            }
+            if (id != kInvalidId) mark_class_id(id);
+            else mark_services(name);
         };
 
         auto mark_instantiated = [&](const std::string& name) {
@@ -1930,23 +1955,13 @@ struct LoaderState {
             if (cid == kInvalidId) return;
             if (jmod_index && !nodes[cid].pc) maybe_load_jmod_node(cid);
             const ParsedClass* pc = nodes[cid].pc;
-            if (!pc) {
-                // Even if service interface is a JDK type not in loaded_classes, check service_providers!
-                if (!nodes[cid].is_reachable) {
-                    nodes[cid].is_reachable = true;
-                    std::string cname = nodes[cid].name;
-                    auto sit = out.service_providers.find(cname);
-                    if (sit != out.service_providers.end()) {
-                        for (const auto& prov : sit->second) {
-                            uint32_t pid = find_node(prov);
-                            if (pid != kInvalidId) mark_all_methods_of_id(pid);
-                        }
-                    }
-                }
-                return;
-            }
             if (nodes[cid].is_reachable) return;
             nodes[cid].is_reachable = true;
+            if (!pc) {
+                // Built-in service interfaces need not have a parsed class.
+                mark_services(nodes[cid].name);
+                return;
+            }
             const bool is_jmod_cls = nodes[cid].from_jmod;
 
             uint32_t sup_id = nodes[cid].super_id;
@@ -2039,15 +2054,7 @@ struct LoaderState {
                 }
             }
 
-            // Trigger ServiceLoader providers for this class/interface
-            std::string cname = nodes[cid].name;
-            auto sit = out.service_providers.find(cname);
-            if (sit != out.service_providers.end()) {
-                for (const auto& prov : sit->second) {
-                    uint32_t pid = find_node(prov);
-                    if (pid != kInvalidId) mark_all_methods_of_id(pid);
-                }
-            }
+            mark_services(nodes[cid].name);
         };
 
         auto mark_resolved = [&](uint32_t start_id, uint32_t sid, ResolveKind kind, uint32_t decl_owner_id) {
@@ -2146,6 +2153,8 @@ struct LoaderState {
             }
         };
 
+        // Sealed providers can be instantiated by an injector. Keep every
+        // declared <init> overload, not just ServiceLoader's public ()V ctor.
         auto keep_baked = [&](const std::string& name) { mark_all_methods_of_id(find_node(name)); };
         bool cur_from_jmod = false;
         auto trace_method_handle = [&](const CpMethodHandle& mh) {

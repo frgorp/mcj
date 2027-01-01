@@ -10,6 +10,7 @@
 #include <map>
 #endif
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,6 +19,9 @@
 #include <vector>
 
 const McjClassInfo* mcj_find_class_info_exact(const char* name);
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
+bool mcj_plugin_services(McjObj* cl, const std::string& path, std::string& text);
+#endif
 #ifdef MCJ_PROXY
 McjTrampolineFn mcj_proxy_lookup(const McjClassInfo* ci, const char* name, const char* desc);
 #endif
@@ -837,15 +841,89 @@ McjObj* rt_ClassLoader_getResources(McjObj* self, McjObj* name_obj) {
     return rt_Iterable_iterator(urls);
 }
 
+namespace {
+// Iteration uses the existing instance cache. A stream must discover provider
+// *types* before construction: an injector may choose a non-default constructor.
+struct McjServiceDiscovery final : McjListBase {
+    McjObj *service, *loader, *instances = nullptr;
+    McjServiceDiscovery(McjObj* s, McjObj* cl)
+        : McjListBase(&MCJ_CLS_java_util_ServiceLoader), service(s), loader(cl) {}
+    McjObj* j_iterator() override {
+        McjGcKeep keep(this);
+        if (!instances) instances = rt_ServiceLoader_load_2(service, loader);
+        return rt_Iterable_iterator(instances);
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        McjListBase::mcj_trace(v);
+        v.visit(service); v.visit(loader); v.visit(instances);
+    }
+};
+
+struct McjServiceProvider final : McjObj {
+    const McjClassInfo* type;
+    explicit McjServiceProvider(const McjClassInfo* ci) : McjObj(&MCJ_CLS_java_util_ServiceLoader_Provider), type(ci) {}
+    McjObj* j_get() override {
+        auto* cls = mcj_get_class_obj(type);
+        McjGcKeep keep_cls(cls);
+        auto* ctor = rt_Class_getDeclaredConstructor(cls, nullptr);
+        McjGcKeep keep_ctor(ctor);
+        return rt_Constructor_newInstance(ctor, nullptr);
+    }
+};
+} // namespace
+
+McjObj* rt_ServiceLoader_discover_CL(McjObj* service, McjObj* loader) {
+    McjGcKeep keep_service(mcj_check_null(service)), keep_loader(loader);
+    return mcj_alloc<McjServiceDiscovery>(service, loader);
+}
+McjObj* rt_ServiceLoader_discover(McjObj* service) {
+    return rt_ServiceLoader_discover_CL(service, nullptr);
+}
 // A sealed executable has one flat service registry, not distinct JPMS layers.
 McjObj* rt_ServiceLoader_load_layer(McjObj* /*layer*/, McjObj* service) {
-    return rt_ServiceLoader_load_1(service);
+    return rt_ServiceLoader_discover(service);
 }
-
 McjObj* rt_ServiceLoader_findFirst(McjObj* self) {
+    auto* it = rt_Iterable_iterator(self);
+    McjGcKeep keep(it);
+    return rt_Optional_ofNullable(rt_Iterator_hasNext(it) ? rt_Iterator_next(it) : nullptr);
+}
+McjObj* rt_ServiceProvider_type(McjObj* self) {
+    return mcj_get_class_obj(static_cast<McjServiceProvider*>(mcj_check_null(self))->type);
+}
+McjObj* rt_ServiceLoader_stream(McjObj* self) {
     McjGcKeep keep(mcj_check_null(self));
-    const auto& items = static_cast<McjListBase*>(self)->items;
-    return rt_Optional_ofNullable(items.empty() ? nullptr : items.front());
+    auto* services = static_cast<McjServiceDiscovery*>(self);
+    std::string path = std::string("META-INF/services/") + as_ci(services->service)->dot_name;
+    std::string text;
+#if defined(MCJ_PLUGIN_HOST) || defined(MCJ_BAKED_PLUGINS)
+    if (!mcj_plugin_services(services->loader, path, text))
+#endif
+    {
+        auto& store = mcj_rt_internal::resource_store();
+        std::lock_guard<std::mutex> lk(store.mu);
+        auto it = store.entries.find(path);
+        if (it != store.entries.end() && it->second.second)
+            text.assign(reinterpret_cast<const char*>(it->second.first), it->second.second);
+    }
+    auto* providers = mcj_new_ArrayList();
+    McjGcKeep keep_providers(providers);
+    std::istringstream lines(text);
+    std::unordered_set<std::string> seen;
+    for (std::string name; std::getline(lines, name); ) {
+        if (auto end = name.find_first_of("#\r"); end != std::string::npos) name.resize(end);
+        auto first = name.find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+        name = name.substr(first, name.find_last_not_of(" \t") - first + 1);
+        if (!seen.insert(name).second) continue;
+        auto* cls = rt_Class_forName_ZCL(mcj_str_from_utf8(name), 0, services->loader);
+        if (rt_Class_isAssignableFrom(services->service, cls)) {
+            auto* provider = mcj_alloc<McjServiceProvider>(as_ci(cls));
+            McjGcKeep keep_provider(provider);
+            rt_Collection_add(providers, provider);
+        }
+    }
+    return rt_Collection_stream(providers);
 }
 
 McjObj* rt_ClassLoader_getResourceAsStream(McjObj* self, McjObj* name_obj) {
@@ -1995,6 +2073,44 @@ McjObj* rt_Constructor_getParameterTypes(McjObj* self) {
     for (size_t i = 0; i < params.size(); ++i) arr->elems[i] = params[i] ? mcj_get_class_obj(params[i]) : nullptr;
     return arr;
 }
+namespace {
+struct McjReflectParameter final : McjObj {
+    const McjClassInfo* type;
+    size_t index;
+    McjReflectParameter(const McjClassInfo* t, size_t i)
+        : McjObj(&MCJ_CLS_java_lang_reflect_Parameter), type(t), index(i) {}
+};
+} // namespace
+
+McjObj* rt_Executable_getParameters(McjObj* self) {
+    mcj_check_null(self);
+    auto* ctor = dynamic_cast<McjReflectCtorObj*>(self);
+    const auto* method = ctor ? ctor->info : static_cast<McjReflectMethodObj*>(self)->info;
+    std::vector<const McjClassInfo*> types;
+    const McjClassInfo* ret = nullptr;
+    parse_method_desc(method->desc, types, ret);
+    auto* params = mcj_new_obj_array(&MCJ_CLS_java_lang_reflect_Parameter, static_cast<int32_t>(types.size()));
+    McjGcKeep keep(params);
+    for (size_t i = 0; i < types.size(); ++i) params->elems[i] = mcj_alloc<McjReflectParameter>(types[i], i);
+    return params;
+}
+McjObj* rt_Parameter_getType(McjObj* self) {
+    return mcj_get_class_obj(static_cast<McjReflectParameter*>(mcj_check_null(self))->type);
+}
+// AOT method metadata currently carries descriptors but not parameter names or annotations.
+McjObj* rt_Parameter_getName(McjObj* self) {
+    return mcj_str_from_utf8("arg" + std::to_string(static_cast<McjReflectParameter*>(mcj_check_null(self))->index));
+}
+McjObj* rt_Parameter_getAnnotations(McjObj* self) {
+    mcj_check_null(self);
+    return mcj_new_obj_array(&MCJ_CLS_java_lang_annotation_Annotation, 0);
+}
+McjObj* rt_Parameter_getAnnotation(McjObj* self, McjObj* annotation) {
+    mcj_check_null(self);
+    mcj_check_null(annotation);
+    return nullptr;
+}
+
 McjObj* rt_Constructor_getDeclaringClass(McjObj* self) {
     return mcj_get_class_obj(static_cast<McjReflectCtorObj*>(mcj_check_null(self))->owner);
 }
