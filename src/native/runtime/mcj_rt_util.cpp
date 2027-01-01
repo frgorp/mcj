@@ -4040,6 +4040,7 @@ int32_t rt_Collection_addAll(McjObj* self, McjObj* col) {
     }
     // Snapshot into a GC-traced list to safely handle list.addAll(list)
     auto* snap = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    McjGcKeep _ksnap(snap);
     McjObj* it = col->j_iterator();
     while (it->j_hasNext()) { McjObj* e = it->j_next(); McjGcDeferGuard _gd; snap->items.push_back(e); }
     bool modified = false;
@@ -4262,6 +4263,7 @@ McjObj* rt_Collection_toArray_T(McjObj* self, McjObj* arr_obj) {
     mcj_check_null(self);
     auto* target = static_cast<McjObjArray*>(mcj_check_null(arr_obj));
     auto* snap = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    McjGcKeep _ksnap(snap);
     McjObj* it = self->j_iterator();
     while (it->j_hasNext()) {
         McjObj* e = it->j_next();
@@ -4372,6 +4374,7 @@ int32_t rt_List_addAll_I(McjObj* self, int32_t idx, McjObj* col) {
     mcj_check_null(self);
     mcj_check_null(col);
     auto* snap = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    McjGcKeep _ksnap(snap);
     McjObj* it = col->j_iterator();
     while (it->j_hasNext()) { McjObj* e = it->j_next(); McjGcDeferGuard _gd; snap->items.push_back(e); }
     auto* l = as_concrete_list(self);
@@ -4381,7 +4384,6 @@ int32_t rt_List_addAll_I(McjObj* self, int32_t idx, McjObj* col) {
         }
         if (auto li_fn = find_seq_list_iter(self)) {
             try {
-                McjGcKeep _ksnap(snap);
                 McjSlot a[1]; a[0].i = idx;
                 McjObj* lit = mcj_check_null(li_fn(self, a, 1).r);
                 McjGcKeep _klit(lit);
@@ -4658,6 +4660,7 @@ McjObj* rt_Set_of_2(McjObj* a, McjObj* b) { return make_unmod_set({a, b}); }
 McjObj* rt_Set_of_3(McjObj* a, McjObj* b, McjObj* c) { return make_unmod_set({a, b, c}); }
 McjObj* rt_Set_of_arr(McjObj* arr_obj) {
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(arr_obj));
+    McjGcKeep _karr(arr);
     auto* s = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_HashSet);
     for (McjObj* e : arr->elems) {
         mcj_check_null(e);
@@ -6207,6 +6210,7 @@ int32_t rt_Collections_disjoint(McjObj* c1, McjObj* c2) {
 int32_t rt_Collections_addAll(McjObj* col, McjObj* elems) {
     mcj_check_null(col);
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(elems));
+    McjGcKeep _karr(arr);
     bool mod = false;
     for (McjObj* e : arr->elems) if (rt_Collection_add(col, e)) mod = true;
     return mod ? 1 : 0;
@@ -8320,6 +8324,7 @@ struct McjStreamObj : McjObj {
     McjObj* j_iterator() override { return mcj_alloc<McjVecIterator>(data); }
     void j_close() override {
         auto* tmp = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+        McjGcKeep _ktmp(tmp);
         {
             McjGcDeferGuard _gd;
             tmp->items = std::move(close_handlers);
@@ -9894,6 +9899,7 @@ McjObj* rt_List_toArray_Fn(McjObj* self, McjObj* gen) {
     mcj_check_null(self);
     mcj_check_null(gen);
     auto* snap = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+    McjGcKeep _ksnap(snap);
     McjObj* it = self->j_iterator();
     while (it->j_hasNext()) { McjObj* e = it->j_next(); McjGcDeferGuard _gd; snap->items.push_back(e); }
     int32_t n = static_cast<int32_t>(snap->items.size());

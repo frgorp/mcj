@@ -2025,6 +2025,167 @@ void test_phase_b3_gc() {
 #endif
     // Primary arena is never munmapped.
     CHECK(mcj_gc_arena_count() >= 1);
+
+    // Regression: keep temporary McjListBase snapshots and medium malloc-backed McjObjArrays
+    // pinned across GC-triggering callbacks inside collection/stream/array loops.
+    {
+        auto gc_and_churn = []() {
+            mcj_gc_collect();
+            void* bufs[32];
+            for (int i = 0; i < 32; ++i) {
+                size_t sz = (i < 16) ? 256u : 16384u;
+                bufs[i] = std::malloc(sz);
+                if (bufs[i]) std::memset(bufs[i], 0x5a, sz);
+            }
+            for (int i = 0; i < 32; ++i) std::free(bufs[i]);
+        };
+        constexpr int kSnapN = 32; // > McjListVec inline cap (4) -> calloc buffer
+        McjObj* src_map = mcj_new_LinkedHashMap();
+        rt_Map_init(src_map);
+        for (int i = 0; i < kSnapN; ++i) {
+            rt_Map_put(src_map, mcj_str_from_utf8("k" + std::to_string(i)), mcj_bool_true());
+        }
+        McjGcKeep _ksrc(src_map);
+
+        struct GcTriggerCol : McjObj {
+            McjObj* seen = nullptr;
+            int count = 0;
+            bool trigger = true;
+            void (*churn)() = nullptr;
+            GcTriggerCol(const McjClassInfo* ci, McjObj* s, void (*fn)())
+                : McjObj(ci), seen(s), churn(fn) {}
+            void mcj_trace(McjGcVisitor& v) override { v.visit(seen); }
+        };
+        static const McjMethodInfo gc_col_methods[] = {
+            {"add", "(Ljava/lang/Object;)Z", MCJ_ACC_PUBLIC,
+             [](McjObj* self, const McjSlot* a, int32_t) -> McjSlot {
+                 auto* c = static_cast<GcTriggerCol*>(self);
+                 McjGcKeep _ks(c), _ke(a[0].r);
+                 rt_Collection_add(c->seen, a[0].r);
+                 if (c->trigger && c->count == 0) c->churn();
+                 ++c->count;
+                 McjSlot r{}; r.i = 1; return r;
+             }},
+        };
+        static const McjClassInfo gc_col_ci = {
+            MCJ_CID_USER_BASE + 9951, "GcTriggerCol", "GcTriggerCol", MCJ_ACC_PUBLIC,
+            &MCJ_CLS_java_util_AbstractSet, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+            sizeof(GcTriggerCol), nullptr, nullptr, nullptr, 0, gc_col_methods, 1, nullptr, nullptr
+        };
+        static const McjMethodInfo gc_list_methods[] = {
+            {"add", "(ILjava/lang/Object;)V", MCJ_ACC_PUBLIC,
+             [](McjObj* self, const McjSlot* a, int32_t) -> McjSlot {
+                 auto* c = static_cast<GcTriggerCol*>(self);
+                 McjGcKeep _ks(c), _ke(a[1].r);
+                 rt_Collection_add(c->seen, a[1].r);
+                 if (c->trigger && c->count == 0) c->churn();
+                 ++c->count;
+                 return McjSlot{};
+             }},
+        };
+        static const McjClassInfo gc_list_ci = {
+            MCJ_CID_USER_BASE + 9952, "GcTriggerList", "GcTriggerList", MCJ_ACC_PUBLIC,
+            &MCJ_CLS_java_util_AbstractList, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+            sizeof(GcTriggerCol), nullptr, nullptr, nullptr, 0, gc_list_methods, 1, nullptr, nullptr
+        };
+
+        auto check_keys = [&](McjObj* list) {
+            CHECK(rt_Collection_size(list) == kSnapN);
+            for (int i = 0; i < kSnapN; ++i) {
+                CHECK_EQ_STR(rt_List_get(list, i), "k" + std::to_string(i));
+            }
+        };
+
+        // rt_Collection_addAll fallback snapshot loop (Map.keySet is non-builtin set)
+        McjObj* seen1 = mcj_new_ArrayList(); rt_List_init(seen1);
+        auto* dst1 = mcj_alloc<GcTriggerCol>(&gc_col_ci, seen1, gc_and_churn);
+        CHECK(rt_Collection_addAll(dst1, rt_Map_keySet(src_map)) == 1);
+        check_keys(seen1);
+
+        // rt_List_addAll_I fallback snapshot loop (no listIterator/addAll override)
+        McjObj* seen2 = mcj_new_ArrayList(); rt_List_init(seen2);
+        auto* dst2 = mcj_alloc<GcTriggerCol>(&gc_list_ci, seen2, gc_and_churn);
+        CHECK(rt_List_addAll_I(dst2, 0, rt_Map_keySet(src_map)) == 1);
+        check_keys(seen2);
+
+        // rt_Collection_toArray_T / rt_List_toArray_Fn snapshot loops
+        struct GcArrGen : McjObj {
+            void (*churn)();
+            explicit GcArrGen(void (*fn)()) : McjObj(&MCJ_CLS_java_lang_Object), churn(fn) {}
+            McjObj* j_apply(McjObj* arg) override {
+                churn();
+                return mcj_new_obj_array(&MCJ_CLS_java_lang_Object, rt_Number_intValue(arg));
+            }
+        };
+        auto* small_arr = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, 0);
+        auto* to_a1 = static_cast<McjObjArray*>(rt_Collection_toArray_T(rt_Map_keySet(src_map), small_arr));
+        CHECK(to_a1->length == kSnapN);
+        for (int i = 0; i < kSnapN; ++i) CHECK_EQ_STR(to_a1->elems[static_cast<size_t>(i)], "k" + std::to_string(i));
+        auto* to_a2 = static_cast<McjObjArray*>(rt_List_toArray_Fn(rt_Map_keySet(src_map), mcj_alloc<GcArrGen>(gc_and_churn)));
+        CHECK(to_a2->length == kSnapN);
+        for (int i = 0; i < kSnapN; ++i) CHECK_EQ_STR(to_a2->elems[static_cast<size_t>(i)], "k" + std::to_string(i));
+
+        // McjStreamObj::j_close snapshot loop
+        struct GcCloseRun : McjObj {
+            int idx;
+            int* ran;
+            void (*churn)();
+            GcCloseRun(int i, int* r, void (*fn)())
+                : McjObj(&MCJ_CLS_java_lang_Object), idx(i), ran(r), churn(fn) {}
+            void j_run() override {
+                if (idx == 0) churn();
+                ++(*ran);
+            }
+        };
+        int close_ran = 0;
+        McjObj* st = rt_Stream_empty();
+        for (int i = 0; i < kSnapN; ++i) {
+            st = rt_Stream_onClose(st, mcj_alloc<GcCloseRun>(i, &close_ran, gc_and_churn));
+        }
+        rt_Stream_close(st);
+        CHECK(close_ran == kSnapN);
+
+        // Medium malloc-backed McjObjArray (2048 elems = 16 KiB) returned without caller pin
+        constexpr int kMedN = 2048;
+        struct GcHashElem : McjObj {
+            int id;
+            void (*churn)();
+            GcHashElem(int i, void (*fn)()) : McjObj(&MCJ_CLS_java_lang_Object), id(i), churn(fn) {}
+            int32_t j_hashCode() override {
+                if (id == 0 && churn) churn();
+                return id * 31 + 7;
+            }
+            bool j_equals(McjObj* o) override { return o == this; }
+        };
+        struct MedMaker {
+            [[gnu::noinline]] static McjObj* make_strings(int n) {
+                auto* a = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, n);
+                McjGcKeep _ka(a);
+                for (int i = 0; i < n; ++i) a->elems[static_cast<size_t>(i)] = mcj_str_from_utf8("m" + std::to_string(i));
+                return a;
+            }
+            [[gnu::noinline]] static McjObj* make_hash_elems(int n, void (*fn)()) {
+                auto* a = mcj_new_obj_array(&MCJ_CLS_java_lang_Object, n);
+                McjGcKeep _ka(a);
+                for (int i = 0; i < n; ++i) a->elems[static_cast<size_t>(i)] = mcj_alloc<GcHashElem>(i, fn);
+                return a;
+            }
+        };
+        McjObj* seen3 = mcj_new_ArrayList(); rt_List_init(seen3);
+        auto* dst3 = mcj_alloc<GcTriggerCol>(&gc_col_ci, seen3, gc_and_churn);
+        CHECK(rt_Collections_addAll(dst3, MedMaker::make_strings(kMedN)) == 1);
+        CHECK(rt_Collection_size(seen3) == kMedN);
+        CHECK_EQ_STR(rt_List_get(seen3, 0), "m0");
+        CHECK_EQ_STR(rt_List_get(seen3, kMedN - 1), "m2047");
+
+        McjObj* set_med = rt_Set_of_arr(MedMaker::make_hash_elems(kMedN, gc_and_churn));
+        CHECK(rt_Collection_size(set_med) == kMedN);
+
+        int32_t expected_hc = 1;
+        for (int i = 0; i < kMedN; ++i) expected_hc = static_cast<int32_t>(31u * static_cast<uint32_t>(expected_hc) + static_cast<uint32_t>(i * 31 + 7));
+        CHECK(rt_Arrays_hashCode_Obj(MedMaker::make_hash_elems(kMedN, gc_and_churn)) == expected_hc);
+        CHECK(rt_Arrays_deepHashCode(MedMaker::make_hash_elems(kMedN, gc_and_churn)) == expected_hc);
+    }
 #else
     CHECK(mcj_gc_arena_count() == 0);
     CHECK(mcj_gc_cycle_count() == 0);

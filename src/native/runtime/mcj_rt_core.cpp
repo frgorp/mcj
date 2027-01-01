@@ -495,6 +495,9 @@ struct alignas(64) GcSlab {
     uint16_t live_count;
     uint8_t size_class;
     uint8_t state;
+    inline uint8_t load_state_relaxed() const noexcept { return __atomic_load_n(&state, __ATOMIC_RELAXED); }
+    inline uint8_t load_state_acquire() const noexcept { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
+    inline void store_state_release(uint8_t st) noexcept { __atomic_store_n(&state, st, __ATOMIC_RELEASE); }
     uint64_t alloc_bits[kSlabBitmapWords];
     uint64_t mark_bits[kSlabBitmapWords];
     uint64_t dtor_bits[kSlabBitmapWords];
@@ -571,7 +574,7 @@ struct GcRadixMap {
         uint64_t* leaf = __atomic_load_n(&l1[i1], __ATOMIC_ACQUIRE);
         if (!leaf) return false;
         size_t slab_idx = static_cast<size_t>((addr >> 16) & 0xFFFFu);
-        return ((leaf[slab_idx >> 6] >> (slab_idx & 63u)) & 1u) != 0;
+        return ((__atomic_load_n(&leaf[slab_idx >> 6], __ATOMIC_ACQUIRE) >> (slab_idx & 63u)) & 1u) != 0;
     }
 
     inline bool test_stw(uintptr_t addr) const noexcept {
@@ -580,7 +583,7 @@ struct GcRadixMap {
         const uint64_t* leaf = l1[i1];
         if (!leaf) return false;
         size_t slab_idx = static_cast<size_t>((addr >> 16) & 0xFFFFu);
-        return ((leaf[slab_idx >> 6] >> (slab_idx & 63u)) & 1u) != 0;
+        return ((__atomic_load_n(&leaf[slab_idx >> 6], __ATOMIC_RELAXED) >> (slab_idx & 63u)) & 1u) != 0;
     }
 
     void set(uintptr_t addr) {
@@ -919,10 +922,10 @@ void gc_flush_slot_locked(GcGlobal& g, GcThreadSlot* slot, bool to_lists) {
         slot->cur_slab[sc] = nullptr;
         if (to_lists) {
             if (s->bump_idx < s->capacity || s->free_head != nullptr || s->free_list_dirty != 0) {
-                s->state = SLAB_PARTIAL;
+                s->store_state_release(SLAB_PARTIAL);
                 g.partial_slabs[sc].push_front(s);
             } else {
-                s->state = SLAB_FULL;
+                s->store_state_release(SLAB_FULL);
                 g.full_slabs.push_front(s);
             }
         }
@@ -985,11 +988,11 @@ void gc_init_slab_for_class(GcSlab* s, uint32_t sc) noexcept {
     s->free_list_dirty = 0;
     s->size_class = static_cast<uint8_t>(sc);
     s->free_head = nullptr;
-    s->state = SLAB_ACTIVE;
     std::memset(s->alloc_bits, 0, sizeof(s->alloc_bits));
     std::memset(s->mark_bits, 0, sizeof(s->mark_bits));
     std::memset(s->dtor_bits, 0, sizeof(s->dtor_bits));
     std::memset(s->drain_bits, 0, sizeof(s->drain_bits));
+    s->store_state_release(SLAB_ACTIVE);
 }
 
 GcSlab* gc_carve_virgin_slab_locked(GcGlobal& g) {
@@ -1095,7 +1098,8 @@ struct MarkVisitor : McjGcVisitor {
         if ((w & 7u) != 0) return;
         if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
             auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
-            if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+            uint8_t st = s->load_state_relaxed();
+            if (s->magic == kSlabMagic && st != SLAB_FREE && st != SLAB_DRAINING) {
                 uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
                 if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
                     uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
@@ -1131,7 +1135,8 @@ struct MarkVisitor : McjGcVisitor {
         // keeps &obj->field (e.g. `add $0x20, %rax; jmp mcj_alloc`) and drops `obj`.
         if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
             auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
-            if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+            uint8_t st = s->load_state_relaxed();
+            if (s->magic == kSlabMagic && st != SLAB_FREE && st != SLAB_DRAINING) {
                 uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
                 if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
                     uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
@@ -1265,7 +1270,8 @@ struct ParMarkVisitor : McjGcVisitor {
         if ((w & 7u) != 0) return;
         if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
             auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
-            if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+            uint8_t st = s->load_state_relaxed();
+            if (s->magic == kSlabMagic && st != SLAB_FREE && st != SLAB_DRAINING) {
                 uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
                 if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
                     uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
@@ -1300,7 +1306,8 @@ struct ParMarkVisitor : McjGcVisitor {
     inline void visit_conservative(uintptr_t w) {
         if (w >= heap_lo && w < heap_hi && g.radix.test_stw(w)) {
             auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
-            if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+            uint8_t st = s->load_state_relaxed();
+            if (s->magic == kSlabMagic && st != SLAB_FREE && st != SLAB_DRAINING) {
                 uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
                 if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
                     uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
@@ -1843,7 +1850,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
             }
             size_t marked_bytes = 0;
             for (GcSlab* s = g.all_slabs; s; s = s->all_next) {
-                if (s->state == SLAB_FREE) continue;
+                if (s->load_state_relaxed() == SLAB_FREE) continue;
                 uint32_t words = (s->bump_idx + 63u) >> 6;
                 uint32_t live = 0;
                 for (uint32_t wi = 0; wi < words; ++wi) {
@@ -1910,7 +1917,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
 
     size_t live_bytes = 0;
     for (GcSlab* s = g.all_slabs; s; s = s->all_next) {
-        if (s->state == SLAB_FREE) continue;
+        if (s->load_state_relaxed() == SLAB_FREE) continue;
         s->list_prev = nullptr;
         s->list_next = nullptr;
         uint32_t words = (s->bump_idx + 63u) >> 6;
@@ -1946,13 +1953,13 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         live_bytes += static_cast<size_t>(live) * ss;
         if (draining > 0) {
             s->draining_count = draining;
-            s->state = SLAB_DRAINING;
+            s->store_state_release(SLAB_DRAINING);
             g.draining_slabs.push_front(s);
         } else if (live == 0) {
             s->bump_idx = 0;
             s->free_head = nullptr;
             s->free_list_dirty = 0;
-            s->state = SLAB_FREE;
+            s->store_state_release(SLAB_FREE);
             g.free_slabs.push_front(s);
             if (s->arena) ++s->arena->free_count;
         } else if (live < s->capacity) {
@@ -1960,12 +1967,12 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
                 s->free_head = nullptr;
                 s->free_list_dirty = 1;
             }
-            s->state = SLAB_PARTIAL;
+            s->store_state_release(SLAB_PARTIAL);
             g.partial_slabs[s->size_class].push_front(s);
         } else {
             s->free_head = nullptr;
             s->free_list_dirty = 0;
-            s->state = SLAB_FULL;
+            s->store_state_release(SLAB_FULL);
             g.full_slabs.push_front(s);
         }
     }
@@ -2056,13 +2063,13 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
             s->bump_idx = 0;
             s->free_head = nullptr;
             s->free_list_dirty = 0;
-            s->state = SLAB_FREE;
+            s->store_state_release(SLAB_FREE);
             g.free_slabs.push_front(s);
             if (s->arena) ++s->arena->free_count;
         } else {
             s->free_head = nullptr;
             s->free_list_dirty = 1;
-            s->state = SLAB_PARTIAL;
+            s->store_state_release(SLAB_PARTIAL);
             g.partial_slabs[s->size_class].push_front(s);
         }
     };
@@ -2079,7 +2086,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle) {
         std::lock_guard<std::mutex> hlk(g.heap_mu);
         for (size_t ri = 0; ri < ready_cnt; ++ri) {
             GcSlab* rs = ready_slabs[ri];
-            if (rs->state == SLAB_DRAINING) {
+            if (rs->load_state_relaxed() == SLAB_DRAINING) {
                 g.draining_slabs.remove(rs);
                 recycle_drained_slab_locked(rs);
             }
@@ -2268,7 +2275,8 @@ bool gc_is_live(McjObj* obj) {
     uintptr_t w = reinterpret_cast<uintptr_t>(obj);
     if (g.radix.test(w)) {
         auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
-        if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->state != SLAB_DRAINING) {
+        uint8_t st = s->load_state_acquire();
+        if (s->magic == kSlabMagic && st != SLAB_FREE && st != SLAB_DRAINING) {
             uintptr_t off = w - reinterpret_cast<uintptr_t>(s);
             if (off >= kMcjGcSlabDataOff && s->size_class < kMcjGcNumClasses) {
                 uint32_t rel = static_cast<uint32_t>(off - kMcjGcSlabDataOff);
@@ -2457,7 +2465,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                 old->bump_idx = old->capacity;
                 old->free_head = nullptr;
                 old->free_list_dirty = 0;
-                old->state = SLAB_FULL;
+                old->store_state_release(SLAB_FULL);
                 g.full_slabs.push_front(old);
                 slot->cur_slab[sc] = nullptr;
                 g_mcj_gc_tls.bump_cur[sc] = nullptr;
@@ -2482,7 +2490,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                     g.bytes_since_gc.fetch_add(avail_bytes, std::memory_order_relaxed);
                     g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
                 } else if ((s = g.partial_slabs[sc].pop_front()) != nullptr) {
-                    s->state = SLAB_ACTIVE;
+                    s->store_state_release(SLAB_ACTIVE);
                     size_t avail_bytes = static_cast<size_t>(s->capacity - s->live_count) * ss;
                     g.bytes_since_gc.fetch_add(avail_bytes, std::memory_order_relaxed);
                     g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
@@ -2616,7 +2624,7 @@ void mcj_gc_mark_needs_dtor(McjObj* obj) {
     uintptr_t w = reinterpret_cast<uintptr_t>(obj);
     if (g.radix.test(w)) {
         auto* s = reinterpret_cast<GcSlab*>(w & ~uintptr_t(kMcjGcSlabSize - 1u));
-        if (s->magic == kSlabMagic && s->state != SLAB_FREE && s->size_class < kMcjGcNumClasses) {
+        if (s->magic == kSlabMagic && s->load_state_acquire() != SLAB_FREE && s->size_class < kMcjGcNumClasses) {
             uint32_t rel = static_cast<uint32_t>(w - reinterpret_cast<uintptr_t>(s) - kMcjGcSlabDataOff);
             uint32_t idx = mcj_gc_div_class(rel, s->size_class);
             if (idx < s->capacity) {
@@ -2682,7 +2690,7 @@ size_t mcj_gc_live_object_count() {
     std::lock_guard<std::mutex> hlk(g.heap_mu);
     size_t cnt = g.large_count;
     for (GcSlab* s = g.all_slabs; s; s = s->all_next) {
-        if (s->state == SLAB_FREE) continue;
+        if (s->load_state_relaxed() == SLAB_FREE) continue;
         for (uint32_t wi = 0; wi < kSlabBitmapWords; ++wi) {
             cnt += static_cast<size_t>(__builtin_popcountll(s->alloc_bits[wi]));
         }

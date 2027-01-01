@@ -741,12 +741,14 @@ int32_t rt_Arrays_hashCode_D(McjObj* a) {
 }
 int32_t rt_Arrays_hashCode_Obj(McjObj* a) {
     if (!a) return 0;
+    McjGcKeep _ka(a);
     uint32_t r = 1;
     for (McjObj* e : static_cast<McjObjArray*>(a)->elems) r = 31u * r + (e ? static_cast<uint32_t>(e->j_hashCode()) : 0u);
     return static_cast<int32_t>(r);
 }
 int32_t rt_Arrays_deepHashCode(McjObj* a) {
     if (!a) return 0;
+    McjGcKeep _ka(a);
     uint32_t r = 1;
     for (McjObj* e : static_cast<McjObjArray*>(a)->elems) {
         int32_t h = 0;
