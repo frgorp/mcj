@@ -121,6 +121,12 @@ def targets():
     compile('ac', b'REV1REV1jarA', '--class-path', 'A.jar:C.jar', delta=(2, 0),
             expr='lib.A.ID + lib.C.ID + lib.Dep.ID')
     assert stats[2] == 0 and stats[3] > 0, stats
+    # No optional adapters on this worker: failures stay local to one frame.
+    job('--tool', 'unknown', error=b'unknown tool', delta=(0, 0))
+    for tool in ('d8', 'fuse-javac-d8', 'turbine'):
+        job('--tool', tool, error=b'missing or incompatible tool', delta=(0, 0))
+    job('--tool', 'javac', '-proc:none', '-cp', 'A.jar:C.jar', '-d', 'explicit', 'Use.java', delta=(2, 0))
+    assert (cwd / 'explicit/Use.class').read_bytes() == (cwd / 'ac/Use.class').read_bytes()
     # A compilation failure must neither leak a previous classpath nor flush the cache.
     (cwd / 'Use.java').write_text('class Use { lib.B missing; }')
     job('-proc:none', '-cp', 'C.jar:A.jar', 'Use.java', delta=(2, 0), error=b'lib.B')

@@ -22,6 +22,11 @@ import static javax.tools.StandardLocation.CLASS_PATH;
  * Each job supplies ordinary javac arguments (including @argfiles). Use trusted
  * inputs only: processors/plugins run in this JVM. Their process cwd and environment are
  * those of the snapshot; we resolve javac paths and CLASSPATH explicitly per request.
+ *
+ * <p>With optional adapters, prefix a job with {@code --tool javac}, {@code --tool turbine},
+ * {@code --tool d8} or {@code --tool fuse-javac-d8}. See McjNosD8Bridge.java and
+ * tests/nos/test_pool_fused.sh for compilation, launch and job examples. The adapters
+ * are loaded only on demand, after checkpoint. Plain javac needs only this source file.
  */
 public final class McjNosToolWorker {
     private static final int MAX_FRAME = 64 << 20;
@@ -29,12 +34,54 @@ public final class McjNosToolWorker {
             "-proc:none", "-g", "-parameters", "-nowarn", "-Werror", "-Xlint");
     private final JavaCompiler javac = Objects.requireNonNull(ToolProvider.getSystemJavaCompiler());
     private final JarCache cache;
+    private Tool turbine;
+    private DexTool dex;
+
+    interface Tool {
+        int run(Path cwd, List<String> args, JarCache cache) throws Exception;
+    }
+
+    record Fusion(SortedMap<String, byte[]> classes, Path outputJar, Path compliment,
+                  boolean excludeR, boolean async) {}
+
+    interface DexTool {
+        void run(Path cwd, List<String> args, JarCache cache, Fusion fusion) throws Exception;
+    }
 
     private McjNosToolWorker(long maxBytes) { cache = new JarCache(maxBytes); }
 
     // A package index avoids scanning every entry of every archive for each javac list().
     private static final class Index {
         final Map<String, Map<String, Entry>> packages = new HashMap<>();
+        private Map<String, byte[]> entries, descriptors;
+
+        // Turbine also needs manifest metadata and transitive stubs. Cache
+        // its flat view separately from javac's release-specific overlays.
+        Map<String, byte[]> entries() {
+            if (entries == null) {
+                var result = new HashMap<String, byte[]>();
+                packages.forEach((pkg, files) -> files.forEach((name, e) -> result.put(pkg + name, e.data)));
+                entries = Collections.unmodifiableMap(result);
+            }
+            return entries;
+        }
+
+        // Rebuilding every descriptor for android.jar on each tiny edit can
+        // cost more than the actual lookup. Evict this index with its archive.
+        Map<String, byte[]> descriptors() {
+            if (descriptors == null) {
+                var result = new HashMap<String, byte[]>();
+                packages.forEach((pkg, files) -> {
+                    if (pkg.startsWith("META-INF/")) return;
+                    files.forEach((name, entry) -> {
+                        if (name.endsWith(".class") && !name.equals("module-info.class"))
+                            result.put(descriptor(pkg + name), entry.data);
+                    });
+                });
+                descriptors = Collections.unmodifiableMap(result);
+            }
+            return descriptors;
+        }
 
         void put(String name, Entry entry) {
             int split = name.lastIndexOf('/') + 1;
@@ -43,8 +90,12 @@ public final class McjNosToolWorker {
         }
     }
 
+    static String descriptor(String path) {
+        return "L" + path.substring(0, path.length() - Kind.CLASS.extension.length()) + ";";
+    }
+
     private record Entry(byte[] data, long modified) {}
-    private record Archive(Index base, NavigableMap<Integer, Index> versions, long size) {
+    private record Archive(Index base, NavigableMap<Integer, Index> versions, long size, boolean implicitPath) {
         // Version selection belongs to the job, not to the file's cache key. Share
         // byte arrays and copy only package maps affected by versioned overrides.
         Index view(int release) {
@@ -64,7 +115,7 @@ public final class McjNosToolWorker {
         static Archive read(Path path, long limit) throws IOException {
             var base = new Index();
             var versions = new TreeMap<Integer, Index>();
-            boolean multiRelease = false;
+            boolean multiRelease = false, implicitPath = false;
             long size = 0;
             try (var zip = new ZipFile(path.toFile())) {
                 var entries = zip.entries();
@@ -83,7 +134,7 @@ public final class McjNosToolWorker {
                     if (name.equalsIgnoreCase("META-INF/MANIFEST.MF")) {
                         var attrs = new Manifest(new ByteArrayInputStream(data)).getMainAttributes();
                         // Delegate the entire search path to javac for implicit dependencies.
-                        if (attrs.containsKey(Attributes.Name.CLASS_PATH)) return null;
+                        implicitPath = attrs.containsKey(Attributes.Name.CLASS_PATH);
                         multiRelease = Boolean.parseBoolean(attrs.getValue(Attributes.Name.MULTI_RELEASE));
                     }
                     var entry = new Entry(data, item.getTime());
@@ -105,19 +156,36 @@ public final class McjNosToolWorker {
                 }
             }
             if (!multiRelease) versions.clear();
-            return new Archive(base, versions, Math.max(size, 1));
+            return new Archive(base, versions, Math.max(size, 1), implicitPath);
         }
     }
 
     // On Linux fileKey is (st_dev, st_ino); FileTime retains nanoseconds. Do
     // not attach job paths, javac objects, file handles or diagnostics to entries.
     private record Stamp(Object key, FileTime mtime, long size) {}
-    private static final class JarCache {
+    static final class JarCache {
         final LinkedHashMap<Stamp, Archive> jars = new LinkedHashMap<>(16, 0.75f, true);
         final long limit;
         long bytes, hits, misses, evictions;
 
         JarCache(long limit) { this.limit = limit; }
+
+        private Index index(Path path) throws IOException {
+            var stat = Files.readAttributes(path, BasicFileAttributes.class);
+            if (!stat.isRegularFile()) return null;
+            var archive = get(path, stat);
+            return archive == null ? null : archive.base;
+        }
+
+        Map<String, byte[]> dexClasses(Path path) throws IOException {
+            var index = index(path);
+            return index == null ? null : index.descriptors();
+        }
+
+        Map<String, byte[]> entries(Path path) throws IOException {
+            var index = index(path);
+            return index == null ? null : index.entries();
+        }
 
         Archive get(Path path, BasicFileAttributes stat) throws IOException {
             Object key = stat.fileKey() != null ? stat.fileKey() : path.toRealPath();
@@ -314,7 +382,7 @@ public final class McjNosToolWorker {
                 roots.add(new Root(roots.size(), path, null));
             } else if (stat.isRegularFile() && path.toString().endsWith(".jar")) {
                 var archive = cache.get(path, stat);
-                if (archive == null) return null;
+                if (archive == null || archive.implicitPath) return null;
                 roots.add(new Root(roots.size(), path, archive.view(release)));
             } else return null;
         }
@@ -383,12 +451,43 @@ public final class McjNosToolWorker {
         }
     }
 
-    private int compile(Path cwd, String cp, List<String> args, boolean cached) throws IOException {
+    static List<String> expand(Path cwd, List<String> args) throws IOException {
+        var expanded = new ArrayList<String>();
+        expand(cwd, args, new HashSet<>(), expanded);
+        return expanded;
+    }
+
+    private static final class MemoryOutput extends ForwardingJavaFileManager<JavaFileManager> {
+        final Map<String, byte[]> classes;
+
+        MemoryOutput(JavaFileManager files, Map<String, byte[]> classes) {
+            super(files);
+            this.classes = classes;
+        }
+
+        @Override public JavaFileObject getJavaFileForOutput(Location location, String name, Kind kind,
+                                                              FileObject sibling) throws IOException {
+            if (location != StandardLocation.CLASS_OUTPUT || kind != Kind.CLASS)
+                throw new IOException("fused jobs require ordinary non-module class output");
+            String path = name.replace('.', '/') + kind.extension;
+            return new SimpleJavaFileObject(URI.create("mem:///" + path), kind) {
+                @Override public OutputStream openOutputStream() {
+                    return new ByteArrayOutputStream() {
+                        @Override public void close() { classes.put(path, toByteArray()); }
+                    };
+                }
+            };
+        }
+    }
+
+    private int compile(Path cwd, String cp, List<String> args, boolean cached,
+                        Map<String, byte[]> output) throws IOException {
         List<String> cli = new ArrayList<>();
         List<String> options = new ArrayList<>();
         List<Path> sources = new ArrayList<>();
         int release = Runtime.version().feature();
         Charset charset = Charset.defaultCharset();
+        if (output != null && cp == null) cp = ".";
         for (var it = args.iterator(); it.hasNext();) {
             String arg = it.next();
             int split = arg.startsWith("--") ? arg.indexOf('=') : -1;
@@ -412,7 +511,10 @@ public final class McjNosToolWorker {
                         case "--release" -> release = Integer.parseInt(value);
                         case "-encoding" -> charset = Charset.forName(value);
                         case "--add-exports" -> { }
-                        case "-d" -> value = cwd.resolve(value).toString();
+                        case "-d" -> {
+                            if (output != null) continue; // Replaced by --javac-out.
+                            value = cwd.resolve(value).toString();
+                        }
                         case "--source-path", "-sourcepath" -> {
                             if (!value.isEmpty()) value = pathList(cwd, value);
                         }
@@ -435,23 +537,28 @@ public final class McjNosToolWorker {
                 }
             }
         }
+        if (output != null && (!options.contains("-proc:none") || sources.isEmpty()))
+            throw new IOException("fused javac requires -proc:none and Java source files");
+        List<Root> roots = null;
         if (cached && cp != null && !sources.isEmpty() && options.contains("-proc:none")) {
-            List<Root> roots;
             try {
                 roots = openJars(paths(cwd, cp), release);
             } catch (IOException e) {
                 roots = null; // Missing or malformed jar: use javac's ordinary CLI diagnostics.
             }
-            if (roots != null) {
-                try (var files = javac.getStandardFileManager(null, null, charset)) {
-                    var manager = new ClassPath(files, roots, charset);
-                    var units = files.getJavaFileObjectsFromPaths(sources);
-                    var diagnostics = new PrintWriter(System.err, true, UTF_8);
-                    try {
-                        return javac.getTask(diagnostics, manager, null, options, null, units).call() ? 0 : 1;
-                    } finally {
-                        diagnostics.flush();
-                    }
+        }
+        if (roots != null || output != null) {
+            try (var files = javac.getStandardFileManager(null, null, charset)) {
+                JavaFileManager manager = files;
+                if (roots != null) manager = new ClassPath(files, roots, charset);
+                else options.addAll(List.of("-classpath", pathList(cwd, cp)));
+                if (output != null) manager = new MemoryOutput(manager, output);
+                var units = files.getJavaFileObjectsFromPaths(sources);
+                var diagnostics = new PrintWriter(System.err, true, UTF_8);
+                try {
+                    return javac.getTask(diagnostics, manager, null, options, null, units).call() ? 0 : 1;
+                } finally {
+                    diagnostics.flush();
                 }
             }
         }
@@ -484,7 +591,7 @@ public final class McjNosToolWorker {
             for (int i = 0; i < 6; i++) {
                 var args = new ArrayList<>(List.of("-proc:none", "-d", ".", "Warm.java"));
                 if (i % 3 != 0) args.addAll(List.of("--release", i % 3 == 1 ? "11" : "17"));
-                if (compile(dir, "empty.jar", args, i >= 3) != 0)
+                if (compile(dir, "empty.jar", args, i >= 3, null) != 0)
                     throw new IOException("javac warmup failed");
             }
         } finally {
@@ -501,7 +608,31 @@ public final class McjNosToolWorker {
         return new String(in.readNBytes(n), UTF_8);
     }
 
-    private int job(byte[] frame, boolean cached) throws IOException {
+    private int fuse(Path cwd, String cp, List<String> args) throws Exception {
+        Path output = null, compliment = null;
+        boolean excludeR = false, async = false;
+        int start = args.indexOf("--javac"), end = args.indexOf("--d8");
+        if (start < 0 || end <= start) throw new IOException("expected --javac ARGS --d8 ARGS");
+        for (var it = args.subList(0, start).iterator(); it.hasNext();) {
+            String flag = it.next();
+            switch (flag) {
+                case "--javac-out" -> output = cwd.resolve(it.next());
+                case "--compliment-jar" -> compliment = cwd.resolve(it.next());
+                case "--exclude-r" -> excludeR = true;
+                case "--async-javac-jar" -> async = true;
+                default -> throw new IOException("unknown fused option: " + flag);
+            }
+        }
+        if (output == null) throw new IOException("missing --javac-out");
+        var classes = new TreeMap<String, byte[]>();
+        int status = compile(cwd, cp, expand(cwd, args.subList(start + 1, end)), true, classes);
+        if (status != 0) return status;
+        var fusion = new Fusion(classes, output, compliment, excludeR, async);
+        dex.run(cwd, args.subList(end + 1, args.size()), cache, fusion);
+        return 0;
+    }
+
+    private int job(byte[] frame, boolean cached) throws Exception {
         var in = new DataInputStream(new ByteArrayInputStream(frame));
         Path cwd = Path.of(string(in));
         if (!cwd.isAbsolute() || !Files.isDirectory(cwd)) throw new IOException("invalid cwd");
@@ -521,9 +652,26 @@ public final class McjNosToolWorker {
             }
         }
         if (start != frame.length) throw new IOException("unterminated argv");
-        var expanded = new ArrayList<String>();
-        expand(cwd, args, new HashSet<>(), expanded);
-        return compile(cwd, cp, expanded, cached);
+        String tool = "javac";
+        if (!args.isEmpty() && args.get(0).equals("--tool")) {
+            if (args.size() < 2) throw new IOException("missing --tool name");
+            tool = args.get(1);
+            args = args.subList(2, args.size());
+        }
+        switch (tool) {
+            case "javac" -> { return compile(cwd, cp, expand(cwd, args), cached, null); }
+            case "turbine" -> {
+                if (turbine == null) turbine = (Tool) Class.forName("McjNosMultiWorker").getConstructor().newInstance();
+                return turbine.run(cwd, args, cache);
+            }
+            case "d8", "fuse-javac-d8" -> {
+                if (dex == null) dex = (DexTool) Class.forName("McjNosD8Bridge").getConstructor().newInstance();
+                if (tool.equals("fuse-javac-d8")) return fuse(cwd, cp, args);
+                dex.run(cwd, args, cache, null);
+                return 0;
+            }
+            default -> throw new IOException("unknown tool: " + tool);
+        }
     }
 
     // Keep capturing both streams as bytes (including NUL), but do not buffer
@@ -559,8 +707,11 @@ public final class McjNosToolWorker {
             int status;
             try {
                 status = job(frame, cached);
-            } catch (IOException | RuntimeException e) {
-                System.err.println("javac worker: " + e);
+            } catch (ClassNotFoundException | LinkageError e) {
+                System.err.println("worker: missing or incompatible tool adapter or JAR: " + e);
+                status = 2;
+            } catch (Exception e) {
+                System.err.println("worker: " + e);
                 status = 2;
             }
             System.out.flush();
@@ -571,7 +722,7 @@ public final class McjNosToolWorker {
             if ((long) out.size() + err.size() + trailer.length() + (newline ? 1 : 0) > MAX_FRAME - 8) {
                 out.reset();
                 err.reset();
-                System.err.println("javac worker: response exceeds 64 MiB");
+                System.err.println("worker: response exceeds 64 MiB");
                 status = 3;
                 newline = false;
             }
