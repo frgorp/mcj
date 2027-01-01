@@ -2400,7 +2400,7 @@ void test_phase_b5() {
         CHECK(!it_empty->j_hasNext());
         CHECK_THROWS(MCJ_CID_CONCURRENT_MODIFICATION_EXCEPTION, it_empty->j_next());
         rt_Map_put(lhm, S("x"), S("9"));
-        CHECK(lhm->gc_needs_dtor());
+        CHECK(!lhm->gc_needs_dtor());
         CHECK_EQ_STR(rt_Map_get(lhm, S("x")), "9");
 
         // StringBuilder / StringBuffer SSO vs heap spill

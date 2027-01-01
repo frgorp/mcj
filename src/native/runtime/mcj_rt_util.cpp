@@ -112,10 +112,11 @@ struct McjFastIter : McjObj {
     uint32_t expected_mod = 0;
     Kind kind = Kind::LIST;
     bool unmod = false;
+    bool reversed = false;
 
     McjFastIter(McjObj* c, Kind k, uint32_t mod, bool u = false,
-                const McjClassInfo* cls = &MCJ_CLS_java_util_Iterator) noexcept
-        : McjObj(cls), container(c), expected_mod(mod), kind(k), unmod(u) {}
+                const McjClassInfo* cls = &MCJ_CLS_java_util_Iterator, bool rev = false) noexcept
+        : McjObj(cls), container(c), expected_mod(mod), kind(k), unmod(u), reversed(rev) {}
 
     bool j_hasNext() override;
     McjObj* j_next() override;
@@ -390,13 +391,22 @@ void lbq_clear(McjObj* o);
 enum class MapMode : uint8_t { HASH, LINKED, TREE, IDENTITY };
 
 struct McjMapImpl {
-    // Flat open-addressing slot for MapMode::HASH and MapMode::IDENTITY (zero per-entry malloc).
+    // Flat open-addressing slot for HASH, IDENTITY, and LINKED (zero per-entry malloc).
+    // For LINKED, flat_table packs FlatSlot[cap] followed immediately by LinkNode[cap]
+    // (total cap * 32 B) so probe stride and alignment stay identical to HASH/IDENTITY.
     struct FlatSlot {
         McjObj* key;
         McjObj* val;
         uint32_t hash;
         uint8_t state; // 0 = EMPTY, 1 = FULL, 2 = TOMBSTONE
     };
+    struct LinkNode {
+        int32_t prev;
+        int32_t next;
+    };
+    static_assert(sizeof(FlatSlot) % alignof(LinkNode) == 0,
+                  "FlatSlot size must preserve LinkNode alignment");
+    static constexpr uint32_t kFlatEnd = UINT32_MAX;
 
     // Hot fields packed into the first cache line for fast HASH/IDENTITY probes.
     FlatSlot* flat_slots = nullptr;
@@ -416,8 +426,9 @@ struct McjMapImpl {
     McjObj* comparator = nullptr;
     McjObj* defaults = nullptr; // for Properties
     union {
-        const McjClassInfo* enum_elem_type; // MapMode::TREE (EnumSet) only
-        uint64_t flat_seq;                  // MapMode::IDENTITY seqlock (even = stable, odd = writing)
+        const McjClassInfo* enum_elem_type;           // MapMode::TREE (EnumSet) only
+        uint64_t flat_seq;                            // MapMode::IDENTITY seqlock (even = stable, odd = writing)
+        struct { int32_t head; int32_t tail; } linked; // MapMode::LINKED only (-1 = empty)
     };
     mutable std::recursive_mutex mu;
 
@@ -452,7 +463,7 @@ struct McjMapImpl {
     };
     std::unique_ptr<ComputeState> compute_state;
 
-    // Ordered storage (allocated lazily ONLY for MapMode::LINKED and MapMode::TREE).
+    // Ordered storage (allocated lazily ONLY for MapMode::TREE).
     using Iter = std::list<std::pair<McjObj*, McjObj*>>::iterator;
 
     struct JavaKeyHash {
@@ -489,6 +500,7 @@ struct McjMapImpl {
 
     explicit McjMapImpl(MapMode m) : mode(m) {
         if (m == MapMode::IDENTITY) flat_seq = 0u;
+        else if (m == MapMode::LINKED) { linked.head = -1; linked.tail = -1; }
         else enum_elem_type = nullptr;
     }
     ~McjMapImpl() = default;
@@ -935,7 +947,42 @@ struct McjMapImpl {
             reinterpret_cast<const uint8_t*>(this) - offsetof(McjMapBase, impl_storage));
 #pragma GCC diagnostic pop
     }
-    inline bool is_flat() const noexcept { return mode == MapMode::HASH || mode == MapMode::IDENTITY; }
+    inline bool is_flat() const noexcept {
+        return mode == MapMode::HASH || mode == MapMode::IDENTITY || mode == MapMode::LINKED;
+    }
+    inline bool is_linked() const noexcept { return mode == MapMode::LINKED; }
+    static inline LinkNode* links_of(FlatSlot* tbl, uint32_t cap) noexcept {
+        return reinterpret_cast<LinkNode*>(tbl + cap);
+    }
+    static inline const LinkNode* links_of(const FlatSlot* tbl, uint32_t cap) noexcept {
+        return reinterpret_cast<const LinkNode*>(tbl + cap);
+    }
+    static inline void linked_append_to(LinkNode* lnk, int32_t& head, int32_t& tail, int32_t idx) noexcept {
+        lnk[idx].prev = tail;
+        lnk[idx].next = -1;
+        if (tail >= 0) lnk[tail].next = idx;
+        else head = idx;
+        tail = idx;
+    }
+    inline void linked_unlink(LinkNode* lnk, int32_t idx) noexcept {
+        int32_t p = lnk[idx].prev;
+        int32_t n = lnk[idx].next;
+        if (p >= 0) lnk[p].next = n;
+        else linked.head = n;
+        if (n >= 0) lnk[n].prev = p;
+        else linked.tail = p;
+        lnk[idx].prev = -1;
+        lnk[idx].next = -1;
+    }
+    inline void linked_move_to_tail(uint32_t uidx) noexcept {
+        int32_t idx = static_cast<int32_t>(uidx);
+        if (linked.tail == idx) return;
+        McjGcDeferGuard _gd;
+        LinkNode* lnk = links_of(flat_slots, flat_cap);
+        linked_unlink(lnk, idx);
+        linked_append_to(lnk, linked.head, linked.tail, idx);
+        ++mod_count;
+    }
     inline size_t size() const noexcept {
         if (is_sharded()) return compute_state ? compute_state->total_len.load(std::memory_order_relaxed) : 0u;
         return is_flat() ? static_cast<size_t>(flat_len) : (ord ? ord->entries.size() : 0u);
@@ -956,9 +1003,12 @@ struct McjMapImpl {
     }
 
     void flat_rehash(uint32_t new_cap) {
-        if (new_cap < 8u) new_cap = 8u;
-        if (new_cap > static_cast<uint32_t>(INT32_MAX / sizeof(FlatSlot))) mcj_throw_oom();
-        int32_t alloc_bytes = static_cast<int32_t>(new_cap * sizeof(FlatSlot));
+        const bool is_lnk = (mode == MapMode::LINKED);
+        const uint32_t min_cap = is_lnk ? 4u : 8u;
+        if (new_cap < min_cap) new_cap = min_cap;
+        const size_t stride = is_lnk ? (sizeof(FlatSlot) + sizeof(LinkNode)) : sizeof(FlatSlot);
+        if (new_cap > static_cast<uint32_t>(INT32_MAX / stride)) mcj_throw_oom();
+        int32_t alloc_bytes = static_cast<int32_t>(static_cast<size_t>(new_cap) * stride);
         McjGcKeep _ko(owner_obj());
         McjByteArray* ntb = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, alloc_bytes);
         auto* nt = reinterpret_cast<FlatSlot*>(ntb->elems.data());
@@ -966,13 +1016,27 @@ struct McjMapImpl {
         FlatSlot* old = flat_slots;
         uint32_t old_cap = flat_cap;
         uint32_t copied = 0;
+        int32_t new_head = -1;
+        int32_t new_tail = -1;
         if (old) {
-            for (uint32_t i = 0; i < old_cap; ++i) {
-                if (old[i].state == 1u) {
-                    uint32_t idx = old[i].hash & mask;
+            if (is_lnk) {
+                const LinkNode* olnk = links_of(old, old_cap);
+                LinkNode* nlnk = links_of(nt, new_cap);
+                for (int32_t cur = linked.head; cur >= 0; cur = olnk[cur].next) {
+                    uint32_t idx = old[cur].hash & mask;
                     while (nt[idx].state == 1u) idx = (idx + 1u) & mask;
-                    nt[idx] = old[i];
+                    nt[idx] = old[cur];
+                    linked_append_to(nlnk, new_head, new_tail, static_cast<int32_t>(idx));
                     ++copied;
+                }
+            } else {
+                for (uint32_t i = 0; i < old_cap; ++i) {
+                    if (old[i].state == 1u) {
+                        uint32_t idx = old[i].hash & mask;
+                        while (nt[idx].state == 1u) idx = (idx + 1u) & mask;
+                        nt[idx] = old[i];
+                        ++copied;
+                    }
                 }
             }
         }
@@ -984,6 +1048,10 @@ struct McjMapImpl {
             flat_cap = new_cap;
             flat_len = copied;
             flat_used = copied;
+            if (is_lnk) {
+                linked.head = new_head;
+                linked.tail = new_tail;
+            }
             ++mod_count;
         }
     }
@@ -1033,12 +1101,49 @@ struct McjMapImpl {
         return start;
     }
 
+    uint32_t flat_begin() const noexcept {
+        if (!flat_slots || flat_len == 0u) return kFlatEnd;
+        if (is_linked()) return linked.head >= 0 ? static_cast<uint32_t>(linked.head) : kFlatEnd;
+        uint32_t i = flat_next_full(0u);
+        return i < flat_cap ? i : kFlatEnd;
+    }
+
+    uint32_t flat_rbegin() const noexcept {
+        if (!flat_slots || flat_len == 0u) return kFlatEnd;
+        if (is_linked()) return linked.tail >= 0 ? static_cast<uint32_t>(linked.tail) : kFlatEnd;
+        for (uint32_t i = flat_cap; i > 0u; --i) {
+            if (flat_slots[i - 1u].state == 1u) return i - 1u;
+        }
+        return kFlatEnd;
+    }
+
+    uint32_t flat_advance(uint32_t idx) const noexcept {
+        if (is_linked()) {
+            int32_t nxt = links_of(flat_slots, flat_cap)[idx].next;
+            return nxt >= 0 ? static_cast<uint32_t>(nxt) : kFlatEnd;
+        }
+        uint32_t i = flat_next_full(idx + 1u);
+        return i < flat_cap ? i : kFlatEnd;
+    }
+
+    uint32_t flat_retreat(uint32_t idx) const noexcept {
+        if (is_linked()) {
+            int32_t prv = links_of(flat_slots, flat_cap)[idx].prev;
+            return prv >= 0 ? static_cast<uint32_t>(prv) : kFlatEnd;
+        }
+        for (uint32_t i = idx; i > 0u; --i) {
+            if (flat_slots[i - 1u].state == 1u) return i - 1u;
+        }
+        return kFlatEnd;
+    }
+
     bool flat_remove_slot(uint32_t idx) {
         if (unmodifiable) mcj_throw_uoe();
         if (!flat_slots || idx >= flat_cap || flat_slots[idx].state != 1u) return false;
         {
             McjGcDeferGuard _gd;
             SeqWriteGuard _sw(ident_seq_ptr());
+            if (is_linked()) linked_unlink(links_of(flat_slots, flat_cap), static_cast<int32_t>(idx));
             slot_tombstone(flat_slots[idx]);
             --flat_len;
             ++mod_count;
@@ -1104,21 +1209,41 @@ struct McjMapImpl {
         return it->second;
     }
 
-    McjObj* get_val_access(McjObj* k) {
+    McjObj* get_val_access(McjObj* k, bool* found = nullptr) {
         if (!allow_null_key && !k) mcj_throw_npe();
-        if (is_flat()) return get_val(k);
-        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
-        if (!ord) return nullptr;
-        auto it = find_key_ordered(k);
-        if (it == ord->entries.end()) return nullptr;
-        if (mode == MapMode::LINKED && access_order) {
-            McjGcDeferGuard _gd;
-            ord->entries.splice(ord->entries.end(), ord->entries, it);
+        if (is_sharded()) return sharded_get_val(k, found);
+        if (is_flat()) {
+            if (!flat_slots || flat_len == 0u) {
+                if (found) *found = false;
+                return nullptr;
+            }
+            uint32_t h = compute_flat_hash(k);
+            uint32_t idx = flat_find_idx_with_hash(k, h);
+            if (idx < flat_cap) {
+                if (found) *found = true;
+                McjObj* v = flat_slots[idx].val;
+                if (is_linked() && access_order) linked_move_to_tail(idx);
+                return v;
+            }
+            if (found) *found = false;
+            return nullptr;
         }
+        if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
+        if (!ord) {
+            if (found) *found = false;
+            return nullptr;
+        }
+        auto it = find_key_ordered(k);
+        if (it == ord->entries.end()) {
+            if (found) *found = false;
+            return nullptr;
+        }
+        if (found) *found = true;
         return it->second;
     }
 
-    bool set_existing(McjObj* k, McjObj* new_val, McjObj** old_out = nullptr, bool check_null_val = false) {
+    bool set_existing(McjObj* k, McjObj* new_val, McjObj** old_out = nullptr,
+                      bool check_null_val = false, bool record_access = false) {
         if (!allow_null_key && !k) mcj_throw_npe();
         if (is_sharded()) return sharded_set_existing(k, new_val, old_out, check_null_val);
         if (is_flat()) {
@@ -1132,6 +1257,7 @@ struct McjMapImpl {
                 SeqWriteGuard _sw(ident_seq_ptr());
                 __atomic_store_n(&flat_slots[idx].val, new_val, __ATOMIC_RELAXED);
             }
+            if (record_access && is_linked() && access_order) linked_move_to_tail(idx);
             return true;
         }
         if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
@@ -1144,7 +1270,7 @@ struct McjMapImpl {
         return true;
     }
 
-    bool replace_if_eq(McjObj* k, McjObj* old_v, McjObj* new_v) {
+    bool replace_if_eq(McjObj* k, McjObj* old_v, McjObj* new_v, bool record_access = false) {
         if (!allow_null_key && !k) mcj_throw_npe();
         if (is_sharded()) return sharded_replace_if_eq(k, old_v, new_v);
         if (is_flat()) {
@@ -1159,6 +1285,7 @@ struct McjMapImpl {
                 SeqWriteGuard _sw(ident_seq_ptr());
                 __atomic_store_n(&flat_slots[idx].val, new_v, __ATOMIC_RELAXED);
             }
+            if (record_access && is_linked() && access_order) linked_move_to_tail(idx);
             return true;
         }
         if (mode == MapMode::TREE && !comparator && !k) mcj_throw_npe();
@@ -1242,19 +1369,27 @@ struct McjMapImpl {
         if (is_sharded()) return sharded_put(k, v, existed, only_if_absent_or_null);
         if (mode == MapMode::IDENTITY) return put_identity(k, v, existed, only_if_absent_or_null);
         if (is_flat()) {
-            uint32_t h = compute_flat_hash(k);
-            const bool ident = (mode == MapMode::IDENTITY);
+            // MapMode::IDENTITY already returned above; only HASH and LINKED reach here.
+            uint32_t h = k ? static_cast<uint32_t>(k->j_hashCode()) : 0u;
+            h ^= (h >> 16);
+            const bool is_lnk = (mode == MapMode::LINKED);
             while (true) {
                 FlatSlot* tbl = flat_slots;
                 uint32_t cap = flat_cap;
                 if (cap == 0u) {
-                    flat_rehash(8u);
+                    flat_rehash(is_lnk ? 4u : 8u);
                     tbl = flat_slots;
                     uint32_t dst = h & (flat_cap - 1u);
                     {
                         McjGcDeferGuard _gd;
-                        SeqWriteGuard _sw(ident ? &flat_seq : nullptr);
-                        slot_store(tbl[dst], k, v, h, 1u);
+                        tbl[dst].key = k;
+                        tbl[dst].val = v;
+                        tbl[dst].hash = h;
+                        tbl[dst].state = 1u;
+                        if (is_lnk) {
+                            linked_append_to(links_of(tbl, flat_cap), linked.head, linked.tail,
+                                             static_cast<int32_t>(dst));
+                        }
                         ++flat_len;
                         ++flat_used;
                         ++mod_count;
@@ -1263,8 +1398,7 @@ struct McjMapImpl {
                     return nullptr;
                 }
                 // Probe first so updating an existing key never triggers a rehash
-                // or increments mod_count (required when calling entry.setValue /
-                // put(existing, v) while iterating).
+                // or increments mod_count (except accessOrder=true reordering).
                 uint32_t mask = cap - 1u;
                 uint32_t idx = h & mask;
                 uint32_t mc = mod_count;
@@ -1278,21 +1412,19 @@ struct McjMapImpl {
                     } else if (tbl[idx].hash == h) {
                         McjObj* sk = tbl[idx].key;
                         bool match = (sk == k);
-                        if (!match && !ident && sk && k) {
+                        if (!match && sk && k) {
                             match = sk->j_equals(k);
                             if (flat_slots != tbl || mod_count != mc) { restart = true; break; }
                         }
                         if (match) {
                             McjObj* old = tbl[idx].val;
                             if (existed) *existed = true;
-                            if (only_if_absent_or_null && old != nullptr) return old;
-                            if (ident) {
-                                McjGcDeferGuard _gd;
-                                SeqWriteGuard _sw(&flat_seq);
-                                __atomic_store_n(&tbl[idx].val, v, __ATOMIC_RELAXED);
-                            } else {
-                                tbl[idx].val = v;
+                            if (only_if_absent_or_null && old != nullptr) {
+                                if (is_lnk && access_order) linked_move_to_tail(idx);
+                                return old;
                             }
+                            tbl[idx].val = v;
+                            if (is_lnk && access_order) linked_move_to_tail(idx);
                             return old;
                         }
                     }
@@ -1313,8 +1445,14 @@ struct McjMapImpl {
                 }
                 {
                     McjGcDeferGuard _gd;
-                    SeqWriteGuard _sw(ident ? &flat_seq : nullptr);
-                    slot_store(tbl[dst], k, v, h, 1u);
+                    tbl[dst].key = k;
+                    tbl[dst].val = v;
+                    tbl[dst].hash = h;
+                    tbl[dst].state = 1u;
+                    if (is_lnk) {
+                        linked_append_to(links_of(tbl, flat_cap), linked.head, linked.tail,
+                                         static_cast<int32_t>(dst));
+                    }
                     ++flat_len;
                     if (was_empty) ++flat_used;
                     ++mod_count;
@@ -1502,6 +1640,10 @@ struct McjMapImpl {
                         slots_zero_atomic(flat_slots, flat_cap);
                     } else {
                         std::memset(flat_slots, 0, static_cast<size_t>(flat_cap) * sizeof(FlatSlot));
+                        if (is_linked()) {
+                            linked.head = -1;
+                            linked.tail = -1;
+                        }
                     }
                     flat_len = 0u;
                     flat_used = 0u;
@@ -1540,6 +1682,13 @@ struct McjMapImpl {
         McjGcDeferGuard _gd;
         if (is_flat()) {
             if (!flat_slots || flat_len == 0u) return;
+            if (is_linked()) {
+                const LinkNode* lnk = links_of(flat_slots, flat_cap);
+                for (int32_t cur = linked.head; cur >= 0; cur = lnk[cur].next) {
+                    fn(flat_slots[cur].key, flat_slots[cur].val);
+                }
+                return;
+            }
             for (uint32_t i = 0; i < flat_cap; ++i) {
                 if (flat_slots[i].state == 1u) fn(flat_slots[i].key, flat_slots[i].val);
             }
@@ -1568,6 +1717,15 @@ struct McjMapImpl {
         if (is_flat()) {
             if (!flat_slots || flat_len == 0u) return;
             McjGcKeep _ko(owner_obj());
+            if (is_linked()) {
+                const LinkNode* lnk = links_of(flat_slots, flat_cap);
+                for (int32_t cur = linked.head; cur >= 0; ) {
+                    int32_t nxt = lnk[cur].next;
+                    fn(flat_slots[cur].key, flat_slots[cur].val);
+                    cur = nxt;
+                }
+                return;
+            }
             for (uint32_t i = 0; i < flat_cap; ++i) {
                 if (flat_slots[i].state == 1u) fn(flat_slots[i].key, flat_slots[i].val);
             }
@@ -1597,6 +1755,15 @@ struct McjMapImpl {
         if (is_flat()) {
             if (!flat_slots || flat_len == 0u) return false;
             McjGcKeep _ko(owner_obj());
+            if (is_linked()) {
+                const LinkNode* lnk = links_of(flat_slots, flat_cap);
+                for (int32_t cur = linked.head; cur >= 0; ) {
+                    int32_t nxt = lnk[cur].next;
+                    if (fn(flat_slots[cur].key, flat_slots[cur].val)) return true;
+                    cur = nxt;
+                }
+                return false;
+            }
             for (uint32_t i = 0; i < flat_cap; ++i) {
                 if (flat_slots[i].state == 1u && fn(flat_slots[i].key, flat_slots[i].val)) return true;
             }
@@ -1616,6 +1783,15 @@ struct McjMapImpl {
         if (is_flat()) {
             if (!flat_slots || flat_len == 0u) return;
             McjGcKeep _ko(owner_obj());
+            if (is_linked()) {
+                const LinkNode* lnk = links_of(flat_slots, flat_cap);
+                for (int32_t cur = linked.head; cur >= 0; ) {
+                    int32_t nxt = lnk[cur].next;
+                    fn(flat_slots[cur].key, flat_slots[cur].val);
+                    cur = nxt;
+                }
+                return;
+            }
             for (uint32_t i = 0; i < flat_cap; ++i) {
                 if (flat_slots[i].state == 1u) fn(flat_slots[i].key, flat_slots[i].val);
             }
@@ -1713,7 +1889,7 @@ McjObj* McjFastIter::j_next() {
     McjObj* k = impl->flat_slots[idx].key;
     McjObj* v = impl->flat_slots[idx].val;
     last_ret = static_cast<int32_t>(idx);
-    cursor = impl->flat_next_full(idx + 1u);
+    cursor = reversed ? impl->flat_retreat(idx) : impl->flat_advance(idx);
     if (kind == Kind::FLAT_KEYS) return k;
     if (kind == Kind::FLAT_VALS) return v;
     return mcj_alloc<McjMapEntryObj>(k, v, m);
@@ -1782,22 +1958,26 @@ struct McjMapKeySetObj : McjSetBase {
             (backing->klass->cls_id == MCJ_CID_HASHTABLE && backing->impl->empty())) {
             return make_empty_iterator();
         }
-        if (!reversed_view && !synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
-            if (backing->impl->is_flat()) {
-                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_KEYS, backing->impl->mod_count);
-                it->cursor = backing->impl->flat_next_full(0u);
+        if (!synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
+            if (backing->impl->is_flat() && (!reversed_view || backing->impl->is_linked())) {
+                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_KEYS,
+                                                  backing->impl->mod_count, false,
+                                                  &MCJ_CLS_java_util_Iterator, reversed_view);
+                it->cursor = reversed_view ? backing->impl->flat_rbegin() : backing->impl->flat_begin();
                 return it;
             }
-            auto* it = mcj_alloc<McjVecIterator>();
-            it->live_map = backing;
-            if (backing->impl->ord) {
-                it->map_it = backing->impl->ord->entries.begin();
-                it->use_map_it = true;
+            if (!reversed_view) {
+                auto* it = mcj_alloc<McjVecIterator>();
+                it->live_map = backing;
+                if (backing->impl->ord) {
+                    it->map_it = backing->impl->ord->entries.begin();
+                    it->use_map_it = true;
+                }
+                it->is_map_keys = true;
+                it->check_map_mod = true;
+                it->expected_mod = backing->impl->mod_count;
+                return it;
             }
-            it->is_map_keys = true;
-            it->check_map_mod = true;
-            it->expected_mod = backing->impl->mod_count;
-            return it;
         }
         {
             std::unique_lock<std::recursive_mutex> lk(backing->impl->mu, std::defer_lock);
@@ -1848,7 +2028,7 @@ struct McjMapEntrySetObj : McjSetBase {
         if (!synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
             if (backing->impl->is_flat()) {
                 auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_ENTRIES, backing->impl->mod_count);
-                it->cursor = backing->impl->flat_next_full(0u);
+                it->cursor = backing->impl->flat_begin();
                 return it;
             }
             auto* it = mcj_alloc<McjVecIterator>();
@@ -1917,7 +2097,7 @@ struct McjMapValuesObj : McjObj {
         if (!backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
             if (backing->impl->is_flat()) {
                 auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_VALS, backing->impl->mod_count);
-                it->cursor = backing->impl->flat_next_full(0u);
+                it->cursor = backing->impl->flat_begin();
                 return it;
             }
             auto* it = mcj_alloc<McjVecIterator>();
@@ -2206,29 +2386,33 @@ template <> struct McjGcTrivialPayload<McjMapValuesObj> : std::true_type {};
 McjMapBase::McjMapBase(const McjClassInfo* k) : McjObj(k) {
     MapMode m = MapMode::HASH;
     bool no_null_k = false, no_null_v = false, sync = false, conc = false;
-    for (const McjClassInfo* p = k; p; p = p->super_class) {
-        if (p->cls_id == MCJ_CID_CONCURRENT_SKIP_LIST_MAP) {
-            m = MapMode::TREE; no_null_k = true; no_null_v = true; sync = true; conc = true; break;
-        }
-        if (p->cls_id == MCJ_CID_LINKEDHASHMAP) { m = MapMode::LINKED; break; }
-        if (p->cls_id == MCJ_CID_TREEMAP) { m = MapMode::TREE; break; }
-        if (p->cls_id == MCJ_CID_IDENTITYHASHMAP) {
-            // Serialize IdentityHashMap for JLS §17.4 memory safety: it never invokes user
-            // hashCode/equals (no re-entrancy or deadlock risk), and real-world JARs (e.g.
-            // R8 8.6.2 shaking.b4.a -> Collections.newSetFromMap(new IdentityHashMap<>()))
-            // can race on add(), which on OpenJDK is memory-safe (GC'd Object[]) but in C++
-            // would double-free the rehashed backing table.
-            m = MapMode::IDENTITY; sync = true; break;
-        }
-        if (p->cls_id == MCJ_CID_CONCURRENT_HASHMAP) {
-            // 16-stripe sharded flat table with per-shard seqlock reads; no coarse impl->mu.
-            no_null_k = true; no_null_v = true; sync = false; conc = true; break;
-        }
-        if (p->cls_id == MCJ_CID_HASHTABLE || p->cls_id == MCJ_CID_PROPERTIES) {
-            no_null_k = true; no_null_v = true; sync = true; break;
-        }
-        if (p->cls_id == MCJ_CID_ENUM_MAP) {
-            no_null_k = true; break;
+    if (k == &MCJ_CLS_java_util_LinkedHashMap) {
+        m = MapMode::LINKED;
+    } else if (k != &MCJ_CLS_java_util_HashMap) {
+        for (const McjClassInfo* p = k; p; p = p->super_class) {
+            if (p->cls_id == MCJ_CID_CONCURRENT_SKIP_LIST_MAP) {
+                m = MapMode::TREE; no_null_k = true; no_null_v = true; sync = true; conc = true; break;
+            }
+            if (p->cls_id == MCJ_CID_LINKEDHASHMAP) { m = MapMode::LINKED; break; }
+            if (p->cls_id == MCJ_CID_TREEMAP) { m = MapMode::TREE; break; }
+            if (p->cls_id == MCJ_CID_IDENTITYHASHMAP) {
+                // Serialize IdentityHashMap for JLS §17.4 memory safety: it never invokes user
+                // hashCode/equals (no re-entrancy or deadlock risk), and real-world JARs (e.g.
+                // R8 8.6.2 shaking.b4.a -> Collections.newSetFromMap(new IdentityHashMap<>()))
+                // can race on add(), which on OpenJDK is memory-safe (GC'd Object[]) but in C++
+                // would double-free the rehashed backing table.
+                m = MapMode::IDENTITY; sync = true; break;
+            }
+            if (p->cls_id == MCJ_CID_CONCURRENT_HASHMAP) {
+                // 16-stripe sharded flat table with per-shard seqlock reads; no coarse impl->mu.
+                no_null_k = true; no_null_v = true; sync = false; conc = true; break;
+            }
+            if (p->cls_id == MCJ_CID_HASHTABLE || p->cls_id == MCJ_CID_PROPERTIES) {
+                no_null_k = true; no_null_v = true; sync = true; break;
+            }
+            if (p->cls_id == MCJ_CID_ENUM_MAP) {
+                no_null_k = true; break;
+            }
         }
     }
     static_assert(sizeof(McjMapImpl) <= McjMapBase::kInlineImplSize,
@@ -2338,7 +2522,10 @@ McjObj* McjMapBase::j_clone() {
     c->impl->comparator = impl->comparator;
     c->impl->access_order = impl->access_order;
     if (impl->mode == MapMode::TREE) c->impl->enum_elem_type = impl->enum_elem_type;
-    if (!impl->is_sharded() && impl->is_flat() && impl->flat_len > 0u) c->impl->reserve(static_cast<int32_t>(impl->flat_len));
+    if (!impl->is_sharded() && impl->is_flat() && impl->flat_len > 0u) {
+        uint64_t want = (static_cast<uint64_t>(impl->flat_len) * 4u) / 3u + 1u;
+        c->impl->reserve(static_cast<int32_t>(std::min<uint64_t>(want, 65536u)));
+    }
     impl->for_each_kv([&](McjObj* k, McjObj* v) { c->impl->put(k, v); });
     return c;
 }
@@ -2425,7 +2612,7 @@ McjObj* McjSetBase::j_iterator() {
     if (!synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
         if (backing->impl->is_flat()) {
             auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_KEYS, backing->impl->mod_count, unmodifiable);
-            it->cursor = backing->impl->flat_next_full(0u);
+            it->cursor = backing->impl->flat_begin();
             return it;
         }
         auto* it = mcj_alloc<McjVecIterator>();
@@ -3233,13 +3420,14 @@ int32_t rt_Collection_addAll(McjObj* self, McjObj* col) {
             uint32_t smc = si->mod_count;
             bool modified = false;
             bool mutated = false;
-            for (uint32_t i = 0; i < scap; ++i) {
+            for (uint32_t i = si->flat_begin(); i < scap; ) {
                 if (si->flat_slots != stbl || si->mod_count != smc) { mutated = true; break; }
-                if (stbl[i].state == 1u) {
-                    if (dst->backing->impl->put(stbl[i].key, mcj_bool_true()) == nullptr) {
-                        modified = true;
-                    }
+                uint32_t next_i = si->flat_advance(i);
+                McjObj* key = stbl[i].key;
+                if (dst->backing->impl->put(key, mcj_bool_true()) == nullptr) {
+                    modified = true;
                 }
+                i = next_i;
             }
             if (!mutated) return modified ? 1 : 0;
         }
@@ -4035,7 +4223,11 @@ void rt_Map_init(McjObj* self) { mcj_check_null(self); }
 void rt_Map_init_I(McjObj* self, int32_t cap) {
     mcj_check_null(self);
     if (cap < 0) mcj_throw_iae("Illegal initial capacity");
-    if (auto* m = dynamic_cast<McjMapBase*>(self)) m->impl->reserve(cap);
+    if (auto* m = dynamic_cast<McjMapBase*>(self)) {
+        // Keep LinkedHashMap table allocation lazy on initial-capacity ctors (matching
+        // prior OrderedData behavior) so empty new LinkedHashMap<>(cap) instances stay 0 B.
+        if (!m->impl->is_linked()) m->impl->reserve(cap);
+    }
 }
 void rt_Map_init_IF(McjObj* self, int32_t cap, float lf) {
     mcj_check_null(self);
@@ -4250,8 +4442,28 @@ McjObj* rt_Map_getOrDefault(McjObj* self, McjObj* k, McjObj* def) {
     }
     MCJ_MAP_LOCK(m);
     bool found = false;
-    McjObj* v = m->impl->get_val(k, &found);
+    McjObj* v = m->impl->get_val_access(k, &found);
     return found ? v : def;
+}
+static inline void linked_maybe_remove_eldest(McjMapBase* m, McjObj* old) {
+    if (m->klass == &MCJ_CLS_java_util_LinkedHashMap ||
+        !m->klass || !m->klass->hooks || !m->klass->hooks->j_removeEldestEntry) {
+        return;
+    }
+    if (!m->impl || m->impl->linked.head < 0 || !m->impl->flat_slots) return;
+    int32_t hidx = m->impl->linked.head;
+    McjObj* fk = m->impl->flat_slots[hidx].key;
+    McjObj* fv = m->impl->flat_slots[hidx].val;
+    McjGcKeep _mcj_km(m), _mcj_kold(old), _mcj_kfk(fk), _mcj_kfv(fv);
+    uint32_t mod_before = m->impl->mod_count;
+    auto* eldest = mcj_alloc<McjMapEntryObj>(fk, fv, m);
+    if (m->j_removeEldestEntry(eldest)) {
+        if (m->impl->mod_count == mod_before && m->impl->linked.head == hidx) {
+            m->impl->flat_remove_slot(static_cast<uint32_t>(hidx));
+        } else {
+            m->impl->remove_key(fk);
+        }
+    }
 }
 McjObj* rt_Map_put(McjObj* self, McjObj* k, McjObj* v) {
     mcj_check_null(self);
@@ -4261,22 +4473,9 @@ McjObj* rt_Map_put(McjObj* self, McjObj* k, McjObj* v) {
     if (m->impl->mode != MapMode::LINKED) {
         return m->impl->put(k, v);
     }
-    size_t before = m->impl->ord ? m->impl->ord->entries.size() : 0u;
-    McjObj* old = m->impl->put(k, v);
-    if (m->impl->ord->entries.size() > before && !m->impl->ord->entries.empty()) {
-        auto front_it = m->impl->ord->entries.begin();
-        McjObj* fk = front_it->first;
-        McjGcKeep _mcj_kfk(fk);
-        uint32_t mod_before = m->impl->mod_count;
-        auto* eldest = mcj_alloc<McjMapEntryObj>(fk, front_it->second, m);
-        if (m->j_removeEldestEntry(eldest)) {
-            if (m->impl->mod_count == mod_before && !m->impl->ord->entries.empty()) {
-                m->impl->remove_ordered_iter(front_it);
-            } else {
-                m->impl->remove_key(fk);
-            }
-        }
-    }
+    bool existed = false;
+    McjObj* old = m->impl->put(k, v, &existed);
+    if (!existed) linked_maybe_remove_eldest(m, old);
     return old;
 }
 McjObj* rt_Map_putIfAbsent(McjObj* self, McjObj* k, McjObj* v) {
@@ -4311,7 +4510,11 @@ void rt_Map_putAll(McjObj* self, McjObj* other) {
             std::vector<std::pair<McjObj*, McjObj*>> snap;
             snap.reserve(om->impl->size());
             om->impl->for_each_kv([&](McjObj* k, McjObj* v) { snap.emplace_back(k, v); });
-            for (const auto& kv : snap) m->impl->put(kv.first, kv.second);
+            for (const auto& kv : snap) {
+                bool existed = false;
+                McjObj* old = m->impl->put(kv.first, kv.second, &existed);
+                if (!existed && m->impl->is_linked()) linked_maybe_remove_eldest(m, old);
+            }
         } else if (om->impl->synchronized_ops || om->impl->is_sharded()) {
             // Snapshot source into a GC-traced list before locking dst (avoids lock-order deadlock & UAF on flat_rehash).
             auto* snap = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
@@ -4327,12 +4530,18 @@ void rt_Map_putAll(McjObj* self, McjObj* other) {
             }
             MCJ_MAP_LOCK(m);
             for (size_t i = 0; i + 1 < snap->items.size(); i += 2) {
-                m->impl->put(snap->items[i], snap->items[i + 1]);
+                bool existed = false;
+                McjObj* old = m->impl->put(snap->items[i], snap->items[i + 1], &existed);
+                if (!existed && m->impl->is_linked()) linked_maybe_remove_eldest(m, old);
             }
         } else {
             MCJ_MAP_LOCK(m);
             McjGcKeep _ko(om);
-            om->impl->for_each_kv([&](McjObj* k, McjObj* v) { m->impl->put(k, v); });
+            om->impl->for_each_kv([&](McjObj* k, McjObj* v) {
+                bool existed = false;
+                McjObj* old = m->impl->put(k, v, &existed);
+                if (!existed && m->impl->is_linked()) linked_maybe_remove_eldest(m, old);
+            });
         }
         return;
     }
@@ -4382,7 +4591,7 @@ McjObj* rt_Map_replace_KV(McjObj* self, McjObj* k, McjObj* v) {
     }
     MCJ_MAP_LOCK(m);
     McjObj* old = nullptr;
-    if (!m->impl->set_existing(k, v, &old, /*check_null_val=*/true)) return nullptr;
+    if (!m->impl->set_existing(k, v, &old, /*check_null_val=*/true, /*record_access=*/true)) return nullptr;
     return old;
 }
 int32_t rt_Map_replace_KVV(McjObj* self, McjObj* k, McjObj* old_v, McjObj* new_v) {
@@ -4398,7 +4607,7 @@ int32_t rt_Map_replace_KVV(McjObj* self, McjObj* k, McjObj* old_v, McjObj* new_v
         return 1;
     }
     MCJ_MAP_LOCK(m);
-    return m->impl->replace_if_eq(k, old_v, new_v) ? 1 : 0;
+    return m->impl->replace_if_eq(k, old_v, new_v, /*record_access=*/true) ? 1 : 0;
 }
 McjObj* rt_Map_computeIfAbsent(McjObj* self, McjObj* k, McjObj* fn) {
     McjGcKeep _mcj_kself(self);
@@ -4554,7 +4763,8 @@ McjObj* rt_Map_firstKey(McjObj* self) {
     MCJ_MAP_LOCK(m);
     if (m->impl->empty()) mcj_throw_nsee();
     if (!m->impl->is_flat()) return m->impl->ord->entries.front().first;
-    uint32_t i = m->impl->flat_next_full(0u);
+    uint32_t i = m->impl->flat_begin();
+    if (i >= m->impl->flat_cap) mcj_throw_nsee();
     return m->impl->flat_slots[i].key;
 }
 McjObj* rt_Map_lastKey(McjObj* self) {
@@ -4562,10 +4772,9 @@ McjObj* rt_Map_lastKey(McjObj* self) {
     MCJ_MAP_LOCK(m);
     if (m->impl->empty()) mcj_throw_nsee();
     if (!m->impl->is_flat()) return m->impl->ord->entries.back().first;
-    for (uint32_t i = m->impl->flat_cap; i > 0; --i) {
-        if (m->impl->flat_slots[i - 1u].state == 1u) return m->impl->flat_slots[i - 1u].key;
-    }
-    mcj_throw_nsee();
+    uint32_t i = m->impl->flat_rbegin();
+    if (i >= m->impl->flat_cap) mcj_throw_nsee();
+    return m->impl->flat_slots[i].key;
 }
 McjObj* rt_Map_ceilingKey(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
@@ -4637,25 +4846,25 @@ McjObj* rt_Map_lowerKey(McjObj* self, McjObj* k) {
 }
 McjObj* rt_Map_firstEntry(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
     if (m->impl->empty()) return nullptr;
     if (!m->impl->is_flat()) {
         return mcj_alloc<McjMapEntryObj>(m->impl->ord->entries.front().first, m->impl->ord->entries.front().second, m);
     }
-    uint32_t i = m->impl->flat_next_full(0u);
+    uint32_t i = m->impl->flat_begin();
+    if (i >= m->impl->flat_cap) return nullptr;
     return mcj_alloc<McjMapEntryObj>(m->impl->flat_slots[i].key, m->impl->flat_slots[i].val, m);
 }
 McjObj* rt_Map_lastEntry(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
+    MCJ_MAP_LOCK(m);
     if (m->impl->empty()) return nullptr;
     if (!m->impl->is_flat()) {
         return mcj_alloc<McjMapEntryObj>(m->impl->ord->entries.back().first, m->impl->ord->entries.back().second, m);
     }
-    for (uint32_t i = m->impl->flat_cap; i > 0; --i) {
-        if (m->impl->flat_slots[i - 1u].state == 1u) {
-            return mcj_alloc<McjMapEntryObj>(m->impl->flat_slots[i - 1u].key, m->impl->flat_slots[i - 1u].val, m);
-        }
-    }
-    return nullptr;
+    uint32_t i = m->impl->flat_rbegin();
+    if (i >= m->impl->flat_cap) return nullptr;
+    return mcj_alloc<McjMapEntryObj>(m->impl->flat_slots[i].key, m->impl->flat_slots[i].val, m);
 }
 McjObj* rt_Map_pollFirstEntry(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
@@ -4670,9 +4879,11 @@ McjObj* rt_Map_pollFirstEntry(McjObj* self) {
         m->impl->remove_ordered_iter(eit);
         return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
     }
-    uint32_t i = m->impl->flat_next_full(0u);
+    uint32_t i = m->impl->flat_begin();
+    if (i >= m->impl->flat_cap) return nullptr;
     McjObj* k = m->impl->flat_slots[i].key;
     McjObj* v = m->impl->flat_slots[i].val;
+    McjGcKeep _mcj_kk(k), _mcj_kv(v);
     m->impl->flat_remove_slot(i);
     return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
 }
@@ -4689,15 +4900,13 @@ McjObj* rt_Map_pollLastEntry(McjObj* self) {
         m->impl->remove_ordered_iter(eit);
         return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
     }
-    for (uint32_t i = m->impl->flat_cap; i > 0; --i) {
-        if (m->impl->flat_slots[i - 1u].state == 1u) {
-            McjObj* k = m->impl->flat_slots[i - 1u].key;
-            McjObj* v = m->impl->flat_slots[i - 1u].val;
-            m->impl->flat_remove_slot(i - 1u);
-            return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
-        }
-    }
-    return nullptr;
+    uint32_t i = m->impl->flat_rbegin();
+    if (i >= m->impl->flat_cap) return nullptr;
+    McjObj* k = m->impl->flat_slots[i].key;
+    McjObj* v = m->impl->flat_slots[i].val;
+    McjGcKeep _mcj_kk(k), _mcj_kv(v);
+    m->impl->flat_remove_slot(i);
+    return mcj_alloc<McjMapEntryObj>(k, v, nullptr);
 }
 McjObj* rt_Map_floorEntry(McjObj* self, McjObj* k) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
@@ -4916,10 +5125,9 @@ McjObj* rt_Collection_descendingIterator(McjObj* self) {
                 McjGcDeferGuard _gd;
                 vit->snapshot.reserve(s->backing->impl->size());
                 if (s->backing->impl->is_flat()) {
-                    for (uint32_t i = s->backing->impl->flat_cap; i > 0; --i) {
-                        if (s->backing->impl->flat_slots[i - 1u].state == 1u) {
-                            vit->snapshot.push_back(s->backing->impl->flat_slots[i - 1u].key);
-                        }
+                    for (uint32_t i = s->backing->impl->flat_rbegin(); i < s->backing->impl->flat_cap;
+                         i = s->backing->impl->flat_retreat(i)) {
+                        vit->snapshot.push_back(s->backing->impl->flat_slots[i].key);
                     }
                 } else if (s->backing->impl->ord) {
                     for (auto it = s->backing->impl->ord->entries.rbegin(); it != s->backing->impl->ord->entries.rend(); ++it) {
@@ -7009,7 +7217,8 @@ McjObj* rt_EnumSet_of_var(McjObj* first, McjObj* rest) {
 McjObj* rt_EnumSet_copyOf(McjObj* col) {
     mcj_check_null(col);
     if (auto* src = dynamic_cast<McjSetBase*>(col)) {
-        if (src->backing && src->backing->impl && src->backing->impl->enum_elem_type) {
+        if (src->backing && src->backing->impl &&
+            src->backing->impl->mode == MapMode::TREE && src->backing->impl->enum_elem_type) {
             McjSetBase* out = make_enum_set_u(src->backing->impl->enum_elem_type);
             rt_Collection_addAll(out, col);
             return out;
@@ -7028,7 +7237,7 @@ McjObj* rt_EnumSet_complementOf(McjObj* s) {
     const McjClassInfo* ec = nullptr;
     if (auto* sb = dynamic_cast<McjSetBase*>(s)) {
         if (sb->backing && sb->backing->impl) {
-            ec = sb->backing->impl->enum_elem_type;
+            ec = (sb->backing->impl->mode == MapMode::TREE) ? sb->backing->impl->enum_elem_type : nullptr;
             if (!ec && !sb->backing->impl->empty()) {
                 sb->backing->impl->any_kv([&](McjObj* k, McjObj*) {
                     if (k) { ec = enum_declaring_class_u(k->klass); return true; }
