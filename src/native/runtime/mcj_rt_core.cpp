@@ -4932,7 +4932,7 @@ const McjClassInfo* mcj_find_class_info(const char* internal_name) {
 }
 
 static bool mcj_is_assignable_iface_slow(const McjClassInfo* target, const McjClassInfo* src,
-                                         const McjClassInfo** seen, uint32_t& seen_n, uint32_t seen_cap) {
+                                         const McjClassInfo** seen, uint32_t& seen_n, uint32_t seen_cap) noexcept {
     if (!src) return false;
     for (uint32_t i = 0; i < seen_n; ++i) {
         if (seen[i] == src) return false;
@@ -4953,80 +4953,112 @@ constexpr uint32_t kAssignCacheBits = 12u;
 constexpr uint32_t kAssignCacheSize = 1u << kAssignCacheBits; // 4096 * 8 B = 32 KiB
 thread_local uint64_t g_mcj_assign_cache[kAssignCacheSize];
 
-[[gnu::noinline, gnu::cold]] bool mcj_is_assignable_slow(const McjClassInfo* target, const McjClassInfo* src) {
-    // Primitives are only assignable to themselves
-    if (target->prim_kind != MCJ_PRIM_REF || src->prim_kind != MCJ_PRIM_REF) return false;
-    if (src->array_dims > 0) {
-        if (target->cls_id == MCJ_CID_CLONEABLE || target->cls_id == MCJ_CID_SERIALIZABLE) {
-            return true;
-        }
-        if (target->array_dims > 0) {
-            const McjClassInfo* sc = src->component_type;
-            const McjClassInfo* tc = target->component_type;
-            if (!sc || !tc) return false;
-            if (sc->prim_kind != MCJ_PRIM_REF || tc->prim_kind != MCJ_PRIM_REF) {
-                return sc == tc || sc->cls_id == tc->cls_id;
-            }
-            return mcj_is_assignable_from(tc, sc);
-        }
-        return false;
-    }
-    if (target->array_dims > 0) return false;
+[[gnu::always_inline]] inline uint32_t assign_cache_slot(uint32_t us, uint32_t ut) noexcept {
+    return ((us * 2654435761u) ^ (ut * 2246822519u)) >> (32u - kAssignCacheBits);
+}
 
+[[gnu::always_inline]] inline uint64_t assign_cache_key(uint32_t us, uint32_t ut) noexcept {
+    return (static_cast<uint64_t>(us) << 32) | (static_cast<uint64_t>(ut) << 1);
+}
+
+// Reference array classes carry MCJ_ACC_FINAL (per JLS/reflection) yet remain covariant,
+// so only reject non-array final classes (and only after checking src->cls_id == target->cls_id).
+[[gnu::always_inline]] inline bool is_non_array_final(const McjClassInfo* ci) noexcept {
+    return (ci->flags & (MCJ_ACC_FINAL | MCJ_CLS_ARRAY)) == MCJ_ACC_FINAL;
+}
+
+[[gnu::noinline, gnu::cold]] bool is_builtin_time_jmod_iface(const McjClassInfo* src,
+                                                             const McjClassInfo* target) noexcept {
+    if (!target->name) return false;
+    if (src == &MCJ_CLS_java_time_Instant || src == &MCJ_CLS_java_time_LocalDateTime) {
+        if (std::strcmp(target->name, "java/time/temporal/TemporalAccessor") == 0 ||
+            std::strcmp(target->name, "java/time/temporal/Temporal") == 0 ||
+            std::strcmp(target->name, "java/time/temporal/TemporalAdjuster") == 0) return true;
+        if (src == &MCJ_CLS_java_time_LocalDateTime &&
+            std::strcmp(target->name, "java/time/chrono/ChronoLocalDateTime") == 0) return true;
+    } else if (src == &MCJ_CLS_java_time_Duration) {
+        if (std::strcmp(target->name, "java/time/temporal/TemporalAmount") == 0) return true;
+    }
+    return false;
+}
+
+[[gnu::noinline, gnu::cold]] bool mcj_is_assignable_slow(const McjClassInfo* target, const McjClassInfo* src) noexcept {
+    // Primitives are only assignable to themselves (handled on the fast path).
+    if (target->prim_kind != MCJ_PRIM_REF || src->prim_kind != MCJ_PRIM_REF) return false;
     int32_t scid = src->cls_id;
     int32_t tcid = target->cls_id;
     bool res = false;
-    for (const McjClassInfo* cur = src->super_class; cur; cur = cur->super_class) {
-        if (cur == target || cur->cls_id == tcid) { res = true; break; }
-    }
-    if (!res && (tcid >= MCJ_CID_USER_BASE || (target->flags & MCJ_ACC_INTERFACE) != 0)) {
-        const McjClassInfo* seen[64];
-        uint32_t seen_n = 0;
-        for (const McjClassInfo* cur = src; cur && !res; cur = cur->super_class) {
-            for (uint32_t i = 0; i < cur->interface_count; ++i) {
-                if (mcj_is_assignable_iface_slow(target, cur->interfaces[i], seen, seen_n, 64)) {
-                    res = true;
-                    break;
+    if (src->array_dims > 0) {
+        if (tcid == MCJ_CID_CLONEABLE || tcid == MCJ_CID_SERIALIZABLE) {
+            res = true;
+        } else if (target->array_dims > 0) {
+            const McjClassInfo* sc = src->component_type;
+            const McjClassInfo* tc = target->component_type;
+            if (sc && tc) {
+                if (sc->prim_kind != MCJ_PRIM_REF || tc->prim_kind != MCJ_PRIM_REF) {
+                    res = (sc == tc || sc->cls_id == tc->cls_id);
+                } else {
+                    res = mcj_is_assignable_from(tc, sc);
                 }
             }
+        }
+    } else if (target->array_dims == 0) {
+        for (const McjClassInfo* cur = src->super_class; cur; cur = cur->super_class) {
+            if (cur == target || cur->cls_id == tcid) { res = true; break; }
+        }
+        if (!res && (tcid >= MCJ_CID_USER_BASE || (target->flags & MCJ_ACC_INTERFACE) != 0)) {
+            const McjClassInfo* seen[64];
+            uint32_t seen_n = 0;
+            for (const McjClassInfo* cur = src; cur && !res; cur = cur->super_class) {
+                for (uint32_t i = 0; i < cur->interface_count; ++i) {
+                    if (mcj_is_assignable_iface_slow(target, cur->interfaces[i], seen, seen_n, 64)) {
+                        res = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!res && (target->flags & MCJ_ACC_INTERFACE) != 0 &&
+            (src == &MCJ_CLS_java_time_Instant ||
+             src == &MCJ_CLS_java_time_LocalDateTime ||
+             src == &MCJ_CLS_java_time_Duration)) {
+            res = is_builtin_time_jmod_iface(src, target);
         }
     }
     if (scid > 0 && tcid > 0) {
         uint32_t us = static_cast<uint32_t>(scid);
         uint32_t ut = static_cast<uint32_t>(tcid);
-        uint32_t slot = ((us * 2654435761u) ^ (ut * 2246822519u)) >> (32u - kAssignCacheBits);
-        uint64_t key = (static_cast<uint64_t>(us) << 32) | (static_cast<uint64_t>(ut) << 1);
-        g_mcj_assign_cache[slot] = key | (res ? 1ULL : 0ULL);
+        g_mcj_assign_cache[assign_cache_slot(us, ut)] = assign_cache_key(us, ut) | (res ? 1ULL : 0ULL);
     }
     return res;
 }
 
-[[gnu::always_inline]] inline bool mcj_is_assignable_ref_fast(const McjClassInfo* target, const McjClassInfo* src) {
-    if (__builtin_expect(src == target || src->super_class == target, 1)) return true;
+[[gnu::always_inline]] inline bool mcj_is_assignable_ref_fast(const McjClassInfo* target,
+                                                              const McjClassInfo* src) noexcept {
+    if (__builtin_expect(src == target, 1)) return true;
+    if (__builtin_expect(src->super_class == target, 0)) return true;
     int32_t tcid = target->cls_id;
     int32_t scid = src->cls_id;
-    if (__builtin_expect(tcid == MCJ_CID_OBJECT || scid == tcid, 0)) return true;
-    if (__builtin_expect((src->array_dims | target->array_dims) != 0, 0)) {
-        return mcj_is_assignable_slow(target, src);
-    }
+    if (__builtin_expect(scid == tcid, 0)) return true;
+    if (__builtin_expect(tcid == MCJ_CID_OBJECT, 0)) return true;
+    if (__builtin_expect(is_non_array_final(target), 0)) return false;
     if (__builtin_expect((scid > 0) & (tcid > 0), 1)) {
         uint32_t us = static_cast<uint32_t>(scid);
         uint32_t ut = static_cast<uint32_t>(tcid);
-        uint32_t slot = ((us * 2654435761u) ^ (ut * 2246822519u)) >> (32u - kAssignCacheBits);
-        uint64_t key = (static_cast<uint64_t>(us) << 32) | (static_cast<uint64_t>(ut) << 1);
-        uint64_t entry = g_mcj_assign_cache[slot];
-        if (__builtin_expect((entry & ~1ULL) == key, 1)) return (entry & 1ULL) != 0;
+        uint64_t entry = g_mcj_assign_cache[assign_cache_slot(us, ut)];
+        if (__builtin_expect((entry & ~1ULL) == assign_cache_key(us, ut), 1)) return (entry & 1ULL) != 0ULL;
     }
     return mcj_is_assignable_slow(target, src);
 }
 
-[[gnu::noinline, gnu::cold]] int32_t mcj_instanceof_slow(const McjClassInfo* target, const McjClassInfo* src) {
+[[gnu::noinline, gnu::cold]] int32_t mcj_instanceof_slow(const McjClassInfo* target,
+                                                         const McjClassInfo* src) noexcept {
     return mcj_is_assignable_slow(target, src) ? 1 : 0;
 }
 
 [[gnu::noinline, gnu::cold]] McjObj* mcj_checkcast_slow(McjObj* obj, const McjClassInfo* target) {
     const McjClassInfo* src = obj->klass;
-    if (mcj_is_assignable_slow(target, src)) return obj;
+    if (!is_non_array_final(target) && mcj_is_assignable_slow(target, src)) return obj;
     mcj_throw_class_cast(src, target);
 }
 
@@ -5051,37 +5083,47 @@ bool mcj_is_assignable_from(const McjClassInfo* target, const McjClassInfo* src)
 }
 
 int32_t mcj_instanceof(McjObj* obj, const McjClassInfo* target) {
-    if (__builtin_expect(!obj || !target, 0)) return 0;
+    if (__builtin_expect(!obj, 0)) return 0;
     const McjClassInfo* src = obj->klass;
-    if (__builtin_expect(src == target || src->super_class == target, 1)) return 1;
+    // Live McjObj::klass is non-null, so target == nullptr misses src == target.
+    if (__builtin_expect(src == target, 1)) return 1;
+    if (__builtin_expect(!target, 0)) return 0;
+    if (__builtin_expect(src->super_class == target, 0)) return 1;
     int32_t tcid = target->cls_id;
     int32_t scid = src->cls_id;
-    if (__builtin_expect(tcid == MCJ_CID_OBJECT || scid == tcid, 0)) return 1;
-    if (__builtin_expect((src->array_dims | target->array_dims) == 0 && (scid > 0) && (tcid > 0), 1)) {
+    if (__builtin_expect(scid == tcid, 0)) return 1;
+    if (__builtin_expect(tcid == MCJ_CID_OBJECT, 0)) return 1;
+    if (__builtin_expect(is_non_array_final(target), 0)) return 0;
+    if (__builtin_expect((scid > 0) & (tcid > 0), 1)) {
         uint32_t us = static_cast<uint32_t>(scid);
         uint32_t ut = static_cast<uint32_t>(tcid);
-        uint32_t slot = ((us * 2654435761u) ^ (ut * 2246822519u)) >> (32u - kAssignCacheBits);
-        uint64_t key = (static_cast<uint64_t>(us) << 32) | (static_cast<uint64_t>(ut) << 1);
-        uint64_t entry = g_mcj_assign_cache[slot];
-        if (__builtin_expect((entry & ~1ULL) == key, 1)) return static_cast<int32_t>(entry & 1ULL);
+        uint64_t entry = g_mcj_assign_cache[assign_cache_slot(us, ut)];
+        if (__builtin_expect((entry & ~1ULL) == assign_cache_key(us, ut), 1)) {
+            return static_cast<int32_t>(entry & 1ULL);
+        }
     }
     return mcj_instanceof_slow(target, src);
 }
 
 McjObj* mcj_checkcast(McjObj* obj, const McjClassInfo* target) {
-    if (__builtin_expect(!obj || !target, 0)) return obj;
+    if (__builtin_expect(!obj, 0)) return nullptr;
     const McjClassInfo* src = obj->klass;
-    if (__builtin_expect(src == target || src->super_class == target, 1)) return obj;
+    // Live McjObj::klass is non-null, so target == nullptr misses src == target.
+    if (__builtin_expect(src == target, 1)) return obj;
+    if (__builtin_expect(!target, 0)) return obj;
+    if (__builtin_expect(src->super_class == target, 0)) return obj;
     int32_t tcid = target->cls_id;
     int32_t scid = src->cls_id;
-    if (__builtin_expect(tcid == MCJ_CID_OBJECT || scid == tcid, 0)) return obj;
-    if (__builtin_expect((src->array_dims | target->array_dims) == 0 && (scid > 0) && (tcid > 0), 1)) {
+    if (__builtin_expect(scid == tcid, 0)) return obj;
+    if (__builtin_expect(tcid == MCJ_CID_OBJECT, 0)) return obj;
+    if (__builtin_expect((scid > 0) & (tcid > 0), 1)) {
         uint32_t us = static_cast<uint32_t>(scid);
         uint32_t ut = static_cast<uint32_t>(tcid);
-        uint32_t slot = ((us * 2654435761u) ^ (ut * 2246822519u)) >> (32u - kAssignCacheBits);
-        uint64_t key = (static_cast<uint64_t>(us) << 32) | (static_cast<uint64_t>(ut) << 1);
-        uint64_t entry = g_mcj_assign_cache[slot];
-        if (__builtin_expect((entry & ~1ULL) == key && (entry & 1ULL) != 0ULL, 1)) return obj;
+        if (__builtin_expect(g_mcj_assign_cache[assign_cache_slot(us, ut)] ==
+                                 (assign_cache_key(us, ut) | 1ULL),
+                             1)) {
+            return obj;
+        }
     }
     return mcj_checkcast_slow(obj, target);
 }

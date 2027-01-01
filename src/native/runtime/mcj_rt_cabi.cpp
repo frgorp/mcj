@@ -315,30 +315,13 @@ void mcjc_throw_aioobe(int32_t idx, int32_t len) { mcj_throw_aioobe(idx, len); }
 void mcjc_throw_negative_array_size(int32_t size) { mcj_throw_neg_array_size(size); }
 
 // Type / Reflect / Indy
-static bool is_builtin_time_jmod_iface(const McjClassInfo* src, const McjClassInfo* target) {
-    if (!src || !target || !target->name) return false;
-    if (src == &MCJ_CLS_java_time_Instant || src == &MCJ_CLS_java_time_LocalDateTime) {
-        if (std::strcmp(target->name, "java/time/temporal/TemporalAccessor") == 0 ||
-            std::strcmp(target->name, "java/time/temporal/Temporal") == 0 ||
-            std::strcmp(target->name, "java/time/temporal/TemporalAdjuster") == 0) return true;
-        if (src == &MCJ_CLS_java_time_LocalDateTime &&
-            std::strcmp(target->name, "java/time/chrono/ChronoLocalDateTime") == 0) return true;
-    } else if (src == &MCJ_CLS_java_time_Duration) {
-        if (std::strcmp(target->name, "java/time/temporal/TemporalAmount") == 0) return true;
-    }
-    return false;
-}
 int32_t mcjc_instanceof(McjObj* obj, const McjClassInfo* ci) {
-    if (mcj_instanceof(obj, ci)) return 1;
-    return (obj && is_builtin_time_jmod_iface(obj->klass, ci)) ? 1 : 0;
+    if (__builtin_expect(!obj, 0)) return 0;
+    if (__builtin_expect(obj->klass == ci, 1)) return 1;
+    return mcj_instanceof(obj, ci);
 }
 McjObj* mcjc_checkcast(McjObj* obj, const McjClassInfo* ci) {
-    if (obj && (obj->klass == &MCJ_CLS_java_time_Instant ||
-                obj->klass == &MCJ_CLS_java_time_LocalDateTime ||
-                obj->klass == &MCJ_CLS_java_time_Duration) &&
-        is_builtin_time_jmod_iface(obj->klass, ci)) {
-        return obj;
-    }
+    if (__builtin_expect(!obj || obj->klass == ci, 1)) return obj;
     return mcj_checkcast(obj, ci);
 }
 McjObj* mcjc_get_class_obj(const McjClassInfo* ci) { return mcj_get_class_obj(ci); }

@@ -650,5 +650,51 @@ public class UnsafeVarHandleTest {
             } catch (java.time.DateTimeException | ArithmeticException expected) { threw = true; }
             check(threw, "LocalDateTime.plus* overflow throws DTE/AE (k=" + k + ")");
         }
+
+        // Builtin java.time jmod interfaces must work through reflection, aastore, and covariant arrays
+        // on both the cold path and subsequent TLS assign-cache hits.
+        Object instObj = Instant.EPOCH;
+        Object ldtObj = ldt0;
+        Object durObj = Duration.ofSeconds(1);
+        for (int pass = 0; pass < 2; pass++) {
+            check(java.time.temporal.TemporalAccessor.class.isInstance(instObj), "TemporalAccessor.isInstance(Instant) p=" + pass);
+            check(java.time.temporal.Temporal.class.isInstance(instObj), "Temporal.isInstance(Instant) p=" + pass);
+            check(java.time.temporal.TemporalAdjuster.class.isInstance(instObj), "TemporalAdjuster.isInstance(Instant) p=" + pass);
+            check(!java.time.temporal.TemporalAmount.class.isInstance(instObj), "!TemporalAmount.isInstance(Instant) p=" + pass);
+            check(!java.time.chrono.ChronoLocalDateTime.class.isInstance(instObj), "!ChronoLocalDateTime.isInstance(Instant) p=" + pass);
+            check(java.time.chrono.ChronoLocalDateTime.class.isInstance(ldtObj), "ChronoLocalDateTime.isInstance(LDT) p=" + pass);
+            check(java.time.temporal.TemporalAmount.class.isInstance(durObj), "TemporalAmount.isInstance(Duration) p=" + pass);
+            check(!java.time.temporal.TemporalAccessor.class.isInstance(durObj), "!TemporalAccessor.isInstance(Duration) p=" + pass);
+            check(!java.time.temporal.TemporalAccessor.class.isInstance("x"), "!TemporalAccessor.isInstance(String) p=" + pass);
+            check(!int.class.isInstance("x"), "!int.class.isInstance(String) p=" + pass);
+            check(java.time.temporal.TemporalAccessor.class.isAssignableFrom(Instant.class), "TemporalAccessor.isAssignableFrom(Instant) p=" + pass);
+            check(java.time.temporal.TemporalAccessor.class.cast(instObj) == instObj, "TemporalAccessor.cast(Instant) p=" + pass);
+            check(instObj instanceof java.time.temporal.TemporalAccessor, "Instant instanceof TemporalAccessor p=" + pass);
+            check((java.time.temporal.TemporalAccessor) instObj == instObj, "checkcast TemporalAccessor p=" + pass);
+
+            java.time.temporal.TemporalAccessor[] taArr = new java.time.temporal.TemporalAccessor[1];
+            taArr[0] = Instant.EPOCH;
+            Object[] taObjArr = taArr;
+            taObjArr[0] = ldt0;
+            check(taArr[0] == ldt0, "TemporalAccessor[] aastore LDT p=" + pass);
+            threw = false;
+            try { taObjArr[0] = durObj; }
+            catch (ArrayStoreException expected) { threw = true; }
+            check(threw, "TemporalAccessor[] rejects Duration p=" + pass);
+
+            Object instArr = new Instant[]{Instant.EPOCH};
+            Object strArr = new String[0];
+            Object objArr = new Object[0];
+            Object intArr = new int[0];
+            Object nullObj = null;
+            check(instArr instanceof java.time.temporal.TemporalAccessor[], "Instant[] instanceof TemporalAccessor[] p=" + pass);
+            check(!(strArr instanceof java.time.temporal.TemporalAccessor[]), "!String[] instanceof TemporalAccessor[] p=" + pass);
+            check(strArr instanceof Object[] && strArr instanceof Cloneable, "String[] covariance p=" + pass);
+            check(!(objArr instanceof String[]), "!Object[] instanceof String[] p=" + pass);
+            check(intArr instanceof Cloneable && intArr instanceof java.io.Serializable, "int[] interfaces p=" + pass);
+            check(!(intArr instanceof Object[]), "!int[] instanceof Object[] p=" + pass);
+            check(!(((Object) Integer.valueOf(1)) instanceof String), "!Integer instanceof String p=" + pass);
+            check(!(nullObj instanceof String), "null instanceof String p=" + pass);
+        }
     }
 }
