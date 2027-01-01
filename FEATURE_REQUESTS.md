@@ -107,15 +107,3 @@
 **Acceptance criteria:**
 - Profile AOT `CustomD8` (`10k–39k` single-JAR classes) and AOT `turbine_stw` (`5k–12k` `.java` files) with `MCJ_GC_STATS=1` and `perf` against OpenJDK 23 to separate STW GC pause time from hot-loop codegen/runtime overhead.
 - Close the large-input gap so AOT `CustomD8` matches or beats Stock JDK 23 at `10k+` classes (`<= 12.9 s`) and AOT `turbine_stw` / `McjNosTurbineWorker` matches or beats Stock JDK 23 at `5k+` `.java` files (`<= 3.9 s`).
-
----
-
-## FR-45 (P2): Resilient `mcj-nos` Checkpoint Invalidation & `LC_ALL=C.UTF-8` Default
-
-**Current status:**
-- On Linux hosts with routine package updates, an OS update to `/usr/lib/locale/locale-archive` (observed live on our benchmark host) silently invalidated existing `mcj-nos` checkpoints whose JVM had mmapped `/usr/lib/locale/locale-archive`, causing `mcj-nos pool run` to fail with an opaque `rc=125` (`worker exited`) without identifying the stale backing file.
-- Meanwhile, checkpoints created with `LC_ALL=C.UTF-8` (avoiding `locale-archive` mmap entirely) survived the same host update completely untouched.
-
-**Acceptance criteria:**
-- Default `mcj-nos checkpoint` (or document and offer a flag/default in JVM runners) to `LC_ALL=C.UTF-8` so snapshots avoid mmapping mutable system `/usr/lib/locale/locale-archive` whenever the caller does not require a specific host locale.
-- When `mcj-nos restore` rejects an image due to a modified backing file (size/mtime/inode mismatch), print the exact mismatched path to stderr and propagate a distinct stale-image exit code (`42`, separate from generic worker crash `125`) through `mcj-nos pool` so build wrappers / `--autostart` can automatically re-checkpoint instead of failing or falling back blindly.
