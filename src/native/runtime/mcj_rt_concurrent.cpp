@@ -484,12 +484,8 @@ int32_t rt_Thread_holdsLock(McjObj* obj) {
 // ===========================================================================
 // 2. java.lang.ThreadLocal
 // ===========================================================================
-struct McjThreadLocalObj : McjObj {
-    uint64_t id = 0;
-    McjObj* supplier = nullptr;
-    McjThreadLocalObj() : McjObj(&MCJ_CLS_java_lang_ThreadLocal), id(g_next_tl_id.fetch_add(1)) {}
-    void mcj_trace(McjGcVisitor& v) override { v.visit(supplier); }
-};
+McjThreadLocalObj::McjThreadLocalObj(const McjClassInfo* k)
+    : McjObj(k), id(g_next_tl_id.fetch_add(1)) {}
 
 McjObj* mcj_new_ThreadLocal() { return mcj_alloc<McjThreadLocalObj>(); }
 void rt_ThreadLocal_init(McjObj* self) { mcj_check_null(self); }
@@ -499,8 +495,26 @@ McjObj* rt_ThreadLocal_get(McjObj* self) {
     auto& m = get_tl_map();
     auto it = m.find(tl->id);
     if (it != m.end()) return it->second;
-    McjObj* init_val = tl->supplier ? tl->supplier->j_get() : nullptr;
-    { McjGcDeferGuard _gd; m[tl->id] = init_val; }
+    McjObj* init_val = nullptr;
+    if (tl->supplier) {
+        McjGcKeep _ktl(tl);
+        init_val = tl->supplier->j_get();
+    } else if (tl->klass && tl->klass->cls_id >= MCJ_CID_USER_BASE) {
+        bool found = false;
+        for (const McjClassInfo* cur = tl->klass; !found && cur && cur->cls_id >= MCJ_CID_USER_BASE; cur = cur->super_class) {
+            for (uint32_t i = 0; i < cur->method_count; ++i) {
+                const McjMethodInfo& mi = cur->methods[i];
+                if (mi.invoke && std::strcmp(mi.name, "initialValue") == 0 &&
+                    std::strcmp(mi.desc, "()Ljava/lang/Object;") == 0) {
+                    McjGcKeep _ktl(tl);
+                    init_val = mi.invoke(tl, nullptr, 0).r;
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    { McjGcDeferGuard _gd; get_tl_map()[tl->id] = init_val; }
     return init_val;
 }
 
@@ -551,12 +565,9 @@ struct McjAtomicBoolObj : McjObj {
     McjString* j_toString() override { return mcj_val_str_z(val.load(std::memory_order_seq_cst)); }
 };
 
-struct McjAtomicRefObj : McjObj {
-    std::atomic<McjObj*> val{nullptr};
-    McjAtomicRefObj() : McjObj(&MCJ_CLS_java_util_concurrent_atomic_AtomicReference) {}
-    McjString* j_toString() override { return mcj_val_str_r(val.load(std::memory_order_seq_cst)); }
-    void mcj_trace(McjGcVisitor& v) override { v.visit(val.load(std::memory_order_acquire)); }
-};
+McjString* McjAtomicRefObj::j_toString() {
+    return mcj_val_str_r(val.load(std::memory_order_seq_cst));
+}
 
 McjObj* mcj_new_AtomicInteger() { return mcj_alloc<McjAtomicIntObj>(); }
 void rt_AtomicInteger_init(McjObj* self) { mcj_check_null(self); }
@@ -614,14 +625,21 @@ int32_t rt_AtomicReference_compareAndSet(McjObj* self, McjObj* exp, McjObj* upd)
 // ===========================================================================
 // 4. ReentrantLock, CountDownLatch, Semaphore, TimeUnit, LinkedBlockingQueue
 // ===========================================================================
-struct McjReentrantLockObj : McjObj {
+struct McjReentrantLockImpl {
     std::mutex mu;
     std::condition_variable cv;
     std::thread::id owner{};
     int32_t hold_count = 0;
     bool fair = false;
-    McjReentrantLockObj() : McjObj(&MCJ_CLS_java_util_concurrent_locks_ReentrantLock) {}
 };
+
+McjReentrantLockObj::McjReentrantLockObj(const McjClassInfo* k)
+    : McjObj(k), impl(new McjReentrantLockImpl()) {}
+
+McjReentrantLockObj::~McjReentrantLockObj() {
+    delete impl;
+    impl = nullptr;
+}
 
 McjObj* mcj_new_ReentrantLock() { return mcj_alloc<McjReentrantLockObj>(); }
 struct McjRWLockObj;
@@ -693,7 +711,7 @@ static bool is_rw_sublock(McjObj* o) {
 
 void rt_ReentrantLock_init(McjObj* self) { mcj_check_null(self); }
 void rt_ReentrantLock_init_Z(McjObj* self, int32_t fair) {
-    static_cast<McjReentrantLockObj*>(mcj_check_null(self))->fair = (fair != 0);
+    static_cast<McjReentrantLockObj*>(mcj_check_null(self))->impl->fair = (fair != 0);
 }
 void rt_ReentrantLock_lock(McjObj* self) {
     mcj_check_null(self);
@@ -721,7 +739,7 @@ void rt_ReentrantLock_lock(McjObj* self) {
         }
         return;
     }
-    auto* rl = static_cast<McjReentrantLockObj*>(self);
+    auto* rl = static_cast<McjReentrantLockObj*>(self)->impl;
     std::unique_lock<std::mutex> lk(rl->mu);
     if (rl->hold_count > 0 && rl->owner == me) {
         ++rl->hold_count;
@@ -757,7 +775,7 @@ int32_t rt_ReentrantLock_tryLock(McjObj* self) {
             return 0;
         }
     }
-    auto* rl = static_cast<McjReentrantLockObj*>(self);
+    auto* rl = static_cast<McjReentrantLockObj*>(self)->impl;
     std::lock_guard<std::mutex> lk(rl->mu);
     if (rl->hold_count == 0) {
         rl->owner = me;
@@ -798,7 +816,7 @@ void rt_ReentrantLock_unlock(McjObj* self) {
         if (notify) rw->cv.notify_all();
         return;
     }
-    auto* rl = static_cast<McjReentrantLockObj*>(self);
+    auto* rl = static_cast<McjReentrantLockObj*>(self)->impl;
     bool notify = false;
     {
         std::lock_guard<std::mutex> lk(rl->mu);
@@ -821,7 +839,7 @@ int32_t rt_ReentrantLock_isHeldByCurrentThread(McjObj* self) {
         std::lock_guard<std::mutex> lk(rw->mu);
         return (sub->is_write && rw->writer_holds > 0 && rw->writer_owner == std::this_thread::get_id()) ? 1 : 0;
     }
-    auto* rl = static_cast<McjReentrantLockObj*>(self);
+    auto* rl = static_cast<McjReentrantLockObj*>(self)->impl;
     std::lock_guard<std::mutex> lk(rl->mu);
     return (rl->hold_count > 0 && rl->owner == std::this_thread::get_id()) ? 1 : 0;
 }
@@ -833,7 +851,7 @@ int32_t rt_ReentrantLock_isLocked(McjObj* self) {
         std::lock_guard<std::mutex> lk(rw->mu);
         return sub->is_write ? (rw->writer_holds > 0 ? 1 : 0) : (rw->total_readers > 0 ? 1 : 0);
     }
-    auto* rl = static_cast<McjReentrantLockObj*>(self);
+    auto* rl = static_cast<McjReentrantLockObj*>(self)->impl;
     std::lock_guard<std::mutex> lk(rl->mu);
     return rl->hold_count > 0 ? 1 : 0;
 }
@@ -848,7 +866,7 @@ int32_t rt_ReentrantLock_getHoldCount(McjObj* self) {
         }
         return rw->get_reader_hold_locked(std::this_thread::get_id());
     }
-    auto* rl = static_cast<McjReentrantLockObj*>(self);
+    auto* rl = static_cast<McjReentrantLockObj*>(self)->impl;
     std::lock_guard<std::mutex> lk(rl->mu);
     return (rl->hold_count > 0 && rl->owner == std::this_thread::get_id()) ? rl->hold_count : 0;
 }

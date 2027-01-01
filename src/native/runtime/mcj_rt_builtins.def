@@ -61,7 +61,7 @@ MCJ_BUILTIN_CLASS("java/lang/Runtime", "McjObj", "MCJ_CLS_java_lang_Runtime", "j
 MCJ_BUILTIN_CLASS("java/lang/Math", "McjObj", "MCJ_CLS_java_lang_Math", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/lang/StrictMath", "McjObj", "MCJ_CLS_java_lang_StrictMath", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/lang/Thread", "McjThread", "MCJ_CLS_java_lang_Thread", "java/lang/Object", "mcj_new_Thread")
-MCJ_BUILTIN_CLASS("java/lang/ThreadLocal", "McjObj", "MCJ_CLS_java_lang_ThreadLocal", "java/lang/Object", "mcj_new_ThreadLocal")
+MCJ_BUILTIN_CLASS("java/lang/ThreadLocal", "McjThreadLocalObj", "MCJ_CLS_java_lang_ThreadLocal", "java/lang/Object", "mcj_new_ThreadLocal")
 MCJ_BUILTIN_CLASS("java/lang/ClassLoader", "McjObj", "MCJ_CLS_java_lang_ClassLoader", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/lang/Record", "McjObj", "MCJ_CLS_java_lang_Record", "java/lang/Object", "")
 
@@ -161,7 +161,7 @@ MCJ_BUILTIN_CLASS("java/util/WeakHashMap", "McjMapBase", "MCJ_CLS_java_util_Weak
 MCJ_BUILTIN_CLASS("java/util/HashSet", "McjSetBase", "MCJ_CLS_java_util_HashSet", "java/util/AbstractSet", "mcj_new_HashSet")
 MCJ_BUILTIN_CLASS("java/util/LinkedHashSet", "McjSetBase", "MCJ_CLS_java_util_LinkedHashSet", "java/util/HashSet", "mcj_new_LinkedHashSet")
 MCJ_BUILTIN_CLASS("java/util/TreeSet", "McjSetBase", "MCJ_CLS_java_util_TreeSet", "java/util/AbstractSet", "mcj_new_TreeSet")
-MCJ_BUILTIN_CLASS("java/util/AbstractMap$SimpleEntry", "McjObj", "MCJ_CLS_java_util_AbstractMap_SimpleEntry", "java/lang/Object", "mcj_new_SimpleEntry")
+MCJ_BUILTIN_CLASS("java/util/AbstractMap$SimpleEntry", "McjMapEntryObj", "MCJ_CLS_java_util_AbstractMap_SimpleEntry", "java/lang/Object", "mcj_new_SimpleEntry")
 MCJ_BUILTIN_CLASS("java/util/Collections", "McjObj", "MCJ_CLS_java_util_Collections", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/util/Arrays", "McjObj", "MCJ_CLS_java_util_Arrays", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/util/Objects", "McjObj", "MCJ_CLS_java_util_Objects", "java/lang/Object", "")
@@ -231,8 +231,8 @@ MCJ_BUILTIN_CLASS("java/nio/file/Files", "McjObj", "MCJ_CLS_java_nio_file_Files"
 MCJ_BUILTIN_CLASS("java/util/concurrent/atomic/AtomicInteger", "McjNumber", "MCJ_CLS_java_util_concurrent_atomic_AtomicInteger", "java/lang/Number", "mcj_new_AtomicInteger")
 MCJ_BUILTIN_CLASS("java/util/concurrent/atomic/AtomicLong", "McjNumber", "MCJ_CLS_java_util_concurrent_atomic_AtomicLong", "java/lang/Number", "mcj_new_AtomicLong")
 MCJ_BUILTIN_CLASS("java/util/concurrent/atomic/AtomicBoolean", "McjObj", "MCJ_CLS_java_util_concurrent_atomic_AtomicBoolean", "java/lang/Object", "mcj_new_AtomicBoolean")
-MCJ_BUILTIN_CLASS("java/util/concurrent/atomic/AtomicReference", "McjObj", "MCJ_CLS_java_util_concurrent_atomic_AtomicReference", "java/lang/Object", "mcj_new_AtomicReference")
-MCJ_BUILTIN_CLASS("java/util/concurrent/locks/ReentrantLock", "McjObj", "MCJ_CLS_java_util_concurrent_locks_ReentrantLock", "java/lang/Object", "mcj_new_ReentrantLock")
+MCJ_BUILTIN_CLASS("java/util/concurrent/atomic/AtomicReference", "McjAtomicRefObj", "MCJ_CLS_java_util_concurrent_atomic_AtomicReference", "java/lang/Object", "mcj_new_AtomicReference")
+MCJ_BUILTIN_CLASS("java/util/concurrent/locks/ReentrantLock", "McjReentrantLockObj", "MCJ_CLS_java_util_concurrent_locks_ReentrantLock", "java/lang/Object", "mcj_new_ReentrantLock")
 MCJ_BUILTIN_CLASS("java/util/concurrent/CountDownLatch", "McjObj", "MCJ_CLS_java_util_concurrent_CountDownLatch", "java/lang/Object", "mcj_new_CountDownLatch")
 MCJ_BUILTIN_CLASS("java/util/concurrent/Semaphore", "McjObj", "MCJ_CLS_java_util_concurrent_Semaphore", "java/lang/Object", "mcj_new_Semaphore")
 MCJ_BUILTIN_CLASS("java/util/concurrent/ConcurrentHashMap", "McjMapBase", "MCJ_CLS_java_util_concurrent_ConcurrentHashMap", "java/util/AbstractMap", "mcj_new_ConcurrentHashMap")
@@ -3773,7 +3773,7 @@ MCJ_BUILTIN_CLASS("java/nio/file/StandardOpenOption", "McjEnumBase", "MCJ_CLS_ja
 MCJ_BUILTIN_CLASS("java/nio/file/FileVisitOption", "McjEnumBase", "MCJ_CLS_java_nio_file_FileVisitOption", "java/lang/Enum", "")
 MCJ_BUILTIN_CLASS("java/nio/file/FileVisitResult", "McjEnumBase", "MCJ_CLS_java_nio_file_FileVisitResult", "java/lang/Enum", "")
 MCJ_BUILTIN_CLASS("java/security/PrivilegedExceptionAction", "McjObj", "MCJ_CLS_java_security_PrivilegedExceptionAction", "java/lang/Object", "")
-MCJ_BUILTIN_CLASS("java/util/AbstractMap$SimpleImmutableEntry", "McjObj", "MCJ_CLS_java_util_AbstractMap_SimpleImmutableEntry", "java/lang/Object", "mcj_new_SimpleEntry")
+MCJ_BUILTIN_CLASS("java/util/AbstractMap$SimpleImmutableEntry", "McjMapEntryObj", "MCJ_CLS_java_util_AbstractMap_SimpleImmutableEntry", "java/lang/Object", "mcj_new_SimpleEntry")
 MCJ_BUILTIN_CLASS("java/util/AbstractSequentialList", "McjListBase", "MCJ_CLS_java_util_AbstractSequentialList", "java/util/AbstractList", "")
 MCJ_BUILTIN_CLASS("java/util/ServiceLoader", "McjListBase", "MCJ_CLS_java_util_ServiceLoader", "java/lang/Object", "")
 MCJ_BUILTIN_CLASS("java/util/ServiceLoader$Provider", "McjObj", "MCJ_CLS_java_util_ServiceLoader_Provider", "java/lang/Object", "")
@@ -3885,12 +3885,12 @@ MCJ_BUILTIN_METHOD("java/security/AccessController", "doPrivileged", "(Ljava/sec
 MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "arrayBaseOffset", "(Ljava/lang/Class;)I", "rt_Unsafe_arrayBaseOffset", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "arrayIndexScale", "(Ljava/lang/Class;)I", "rt_Unsafe_arrayIndexScale", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "objectFieldOffset", "(Ljava/lang/reflect/Field;)J", "rt_Unsafe_objectFieldOffset", MCJ_BM_VIRTUAL)
-MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getByte", "(Ljava/lang/Object;J)B", "rt_Unsafe_getByte", MCJ_BM_VIRTUAL)
-MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getInt", "(Ljava/lang/Object;J)I", "rt_Unsafe_getInt", MCJ_BM_VIRTUAL)
-MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getLong", "(Ljava/lang/Object;J)J", "rt_Unsafe_getLong", MCJ_BM_VIRTUAL)
-MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putByte", "(Ljava/lang/Object;JB)V", "rt_Unsafe_putByte", MCJ_BM_VIRTUAL)
-MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putInt", "(Ljava/lang/Object;JI)V", "rt_Unsafe_putInt", MCJ_BM_VIRTUAL)
-MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putLong", "(Ljava/lang/Object;JJ)V", "rt_Unsafe_putLong", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getByte", "(Ljava/lang/Object;J)B", "rt_Unsafe2_getByte", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getInt", "(Ljava/lang/Object;J)I", "rt_Unsafe2_getInt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getLong", "(Ljava/lang/Object;J)J", "rt_Unsafe2_getLong", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putByte", "(Ljava/lang/Object;JB)V", "rt_Unsafe2_putByte", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putInt", "(Ljava/lang/Object;JI)V", "rt_Unsafe2_putInt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putLong", "(Ljava/lang/Object;JJ)V", "rt_Unsafe2_putLong", MCJ_BM_VIRTUAL)
 
 // IO / NIO / URI / ZipFile / XML
 MCJ_BUILTIN_METHOD("java/io/ObjectOutputStream", "<init>", "(Ljava/io/OutputStream;)V", "rt_OOS_init", MCJ_BM_CTOR)
@@ -4004,6 +4004,7 @@ MCJ_BUILTIN_METHOD("java/util/ArrayDeque", "clone", "()Ljava/util/ArrayDeque;", 
 MCJ_BUILTIN_METHOD("java/util/AbstractMap$SimpleImmutableEntry", "<init>", "(Ljava/lang/Object;Ljava/lang/Object;)V", "rt_SimpleEntry_init", MCJ_BM_CTOR)
 MCJ_BUILTIN_METHOD("java/util/AbstractMap$SimpleImmutableEntry", "getKey", "()Ljava/lang/Object;", "rt_MapEntry_getKey", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/AbstractMap$SimpleImmutableEntry", "getValue", "()Ljava/lang/Object;", "rt_MapEntry_getValue", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/AbstractMap$SimpleImmutableEntry", "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", "rt_SimpleImmutableEntry_setValue", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/AbstractSequentialList", "<init>", "()V", "rt_List_init", MCJ_BM_CTOR)
 MCJ_BUILTIN_METHOD("java/util/Comparator", "comparing", "(Ljava/util/function/Function;Ljava/util/Comparator;)Ljava/util/Comparator;", "rt_Comparator_comparing_Cmp", MCJ_BM_STATIC)
 MCJ_BUILTIN_METHOD("java/util/Comparator", "comparingInt", "(Ljava/util/function/ToIntFunction;)Ljava/util/Comparator;", "rt_Comparator_comparingInt", MCJ_BM_STATIC)
@@ -4616,6 +4617,532 @@ MCJ_BUILTIN_METHOD("java/security/AccessController", "getContext", "()Ljava/secu
 MCJ_BUILTIN_METHOD("java/util/ServiceLoader", "reload", "()V", "rt_ServiceLoader_reload", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/stream/Stream", "reduce", "(Ljava/util/function/BinaryOperator;)Ljava/util/Optional;", "rt_Stream_reduce_1", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/Locale", "getUnicodeLocaleType", "(Ljava/lang/String;)Ljava/lang/String;", "rt_Locale_getUnicodeLocaleType", MCJ_BM_VIRTUAL)
+
+// FR-47 Stage 2: Unsafe, VarHandle, Reflection, LockSupport, ThreadLocalRandom,
+// StackWalker, Permission/FilePermission, FileSystemProvider, ToolProvider (cls_ids 620..632)
+MCJ_BUILTIN_CLASS("java/lang/invoke/VarHandle", "McjObj", "MCJ_CLS_java_lang_invoke_VarHandle", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/lang/StackWalker", "McjObj", "MCJ_CLS_java_lang_StackWalker", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/lang/StackWalker$Option", "McjEnumBase", "MCJ_CLS_java_lang_StackWalker_Option", "java/lang/Enum", "")
+MCJ_BUILTIN_CLASS("java/lang/StackWalker$StackFrame", "McjObj", "MCJ_CLS_java_lang_StackWalker_StackFrame", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/lang/StackWalker$ExtendedOption", "McjEnumBase", "MCJ_CLS_java_lang_StackWalker_ExtendedOption", "java/lang/Enum", "")
+MCJ_BUILTIN_CLASS("java/security/Permission", "McjObj", "MCJ_CLS_java_security_Permission", "java/lang/Object", "")
+MCJ_BUILTIN_IFACE("java/security/Permission", "java/io/Serializable")
+MCJ_BUILTIN_CLASS("java/io/FilePermission", "McjObj", "MCJ_CLS_java_io_FilePermission", "java/security/Permission", "mcj_new_FilePermission")
+MCJ_BUILTIN_IFACE("java/io/FilePermission", "java/io/Serializable")
+MCJ_BUILTIN_CLASS("java/util/concurrent/ThreadLocalRandom", "McjRandom", "MCJ_CLS_java_util_concurrent_ThreadLocalRandom", "java/util/Random", "")
+MCJ_BUILTIN_CLASS("java/util/concurrent/locks/LockSupport", "McjObj", "MCJ_CLS_java_util_concurrent_locks_LockSupport", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/nio/file/spi/FileSystemProvider", "McjObj", "MCJ_CLS_java_nio_file_spi_FileSystemProvider", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("sun/nio/fs/DefaultFileSystemProvider", "McjObj", "MCJ_CLS_sun_nio_fs_DefaultFileSystemProvider", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("jdk/internal/misc/UnsafeConstants", "McjObj", "MCJ_CLS_jdk_internal_misc_UnsafeConstants", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("javax/tools/ToolProvider", "McjObj", "MCJ_CLS_javax_tools_ToolProvider", "java/lang/Object", "")
+MCJ_BUILTIN_CLASS("java/util/jar/JarFile", "McjObj", "MCJ_CLS_java_util_jar_JarFile", "java/util/zip/ZipFile", "mcj_new_JarFile")
+MCJ_BUILTIN_IFACE("java/util/jar/JarFile", "java/io/Closeable")
+MCJ_BUILTIN_IFACE("java/util/jar/JarFile", "java/lang/AutoCloseable")
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "<init>", "(Ljava/lang/String;)V", "rt_JarFile_init_S", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "<init>", "(Ljava/lang/String;Z)V", "rt_JarFile_init_SZ", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "<init>", "(Ljava/io/File;)V", "rt_JarFile_init_F", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "<init>", "(Ljava/io/File;Z)V", "rt_JarFile_init_FZ", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "<init>", "(Ljava/io/File;ZI)V", "rt_JarFile_init_FZI", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "<init>", "(Ljava/io/File;ZILjava/lang/Runtime$Version;)V", "rt_JarFile_init_FZIV", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "getManifest", "()Ljava/util/jar/Manifest;", "rt_JarFile_getManifest", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "getEntry", "(Ljava/lang/String;)Ljava/util/zip/ZipEntry;", "rt_JarFile_getEntry", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "getJarEntry", "(Ljava/lang/String;)Ljava/util/jar/JarEntry;", "rt_JarFile_getJarEntry", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "entries", "()Ljava/util/Enumeration;", "rt_JarFile_entries", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "stream", "()Ljava/util/stream/Stream;", "rt_JarFile_stream", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "versionedStream", "()Ljava/util/stream/Stream;", "rt_JarFile_stream", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "isMultiRelease", "()Z", "rt_JarFile_isMultiRelease", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "getVersion", "()Ljava/lang/Runtime$Version;", "rt_JarFile_getVersion", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "runtimeVersion", "()Ljava/lang/Runtime$Version;", "rt_JarFile_runtimeVersion", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "baseVersion", "()Ljava/lang/Runtime$Version;", "rt_JarFile_baseVersion", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/jar/JarFile", "getInputStream", "(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;", "rt_ZipFile_getInputStream", MCJ_BM_VIRTUAL)
+
+MCJ_BUILTIN_SFIELD("jdk/internal/misc/UnsafeConstants", "ADDRESS_SIZE0", "I", "int32_t(8)")
+MCJ_BUILTIN_SFIELD("jdk/internal/misc/UnsafeConstants", "PAGE_SIZE", "I", "int32_t(4096)")
+MCJ_BUILTIN_SFIELD("jdk/internal/misc/UnsafeConstants", "BIG_ENDIAN", "Z", "int32_t(0)")
+MCJ_BUILTIN_SFIELD("jdk/internal/misc/UnsafeConstants", "UNALIGNED_ACCESS", "Z", "int32_t(1)")
+MCJ_BUILTIN_SFIELD("jdk/internal/misc/UnsafeConstants", "DATA_CACHE_LINE_FLUSH_SIZE", "I", "int32_t(0)")
+MCJ_BUILTIN_SFIELD("java/lang/StackWalker$Option", "RETAIN_CLASS_REFERENCE", "Ljava/lang/StackWalker$Option;", "mcj_stack_walker_option(0)")
+MCJ_BUILTIN_SFIELD("java/lang/StackWalker$Option", "DROP_METHOD_INFO", "Ljava/lang/StackWalker$Option;", "mcj_stack_walker_option(1)")
+MCJ_BUILTIN_SFIELD("java/lang/StackWalker$Option", "SHOW_REFLECT_FRAMES", "Ljava/lang/StackWalker$Option;", "mcj_stack_walker_option(2)")
+MCJ_BUILTIN_SFIELD("java/lang/StackWalker$Option", "SHOW_HIDDEN_FRAMES", "Ljava/lang/StackWalker$Option;", "mcj_stack_walker_option(3)")
+MCJ_BUILTIN_SFIELD("java/lang/StackWalker$ExtendedOption", "LOCALS_AND_OPERANDS", "Ljava/lang/StackWalker$ExtendedOption;", "mcj_stack_walker_ext_option()")
+
+// Inet4/6Address.init()V & sun.net.PortConfig
+MCJ_BUILTIN_METHOD("java/net/Inet4Address", "init", "()V", "rt_Inet4Address_init", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/net/Inet6Address", "init", "()V", "rt_Inet6Address_init", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("sun/net/PortConfig", "getLower0", "()I", "rt_PortConfig_getLower0", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("sun/net/PortConfig", "getUpper0", "()I", "rt_PortConfig_getUpper0", MCJ_BM_STATIC)
+
+// Collectors / Stream / Collections / Paths / AccessController / ConcurrentHashMap extras for ErrorProne + Guava
+MCJ_BUILTIN_METHOD("java/util/stream/Collectors", "toMap", "(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;)Ljava/util/stream/Collector;", "rt_Collectors_toMap_3", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Collectors", "toMap", "(Ljava/util/function/Function;Ljava/util/function/Function;Ljava/util/function/BinaryOperator;Ljava/util/function/Supplier;)Ljava/util/stream/Collector;", "rt_Collectors_toMap_4", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Collectors", "groupingBy", "(Ljava/util/function/Function;Ljava/util/function/Supplier;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;", "rt_Collectors_groupingBy_3", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Collectors", "collectingAndThen", "(Ljava/util/stream/Collector;Ljava/util/function/Function;)Ljava/util/stream/Collector;", "rt_Collectors_collectingAndThen", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Collectors", "mapping", "(Ljava/util/function/Function;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;", "rt_Collectors_mapping", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Collectors", "partitioningBy", "(Ljava/util/function/Predicate;)Ljava/util/stream/Collector;", "rt_Collectors_partitioningBy_1", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Collectors", "partitioningBy", "(Ljava/util/function/Predicate;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;", "rt_Collectors_partitioningBy_2", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "concat", "(Ljava/util/stream/Stream;Ljava/util/stream/Stream;)Ljava/util/stream/Stream;", "rt_Stream_concat", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "ofNullable", "(Ljava/lang/Object;)Ljava/util/stream/Stream;", "rt_Stream_ofNullable", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "iterate", "(Ljava/lang/Object;Ljava/util/function/UnaryOperator;)Ljava/util/stream/Stream;", "rt_Stream_iterate_2", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "iterate", "(Ljava/lang/Object;Ljava/util/function/Predicate;Ljava/util/function/UnaryOperator;)Ljava/util/stream/Stream;", "rt_Stream_iterate_3", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "generate", "(Ljava/util/function/Supplier;)Ljava/util/stream/Stream;", "rt_Stream_generate", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "forEachOrdered", "(Ljava/util/function/Consumer;)V", "rt_Stream_forEach", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "dropWhile", "(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;", "rt_Stream_dropWhile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "takeWhile", "(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;", "rt_Stream_takeWhile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "collect", "(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BiConsumer;)Ljava/lang/Object;", "rt_Stream_collect_3", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/stream/Stream", "reduce", "(Ljava/lang/Object;Ljava/util/function/BiFunction;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;", "rt_Stream_reduce_3", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/stream/IntStream", "allMatch", "(Ljava/util/function/IntPredicate;)Z", "rt_IntStream_allMatch", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/stream/IntStream", "noneMatch", "(Ljava/util/function/IntPredicate;)Z", "rt_IntStream_noneMatch", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/stream/IntStream", "forEachOrdered", "(Ljava/util/function/IntConsumer;)V", "rt_IntStream_forEach", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Optional", "or", "(Ljava/util/function/Supplier;)Ljava/util/Optional;", "rt_Optional_or", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Optional", "ifPresentOrElse", "(Ljava/util/function/Consumer;Ljava/lang/Runnable;)V", "rt_Optional_ifPresentOrElse", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Optional", "stream", "()Ljava/util/stream/Stream;", "rt_Optional_stream", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/OptionalInt", "ifPresent", "(Ljava/util/function/IntConsumer;)V", "rt_OptionalInt_ifPresent", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/OptionalInt", "ifPresentOrElse", "(Ljava/util/function/IntConsumer;Ljava/lang/Runnable;)V", "rt_OptionalInt_ifPresentOrElse", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/OptionalInt", "orElseThrow", "(Ljava/util/function/Supplier;)I", "rt_OptionalInt_orElseThrow_Sup", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/OptionalInt", "stream", "()Ljava/util/stream/IntStream;", "rt_OptionalInt_stream", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/OptionalLong", "orElseGet", "(Ljava/util/function/LongSupplier;)J", "rt_OptionalLong_orElseGet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/OptionalLong", "orElseThrow", "()J", "rt_OptionalLong_orElseThrow", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/OptionalLong", "orElseThrow", "(Ljava/util/function/Supplier;)J", "rt_OptionalLong_orElseThrow_Sup", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/OptionalLong", "ifPresent", "(Ljava/util/function/LongConsumer;)V", "rt_OptionalLong_ifPresent", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/OptionalLong", "ifPresentOrElse", "(Ljava/util/function/LongConsumer;Ljava/lang/Runnable;)V", "rt_OptionalLong_ifPresentOrElse", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Spliterators", "spliterator", "([Ljava/lang/Object;III)Ljava/util/Spliterator;", "rt_Spliterators_spliterator_ArrIII", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Collections", "enumeration", "(Ljava/util/Collection;)Ljava/util/Enumeration;", "rt_Collections_enumeration", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Collections", "unmodifiableSortedSet", "(Ljava/util/SortedSet;)Ljava/util/SortedSet;", "rt_Collections_unmodifiableSortedSet", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Collections", "unmodifiableNavigableSet", "(Ljava/util/NavigableSet;)Ljava/util/NavigableSet;", "rt_Collections_unmodifiableSortedSet", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Collections", "unmodifiableSortedMap", "(Ljava/util/SortedMap;)Ljava/util/SortedMap;", "rt_Collections_unmodifiableSortedMap", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ConcurrentHashMap", "<init>", "(IFI)V", "rt_Map_init_IFI", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/nio/file/Paths", "get", "(Ljava/net/URI;)Ljava/nio/file/Path;", "rt_Path_of_URI", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/security/AccessController", "doPrivileged", "(Ljava/security/PrivilegedAction;Ljava/security/AccessControlContext;)Ljava/lang/Object;", "rt_AccessController_doPrivileged_2", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/security/AccessController", "doPrivileged", "(Ljava/security/PrivilegedAction;Ljava/security/AccessControlContext;[Ljava/security/Permission;)Ljava/lang/Object;", "rt_AccessController_doPrivileged_3", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/security/AccessController", "doPrivileged", "(Ljava/security/PrivilegedExceptionAction;Ljava/security/AccessControlContext;)Ljava/lang/Object;", "rt_AccessController_doPrivileged_2", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/Thread", "onSpinWait", "()V", "rt_Thread_onSpinWait", MCJ_BM_STATIC)
+
+// java.lang.reflect.TypeVariable & Class generic reflection extras (cls_id 634)
+MCJ_BUILTIN_CLASS("java/lang/reflect/TypeVariable", "McjObj", "MCJ_CLS_java_lang_reflect_TypeVariable", "java/lang/Object", "")
+MCJ_BUILTIN_IFACE("java/lang/reflect/TypeVariable", "java/lang/reflect/Type")
+MCJ_BUILTIN_METHOD("java/lang/reflect/TypeVariable", "getName", "()Ljava/lang/String;", "rt_TypeVariable_getName", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/TypeVariable", "getTypeName", "()Ljava/lang/String;", "rt_TypeVariable_getName", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/TypeVariable", "getGenericDeclaration", "()Ljava/lang/reflect/GenericDeclaration;", "rt_TypeVariable_getGenericDeclaration", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/reflect/TypeVariable", "getBounds", "()[Ljava/lang/reflect/Type;", "rt_TypeVariable_getBounds", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/Class", "getTypeParameters", "()[Ljava/lang/reflect/TypeVariable;", "rt_Class_getTypeParameters", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/Class", "getGenericSuperclass", "()Ljava/lang/reflect/Type;", "rt_Class_getGenericSuperclass", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/Class", "getEnclosingConstructor", "()Ljava/lang/reflect/Constructor;", "rt_Class_getEnclosingConstructor", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/Class", "getSigners", "()[Ljava/lang/Object;", "rt_Class_getSigners", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/Class", "forPrimitiveName", "(Ljava/lang/String;)Ljava/lang/Class;", "rt_Class_forPrimitiveName", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/Class", "getEnclosingMethod", "()Ljava/lang/reflect/Method;", "rt_Class_getEnclosingMethod", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_SFIELD("java/time/Instant", "EPOCH", "Ljava/time/Instant;", "mcj_instant_const(0)")
+MCJ_BUILTIN_SFIELD("java/time/Instant", "MIN", "Ljava/time/Instant;", "mcj_instant_const(1)")
+MCJ_BUILTIN_SFIELD("java/time/Instant", "MAX", "Ljava/time/Instant;", "mcj_instant_const(2)")
+MCJ_BUILTIN_SFIELD("java/time/LocalDateTime", "MIN", "Ljava/time/LocalDateTime;", "mcj_ldt_const(0)")
+MCJ_BUILTIN_SFIELD("java/time/LocalDateTime", "MAX", "Ljava/time/LocalDateTime;", "mcj_ldt_const(1)")
+MCJ_BUILTIN_METHOD("java/time/Duration", "ofDays", "(J)Ljava/time/Duration;", "rt_Duration_ofDays", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/time/Duration", "ofHours", "(J)Ljava/time/Duration;", "rt_Duration_ofHours", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/time/Duration", "ofMinutes", "(J)Ljava/time/Duration;", "rt_Duration_ofMinutes", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/function/Predicate", "isEqual", "(Ljava/lang/Object;)Ljava/util/function/Predicate;", "rt_Predicate_isEqual", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/TimeZone", "getDefaultRef", "()Ljava/util/TimeZone;", "rt_TimeZone_getDefault", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "ofEpochSecond", "(JILjava/time/ZoneOffset;)Ljava/time/LocalDateTime;", "rt_LocalDateTime_ofEpochSecond", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "of", "(Ljava/time/LocalDate;Ljava/time/LocalTime;)Ljava/time/LocalDateTime;", "rt_LocalDateTime_of_LD_LT", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "now", "(Ljava/time/ZoneId;)Ljava/time/LocalDateTime;", "rt_LocalDateTime_now_ZoneId", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "toEpochSecond", "(Ljava/time/ZoneOffset;)J", "rt_LocalDateTime_toEpochSecond", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "toInstant", "(Ljava/time/ZoneOffset;)Ljava/time/Instant;", "rt_LocalDateTime_toInstant", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "plusSeconds", "(J)Ljava/time/LocalDateTime;", "rt_LocalDateTime_plusSeconds", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "isAfter", "(Ljava/time/chrono/ChronoLocalDateTime;)Z", "rt_LocalDateTime_isAfter", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "isBefore", "(Ljava/time/chrono/ChronoLocalDateTime;)Z", "rt_LocalDateTime_isBefore", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "toLocalDate", "()Ljava/time/LocalDate;", "rt_LocalDateTime_toLocalDate", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "toLocalTime", "()Ljava/time/LocalTime;", "rt_LocalDateTime_toLocalTime", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/Instant", "isSupported", "(Ljava/time/temporal/TemporalField;)Z", "rt_Instant_isSupported", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "isSupported", "(Ljava/time/temporal/TemporalField;)Z", "rt_LocalDateTime_isSupported", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_SFIELD("java/lang/System$Logger$Level", "ALL", "Ljava/lang/System$Logger$Level;", "mcj_sys_logger_level(0)")
+MCJ_BUILTIN_SFIELD("java/lang/System$Logger$Level", "TRACE", "Ljava/lang/System$Logger$Level;", "mcj_sys_logger_level(1)")
+MCJ_BUILTIN_SFIELD("java/lang/System$Logger$Level", "DEBUG", "Ljava/lang/System$Logger$Level;", "mcj_sys_logger_level(2)")
+MCJ_BUILTIN_SFIELD("java/lang/System$Logger$Level", "INFO", "Ljava/lang/System$Logger$Level;", "mcj_sys_logger_level(3)")
+MCJ_BUILTIN_SFIELD("java/lang/System$Logger$Level", "WARNING", "Ljava/lang/System$Logger$Level;", "mcj_sys_logger_level(4)")
+MCJ_BUILTIN_SFIELD("java/lang/System$Logger$Level", "ERROR", "Ljava/lang/System$Logger$Level;", "mcj_sys_logger_level(5)")
+MCJ_BUILTIN_SFIELD("java/lang/System$Logger$Level", "OFF", "Ljava/lang/System$Logger$Level;", "mcj_sys_logger_level(6)")
+MCJ_BUILTIN_METHOD("java/lang/System$Logger$Level", "getName", "()Ljava/lang/String;", "rt_SystemLoggerLevel_getName", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/System$Logger$Level", "getSeverity", "()I", "rt_SystemLoggerLevel_getSeverity", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/System$Logger$Level", "values", "()[Ljava/lang/System$Logger$Level;", "rt_SystemLoggerLevel_values", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/System$Logger$Level", "valueOf", "(Ljava/lang/String;)Ljava/lang/System$Logger$Level;", "rt_SystemLoggerLevel_valueOf", MCJ_BM_STATIC)
+MCJ_BUILTIN_IFACE("java/time/Instant", "java/time/temporal/TemporalAccessor")
+MCJ_BUILTIN_IFACE("java/time/Instant", "java/time/temporal/Temporal")
+MCJ_BUILTIN_IFACE("java/time/Instant", "java/time/temporal/TemporalAdjuster")
+MCJ_BUILTIN_IFACE("java/time/LocalDateTime", "java/time/temporal/TemporalAccessor")
+MCJ_BUILTIN_IFACE("java/time/LocalDateTime", "java/time/temporal/Temporal")
+MCJ_BUILTIN_IFACE("java/time/LocalDateTime", "java/time/temporal/TemporalAdjuster")
+MCJ_BUILTIN_IFACE("java/time/LocalDateTime", "java/time/chrono/ChronoLocalDateTime")
+MCJ_BUILTIN_IFACE("java/time/Duration", "java/time/temporal/TemporalAmount")
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "atOffset", "(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;", "rt_LocalDateTime_atOffset", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "atZone", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", "rt_LocalDateTime_atZone", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/Instant", "atOffset", "(Ljava/time/ZoneOffset;)Ljava/time/OffsetDateTime;", "rt_Instant_atOffset", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/Instant", "atZone", "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;", "rt_Instant_atZone", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/Instant", "minusNanos", "(J)Ljava/time/Instant;", "rt_Instant_minusNanos", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "getMonth", "()Ljava/time/Month;", "rt_LocalDateTime_getMonth", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "getDayOfWeek", "()Ljava/time/DayOfWeek;", "rt_LocalDateTime_getDayOfWeek", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "getDayOfYear", "()I", "rt_LocalDateTime_getDayOfYear", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "plusDays", "(J)Ljava/time/LocalDateTime;", "rt_LocalDateTime_plusDays", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "plusHours", "(J)Ljava/time/LocalDateTime;", "rt_LocalDateTime_plusHours", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "plusMinutes", "(J)Ljava/time/LocalDateTime;", "rt_LocalDateTime_plusMinutes", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/time/LocalDateTime", "plusNanos", "(J)Ljava/time/LocalDateTime;", "rt_LocalDateTime_plusNanos", MCJ_BM_VIRTUAL)
+#define MCJ_MH_POLY(m) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "()Ljava/lang/Object;", "rt_MH_invoke_0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;)Ljava/lang/Object;", "rt_MH_invoke_L", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_MH_invoke_LL", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_MH_invoke_LLL", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;Ljava/lang/Object;Z)Ljava/lang/Object;", "rt_MH_invoke_LLZ", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;Ljava/lang/Object;I)Ljava/lang/Object;", "rt_MH_invoke_LLI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;I)Ljava/lang/Object;", "rt_MH_invoke_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_MH_invoke_LLLL", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "()V", "rt_MH_invoke_0V", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;)V", "rt_MH_invoke_LV", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;Ljava/lang/Object;)V", "rt_MH_invoke_LLV", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V", "rt_MH_invoke_LLLV", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandle", m, "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V", "rt_MH_invoke_LLLLV", MCJ_BM_VIRTUAL)
+MCJ_MH_POLY("invoke")
+MCJ_MH_POLY("invokeExact")
+#undef MCJ_MH_POLY
+MCJ_BUILTIN_METHOD("java/util/regex/Pattern", "asPredicate", "()Ljava/util/function/Predicate;", "rt_Pattern_asPredicate", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Pattern", "asMatchPredicate", "()Ljava/util/function/Predicate;", "rt_Pattern_asMatchPredicate", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/regex/Pattern", "splitAsStream", "(Ljava/lang/CharSequence;)Ljava/util/stream/Stream;", "rt_Pattern_splitAsStream", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Spliterator", "getExactSizeIfKnown", "()J", "rt_Spliterator_getExactSizeIfKnown", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Spliterator", "getComparator", "()Ljava/util/Comparator;", "rt_Spliterator_getComparator", MCJ_BM_VIRTUAL)
+
+// jdk.internal.misc.Unsafe native methods (class body remains pure-Java from java.base.jmod)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "registerNatives", "()V", "rt_Unsafe2_registerNatives", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getBoolean", "(Ljava/lang/Object;J)Z", "rt_Unsafe2_getBoolean", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putBoolean", "(Ljava/lang/Object;JZ)V", "rt_Unsafe2_putBoolean", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getByte", "(Ljava/lang/Object;J)B", "rt_Unsafe2_getByte", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putByte", "(Ljava/lang/Object;JB)V", "rt_Unsafe2_putByte", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getShort", "(Ljava/lang/Object;J)S", "rt_Unsafe2_getShort", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putShort", "(Ljava/lang/Object;JS)V", "rt_Unsafe2_putShort", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getChar", "(Ljava/lang/Object;J)C", "rt_Unsafe2_getChar", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putChar", "(Ljava/lang/Object;JC)V", "rt_Unsafe2_putChar", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getInt", "(Ljava/lang/Object;J)I", "rt_Unsafe2_getInt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putInt", "(Ljava/lang/Object;JI)V", "rt_Unsafe2_putInt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getLong", "(Ljava/lang/Object;J)J", "rt_Unsafe2_getLong", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putLong", "(Ljava/lang/Object;JJ)V", "rt_Unsafe2_putLong", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getFloat", "(Ljava/lang/Object;J)F", "rt_Unsafe2_getFloat", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putFloat", "(Ljava/lang/Object;JF)V", "rt_Unsafe2_putFloat", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getDouble", "(Ljava/lang/Object;J)D", "rt_Unsafe2_getDouble", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putDouble", "(Ljava/lang/Object;JD)V", "rt_Unsafe2_putDouble", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getReference", "(Ljava/lang/Object;J)Ljava/lang/Object;", "rt_Unsafe2_getReference", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putReference", "(Ljava/lang/Object;JLjava/lang/Object;)V", "rt_Unsafe2_putReference", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getBooleanVolatile", "(Ljava/lang/Object;J)Z", "rt_Unsafe2_getBooleanVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putBooleanVolatile", "(Ljava/lang/Object;JZ)V", "rt_Unsafe2_putBooleanVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getByteVolatile", "(Ljava/lang/Object;J)B", "rt_Unsafe2_getByteVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putByteVolatile", "(Ljava/lang/Object;JB)V", "rt_Unsafe2_putByteVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getShortVolatile", "(Ljava/lang/Object;J)S", "rt_Unsafe2_getShortVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putShortVolatile", "(Ljava/lang/Object;JS)V", "rt_Unsafe2_putShortVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getCharVolatile", "(Ljava/lang/Object;J)C", "rt_Unsafe2_getCharVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putCharVolatile", "(Ljava/lang/Object;JC)V", "rt_Unsafe2_putCharVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getIntVolatile", "(Ljava/lang/Object;J)I", "rt_Unsafe2_getIntVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putIntVolatile", "(Ljava/lang/Object;JI)V", "rt_Unsafe2_putIntVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getLongVolatile", "(Ljava/lang/Object;J)J", "rt_Unsafe2_getLongVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putLongVolatile", "(Ljava/lang/Object;JJ)V", "rt_Unsafe2_putLongVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getFloatVolatile", "(Ljava/lang/Object;J)F", "rt_Unsafe2_getFloatVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putFloatVolatile", "(Ljava/lang/Object;JF)V", "rt_Unsafe2_putFloatVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getDoubleVolatile", "(Ljava/lang/Object;J)D", "rt_Unsafe2_getDoubleVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putDoubleVolatile", "(Ljava/lang/Object;JD)V", "rt_Unsafe2_putDoubleVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "getReferenceVolatile", "(Ljava/lang/Object;J)Ljava/lang/Object;", "rt_Unsafe2_getReferenceVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "putReferenceVolatile", "(Ljava/lang/Object;JLjava/lang/Object;)V", "rt_Unsafe2_putReferenceVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "compareAndSetInt", "(Ljava/lang/Object;JII)Z", "rt_Unsafe2_compareAndSetInt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "compareAndExchangeInt", "(Ljava/lang/Object;JII)I", "rt_Unsafe2_compareAndExchangeInt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "compareAndSetLong", "(Ljava/lang/Object;JJJ)Z", "rt_Unsafe2_compareAndSetLong", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "compareAndExchangeLong", "(Ljava/lang/Object;JJJ)J", "rt_Unsafe2_compareAndExchangeLong", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "compareAndSetReference", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z", "rt_Unsafe2_compareAndSetReference", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "compareAndExchangeReference", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_Unsafe2_compareAndExchangeReference", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "loadFence", "()V", "rt_Unsafe2_loadFence", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "storeFence", "()V", "rt_Unsafe2_storeFence", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "fullFence", "()V", "rt_Unsafe2_fullFence", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "park", "(ZJ)V", "rt_Unsafe2_park", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "unpark", "(Ljava/lang/Object;)V", "rt_Unsafe2_unpark", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "allocateMemory0", "(J)J", "rt_Unsafe2_allocateMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "reallocateMemory0", "(JJ)J", "rt_Unsafe2_reallocateMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "freeMemory0", "(J)V", "rt_Unsafe2_freeMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "copyMemory0", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V", "rt_Unsafe2_copyMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "setMemory0", "(Ljava/lang/Object;JJB)V", "rt_Unsafe2_setMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "objectFieldOffset0", "(Ljava/lang/reflect/Field;)J", "rt_Unsafe_objectFieldOffset", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "objectFieldOffset1", "(Ljava/lang/Class;Ljava/lang/String;)J", "rt_Unsafe2_objectFieldOffset1", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "staticFieldBase0", "(Ljava/lang/reflect/Field;)Ljava/lang/Object;", "rt_Unsafe2_staticFieldBase0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "staticFieldOffset0", "(Ljava/lang/reflect/Field;)J", "rt_Unsafe2_staticFieldOffset0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "arrayBaseOffset0", "(Ljava/lang/Class;)I", "rt_Unsafe_arrayBaseOffset", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "arrayIndexScale0", "(Ljava/lang/Class;)I", "rt_Unsafe_arrayIndexScale", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "shouldBeInitialized0", "(Ljava/lang/Class;)Z", "rt_Unsafe2_shouldBeInitialized0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "ensureClassInitialized0", "(Ljava/lang/Class;)V", "rt_Unsafe2_ensureClassInitialized0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("jdk/internal/misc/Unsafe", "allocateInstance", "(Ljava/lang/Class;)Ljava/lang/Object;", "rt_Unsafe2_allocateInstance", MCJ_BM_VIRTUAL)
+
+// sun.misc.Unsafe additions
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getUnsafe", "()Lsun/misc/Unsafe;", "rt_SunUnsafe_getUnsafe", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "allocateInstance", "(Ljava/lang/Class;)Ljava/lang/Object;", "rt_Unsafe2_allocateInstance", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "staticFieldBase", "(Ljava/lang/reflect/Field;)Ljava/lang/Object;", "rt_Unsafe2_staticFieldBase0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "staticFieldOffset", "(Ljava/lang/reflect/Field;)J", "rt_Unsafe2_staticFieldOffset0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getBoolean", "(Ljava/lang/Object;J)Z", "rt_Unsafe2_getBoolean", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putBoolean", "(Ljava/lang/Object;JZ)V", "rt_Unsafe2_putBoolean", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getShort", "(Ljava/lang/Object;J)S", "rt_Unsafe2_getShort", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putShort", "(Ljava/lang/Object;JS)V", "rt_Unsafe2_putShort", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getChar", "(Ljava/lang/Object;J)C", "rt_Unsafe2_getChar", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putChar", "(Ljava/lang/Object;JC)V", "rt_Unsafe2_putChar", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getFloat", "(Ljava/lang/Object;J)F", "rt_Unsafe2_getFloat", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putFloat", "(Ljava/lang/Object;JF)V", "rt_Unsafe2_putFloat", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getDouble", "(Ljava/lang/Object;J)D", "rt_Unsafe2_getDouble", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putDouble", "(Ljava/lang/Object;JD)V", "rt_Unsafe2_putDouble", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getObject", "(Ljava/lang/Object;J)Ljava/lang/Object;", "rt_Unsafe2_getReference", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putObject", "(Ljava/lang/Object;JLjava/lang/Object;)V", "rt_Unsafe2_putReference", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getObjectVolatile", "(Ljava/lang/Object;J)Ljava/lang/Object;", "rt_Unsafe2_getReferenceVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putObjectVolatile", "(Ljava/lang/Object;JLjava/lang/Object;)V", "rt_Unsafe2_putReferenceVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putOrderedObject", "(Ljava/lang/Object;JLjava/lang/Object;)V", "rt_Unsafe2_putReferenceVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putOrderedInt", "(Ljava/lang/Object;JI)V", "rt_Unsafe2_putIntVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putOrderedLong", "(Ljava/lang/Object;JJ)V", "rt_Unsafe2_putLongVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getIntVolatile", "(Ljava/lang/Object;J)I", "rt_Unsafe2_getIntVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putIntVolatile", "(Ljava/lang/Object;JI)V", "rt_Unsafe2_putIntVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getLongVolatile", "(Ljava/lang/Object;J)J", "rt_Unsafe2_getLongVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putLongVolatile", "(Ljava/lang/Object;JJ)V", "rt_Unsafe2_putLongVolatile", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getByte", "(J)B", "rt_Unsafe2_getByte_J", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putByte", "(JB)V", "rt_Unsafe2_putByte_JB", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getInt", "(J)I", "rt_Unsafe2_getInt_J", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putInt", "(JI)V", "rt_Unsafe2_putInt_JI", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getLong", "(J)J", "rt_Unsafe2_getLong_J", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "putLong", "(JJ)V", "rt_Unsafe2_putLong_JJ", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "compareAndSwapInt", "(Ljava/lang/Object;JII)Z", "rt_Unsafe2_compareAndSetInt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "compareAndSwapLong", "(Ljava/lang/Object;JJJ)Z", "rt_Unsafe2_compareAndSetLong", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "compareAndSwapObject", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z", "rt_Unsafe2_compareAndSetReference", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getAndSetObject", "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;", "rt_Unsafe2_getAndSetReference", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getAndSetInt", "(Ljava/lang/Object;JI)I", "rt_Unsafe2_getAndSetInt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getAndSetLong", "(Ljava/lang/Object;JJ)J", "rt_Unsafe2_getAndSetLong", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getAndAddInt", "(Ljava/lang/Object;JI)I", "rt_Unsafe2_getAndAddInt", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "getAndAddLong", "(Ljava/lang/Object;JJ)J", "rt_Unsafe2_getAndAddLong", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "allocateMemory", "(J)J", "rt_Unsafe2_allocateMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "reallocateMemory", "(JJ)J", "rt_Unsafe2_reallocateMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "freeMemory", "(J)V", "rt_Unsafe2_freeMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "copyMemory", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V", "rt_Unsafe2_copyMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "setMemory", "(Ljava/lang/Object;JJB)V", "rt_Unsafe2_setMemory0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "loadFence", "()V", "rt_Unsafe2_loadFence", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "storeFence", "()V", "rt_Unsafe2_storeFence", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "fullFence", "()V", "rt_Unsafe2_fullFence", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "park", "(ZJ)V", "rt_Unsafe2_park", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/misc/Unsafe", "unpark", "(Ljava/lang/Object;)V", "rt_Unsafe2_unpark", MCJ_BM_VIRTUAL)
+
+// jdk.internal.reflect.Reflection
+MCJ_BUILTIN_METHOD("jdk/internal/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;", "rt_Reflection_getCallerClass", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("jdk/internal/reflect/Reflection", "getClassAccessFlags", "(Ljava/lang/Class;)I", "rt_Reflection_getClassAccessFlags", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("jdk/internal/reflect/Reflection", "areNestMates", "(Ljava/lang/Class;Ljava/lang/Class;)Z", "rt_Reflection_areNestMates", MCJ_BM_STATIC)
+
+// MethodHandles & VarHandle (@PolymorphicSignature ref/array erasure in aot_dispatch.cpp)
+MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandles", "privateLookupIn", "(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;", "rt_MethodHandles_privateLookupIn", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandles", "arrayElementVarHandle", "(Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", "rt_MethodHandles_arrayElementVarHandle", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandles", "byteArrayViewVarHandle", "(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;", "rt_MethodHandles_byteArrayViewVarHandle", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandles$Lookup", "findVarHandle", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", "rt_Lookup_findVarHandle", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandles$Lookup", "findStaticVarHandle", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", "rt_Lookup_findStaticVarHandle", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandles$Lookup", "findConstructor", "(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", "rt_Lookup_findConstructor", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/MethodHandles$Lookup", "findVirtual", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", "rt_Lookup_findVirtual", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "fullFence", "()V", "rt_VarHandle_fullFence", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "acquireFence", "()V", "rt_VarHandle_acquireFence", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "releaseFence", "()V", "rt_VarHandle_releaseFence", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "loadLoadFence", "()V", "rt_VarHandle_acquireFence", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "storeStoreFence", "()V", "rt_VarHandle_releaseFence", MCJ_BM_STATIC)
+#define MCJ_VH_GET_MODES(nm, fn) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "()Z", "rt_VH_get_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "()B", "rt_VH_get_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "()C", "rt_VH_get_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "()S", "rt_VH_get_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "()I", "rt_VH_get_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "()J", "rt_VH_get_" fn "_J0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "()Ljava/lang/Object;", "rt_VH_get_" fn "_L0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;)Z", "rt_VH_get_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;)B", "rt_VH_get_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;)C", "rt_VH_get_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;)S", "rt_VH_get_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;)I", "rt_VH_get_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;)J", "rt_VH_get_" fn "_LJ", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;)Ljava/lang/Object;", "rt_VH_get_" fn "_LL", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;I)Z", "rt_VH_get_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;I)B", "rt_VH_get_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;I)C", "rt_VH_get_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;I)S", "rt_VH_get_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;I)I", "rt_VH_get_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;I)J", "rt_VH_get_" fn "_LIJ", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;I)Ljava/lang/Object;", "rt_VH_get_" fn "_LIL", MCJ_BM_VIRTUAL)
+#define MCJ_VH_SET_MODES(nm, fn) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Z)V", "rt_VH_set_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(B)V", "rt_VH_set_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(C)V", "rt_VH_set_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(S)V", "rt_VH_set_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(I)V", "rt_VH_set_" fn "_I0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(J)V", "rt_VH_set_" fn "_J0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;)V", "rt_VH_set_" fn "_L0", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;Z)V", "rt_VH_set_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;B)V", "rt_VH_set_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;C)V", "rt_VH_set_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;S)V", "rt_VH_set_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;I)V", "rt_VH_set_" fn "_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;J)V", "rt_VH_set_" fn "_LJ", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;Ljava/lang/Object;)V", "rt_VH_set_" fn "_LL", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;IZ)V", "rt_VH_set_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;IB)V", "rt_VH_set_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;IC)V", "rt_VH_set_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;IS)V", "rt_VH_set_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;II)V", "rt_VH_set_" fn "_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;IJ)V", "rt_VH_set_" fn "_LIJ", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;ILjava/lang/Object;)V", "rt_VH_set_" fn "_LIL", MCJ_BM_VIRTUAL)
+#define MCJ_VH_CAS_MODES(nm) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(ZZ)Z", "rt_VH_cas_II", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(II)Z", "rt_VH_cas_II", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(JJ)Z", "rt_VH_cas_JJ", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;Ljava/lang/Object;)Z", "rt_VH_cas_LL", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;ZZ)Z", "rt_VH_cas_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;II)Z", "rt_VH_cas_LII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;JJ)Z", "rt_VH_cas_LJJ", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", "rt_VH_cas_LLL", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;III)Z", "rt_VH_cas_LIII", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;IJJ)Z", "rt_VH_cas_LIJJ", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Z", "rt_VH_cas_LILL", MCJ_BM_VIRTUAL)
+#define MCJ_VH_GAS_MODES(nm) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Z)Z", "rt_VH_gas_I", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(I)I", "rt_VH_gas_I", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(J)J", "rt_VH_gas_J", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;)Ljava/lang/Object;", "rt_VH_gas_L", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;Z)Z", "rt_VH_gas_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;I)I", "rt_VH_gas_LI", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;J)J", "rt_VH_gas_LJ", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_VH_gas_LL", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", nm, "(Ljava/lang/Object;ILjava/lang/Object;)Ljava/lang/Object;", "rt_VH_gas_LIL", MCJ_BM_VIRTUAL)
+MCJ_VH_GET_MODES("get", "plain")
+MCJ_VH_GET_MODES("getOpaque", "plain")
+MCJ_VH_GET_MODES("getAcquire", "acqrel")
+MCJ_VH_GET_MODES("getVolatile", "vol")
+MCJ_VH_SET_MODES("set", "plain")
+MCJ_VH_SET_MODES("setOpaque", "plain")
+MCJ_VH_SET_MODES("setRelease", "acqrel")
+MCJ_VH_SET_MODES("setVolatile", "vol")
+MCJ_VH_CAS_MODES("compareAndSet")
+MCJ_VH_CAS_MODES("weakCompareAndSet")
+MCJ_VH_CAS_MODES("weakCompareAndSetPlain")
+MCJ_VH_CAS_MODES("weakCompareAndSetAcquire")
+MCJ_VH_CAS_MODES("weakCompareAndSetRelease")
+MCJ_VH_GAS_MODES("getAndSet")
+MCJ_VH_GAS_MODES("getAndSetAcquire")
+MCJ_VH_GAS_MODES("getAndSetRelease")
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "compareAndExchange", "(Ljava/lang/Object;II)I", "rt_VH_cae_LII", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "compareAndExchange", "(Ljava/lang/Object;JJ)J", "rt_VH_cae_LJJ", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "compareAndExchange", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_VH_cae_LLL", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "compareAndExchangeAcquire", "(Ljava/lang/Object;II)I", "rt_VH_cae_LII", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "compareAndExchangeAcquire", "(Ljava/lang/Object;JJ)J", "rt_VH_cae_LJJ", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "compareAndExchangeAcquire", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_VH_cae_LLL", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "compareAndExchangeRelease", "(Ljava/lang/Object;II)I", "rt_VH_cae_LII", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "compareAndExchangeRelease", "(Ljava/lang/Object;JJ)J", "rt_VH_cae_LJJ", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "compareAndExchangeRelease", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_VH_cae_LLL", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndAdd", "(I)I", "rt_VH_gaa_I", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndAdd", "(J)J", "rt_VH_gaa_J", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndAdd", "(Ljava/lang/Object;I)I", "rt_VH_gaa_LI", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndAdd", "(Ljava/lang/Object;J)J", "rt_VH_gaa_LJ", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndBitwiseOr", "(Ljava/lang/Object;I)I", "rt_VH_gabor_LI", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndBitwiseOr", "(Ljava/lang/Object;J)J", "rt_VH_gabor_LJ", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndBitwiseAnd", "(Ljava/lang/Object;I)I", "rt_VH_gaband_LI", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndBitwiseAnd", "(Ljava/lang/Object;J)J", "rt_VH_gaband_LJ", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndBitwiseXor", "(Ljava/lang/Object;I)I", "rt_VH_gabxor_LI", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/invoke/VarHandle", "getAndBitwiseXor", "(Ljava/lang/Object;J)J", "rt_VH_gabxor_LJ", MCJ_BM_VIRTUAL)
+#undef MCJ_VH_GET_MODES
+#undef MCJ_VH_SET_MODES
+#undef MCJ_VH_CAS_MODES
+#undef MCJ_VH_GAS_MODES
+
+// LockSupport
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "park", "()V", "rt_LockSupport_park_0", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "park", "(Ljava/lang/Object;)V", "rt_LockSupport_park_O", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "parkNanos", "(J)V", "rt_LockSupport_parkNanos_J", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "parkNanos", "(Ljava/lang/Object;J)V", "rt_LockSupport_parkNanos_OJ", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "parkUntil", "(J)V", "rt_LockSupport_parkUntil_J", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "parkUntil", "(Ljava/lang/Object;J)V", "rt_LockSupport_parkUntil_OJ", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "unpark", "(Ljava/lang/Thread;)V", "rt_LockSupport_unpark", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "getBlocker", "(Ljava/lang/Thread;)Ljava/lang/Object;", "rt_LockSupport_getBlocker", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "setCurrentBlocker", "(Ljava/lang/Object;)V", "rt_LockSupport_setCurrentBlocker", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/locks/LockSupport", "getThreadId", "(Ljava/lang/Thread;)J", "rt_LockSupport_getThreadId", MCJ_BM_STATIC)
+
+// ThreadLocalRandom
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "localInit", "()V", "rt_TLR_localInit", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "current", "()Ljava/util/concurrent/ThreadLocalRandom;", "rt_TLR_current", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "setSeed", "(J)V", "rt_TLR_setSeed", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextSeed", "()J", "rt_TLR_nextSeed", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "next", "(I)I", "rt_TLR_next", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "getProbe", "()I", "rt_TLR_getProbe", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "advanceProbe", "(I)I", "rt_TLR_advanceProbe", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextSecondarySeed", "()I", "rt_TLR_nextSecondarySeed", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextInt", "()I", "rt_TLR_nextInt_0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextInt", "(I)I", "rt_TLR_nextInt_I", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextInt", "(II)I", "rt_TLR_nextInt_II", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextLong", "()J", "rt_TLR_nextLong_0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextLong", "(J)J", "rt_TLR_nextLong_J", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextLong", "(JJ)J", "rt_TLR_nextLong_JJ", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextDouble", "()D", "rt_TLR_nextDouble_0", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextDouble", "(D)D", "rt_TLR_nextDouble_D", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextDouble", "(DD)D", "rt_TLR_nextDouble_DD", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextBoolean", "()Z", "rt_TLR_nextBoolean", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextFloat", "()F", "rt_TLR_nextFloat", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "nextGaussian", "()D", "rt_TLR_nextGaussian", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "eraseThreadLocals", "(Ljava/lang/Thread;)V", "rt_TLR_eraseThreadLocals", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadLocalRandom", "setInheritedAccessControlContext", "(Ljava/lang/Thread;Ljava/security/AccessControlContext;)V", "rt_TLR_setInheritedACC", MCJ_BM_STATIC)
+
+// StackWalker
+MCJ_BUILTIN_METHOD("java/lang/StackWalker", "getInstance", "()Ljava/lang/StackWalker;", "rt_StackWalker_getInstance_0", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker", "getInstance", "(Ljava/lang/StackWalker$Option;)Ljava/lang/StackWalker;", "rt_StackWalker_getInstance_1", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker", "getInstance", "(Ljava/util/Set;)Ljava/lang/StackWalker;", "rt_StackWalker_getInstance_1", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker", "getInstance", "(Ljava/util/Set;I)Ljava/lang/StackWalker;", "rt_StackWalker_getInstance_2", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker", "newInstance", "(Ljava/util/Set;Ljava/lang/StackWalker$ExtendedOption;)Ljava/lang/StackWalker;", "rt_StackWalker_newInstance_2", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker", "walk", "(Ljava/util/function/Function;)Ljava/lang/Object;", "rt_StackWalker_walk", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker", "forEach", "(Ljava/util/function/Consumer;)V", "rt_StackWalker_forEach", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker", "getCallerClass", "()Ljava/lang/Class;", "rt_StackWalker_getCallerClass", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker$StackFrame", "getClassName", "()Ljava/lang/String;", "rt_StackFrame_getClassName", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker$StackFrame", "getMethodName", "()Ljava/lang/String;", "rt_StackFrame_getMethodName", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker$StackFrame", "getDeclaringClass", "()Ljava/lang/Class;", "rt_StackFrame_getDeclaringClass", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker$StackFrame", "getByteCodeIndex", "()I", "rt_StackFrame_getByteCodeIndex", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker$StackFrame", "getFileName", "()Ljava/lang/String;", "rt_StackFrame_getFileName", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker$StackFrame", "getLineNumber", "()I", "rt_StackFrame_getLineNumber", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker$StackFrame", "isNativeMethod", "()Z", "rt_StackFrame_isNativeMethod", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/lang/StackWalker$StackFrame", "toStackTraceElement", "()Ljava/lang/StackTraceElement;", "rt_StackFrame_toStackTraceElement", MCJ_BM_VIRTUAL)
+
+// Permission & FilePermission
+MCJ_BUILTIN_METHOD("java/security/Permission", "<init>", "(Ljava/lang/String;)V", "rt_Permission_init_S", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/security/Permission", "getName", "()Ljava/lang/String;", "rt_Permission_getName", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/security/Permission", "checkGuard", "(Ljava/lang/Object;)V", "rt_Permission_checkGuard", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/security/Permission", "newPermissionCollection", "()Ljava/security/PermissionCollection;", "rt_Permission_newPermissionCollection", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/io/FilePermission", "<init>", "(Ljava/lang/String;Ljava/lang/String;)V", "rt_FilePermission_init_SS", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/io/FilePermission", "getActions", "()Ljava/lang/String;", "rt_FilePermission_getActions", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/io/FilePermission", "implies", "(Ljava/security/Permission;)Z", "rt_FilePermission_implies", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/io/FilePermission", "newPermissionCollection", "()Ljava/security/PermissionCollection;", "rt_Permission_newPermissionCollection", MCJ_BM_VIRTUAL)
+
+// FileSystemProvider, DefaultFileSystemProvider, FileSystem.provider, FileSystems.newFileSystem(Path, Map)
+MCJ_BUILTIN_METHOD("java/nio/file/FileSystem", "provider", "()Ljava/nio/file/spi/FileSystemProvider;", "rt_FileSystem_provider", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/file/FileSystems", "newFileSystem", "(Ljava/nio/file/Path;Ljava/util/Map;)Ljava/nio/file/FileSystem;", "rt_FileSystems_newFileSystem_Path_CL", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/nio/file/spi/FileSystemProvider", "installedProviders", "()Ljava/util/List;", "rt_FileSystemProvider_installedProviders", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/nio/file/spi/FileSystemProvider", "getScheme", "()Ljava/lang/String;", "rt_FileSystemProvider_getScheme", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/file/spi/FileSystemProvider", "newFileSystem", "(Ljava/net/URI;Ljava/util/Map;)Ljava/nio/file/FileSystem;", "rt_FileSystemProvider_newFileSystem_URI", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/file/spi/FileSystemProvider", "newFileSystem", "(Ljava/nio/file/Path;Ljava/util/Map;)Ljava/nio/file/FileSystem;", "rt_FileSystemProvider_newFileSystem_Path", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/file/spi/FileSystemProvider", "getFileSystem", "(Ljava/net/URI;)Ljava/nio/file/FileSystem;", "rt_FileSystemProvider_getFileSystem", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/nio/file/spi/FileSystemProvider", "getPath", "(Ljava/net/URI;)Ljava/nio/file/Path;", "rt_FileSystemProvider_getPath", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("sun/nio/fs/DefaultFileSystemProvider", "instance", "()Lsun/nio/fs/LinuxFileSystemProvider;", "rt_DefaultFileSystemProvider_instance", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("sun/nio/fs/DefaultFileSystemProvider", "theFileSystem", "()Ljava/nio/file/FileSystem;", "rt_DefaultFileSystemProvider_theFileSystem", MCJ_BM_STATIC)
+
+// ToolProvider & remaining List/Set/Map.of arities (up to 10)
+MCJ_BUILTIN_METHOD("javax/tools/ToolProvider", "getSystemJavaCompiler", "()Ljavax/tools/JavaCompiler;", "rt_ToolProvider_getSystemJavaCompiler", MCJ_BM_STATIC)
+#define MCJ_O "Ljava/lang/Object;"
+#define MCJ_O2 MCJ_O MCJ_O
+#define MCJ_O4 MCJ_O2 MCJ_O2
+#define MCJ_O5 MCJ_O4 MCJ_O
+MCJ_BUILTIN_METHOD("java/util/List", "of", "(" MCJ_O5 MCJ_O4 ")Ljava/util/List;", "rt_List_of_9", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/List", "of", "(" MCJ_O5 MCJ_O5 ")Ljava/util/List;", "rt_List_of_10", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Set", "of", "(" MCJ_O4 MCJ_O2 ")Ljava/util/Set;", "rt_Set_of_6", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Set", "of", "(" MCJ_O5 MCJ_O2 ")Ljava/util/Set;", "rt_Set_of_7", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Set", "of", "(" MCJ_O5 MCJ_O5 ")Ljava/util/Set;", "rt_Set_of_10", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Map", "of", "(" MCJ_O5 MCJ_O5 ")Ljava/util/Map;", "rt_Map_of_5", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Map", "of", "(" MCJ_O5 MCJ_O5 MCJ_O2 ")Ljava/util/Map;", "rt_Map_of_6", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Map", "of", "(" MCJ_O5 MCJ_O5 MCJ_O4 ")Ljava/util/Map;", "rt_Map_of_7", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Map", "of", "(" MCJ_O5 MCJ_O5 MCJ_O4 MCJ_O2 ")Ljava/util/Map;", "rt_Map_of_8", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Map", "of", "(" MCJ_O5 MCJ_O5 MCJ_O5 MCJ_O2 MCJ_O ")Ljava/util/Map;", "rt_Map_of_9", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/Map", "of", "(" MCJ_O5 MCJ_O5 MCJ_O5 MCJ_O5 ")Ljava/util/Map;", "rt_Map_of_10", MCJ_BM_STATIC)
+#undef MCJ_O5
+#undef MCJ_O4
+#undef MCJ_O2
+#undef MCJ_O
 
 #ifdef MCJ_UNDEF_BUILTIN_FIELD
 #undef MCJ_BUILTIN_FIELD

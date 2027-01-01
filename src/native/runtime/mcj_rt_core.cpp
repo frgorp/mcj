@@ -4317,6 +4317,22 @@ struct ClassRegistry {
             &MCJ_CLS_jdk_internal_loader_BootLoader,
             &MCJ_CLS_java_net_InetAddress,
             &MCJ_CLS_java_net_UnknownHostException,
+            // cls_ids 620..634 defined in mcj_rt_unsafe.cpp and mcj_rt_io.cpp
+            &MCJ_CLS_java_lang_invoke_VarHandle,
+            &MCJ_CLS_java_lang_StackWalker,
+            &MCJ_CLS_java_lang_StackWalker_Option,
+            &MCJ_CLS_java_lang_StackWalker_StackFrame,
+            &MCJ_CLS_java_lang_StackWalker_ExtendedOption,
+            &MCJ_CLS_java_security_Permission,
+            &MCJ_CLS_java_io_FilePermission,
+            &MCJ_CLS_java_util_concurrent_ThreadLocalRandom,
+            &MCJ_CLS_java_util_concurrent_locks_LockSupport,
+            &MCJ_CLS_java_nio_file_spi_FileSystemProvider,
+            &MCJ_CLS_sun_nio_fs_DefaultFileSystemProvider,
+            &MCJ_CLS_jdk_internal_misc_UnsafeConstants,
+            &MCJ_CLS_javax_tools_ToolProvider,
+            &MCJ_CLS_java_util_jar_JarFile,
+            &MCJ_CLS_java_lang_reflect_TypeVariable,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }

@@ -238,6 +238,10 @@ McjObj* mcjc_new_subobj(const McjClassInfo* ci, int32_t base_kind, size_t total_
         case MCJ_BASE_REF:                     return alloc_subobj_impl<McjRefObj>(ci, total_size);
         case MCJ_BASE_BYTEARRAY_INPUT_STREAM:  return alloc_subobj_impl<McjByteArrayIS>(ci, total_size);
         case MCJ_BASE_BYTEARRAY_OUTPUT_STREAM: return alloc_subobj_impl<McjByteArrayOS>(ci, total_size);
+        case MCJ_BASE_MAP_ENTRY:               return alloc_subobj_impl<McjMapEntryObj>(ci, total_size);
+        case MCJ_BASE_THREAD_LOCAL:            return alloc_subobj_impl<McjThreadLocalObj>(ci, total_size);
+        case MCJ_BASE_ATOMIC_REF:              return alloc_subobj_impl<McjAtomicRefObj>(ci, total_size);
+        case MCJ_BASE_REENTRANT_LOCK:          return alloc_subobj_impl<McjReentrantLockObj>(ci, total_size);
         default:                               return alloc_subobj_impl<McjObj>(ci, total_size);
     }
 }
@@ -264,9 +268,13 @@ McjObj* mcjc_clone_subobj(const McjObj* src) {
         case MCJ_BASE_LIST:                 return clone_subobj_copyable<McjListBase>(src);
         case MCJ_BASE_SET:                  return clone_subobj_copyable<McjSetBase>(src);
         case MCJ_BASE_MAP:                  return clone_subobj_map(src);
+        case MCJ_BASE_MAP_ENTRY:            return clone_subobj_copyable<McjMapEntryObj>(src);
         case MCJ_BASE_RANDOM:
         case MCJ_BASE_THREAD:
         case MCJ_BASE_REF:
+        case MCJ_BASE_THREAD_LOCAL:
+        case MCJ_BASE_ATOMIC_REF:
+        case MCJ_BASE_REENTRANT_LOCK:
         default:
             mcj_throw_clone_not_supported(ci ? ci->dot_name : nullptr);
     }
@@ -307,8 +315,32 @@ void mcjc_throw_aioobe(int32_t idx, int32_t len) { mcj_throw_aioobe(idx, len); }
 void mcjc_throw_negative_array_size(int32_t size) { mcj_throw_neg_array_size(size); }
 
 // Type / Reflect / Indy
-int32_t mcjc_instanceof(McjObj* obj, const McjClassInfo* ci) { return mcj_instanceof(obj, ci); }
-McjObj* mcjc_checkcast(McjObj* obj, const McjClassInfo* ci) { return mcj_checkcast(obj, ci); }
+static bool is_builtin_time_jmod_iface(const McjClassInfo* src, const McjClassInfo* target) {
+    if (!src || !target || !target->name) return false;
+    if (src == &MCJ_CLS_java_time_Instant || src == &MCJ_CLS_java_time_LocalDateTime) {
+        if (std::strcmp(target->name, "java/time/temporal/TemporalAccessor") == 0 ||
+            std::strcmp(target->name, "java/time/temporal/Temporal") == 0 ||
+            std::strcmp(target->name, "java/time/temporal/TemporalAdjuster") == 0) return true;
+        if (src == &MCJ_CLS_java_time_LocalDateTime &&
+            std::strcmp(target->name, "java/time/chrono/ChronoLocalDateTime") == 0) return true;
+    } else if (src == &MCJ_CLS_java_time_Duration) {
+        if (std::strcmp(target->name, "java/time/temporal/TemporalAmount") == 0) return true;
+    }
+    return false;
+}
+int32_t mcjc_instanceof(McjObj* obj, const McjClassInfo* ci) {
+    if (mcj_instanceof(obj, ci)) return 1;
+    return (obj && is_builtin_time_jmod_iface(obj->klass, ci)) ? 1 : 0;
+}
+McjObj* mcjc_checkcast(McjObj* obj, const McjClassInfo* ci) {
+    if (obj && (obj->klass == &MCJ_CLS_java_time_Instant ||
+                obj->klass == &MCJ_CLS_java_time_LocalDateTime ||
+                obj->klass == &MCJ_CLS_java_time_Duration) &&
+        is_builtin_time_jmod_iface(obj->klass, ci)) {
+        return obj;
+    }
+    return mcj_checkcast(obj, ci);
+}
 McjObj* mcjc_get_class_obj(const McjClassInfo* ci) { return mcj_get_class_obj(ci); }
 const McjClassInfo* mcjc_array_class(const McjClassInfo* comp) { return mcj_array_class(comp); }
 const McjClassInfo* mcjc_find_class_info(const char* internal_name) { return mcj_find_class_info(internal_name); }

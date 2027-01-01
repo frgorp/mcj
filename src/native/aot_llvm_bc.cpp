@@ -400,6 +400,10 @@ int32_t LlvmLayoutTable::base_kind_from_cpp_struct(std::string_view s) {
     if (s == "McjRefObj") return MCJ_BK_REF;
     if (s == "McjByteArrayIS") return MCJ_BK_BYTEARRAY_INPUT_STREAM;
     if (s == "McjByteArrayOS") return MCJ_BK_BYTEARRAY_OUTPUT_STREAM;
+    if (s == "McjMapEntryObj") return MCJ_BK_MAP_ENTRY;
+    if (s == "McjThreadLocalObj") return MCJ_BK_THREAD_LOCAL;
+    if (s == "McjAtomicRefObj") return MCJ_BK_ATOMIC_REF;
+    if (s == "McjReentrantLockObj") return MCJ_BK_REENTRANT_LOCK;
     return MCJ_BK_OBJ;
 }
 
@@ -488,15 +492,15 @@ uint32_t LlvmLayoutTable::field_offset(const std::string& owner_internal,
 // ============================================================================
 
 bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, std::string& err_out) {
-    // Locate `@mcj_rt_layout_info = ... [34 x i32] [ ... ]`
+    // Locate `@mcj_rt_layout_info = ... [38 x i32] [ ... ]`
     size_t pos = ll_text.find("@mcj_rt_layout_info");
     if (pos == std::string::npos) {
         err_out = "mcj_rt_layout_info symbol not found in layout probe LLVM IR";
         return false;
     }
-    size_t arr_pos = ll_text.find("[34 x i32]", pos);
+    size_t arr_pos = ll_text.find("[38 x i32]", pos);
     if (arr_pos == std::string::npos) {
-        err_out = "[34 x i32] initializer not found in layout probe LLVM IR";
+        err_out = "[38 x i32] initializer not found in layout probe LLVM IR";
         return false;
     }
     size_t lb = ll_text.find('[', arr_pos + 10);
@@ -519,8 +523,8 @@ bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, 
         vals.push_back(static_cast<uint32_t>(v));
         p = static_cast<size_t>(endp - inner.c_str());
     }
-    if (vals.size() != 34) {
-        err_out = "expected 34 values in mcj_rt_layout_info, parsed " + std::to_string(vals.size());
+    if (vals.size() != 38) {
+        err_out = "expected 38 values in mcj_rt_layout_info, parsed " + std::to_string(vals.size());
         return false;
     }
     for (int i = 0; i < MCJ_BK_URL_LOADER; ++i) out.base_user_offset[i] = vals[i];
@@ -528,6 +532,10 @@ bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, 
     out.base_user_offset[MCJ_BK_REF] = vals[31];
     out.base_user_offset[MCJ_BK_BYTEARRAY_INPUT_STREAM] = vals[32];
     out.base_user_offset[MCJ_BK_BYTEARRAY_OUTPUT_STREAM] = vals[33];
+    out.base_user_offset[MCJ_BK_MAP_ENTRY] = vals[34];
+    out.base_user_offset[MCJ_BK_THREAD_LOCAL] = vals[35];
+    out.base_user_offset[MCJ_BK_ATOMIC_REF] = vals[36];
+    out.base_user_offset[MCJ_BK_REENTRANT_LOCK] = vals[37];
     out.off_obj_klass     = vals[17];
     out.off_ci_cls_id     = vals[18];
     out.off_ci_array_dims = vals[19];
@@ -1202,7 +1210,12 @@ bool emit_class_test(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutT
     if (ctx.is_plugin()) return false;
     auto range = ctx.class_range(name);
     int32_t target = ctx.user_cid(name);
-    bool bitmap = !ctx.subtype_bits().empty() && target && !ctx.find_builtin_class(name);
+    bool builtin_jmod_iface = (name == "java/time/temporal/TemporalAccessor" ||
+                               name == "java/time/temporal/Temporal" ||
+                               name == "java/time/temporal/TemporalAdjuster" ||
+                               name == "java/time/temporal/TemporalAmount" ||
+                               name == "java/time/chrono/ChronoLocalDateTime");
+    bool bitmap = !ctx.subtype_bits().empty() && target && !ctx.find_builtin_class(name) && !builtin_jmod_iface;
     if (!range.count && !bitmap) return false;
     auto suffix = std::to_string(em.next_tu_id());
     auto done = "type_done_" + suffix, test = "type_test_" + suffix;

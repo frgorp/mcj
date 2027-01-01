@@ -294,6 +294,7 @@ struct JmodIndex {
     std::vector<std::string> archive_paths;
     std::vector<ZipArchive> archives;
     std::unordered_map<std::string, EntryRef> classes;
+    std::unordered_map<std::string, std::vector<std::pair<std::string, EntryRef>>> pkg_resources;
 
     bool open(const std::string& jdk_home, std::string& err_out) {
         std::error_code ec;
@@ -325,13 +326,25 @@ struct JmodIndex {
         for (size_t i = 0; i < archive_paths.size(); ++i) {
             if (!ok_flags[i]) continue;
             ++opened;
+            bool is_java_base = ends_with(archive_paths[i], "/java.base.jmod") ||
+                                ends_with(archive_paths[i], "\\java.base.jmod") ||
+                                archive_paths[i] == "java.base.jmod";
             const auto& ents = archives[i].entries();
             for (size_t ei = 0; ei < ents.size(); ++ei) {
                 const auto& e = ents[ei];
                 if (e.is_directory()) continue;
                 std::string_view sv = e.name;
-                if (!starts_with(sv, "classes/") || !ends_with(sv, ".class")) continue;
+                if (!starts_with(sv, "classes/")) continue;
                 sv.remove_prefix(8);
+                if (sv.empty()) continue;
+                if (!ends_with(sv, ".class")) {
+                    if (is_java_base && !starts_with(sv, "META-INF/")) {
+                        size_t sl = sv.rfind('/');
+                        std::string pkg = (sl == std::string_view::npos) ? std::string() : std::string(sv.substr(0, sl));
+                        pkg_resources[std::move(pkg)].emplace_back(std::string(sv), EntryRef{i, ei});
+                    }
+                    continue;
+                }
                 if (is_module_info_path(sv) || starts_with(sv, "META-INF/versions/")) continue;
                 sv.remove_suffix(6);
                 if (sv.empty()) continue;
@@ -375,6 +388,7 @@ struct LoaderState {
     std::unordered_map<std::string, size_t> class_index; // internal_name -> index in loaded_classes
     std::unique_ptr<JmodIndex> jmod_index;
     std::unordered_set<std::string> jmod_failed;
+    std::unordered_set<std::string> jmod_res_pkgs;
     size_t jmod_loaded_count = 0;
     std::unordered_set<std::string> seen_resources;
     std::unordered_map<std::string, size_t> service_resource_idx; // "META-INF/services/X" -> index in out.resources
@@ -537,6 +551,24 @@ struct LoaderState {
         ++jmod_loaded_count;
         size_t idx = loaded_classes.size();
         class_index.emplace(pc.name, idx);
+        if (opts.embed_resources && !jmod_index->pkg_resources.empty()) {
+            size_t sl = pc.name.rfind('/');
+            std::string pkg = (sl == std::string::npos) ? std::string() : pc.name.substr(0, sl);
+            if (jmod_res_pkgs.insert(pkg).second) {
+                auto rit = jmod_index->pkg_resources.find(pkg);
+                if (rit != jmod_index->pkg_resources.end()) {
+                    for (const auto& [rpath, ref] : rit->second) {
+                        if (seen_resources.count(rpath)) continue;
+                        const auto& za = jmod_index->archives[ref.archive_idx];
+                        std::vector<uint8_t> raw;
+                        if (za.extract_entry(za.entries()[ref.entry_idx], raw) &&
+                            seen_resources.insert(rpath).second) {
+                            out.resources.push_back({rpath, std::move(raw)});
+                        }
+                    }
+                }
+            }
+        }
         loaded_classes.push_back({std::move(pc), /*is_primary=*/false, /*from_jmod=*/true});
         return &loaded_classes[idx].cls;
     }
@@ -1283,8 +1315,10 @@ struct LoaderState {
             {"visitFile", "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;"},
             {"visitFileFailed", "(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;"},
             {"postVisitDirectory", "(Ljava/lang/Object;Ljava/io/IOException;)Ljava/nio/file/FileVisitResult;"},
-            // java.util.concurrent.Callable hook (invoked via McjMethodInfo::invoke)
+            // java.util.concurrent.Callable / PrivilegedAction / ThreadLocal hooks
             {"call", "()Ljava/lang/Object;"},
+            {"run", "()Ljava/lang/Object;"},
+            {"initialValue", "()Ljava/lang/Object;"},
             // java.lang.Number hooks
             {"intValue", "()I"},
             {"longValue", "()J"},
@@ -1881,6 +1915,9 @@ struct LoaderState {
         res_tmp.reserve(8);
         bool any_class_for_name = false;
         std::vector<uint32_t> pending_forname_cids;
+        bool any_ctor_new_instance = false;
+        std::unordered_set<uint32_t> ldc_class_seeded;
+        std::vector<uint32_t> pending_ldc_class_cids;
 
         constexpr uint64_t kRootCaller = ~uint64_t(0);
         uint64_t cur_caller_key = kRootCaller;
@@ -2056,6 +2093,9 @@ struct LoaderState {
                 }
                 if (keep_m) {
                     mark_method_id(cid, find_sig(m.name, m.descriptor));
+                    if (m.name == "<init>" && !(pc->access_flags & (ACC_ABSTRACT | ACC_INTERFACE))) {
+                        mark_instantiated_id(cid);
+                    }
                 }
             }
             if (has_reflective_member_anno && !(pc->access_flags & (ACC_ABSTRACT | ACC_INTERFACE))) {
@@ -2248,13 +2288,50 @@ struct LoaderState {
             }
         };
 
+        auto retain_reflective_ctors = [&](uint32_t cid) {
+            if (cid == kInvalidId || cid >= nodes.size() || nodes[cid].from_jmod) return;
+            const ParsedClass* pc = nodes[cid].pc;
+            if (!pc) return;
+            if (pc->access_flags & (ACC_ABSTRACT | ACC_INTERFACE | ACC_ANNOTATION | ACC_ENUM)) return;
+            bool has_ctor = false;
+            for (const auto& m : pc->methods) {
+                if (m.name == "<init>" && !(m.access_flags & ACC_SYNTHETIC)) {
+                    mark_method_id(cid, find_sig(m.name, m.descriptor));
+                    has_ctor = true;
+                }
+            }
+            if (has_ctor) mark_instantiated_id(cid);
+        };
+
+        auto record_ldc_class = [&](const std::string& cn) {
+            if (cn.empty()) return;
+            uint32_t cid = find_node(cn);
+            if (cid == kInvalidId || !nodes[cid].pc || nodes[cid].from_jmod) return;
+            if (!ldc_class_seeded.insert(cid).second) return;
+            if (any_ctor_new_instance) retain_reflective_ctors(cid);
+            else pending_ldc_class_cids.push_back(cid);
+        };
+
+        auto trigger_ctor_new_instance = [&]() {
+            if (any_ctor_new_instance) return;
+            any_ctor_new_instance = true;
+            while (!pending_ldc_class_cids.empty()) {
+                std::vector<uint32_t> batch;
+                batch.swap(pending_ldc_class_cids);
+                for (uint32_t cid : batch) retain_reflective_ctors(cid);
+            }
+        };
+
         trace_cp_loadable = [&](const ParsedClass& c, uint16_t idx) {
             if (idx == 0 || idx >= c.cp.size()) return;
             const auto& e = c.cp[idx];
             switch (e.tag) {
-                case CP_CLASS:
-                    mark_class(extract_class_from_cp_class(c.cp_utf8(e.idx1)));
+                case CP_CLASS: {
+                    std::string cn = extract_class_from_cp_class(c.cp_utf8(e.idx1));
+                    mark_class(cn);
+                    if (!cur_from_jmod) record_ldc_class(cn);
                     break;
+                }
                 case CP_METHOD_HANDLE:
                     trace_method_handle(c.cp_method_handle(idx));
                     break;
@@ -2454,6 +2531,13 @@ struct LoaderState {
                                 if (aot_jni_loader(ref.owner, ref.name, ref.desc)) keep_jni_callbacks();
                                 if (ref.owner == "java/lang/ClassLoader" && ref.name == "loadClass") {
                                     trigger_class_for_name();
+                                }
+                                if (((ref.owner == "java/lang/reflect/Constructor" ||
+                                      ref.owner == "java/lang/Class") &&
+                                     ref.name == "newInstance") ||
+                                    (ref.owner == "java/lang/invoke/MethodHandles$Lookup" &&
+                                     ref.name == "findConstructor")) {
+                                    trigger_ctor_new_instance();
                                 }
                             }
                             uint32_t rid = resolve_or_load_node(ref.owner, /*include_builtins=*/true);

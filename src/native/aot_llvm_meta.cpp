@@ -1729,6 +1729,48 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         em.body() << "], align 8\n\n";
     }
 
+    // 2b. Class generic signatures (emitted strictly when Class.getTypeParameters is referenced)
+    bool need_cls_sigs = false;
+    for (const auto* c : ctx.topo_order()) {
+        if (ctx.is_plugin() && ctx.imports.count(c->name)) continue;
+        for (size_t i = 1; i < c->cp.size(); ++i) {
+            uint8_t tag = c->cp[i].tag;
+            if (tag == CP_METHODREF || tag == CP_INTERFACE_METHODREF) {
+                std::string owner, mname, mdesc;
+                c->cp_member(static_cast<uint16_t>(i), owner, mname, mdesc);
+                if (mname == "getTypeParameters" && mdesc == "()[Ljava/lang/reflect/TypeVariable;") {
+                    need_cls_sigs = true;
+                    break;
+                }
+            }
+        }
+        if (need_cls_sigs) break;
+    }
+    std::string cls_sig_sym;
+    size_t cls_sig_count = 0;
+    if (need_cls_sigs) {
+        std::vector<std::pair<std::string, std::string>> entries;
+        for (const auto* c : ctx.topo_order()) {
+            if (ctx.is_plugin() && ctx.imports.count(c->name)) continue;
+            if (c->signature.empty() || c->signature[0] != '<') continue;
+            std::string ci = aot_ci_name(c->name);
+            em.decl_global(ci, "%McjClassInfo", false);
+            entries.emplace_back(std::move(ci), em.intern_cstr(c->signature));
+        }
+        if (!entries.empty()) {
+            cls_sig_sym = "g_mcj_cls_sigs";
+            cls_sig_count = entries.size();
+            em.mark_defined_global(cls_sig_sym);
+            em.body() << "@" << cls_sig_sym << " = internal constant [" << cls_sig_count
+                      << " x { ptr, ptr }] [\n";
+            for (size_t i = 0; i < cls_sig_count; ++i) {
+                em.body() << "  { ptr, ptr } { ptr @" << entries[i].first << ", ptr " << entries[i].second << " }"
+                          << (i + 1 < cls_sig_count ? "," : "") << "\n";
+            }
+            em.body() << "], align 8\n\n";
+        }
+    }
+
     // 3. mcj_program_init()
     em.mark_defined_fn("mcj_program_init");
     em.reset_regs();
@@ -1737,6 +1779,11 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         em.decl_fn("mcjc_register_resources", "void", "ptr, i64");
         em.body() << "  call void @mcjc_register_resources(ptr @" << res_sym
                   << ", i64 " << ctx.program().resources.size() << ")\n";
+    }
+    if (!cls_sig_sym.empty()) {
+        em.decl_fn("mcj_register_class_signatures", "void", "ptr, i64");
+        em.body() << "  call void @mcj_register_class_signatures(ptr @" << cls_sig_sym
+                  << ", i64 " << cls_sig_count << ")\n";
     }
     const char* reg = !ctx.is_plugin() ? "mcjc_register_class" : "mcjc_register_dynamic_class";
     em.decl_fn(reg, "void", "ptr");

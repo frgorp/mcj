@@ -5118,6 +5118,70 @@ McjObj* rt_FileSystems_newFileSystem_Path(McjObj* path_obj) {
 McjObj* rt_FileSystems_newFileSystem_Path_CL(McjObj* path_obj, McjObj* /*cl*/) {
     return rt_FileSystems_newFileSystem_Path(path_obj);
 }
+
+struct McjFsProviderObj : McjObj {
+    std::string scheme;
+    explicit McjFsProviderObj(std::string s)
+        : McjObj(&MCJ_CLS_java_nio_file_spi_FileSystemProvider), scheme(std::move(s)) {}
+};
+
+static McjFsProviderObj* as_fs_provider(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass != &MCJ_CLS_java_nio_file_spi_FileSystemProvider) {
+        mcj_throw_uoe("FileSystemProvider subclass not supported");
+    }
+    return static_cast<McjFsProviderObj*>(self);
+}
+
+static McjObj* fs_provider_for_scheme(int idx) {
+    static std::once_flag once;
+    static McjFsProviderObj* provs[3] = {};
+    std::call_once(once, []() {
+        static const char* kSchemes[3] = { "file", "jar", "jrt" };
+        for (int i = 0; i < 3; ++i) {
+            provs[i] = new McjFsProviderObj(kSchemes[i]);
+            mcj_gc_pin_object(provs[i]);
+        }
+    });
+    return provs[(idx >= 0 && idx < 3) ? idx : 0];
+}
+
+McjObj* rt_FileSystem_provider(McjObj* self) {
+    auto* fs_obj = static_cast<McjFileSystemObj*>(mcj_check_null(self));
+    if (fs_obj->jrt) return fs_provider_for_scheme(fs_obj->jrt->flat_zip ? 1 : 2);
+    return fs_provider_for_scheme(0);
+}
+McjObj* rt_FileSystemProvider_installedProviders() {
+    McjObj* list = mcj_new_ArrayList();
+    McjGcKeep _kl(list);
+    rt_Collection_add(list, fs_provider_for_scheme(0));
+    rt_Collection_add(list, fs_provider_for_scheme(1));
+    rt_Collection_add(list, fs_provider_for_scheme(2));
+    return rt_Collections_unmodifiableList(list);
+}
+McjObj* rt_FileSystemProvider_getScheme(McjObj* self) {
+    std::string s = as_fs_provider(self)->scheme;
+    return mcj_str_from_utf8(s);
+}
+McjObj* rt_FileSystemProvider_newFileSystem_URI(McjObj* self, McjObj* uri_obj, McjObj* env) {
+    as_fs_provider(self);
+    return rt_FileSystems_newFileSystem_3(uri_obj, env, nullptr);
+}
+McjObj* rt_FileSystemProvider_newFileSystem_Path(McjObj* self, McjObj* path_obj, McjObj* /*env*/) {
+    std::string sc = as_fs_provider(self)->scheme;
+    if (sc != "jar") mcj_throw_uoe("newFileSystem(Path, Map) only supported for jar provider");
+    return rt_FileSystems_newFileSystem_Path(path_obj);
+}
+McjObj* rt_FileSystemProvider_getFileSystem(McjObj* self, McjObj* uri_obj) {
+    as_fs_provider(self);
+    return rt_FileSystems_getFileSystem(uri_obj);
+}
+McjObj* rt_FileSystemProvider_getPath(McjObj* self, McjObj* uri_obj) {
+    as_fs_provider(self);
+    return rt_Path_of_URI(uri_obj);
+}
+McjObj* rt_DefaultFileSystemProvider_instance() { return fs_provider_for_scheme(0); }
+McjObj* rt_DefaultFileSystemProvider_theFileSystem() { return default_host_fs(); }
 McjObj* rt_FileSystems_newFileSystem_3(McjObj* uri_obj, McjObj* env, McjObj* cl) {
     auto* u = static_cast<McjUriObj*>(mcj_check_null(uri_obj));
     if (u->spec.rfind("jrt:", 0) == 0) {
@@ -5902,3 +5966,16 @@ McjObj* rt_XMLSR_getAttributeValue_I(McjObj* self, int32_t i) {
     if (i < 0 || static_cast<size_t>(i) >= attrs.size()) return nullptr;
     return mcj_str_from_utf8(attrs[static_cast<size_t>(i)].val);
 }
+
+const McjClassInfo MCJ_CLS_java_nio_file_spi_FileSystemProvider = {
+    629, "java/nio/file/spi/FileSystemProvider", "java.nio.file.spi.FileSystemProvider",
+    MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjFsProviderObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
+};
+const McjClassInfo MCJ_CLS_sun_nio_fs_DefaultFileSystemProvider = {
+    630, "sun/nio/fs/DefaultFileSystemProvider", "sun.nio.fs.DefaultFileSystemProvider",
+    MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjObj), nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr
+};

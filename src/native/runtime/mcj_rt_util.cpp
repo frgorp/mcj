@@ -84,32 +84,22 @@ struct McjPriorityQueueObj : McjObj {
     McjString* j_toString() override;
 };
 
-struct McjMapEntryObj : McjObj {
-    McjObj* key = nullptr;
-    McjObj* value = nullptr;
-    McjMapBase* owner = nullptr;
-    McjMapEntryObj(McjObj* k = nullptr, McjObj* v = nullptr, McjMapBase* o = nullptr)
-        : McjObj(&MCJ_CLS_java_util_AbstractMap_SimpleEntry), key(k), value(v), owner(o) {}
-    bool j_equals(McjObj* other) override {
-        if (other == this) return true;
-        if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Map_Entry)) return false;
-        if (auto* e = dynamic_cast<McjMapEntryObj*>(other)) {
-            return java_eq(key, e->key) && java_eq(value, e->value);
-        }
-        return java_eq(key, rt_MapEntry_getKey(other)) && java_eq(value, rt_MapEntry_getValue(other));
+} // namespace
+bool McjMapEntryObj::j_equals(McjObj* other) {
+    if (other == this) return true;
+    if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Map_Entry)) return false;
+    if (auto* e = dynamic_cast<McjMapEntryObj*>(other)) {
+        return java_eq(key, e->key) && java_eq(value, e->value);
     }
-    int32_t j_hashCode() override {
-        return (key ? key->j_hashCode() : 0) ^ (value ? value->j_hashCode() : 0);
-    }
-    McjString* j_toString() override {
-        return mcj_str_from_utf8(mcj_obj_to_utf8(key) + "=" + mcj_obj_to_utf8(value));
-    }
-    void mcj_trace(McjGcVisitor& v) override {
-        v.visit(key);
-        v.visit(value);
-        v.visit(owner);
-    }
-};
+    return java_eq(key, rt_MapEntry_getKey(other)) && java_eq(value, rt_MapEntry_getValue(other));
+}
+int32_t McjMapEntryObj::j_hashCode() {
+    return (key ? key->j_hashCode() : 0) ^ (value ? value->j_hashCode() : 0);
+}
+McjString* McjMapEntryObj::j_toString() {
+    return mcj_str_from_utf8(mcj_obj_to_utf8(key) + "=" + mcj_obj_to_utf8(value));
+}
+namespace {
 
 // Trivial-payload iterator (no std::vector or std::list::iterator -> zero GC destructor cost).
 struct McjFastIter : McjObj {
@@ -2178,7 +2168,6 @@ struct McjMapImpl {
 };
 
 #if MCJ_GC_MODE != 0
-template <> struct McjGcTrivialPayload<McjMapEntryObj> : std::true_type {};
 template <> struct McjGcTrivialPayload<McjFastIter> : std::true_type {};
 template <> struct McjGcDynamicDtor<McjVecIterator> : std::true_type {};
 #endif
@@ -4651,6 +4640,10 @@ void rt_Map_init_IFZ(McjObj* self, int32_t cap, float lf, int32_t access_order) 
     rt_Map_init_IF(self, cap, lf);
     static_cast<McjMapBase*>(self)->impl->access_order = (access_order != 0);
 }
+void rt_Map_init_IFI(McjObj* self, int32_t cap, float lf, int32_t concurrency_level) {
+    rt_Map_init_IF(self, cap, lf);
+    if (concurrency_level <= 0) mcj_throw_iae("Illegal concurrency level");
+}
 static void map_put_all(McjObj* self, McjObj* other, bool evict);
 void rt_Map_init_Map(McjObj* self, McjObj* m) {
     mcj_check_null(self);
@@ -5171,13 +5164,45 @@ void rt_Map_clear(McjObj* self) {
 McjObj* rt_Map_keySet(McjObj* self) {
     mcj_check_null(self);
     auto* m = as_map_base(self);
-    if (!m) return dyn_map_call0(self, "keySet", "()Ljava/util/Set;").r;
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "keySet", "()Ljava/util/Set;")) {
+            return fn(self, nullptr, 0).r;
+        }
+        McjGcKeep _ks(self);
+        McjObj* es = rt_Map_entrySet(self);
+        McjGcKeep _kes(es);
+        McjObj* out = mcj_new_LinkedHashSet();
+        McjGcKeep _ko(out);
+        McjObj* it = es->j_iterator();
+        McjGcKeep _kit(it);
+        while (it->j_hasNext()) {
+            McjObj* e = it->j_next();
+            rt_Collection_add(out, rt_MapEntry_getKey(e));
+        }
+        return out;
+    }
     return mcj_alloc<McjMapKeySetObj>(m);
 }
 McjObj* rt_Map_values(McjObj* self) {
     mcj_check_null(self);
     auto* m = as_map_base(self);
-    if (!m) return dyn_map_call0(self, "values", "()Ljava/util/Collection;").r;
+    if (!m) {
+        if (auto fn = find_user_method_rec(self->klass, "values", "()Ljava/util/Collection;")) {
+            return fn(self, nullptr, 0).r;
+        }
+        McjGcKeep _ks(self);
+        McjObj* es = rt_Map_entrySet(self);
+        McjGcKeep _kes(es);
+        McjObj* out = mcj_new_ArrayList();
+        McjGcKeep _ko(out);
+        McjObj* it = es->j_iterator();
+        McjGcKeep _kit(it);
+        while (it->j_hasNext()) {
+            McjObj* e = it->j_next();
+            rt_Collection_add(out, rt_MapEntry_getValue(e));
+        }
+        return out;
+    }
     return mcj_alloc<McjMapValuesObj>(m);
 }
 McjObj* rt_Map_entrySet(McjObj* self) {
@@ -5475,22 +5500,117 @@ McjObj* rt_Properties_stringPropertyNames(McjObj* self) {
     });
     return s;
 }
+static int prop_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+static std::u16string prop_unescape(const std::string& s) {
+    std::u16string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned char uc = static_cast<unsigned char>(s[i]);
+        if (uc == '\\' && i + 1 < s.size()) {
+            char n = s[++i];
+            ++i;
+            switch (n) {
+                case 't': out.push_back(u'\t'); break;
+                case 'r': out.push_back(u'\r'); break;
+                case 'n': out.push_back(u'\n'); break;
+                case 'f': out.push_back(u'\f'); break;
+                case 'u': {
+                    if (i + 4 <= s.size()) {
+                        int d0 = prop_hex_digit(s[i]), d1 = prop_hex_digit(s[i + 1]),
+                            d2 = prop_hex_digit(s[i + 2]), d3 = prop_hex_digit(s[i + 3]);
+                        if (d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0) {
+                            out.push_back(static_cast<char16_t>((d0 << 12) | (d1 << 8) | (d2 << 4) | d3));
+                            i += 4;
+                            break;
+                        }
+                    }
+                    out.push_back(u'u');
+                    break;
+                }
+                default: out.push_back(static_cast<char16_t>(static_cast<unsigned char>(n))); break;
+            }
+        } else if (uc >= 0xC2 && uc <= 0xDF && i + 1 < s.size() &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80) {
+            uint32_t cp = ((uc & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+            out.push_back(static_cast<char16_t>(cp));
+            i += 2;
+        } else if (uc >= 0xE0 && uc <= 0xEF && i + 2 < s.size() &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80) {
+            uint32_t cp = ((uc & 0x0Fu) << 12) |
+                          ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                          (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+            out.push_back(static_cast<char16_t>(cp));
+            i += 3;
+        } else if (uc >= 0xF0 && uc <= 0xF4 && i + 3 < s.size() &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 3]) & 0xC0) == 0x80) {
+            uint32_t cp = ((uc & 0x07u) << 18) |
+                          ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
+                          ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
+                          (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+            cp -= 0x10000u;
+            out.push_back(static_cast<char16_t>(0xD800u | (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00u | (cp & 0x3FFu)));
+            i += 4;
+        } else {
+            out.push_back(static_cast<char16_t>(uc));
+            ++i;
+        }
+    }
+    return out;
+}
+static bool prop_has_odd_trailing_backslashes(const std::string& line) {
+    size_t n = 0;
+    for (size_t i = line.size(); i > 0 && line[i - 1] == '\\'; --i) ++n;
+    return (n & 1u) != 0;
+}
 static void parse_properties_text(McjObj* self, const std::string& text) {
+    McjGcKeep _ks(self);
     std::istringstream iss(text);
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::string raw;
+    std::string logical;
+    bool continuing = false;
+    while (std::getline(iss, raw)) {
+        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
         size_t i = 0;
-        while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\f')) ++i;
-        if (i >= line.size() || line[i] == '#' || line[i] == '!') continue;
-        size_t kstart = i;
-        while (i < line.size() && line[i] != '=' && line[i] != ':' && line[i] != ' ' && line[i] != '\t') ++i;
-        std::string key = line.substr(kstart, i - kstart);
-        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-        if (i < line.size() && (line[i] == '=' || line[i] == ':')) ++i;
-        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-        std::string val = line.substr(i);
-        rt_Map_put(self, mcj_str_from_utf8(key), mcj_str_from_utf8(val));
+        while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\f')) ++i;
+        if (!continuing) {
+            if (i >= raw.size() || raw[i] == '#' || raw[i] == '!') continue;
+            logical = raw.substr(i);
+        } else {
+            logical.append(raw, i, std::string::npos);
+        }
+        if (prop_has_odd_trailing_backslashes(logical)) {
+            logical.pop_back();
+            continuing = true;
+            continue;
+        }
+        continuing = false;
+        size_t k = 0;
+        bool esc = false;
+        while (k < logical.size()) {
+            char c = logical[k];
+            if (esc) { esc = false; ++k; continue; }
+            if (c == '\\') { esc = true; ++k; continue; }
+            if (c == '=' || c == ':' || c == ' ' || c == '\t' || c == '\f') break;
+            ++k;
+        }
+        std::string key_raw = logical.substr(0, k);
+        while (k < logical.size() && (logical[k] == ' ' || logical[k] == '\t' || logical[k] == '\f')) ++k;
+        if (k < logical.size() && (logical[k] == '=' || logical[k] == ':')) ++k;
+        while (k < logical.size() && (logical[k] == ' ' || logical[k] == '\t' || logical[k] == '\f')) ++k;
+        std::string val_raw = logical.substr(k);
+        McjObj* ks = mcj_str_from_u16(prop_unescape(key_raw));
+        McjGcKeep _kk(ks);
+        McjObj* vs = mcj_str_from_u16(prop_unescape(val_raw));
+        rt_Map_put(self, ks, vs);
     }
 }
 void rt_Properties_load_IS(McjObj* self, McjObj* is) {
@@ -5895,6 +6015,29 @@ McjObj* rt_Collections_unmodifiableCollection(McjObj* col) {
     while (it->j_hasNext()) { McjObj* e = it->j_next(); McjGcDeferGuard _gd; c->items.push_back(e); }
     c->unmodifiable = true;
     return c;
+}
+McjObj* rt_Collections_enumeration(McjObj* col) {
+    return mcj_check_null(col)->j_iterator();
+}
+McjObj* rt_Collections_unmodifiableSortedSet(McjObj* set) {
+    mcj_check_null(set);
+    McjGcKeep _ks(set);
+    if (auto* s = dynamic_cast<McjSetBase*>(set)) {
+        auto* c = mcj_alloc<McjSetBase>(s->klass, s->backing);
+        c->unmodifiable = true;
+        return c;
+    }
+    return rt_Collections_unmodifiableSet(set);
+}
+McjObj* rt_Collections_unmodifiableSortedMap(McjObj* map) {
+    mcj_check_null(map);
+    McjGcKeep _km(map);
+    if (auto* m = as_map_base(map)) {
+        auto* c = static_cast<McjMapBase*>(m->j_clone());
+        c->impl->unmodifiable = true;
+        return c;
+    }
+    return rt_Collections_unmodifiableMap(map);
 }
 McjObj* rt_Collections_synchronizedList(McjObj* list) {
     static_cast<McjListBase*>(mcj_check_null(list))->synchronized_ops = true;
@@ -6887,12 +7030,20 @@ static std::string translate_java_regex(const std::string& raw, std::regex_const
         else if (prop == "Graph") cls = "\\x21-\\x7E";
         else if (prop == "Print") cls = "\\x20-\\x7E";
         else if (prop == "S" || prop == "Sc" || prop == "Sm" || prop == "So") cls = "$+<=>^`|~";
+        else if (prop == "javaJavaIdentifierStart") cls = "A-Za-z_$";
+        else if (prop == "javaJavaIdentifierPart") cls = "A-Za-z0-9_$";
         else return neg ? "[^]" : "[\\x00-\\x7F]";
         return neg ? ("[^" + cls + "]") : ("[" + cls + "]");
     };
+    bool in_class = false;
+    bool class_start = false;
+    // Stack of paren-group icase flags for scoped (?i:...) / (?-i:...) groups.
+    std::vector<bool> icase_stack;
+    bool cur_icase = (opts & std::regex::icase) != 0;
     while (i < raw.size()) {
         char c = raw[i];
         if (c == '\\' && i + 1 < raw.size()) {
+            class_start = false;
             char n = raw[i + 1];
             if (n == 'Q') {
                 size_t e = raw.find("\\E", i + 2);
@@ -6905,8 +7056,11 @@ static std::string translate_java_regex(const std::string& raw, std::regex_const
                 continue;
             }
             if (n == 'E') { i += 2; continue; }
-            if (n == 'A') { out.push_back('^'); i += 2; continue; }
-            if (n == 'Z' || n == 'z') { out.push_back('$'); i += 2; continue; }
+            if (!in_class && n == 'A') { out.push_back('^'); i += 2; continue; }
+            if (!in_class && (n == 'Z' || n == 'z')) { out.push_back('$'); i += 2; continue; }
+            if (!in_class && n == 'R') { out += "(?:\\r\\n|[\\n\\v\\f\\r])"; i += 2; continue; }
+            if (!in_class && n == 'h') { out += "[ \\t]"; i += 2; continue; }
+            if (!in_class && n == 'v') { out += "[\\n\\x0B\\f\\r]"; i += 2; continue; }
             if ((n == 'p' || n == 'P') && i + 2 < raw.size() && raw[i + 2] == '{') {
                 size_t close = raw.find('}', i + 3);
                 if (close != std::string::npos) {
@@ -6926,6 +7080,94 @@ static std::string translate_java_regex(const std::string& raw, std::regex_const
             i += 2;
             continue;
         }
+        if (in_class) {
+            if (c == '^' && class_start) {
+                out.push_back(c);
+                ++i;
+                continue;
+            }
+            if (c == ']' && !class_start) {
+                in_class = false;
+                out.push_back(c);
+                ++i;
+                continue;
+            }
+            if (c == ']' && class_start) {
+                out += "\\]";
+                class_start = false;
+                ++i;
+                continue;
+            }
+            class_start = false;
+            out.push_back(c);
+            ++i;
+            continue;
+        }
+        if (c == '[') {
+            in_class = true;
+            class_start = true;
+            out.push_back(c);
+            ++i;
+            continue;
+        }
+        // Scoped inline flag groups: (?i:...) / (?-i:...) -> (?:...)
+        if (c == '(' && i + 2 < raw.size() && raw[i + 1] == '?') {
+            size_t j = i + 2;
+            bool flags_ok = false;
+            while (j < raw.size() && raw[j] != ':' && raw[j] != ')') {
+                char fc = raw[j];
+                if (fc != 'i' && fc != 'm' && fc != 's' && fc != 'd' && fc != 'u' && fc != 'U' && fc != 'x' && fc != '-') break;
+                flags_ok = true;
+                ++j;
+            }
+            if (flags_ok && j < raw.size() && raw[j] == ':') {
+                bool next_ic = cur_icase;
+                bool on = true;
+                for (size_t k = i + 2; k < j; ++k) {
+                    if (raw[k] == '-') on = false;
+                    else if (raw[k] == 'i') next_ic = on;
+                }
+                icase_stack.push_back(cur_icase);
+                cur_icase = next_ic;
+                out += "(?:";
+                i = j + 1;
+                continue;
+            }
+            if (flags_ok && j < raw.size() && raw[j] == ')') {
+                bool on = true;
+                for (size_t k = i + 2; k < j; ++k) {
+                    if (raw[k] == '-') on = false;
+                    else if (raw[k] == 'i') cur_icase = on;
+                    else if (raw[k] == 'm' && on) opts |= std::regex::multiline;
+                    else if (raw[k] == 's') dotall = on;
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        if (c == '(') {
+            icase_stack.push_back(cur_icase);
+            out.push_back(c);
+            ++i;
+            continue;
+        }
+        if (c == ')' && !icase_stack.empty()) {
+            cur_icase = icase_stack.back();
+            icase_stack.pop_back();
+            out.push_back(c);
+            ++i;
+            continue;
+        }
+        // Java allows quantifiers on ^ and $ anchors; ECMAScript std::regex forbids them.
+        if ((c == '^' || c == '$') && i + 1 < raw.size() &&
+            (raw[i + 1] == '?' || raw[i + 1] == '*' || raw[i + 1] == '+')) {
+            char q = raw[i + 1];
+            i += 2;
+            if (i < raw.size() && (raw[i] == '?' || raw[i] == '+')) ++i;
+            if (q == '+') out.push_back(c);
+            else out += "(?:)";
+            continue;
+        }
         if (c == '.' && dotall) {
             out += "[\\s\\S]";
             ++i;
@@ -6935,6 +7177,14 @@ static std::string translate_java_regex(const std::string& raw, std::regex_const
         if ((c == '+' || c == '*' || c == '?') && i + 1 < raw.size() && raw[i + 1] == '+') {
             out.push_back(c);
             i += 2;
+            continue;
+        }
+        if (cur_icase && !(opts & std::regex::icase) &&
+            ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+            char lo = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+            char hi = static_cast<char>(lo - ('a' - 'A'));
+            out.push_back('['); out.push_back(hi); out.push_back(lo); out.push_back(']');
+            ++i;
             continue;
         }
         out.push_back(c);
@@ -7733,8 +7983,54 @@ namespace {
 struct McjStreamObj : McjObj {
     std::vector<McjObj*> data;
     std::vector<McjObj*> close_handlers;
+    // Optional lazy infinite source (Stream.iterate / Stream.generate) and chained ops.
+    bool lazy = false;
+    bool lazy_started = false;
+    bool lazy_done = false;
+    McjObj* lazy_cur = nullptr;
+    McjObj* lazy_next_fn = nullptr;
+    McjObj* lazy_gen_fn = nullptr;
+    McjStreamObj* lazy_parent = nullptr;
+    McjObj* lazy_pred = nullptr; // filter predicate when lazy_parent != nullptr
+    McjObj* lazy_map = nullptr;  // map function when lazy_parent != nullptr
+    int64_t lazy_skip = 0;       // remaining elements to skip when lazy_parent != nullptr
+    bool lazy_drop_while = false;
     McjStreamObj() : McjObj(&MCJ_CLS_java_util_stream_Stream) {}
     explicit McjStreamObj(std::vector<McjObj*> d) : McjObj(&MCJ_CLS_java_util_stream_Stream), data(std::move(d)) {}
+    bool next_lazy(McjObj*& out) {
+        if (lazy_done) return false;
+        McjGcKeep _ks(this);
+        if (lazy_parent) {
+            while (true) {
+                McjObj* e = nullptr;
+                if (!lazy_parent->next_lazy(e)) { lazy_done = true; return false; }
+                McjGcKeep _ke(e);
+                if (lazy_skip > 0) { --lazy_skip; continue; }
+                if (lazy_drop_while && lazy_pred) {
+                    if (lazy_pred->j_test(e)) continue;
+                    lazy_drop_while = false;
+                    lazy_pred = nullptr;
+                } else if (lazy_pred) {
+                    if (!lazy_pred->j_test(e)) continue;
+                }
+                if (lazy_map) e = lazy_map->j_apply(e);
+                out = e;
+                return true;
+            }
+        }
+        if (lazy_gen_fn) {
+            out = lazy_gen_fn->j_get();
+            return true;
+        }
+        if (!lazy_started) {
+            lazy_started = true;
+            out = lazy_cur;
+            return true;
+        }
+        lazy_cur = lazy_next_fn->j_apply(lazy_cur);
+        out = lazy_cur;
+        return true;
+    }
     McjObj* j_iterator() override { return mcj_alloc<McjVecIterator>(data); }
     void j_close() override {
         auto* tmp = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
@@ -7750,6 +8046,12 @@ struct McjStreamObj : McjObj {
     void mcj_trace(McjGcVisitor& v) override {
         for (McjObj* e : data) v.visit(e);
         for (McjObj* h : close_handlers) v.visit(h);
+        v.visit(lazy_cur);
+        v.visit(lazy_next_fn);
+        v.visit(lazy_gen_fn);
+        v.visit(lazy_parent);
+        v.visit(lazy_pred);
+        v.visit(lazy_map);
     }
 };
 struct McjIntStreamObj : McjObj {
@@ -7784,9 +8086,59 @@ McjObj* rt_Collection_stream(McjObj* self) {
 }
 McjObj* rt_Stream_empty() { return mcj_alloc<McjStreamObj>(); }
 McjObj* rt_Stream_of_1(McjObj* t) { return mcj_alloc<McjStreamObj>(std::vector<McjObj*>{t}); }
+McjObj* rt_Stream_ofNullable(McjObj* t) {
+    if (!t) return mcj_alloc<McjStreamObj>();
+    McjGcKeep _kt(t);
+    return mcj_alloc<McjStreamObj>(std::vector<McjObj*>{t});
+}
+McjObj* rt_Stream_iterate_2(McjObj* seed, McjObj* fn) {
+    mcj_check_null(fn);
+    McjGcKeep _ks(seed); McjGcKeep _kf(fn);
+    auto* ns = mcj_alloc<McjStreamObj>();
+    ns->lazy = true;
+    ns->lazy_cur = seed;
+    ns->lazy_next_fn = fn;
+    return ns;
+}
+McjObj* rt_Stream_iterate_3(McjObj* seed, McjObj* has_next, McjObj* fn) {
+    mcj_check_null(has_next); mcj_check_null(fn);
+    McjGcKeep _kh(has_next); McjGcKeep _kf(fn);
+    McjObj* cur = seed;
+    auto* ns = mcj_alloc<McjStreamObj>();
+    McjGcKeep _kns(ns);
+    while (true) {
+        McjGcKeep _kc(cur);
+        if (!has_next->j_test(cur)) break;
+        { McjGcDeferGuard _gd; ns->data.push_back(cur); }
+        cur = fn->j_apply(cur);
+    }
+    return ns;
+}
+McjObj* rt_Stream_generate(McjObj* supplier) {
+    mcj_check_null(supplier);
+    McjGcKeep _ks(supplier);
+    auto* ns = mcj_alloc<McjStreamObj>();
+    ns->lazy = true;
+    ns->lazy_gen_fn = supplier;
+    return ns;
+}
 McjObj* rt_Stream_of_arr(McjObj* arr_obj) {
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(arr_obj)); McjGcKeep _mcj_ka(arr);
     return mcj_alloc<McjStreamObj>(std::vector<McjObj*>(arr->elems.begin(), arr->elems.end()));
+}
+McjObj* rt_Stream_concat(McjObj* a_obj, McjObj* b_obj) {
+    auto* a = static_cast<McjStreamObj*>(mcj_check_null(a_obj));
+    auto* b = static_cast<McjStreamObj*>(mcj_check_null(b_obj));
+    McjGcKeep _ka(a);
+    McjGcKeep _kb(b);
+    auto* ns = mcj_alloc<McjStreamObj>();
+    {
+        McjGcDeferGuard _gd;
+        ns->data.reserve(a->data.size() + b->data.size());
+        ns->data.insert(ns->data.end(), a->data.begin(), a->data.end());
+        ns->data.insert(ns->data.end(), b->data.begin(), b->data.end());
+    }
+    return ns;
 }
 McjObj* rt_Matcher_results(McjObj* self) {
     auto* m = static_cast<McjMatcherObj*>(mcj_check_null(self));
@@ -7797,8 +8149,13 @@ McjObj* rt_Matcher_results(McjObj* self) {
 }
 McjObj* rt_Stream_filter(McjObj* self, McjObj* pred) {
     auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
-    mcj_check_null(pred);
+    mcj_check_null(pred); McjGcKeep _mcj_kp(pred);
     auto* ns = mcj_alloc<McjStreamObj>();
+    if (s->lazy) {
+        ns->lazy = true; ns->lazy_parent = s; ns->lazy_pred = pred;
+        return ns;
+    }
+    McjGcKeep _mcj_kns(ns);
     for (McjObj* e : s->data) {
         if (pred->j_test(e)) { McjGcDeferGuard _gd; ns->data.push_back(e); }
     }
@@ -7806,8 +8163,13 @@ McjObj* rt_Stream_filter(McjObj* self, McjObj* pred) {
 }
 McjObj* rt_Stream_map(McjObj* self, McjObj* fn) {
     auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
-    mcj_check_null(fn);
+    mcj_check_null(fn); McjGcKeep _mcj_kf(fn);
     auto* ns = mcj_alloc<McjStreamObj>();
+    if (s->lazy) {
+        ns->lazy = true; ns->lazy_parent = s; ns->lazy_map = fn;
+        return ns;
+    }
+    McjGcKeep _mcj_kns(ns);
     { McjGcDeferGuard _gd; ns->data.reserve(s->data.size()); }
     for (McjObj* e : s->data) { McjObj* r = fn->j_apply(e); McjGcDeferGuard _gd; ns->data.push_back(r); }
     return ns;
@@ -7872,6 +8234,7 @@ McjObj* rt_Stream_collect(McjObj* self, McjObj* collector) {
     auto* s = dynamic_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(self);
     if (!s) mcj_throw_uoe("Stream.collect requires runtime Stream");
     mcj_check_null(collector);
+    McjGcKeep _mcj_kc(collector);
     if (auto* c = dynamic_cast<McjCollectorObj*>(collector)) {
         if (c->kind == 0) {
             auto* l = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
@@ -7880,11 +8243,13 @@ McjObj* rt_Stream_collect(McjObj* self, McjObj* collector) {
         }
         if (c->kind == 1) {
             auto* set = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_HashSet);
+            McjGcKeep _kset(set);
             for (McjObj* e : s->data) rt_Collection_add(set, e);
             return set;
         }
         if (c->kind == 3) {
             McjObj* acc = c->supplier->j_get();
+            McjGcKeep _kacc(acc);
             for (McjObj* e : s->data) c->accumulator->j_biAccept(acc, e);
             return c->finisher ? c->finisher->j_apply(acc) : acc;
         }
@@ -7893,38 +8258,93 @@ McjObj* rt_Stream_collect(McjObj* self, McjObj* collector) {
         }
         if (c->kind == 5) {
             McjObj* col = mcj_check_null(c->supplier->j_get());
+            McjGcKeep _kcol(col);
             for (McjObj* e : s->data) rt_Collection_add(col, e);
             return col;
         }
         if (c->kind == 6) {
-            McjObj* map = mcj_new_HashMap();
+            McjObj* map = c->finisher ? mcj_check_null(c->finisher->j_get()) : mcj_new_HashMap();
+            McjGcKeep _km(map);
             for (McjObj* e : s->data) {
                 McjObj* k = c->supplier->j_apply(e);
-                McjObj* v = c->accumulator->j_apply(e);
-                mcj_check_null(v);
-                if (rt_Map_containsKey(map, k)) mcj_throw_ise("Duplicate key");
-                rt_Map_put(map, k, v);
+                McjGcKeep _kk(k);
+                McjObj* v = mcj_check_null(c->accumulator->j_apply(e));
+                McjGcKeep _kv(v);
+                if (c->combiner) {
+                    McjObj* prev = rt_Map_get(map, k);
+                    if (prev != nullptr) {
+                        McjGcKeep _kp(prev);
+                        McjObj* merged = c->combiner->j_biApply(prev, v);
+                        if (merged == nullptr) rt_Map_remove(map, k);
+                        else rt_Map_put(map, k, merged);
+                    } else {
+                        rt_Map_put(map, k, v);
+                    }
+                } else {
+                    if (rt_Map_containsKey(map, k)) mcj_throw_ise("Duplicate key");
+                    rt_Map_put(map, k, v);
+                }
             }
             return map;
         }
         if (c->kind == 7) {
-            auto* map = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_LinkedHashMap);
+            McjObj* map = c->accumulator
+                ? mcj_check_null(c->accumulator->j_get())
+                : mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_LinkedHashMap);
+            McjGcKeep _km(map);
+            auto* keys = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+            McjGcKeep _kkeys(keys);
             for (McjObj* e : s->data) {
                 McjObj* k = mcj_check_null(c->supplier->j_apply(e));
+                McjGcKeep _kk(k);
                 auto* bucket = static_cast<McjListBase*>(rt_Map_get(map, k));
                 if (!bucket) {
                     bucket = mcj_alloc<McjListBase>(&MCJ_CLS_java_util_ArrayList);
+                    McjGcKeep _kb(bucket);
                     rt_Map_put(map, k, bucket);
+                    { McjGcDeferGuard _gd; keys->items.push_back(k); }
                 }
                 { McjGcDeferGuard _gd; bucket->items.push_back(e); }
             }
             if (c->combiner) {
-                map->impl->for_each_kv_mut([&](McjObj*, McjObj*& v) {
-                    auto* bucket = static_cast<McjListBase*>(v);
+                for (McjObj* k : keys->items) {
+                    McjGcKeep _kk(k);
+                    auto* bucket = static_cast<McjListBase*>(rt_Map_get(map, k));
                     auto* bs = mcj_alloc<McjStreamObj>(bucket->items);
-                    v = rt_Stream_collect(bs, c->combiner);
-                });
+                    McjGcKeep _kbs(bs);
+                    McjObj* fv = rt_Stream_collect(bs, c->combiner);
+                    rt_Map_put(map, k, fv);
+                }
             }
+            return map;
+        }
+        if (c->kind == 8) {
+            McjObj* mid = rt_Stream_collect(s, c->combiner);
+            McjGcKeep _kmid(mid);
+            return c->finisher->j_apply(mid);
+        }
+        if (c->kind == 9) {
+            McjObj* mapped = rt_Stream_map(s, c->supplier);
+            McjGcKeep _kmap(mapped);
+            return rt_Stream_collect(mapped, c->combiner);
+        }
+        if (c->kind == 10) {
+            auto* ts = mcj_alloc<McjStreamObj>();
+            McjGcKeep _kts(ts);
+            auto* fs = mcj_alloc<McjStreamObj>();
+            McjGcKeep _kfs(fs);
+            for (McjObj* e : s->data) {
+                if (c->supplier->j_test(e)) { McjGcDeferGuard _gd; ts->data.push_back(e); }
+                else { McjGcDeferGuard _gd; fs->data.push_back(e); }
+            }
+            McjObj* map = mcj_new_HashMap();
+            McjGcKeep _km(map);
+            McjObj* tv = rt_Stream_collect(ts, c->combiner);
+            McjGcKeep _ktv(tv);
+            McjObj* fv = rt_Stream_collect(fs, c->combiner);
+            McjGcKeep _kfv(fv);
+            rt_Map_put(map, mcj_bool_true(), tv);
+            rt_Map_put(map, mcj_bool_false(), fv);
             return map;
         }
         std::string out = c->prefix;
@@ -7962,15 +8382,32 @@ McjObj* rt_Stream_toArray(McjObj* self) {
 int64_t rt_Stream_count(McjObj* self) { return static_cast<int64_t>(static_cast<McjStreamObj*>(mcj_check_null(self))->data.size()); }
 McjObj* rt_Stream_findFirst(McjObj* self) {
     auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
+    if (s->lazy) {
+        McjObj* e = nullptr;
+        if (!s->next_lazy(e)) return rt_Optional_empty();
+        return rt_Optional_of(e);
+    }
     return s->data.empty() ? rt_Optional_empty() : rt_Optional_of(s->data.front());
 }
 int32_t rt_Stream_anyMatch(McjObj* self, McjObj* pred) {
     auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
+    mcj_check_null(pred); McjGcKeep _mcj_kp(pred);
+    if (s->lazy) {
+        McjObj* e = nullptr;
+        while (s->next_lazy(e)) if (pred->j_test(e)) return 1;
+        return 0;
+    }
     for (McjObj* e : s->data) if (pred->j_test(e)) return 1;
     return 0;
 }
 int32_t rt_Stream_allMatch(McjObj* self, McjObj* pred) {
     auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
+    mcj_check_null(pred); McjGcKeep _mcj_kp(pred);
+    if (s->lazy) {
+        McjObj* e = nullptr;
+        while (s->next_lazy(e)) if (!pred->j_test(e)) return 0;
+        return 1;
+    }
     for (McjObj* e : s->data) if (!pred->j_test(e)) return 0;
     return 1;
 }
@@ -7995,16 +8432,30 @@ McjObj* rt_Stream_sorted(McjObj* self) {
 McjObj* rt_Stream_limit(McjObj* self, int64_t max_size) {
     if (max_size < 0) mcj_throw_iae("maxSize < 0");
     auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
-    size_t n = static_cast<size_t>(std::min<int64_t>(max_size, static_cast<int64_t>(s->data.size())));
     auto* ns = mcj_alloc<McjStreamObj>();
+    if (s->lazy) {
+        McjGcKeep _kns(ns);
+        for (int64_t i = 0; i < max_size; ++i) {
+            McjObj* e = nullptr;
+            if (!s->next_lazy(e)) break;
+            McjGcDeferGuard _gd;
+            ns->data.push_back(e);
+        }
+        return ns;
+    }
+    size_t n = static_cast<size_t>(std::min<int64_t>(max_size, static_cast<int64_t>(s->data.size())));
     { McjGcDeferGuard _gd; ns->data.assign(s->data.begin(), s->data.begin() + static_cast<ptrdiff_t>(n)); }
     return ns;
 }
 McjObj* rt_Stream_skip(McjObj* self, int64_t n) {
     if (n < 0) mcj_throw_iae("n < 0");
     auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
-    size_t off = static_cast<size_t>(std::min<int64_t>(n, static_cast<int64_t>(s->data.size())));
     auto* ns = mcj_alloc<McjStreamObj>();
+    if (s->lazy) {
+        ns->lazy = true; ns->lazy_parent = s; ns->lazy_skip = n;
+        return ns;
+    }
+    size_t off = static_cast<size_t>(std::min<int64_t>(n, static_cast<int64_t>(s->data.size())));
     { McjGcDeferGuard _gd; ns->data.assign(s->data.begin() + static_cast<ptrdiff_t>(off), s->data.end()); }
     return ns;
 }
@@ -8109,9 +8560,31 @@ McjObj* rt_Stream_max(McjObj* self, McjObj* cmp) {
     return rt_Optional_of(best);
 }
 McjObj* rt_Optional_orElseThrow_Sup(McjObj* self, McjObj* sup) {
+    mcj_check_null(self); McjGcKeep _ks(self);
+    McjGcKeep _ksup(sup);
     if (rt_Optional_isPresent(self)) return rt_Optional_get(self);
     McjObj* ex = mcj_check_null(sup)->j_get();
     mcj_throw(mcj_check_null(ex));
+}
+McjObj* rt_Optional_or(McjObj* self, McjObj* sup) {
+    mcj_check_null(self); mcj_check_null(sup);
+    if (rt_Optional_isPresent(self)) return self;
+    McjObj* res = sup->j_get();
+    return mcj_check_null(res);
+}
+void rt_Optional_ifPresentOrElse(McjObj* self, McjObj* action, McjObj* empty_action) {
+    mcj_check_null(self); mcj_check_null(action); mcj_check_null(empty_action);
+    if (rt_Optional_isPresent(self)) {
+        McjObj* v = rt_Optional_get(self);
+        action->j_accept(v);
+    } else {
+        empty_action->j_run();
+    }
+}
+McjObj* rt_Optional_stream(McjObj* self) {
+    mcj_check_null(self);
+    if (rt_Optional_isPresent(self)) return rt_Stream_of_1(rt_Optional_get(self));
+    return rt_Stream_empty();
 }
 void rt_Vector_ensureCapacity(McjObj* self, int32_t min_cap) {
     if (min_cap > 0) { McjGcDeferGuard _gd; static_cast<McjListBase*>(mcj_check_null(self))->items.reserve(static_cast<size_t>(min_cap)); }
@@ -8392,6 +8865,32 @@ int32_t rt_OptionalInt_orElseGet(McjObj* self, McjObj* sup) {
     return rt_Number_intValue(mcj_check_null(sup)->j_get());
 }
 int32_t rt_OptionalInt_orElseThrow(McjObj* self) { return rt_OptionalInt_getAsInt(self); }
+void rt_OptionalInt_ifPresent(McjObj* self, McjObj* action) {
+    auto* o = static_cast<McjOptionalIntObj*>(mcj_check_null(self));
+    if (o->present) {
+        McjGcKeep _ka(action);
+        mcj_check_null(action)->j_accept(rt_Integer_valueOf_I(o->value));
+    }
+}
+void rt_OptionalInt_ifPresentOrElse(McjObj* self, McjObj* action, McjObj* empty_action) {
+    auto* o = static_cast<McjOptionalIntObj*>(mcj_check_null(self));
+    if (o->present) {
+        McjGcKeep _ka(action);
+        mcj_check_null(action)->j_accept(rt_Integer_valueOf_I(o->value));
+    } else {
+        mcj_check_null(empty_action)->j_run();
+    }
+}
+int32_t rt_OptionalInt_orElseThrow_Sup(McjObj* self, McjObj* sup) {
+    auto* o = static_cast<McjOptionalIntObj*>(mcj_check_null(self));
+    if (o->present) return o->value;
+    McjObj* ex = mcj_check_null(sup)->j_get();
+    mcj_throw(mcj_check_null(ex));
+}
+McjObj* rt_OptionalInt_stream(McjObj* self) {
+    auto* o = static_cast<McjOptionalIntObj*>(mcj_check_null(self));
+    return o->present ? mcj_alloc<McjIntStreamObj>(std::vector<int32_t>{o->value}) : mcj_alloc<McjIntStreamObj>();
+}
 
 // OptionalLong
 McjObj* rt_OptionalLong_empty() {
@@ -8418,6 +8917,34 @@ int64_t rt_OptionalLong_getAsLong(McjObj* self) {
 int64_t rt_OptionalLong_orElse(McjObj* self, int64_t other) {
     auto* o = static_cast<McjOptionalLongObj*>(mcj_check_null(self));
     return o->present ? o->value : other;
+}
+int64_t rt_OptionalLong_orElseGet(McjObj* self, McjObj* sup) {
+    auto* o = static_cast<McjOptionalLongObj*>(mcj_check_null(self));
+    if (o->present) return o->value;
+    return rt_Number_longValue(mcj_check_null(sup)->j_get());
+}
+int64_t rt_OptionalLong_orElseThrow(McjObj* self) { return rt_OptionalLong_getAsLong(self); }
+int64_t rt_OptionalLong_orElseThrow_Sup(McjObj* self, McjObj* sup) {
+    auto* o = static_cast<McjOptionalLongObj*>(mcj_check_null(self));
+    if (o->present) return o->value;
+    McjObj* ex = mcj_check_null(sup)->j_get();
+    mcj_throw(mcj_check_null(ex));
+}
+void rt_OptionalLong_ifPresent(McjObj* self, McjObj* action) {
+    auto* o = static_cast<McjOptionalLongObj*>(mcj_check_null(self));
+    if (o->present) {
+        McjGcKeep _ka(action);
+        mcj_check_null(action)->j_accept(rt_Long_valueOf_J(o->value));
+    }
+}
+void rt_OptionalLong_ifPresentOrElse(McjObj* self, McjObj* action, McjObj* empty_action) {
+    auto* o = static_cast<McjOptionalLongObj*>(mcj_check_null(self));
+    if (o->present) {
+        McjGcKeep _ka(action);
+        mcj_check_null(action)->j_accept(rt_Long_valueOf_J(o->value));
+    } else {
+        mcj_check_null(empty_action)->j_run();
+    }
 }
 
 // java.util.logging.Level & Logger (no-op logger matching SDK CLI defaults)
@@ -8666,6 +9193,77 @@ int32_t rt_IntStream_anyMatch(McjObj* self, McjObj* pred) {
         if (pred->j_test(rt_Integer_valueOf_I(v))) return 1;
     }
     return 0;
+}
+McjObj* rt_Stream_dropWhile(McjObj* self, McjObj* pred) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _ks(s);
+    mcj_check_null(pred); McjGcKeep _kp(pred);
+    auto* ns = mcj_alloc<McjStreamObj>();
+    if (s->lazy) {
+        ns->lazy = true; ns->lazy_parent = s; ns->lazy_pred = pred; ns->lazy_drop_while = true;
+        return ns;
+    }
+    McjGcKeep _kns(ns);
+    bool dropping = true;
+    for (McjObj* e : s->data) {
+        if (dropping && pred->j_test(e)) continue;
+        dropping = false;
+        McjGcDeferGuard _gd;
+        ns->data.push_back(e);
+    }
+    return ns;
+}
+McjObj* rt_Stream_takeWhile(McjObj* self, McjObj* pred) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _ks(s);
+    mcj_check_null(pred); McjGcKeep _kp(pred);
+    auto* ns = mcj_alloc<McjStreamObj>(); McjGcKeep _kns(ns);
+    if (s->lazy) {
+        McjObj* e = nullptr;
+        while (s->next_lazy(e)) {
+            McjGcKeep _ke(e);
+            if (!pred->j_test(e)) break;
+            McjGcDeferGuard _gd;
+            ns->data.push_back(e);
+        }
+        return ns;
+    }
+    for (McjObj* e : s->data) {
+        if (!pred->j_test(e)) break;
+        McjGcDeferGuard _gd;
+        ns->data.push_back(e);
+    }
+    return ns;
+}
+McjObj* rt_Stream_collect_3(McjObj* self, McjObj* sup, McjObj* acc_fn, McjObj* comb) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _ks(s);
+    mcj_check_null(sup); McjGcKeep _ksup(sup);
+    mcj_check_null(acc_fn); McjGcKeep _kaf(acc_fn);
+    mcj_check_null(comb);
+    McjObj* acc = sup->j_get();
+    McjGcKeep _ka(acc);
+    for (McjObj* e : s->data) acc_fn->j_biAccept(acc, e);
+    return acc;
+}
+McjObj* rt_Stream_reduce_3(McjObj* self, McjObj* id, McjObj* acc_fn, McjObj* comb) {
+    auto* s = static_cast<McjStreamObj*>(mcj_check_null(self)); McjGcKeep _ks(s);
+    mcj_check_null(acc_fn); McjGcKeep _kaf(acc_fn);
+    mcj_check_null(comb);
+    McjObj* res = id;
+    for (McjObj* e : s->data) {
+        McjGcKeep _kr(res);
+        res = acc_fn->j_biApply(res, e);
+    }
+    return res;
+}
+int32_t rt_IntStream_allMatch(McjObj* self, McjObj* pred) {
+    auto* s = static_cast<McjIntStreamObj*>(mcj_check_null(self)); McjGcKeep _ks(s);
+    mcj_check_null(pred); McjGcKeep _kp(pred);
+    for (int32_t v : s->data) {
+        if (!pred->j_test(rt_Integer_valueOf_I(v))) return 0;
+    }
+    return 1;
+}
+int32_t rt_IntStream_noneMatch(McjObj* self, McjObj* pred) {
+    return rt_IntStream_anyMatch(self, pred) ? 0 : 1;
 }
 McjObj* rt_IntStream_min(McjObj* self) {
     auto* s = static_cast<McjIntStreamObj*>(mcj_check_null(self)); McjGcKeep _mcj_ks(s);
@@ -9013,19 +9611,80 @@ McjObj* rt_Collectors_toCollection(McjObj* sup) {
     return c;
 }
 McjObj* rt_Collectors_toMap_2(McjObj* key_fn, McjObj* val_fn) {
+    mcj_check_null(key_fn); mcj_check_null(val_fn);
+    McjGcKeep _kk(key_fn); McjGcKeep _kv(val_fn);
     auto* c = mcj_alloc<McjCollectorObj>(6);
-    c->supplier = mcj_check_null(key_fn);
-    c->accumulator = mcj_check_null(val_fn);
+    c->supplier = key_fn;
+    c->accumulator = val_fn;
+    return c;
+}
+McjObj* rt_Collectors_toMap_3(McjObj* key_fn, McjObj* val_fn, McjObj* merge_fn) {
+    mcj_check_null(key_fn); mcj_check_null(val_fn); mcj_check_null(merge_fn);
+    McjGcKeep _kk(key_fn); McjGcKeep _kv(val_fn); McjGcKeep _km(merge_fn);
+    auto* c = mcj_alloc<McjCollectorObj>(6);
+    c->supplier = key_fn;
+    c->accumulator = val_fn;
+    c->combiner = merge_fn;
+    return c;
+}
+McjObj* rt_Collectors_toMap_4(McjObj* key_fn, McjObj* val_fn, McjObj* merge_fn, McjObj* map_factory) {
+    mcj_check_null(key_fn); mcj_check_null(val_fn); mcj_check_null(merge_fn); mcj_check_null(map_factory);
+    McjGcKeep _kk(key_fn); McjGcKeep _kv(val_fn); McjGcKeep _km(merge_fn); McjGcKeep _kf(map_factory);
+    auto* c = mcj_alloc<McjCollectorObj>(6);
+    c->supplier = key_fn;
+    c->accumulator = val_fn;
+    c->combiner = merge_fn;
+    c->finisher = map_factory;
     return c;
 }
 McjObj* rt_Collectors_groupingBy_2(McjObj* classifier, McjObj* downstream) {
+    mcj_check_null(classifier); mcj_check_null(downstream);
+    McjGcKeep _kc(classifier); McjGcKeep _kd(downstream);
     auto* c = mcj_alloc<McjCollectorObj>(7);
-    c->supplier = mcj_check_null(classifier);
-    c->combiner = mcj_check_null(downstream);
+    c->supplier = classifier;
+    c->combiner = downstream;
+    return c;
+}
+McjObj* rt_Collectors_groupingBy_3(McjObj* classifier, McjObj* map_factory, McjObj* downstream) {
+    mcj_check_null(classifier); mcj_check_null(map_factory); mcj_check_null(downstream);
+    McjGcKeep _kc(classifier); McjGcKeep _km(map_factory); McjGcKeep _kd(downstream);
+    auto* c = mcj_alloc<McjCollectorObj>(7);
+    c->supplier = classifier;
+    c->accumulator = map_factory;
+    c->combiner = downstream;
     return c;
 }
 McjObj* rt_Collectors_groupingBy_1(McjObj* classifier) {
+    McjGcKeep _kc(classifier);
     return rt_Collectors_groupingBy_2(classifier, rt_Collectors_toList());
+}
+McjObj* rt_Collectors_collectingAndThen(McjObj* downstream, McjObj* finisher) {
+    mcj_check_null(downstream); mcj_check_null(finisher);
+    McjGcKeep _kd(downstream); McjGcKeep _kf(finisher);
+    auto* c = mcj_alloc<McjCollectorObj>(8);
+    c->combiner = downstream;
+    c->finisher = finisher;
+    return c;
+}
+McjObj* rt_Collectors_mapping(McjObj* mapper, McjObj* downstream) {
+    mcj_check_null(mapper); mcj_check_null(downstream);
+    McjGcKeep _km(mapper); McjGcKeep _kd(downstream);
+    auto* c = mcj_alloc<McjCollectorObj>(9);
+    c->supplier = mapper;
+    c->combiner = downstream;
+    return c;
+}
+McjObj* rt_Collectors_partitioningBy_2(McjObj* predicate, McjObj* downstream) {
+    mcj_check_null(predicate); mcj_check_null(downstream);
+    McjGcKeep _kp(predicate); McjGcKeep _kd(downstream);
+    auto* c = mcj_alloc<McjCollectorObj>(10);
+    c->supplier = predicate;
+    c->combiner = downstream;
+    return c;
+}
+McjObj* rt_Collectors_partitioningBy_1(McjObj* predicate) {
+    McjGcKeep _kp(predicate);
+    return rt_Collectors_partitioningBy_2(predicate, rt_Collectors_toList());
 }
 
 // Spliterator / Spliterators / StreamSupport / ServiceLoader
@@ -9090,9 +9749,24 @@ McjObj* rt_Spliterators_spliterator_ItJI(McjObj* it, int64_t size, int32_t chars
 }
 McjObj* rt_Spliterators_spliterator_ArrI(McjObj* arr_obj, int32_t chars) {
     auto* arr = static_cast<McjObjArray*>(mcj_check_null(arr_obj));
+    McjGcKeep _ka(arr);
     auto* spl = mcj_alloc<McjSpliteratorObj>();
     { McjGcDeferGuard _gd; spl->items = arr->elems; }
     spl->est_size = static_cast<int64_t>(arr->elems.size());
+    spl->chars = chars | 0x00000040 | 0x00004000;
+    return spl;
+}
+McjObj* rt_Spliterators_spliterator_ArrIII(McjObj* arr_obj, int32_t origin, int32_t fence, int32_t chars) {
+    auto* arr = static_cast<McjObjArray*>(mcj_check_null(arr_obj));
+    int32_t len = static_cast<int32_t>(arr->elems.size());
+    if (origin < 0 || origin > fence || fence > len) mcj_throw_aioobe(origin < 0 ? origin : fence, len);
+    McjGcKeep _ka(arr);
+    auto* spl = mcj_alloc<McjSpliteratorObj>();
+    {
+        McjGcDeferGuard _gd;
+        spl->items.assign(arr->elems.begin() + origin, arr->elems.begin() + fence);
+    }
+    spl->est_size = static_cast<int64_t>(fence - origin);
     spl->chars = chars | 0x00000040 | 0x00004000;
     return spl;
 }

@@ -36,7 +36,11 @@ enum McjBaseKindId : int32_t {
     MCJ_BK_REF                     = 18, // McjRefObj
     MCJ_BK_BYTEARRAY_INPUT_STREAM  = 19, // McjByteArrayIS
     MCJ_BK_BYTEARRAY_OUTPUT_STREAM = 20, // McjByteArrayOS
-    MCJ_BK_COUNT                   = 21,
+    MCJ_BK_MAP_ENTRY               = 21, // McjMapEntryObj
+    MCJ_BK_THREAD_LOCAL            = 22, // McjThreadLocalObj
+    MCJ_BK_ATOMIC_REF              = 23, // McjAtomicRefObj
+    MCJ_BK_REENTRANT_LOCK          = 24, // McjReentrantLockObj
+    MCJ_BK_COUNT                   = 25,
 };
 
 // Target ABI struct sizes & offsets parsed from cached mcj_rt_layout_probe.cpp LLVM IR.

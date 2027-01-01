@@ -601,7 +601,11 @@ enum McjBaseKind : int32_t {
     MCJ_BASE_REF = 18,
     MCJ_BASE_BYTEARRAY_INPUT_STREAM = 19,
     MCJ_BASE_BYTEARRAY_OUTPUT_STREAM = 20,
-    MCJ_BASE_COUNT = 21,
+    MCJ_BASE_MAP_ENTRY = 21,
+    MCJ_BASE_THREAD_LOCAL = 22,
+    MCJ_BASE_ATOMIC_REF = 23,
+    MCJ_BASE_REENTRANT_LOCK = 24,
+    MCJ_BASE_COUNT = 25,
 };
 
 struct McjObjHooks {
@@ -3266,6 +3270,62 @@ template <> struct McjGcTrivialPayload<McjRefObj> : std::true_type {};
 #endif
 static_assert(std::is_trivially_destructible_v<std::atomic<McjObj*>>);
 static_assert(std::is_trivially_destructible_v<std::atomic<uint8_t>>);
+
+// Inheritable AbstractMap$SimpleEntry / SimpleImmutableEntry base.
+struct McjMapBase;
+struct McjMapEntryObj : McjObj {
+    McjObj* key = nullptr;
+    McjObj* value = nullptr;
+    McjMapBase* owner = nullptr;
+    explicit McjMapEntryObj(const McjClassInfo* k = &MCJ_CLS_java_util_AbstractMap_SimpleEntry) noexcept
+        : McjObj(k) {}
+    McjMapEntryObj(McjObj* k, McjObj* v, McjMapBase* o = nullptr) noexcept
+        : McjObj(&MCJ_CLS_java_util_AbstractMap_SimpleEntry), key(k), value(v), owner(o) {}
+    bool j_equals(McjObj* other) override;
+    int32_t j_hashCode() override;
+    McjString* j_toString() override;
+    void mcj_trace(McjGcVisitor& v) override {
+        v.visit(key);
+        v.visit(value);
+        v.visit(owner);
+    }
+};
+
+// Inheritable ThreadLocal base (id assigned in mcj_rt_concurrent.cpp).
+struct McjThreadLocalObj : McjObj {
+    uint64_t id = 0;
+    McjObj* supplier = nullptr;
+    explicit McjThreadLocalObj(const McjClassInfo* k = &MCJ_CLS_java_lang_ThreadLocal);
+    void mcj_trace(McjGcVisitor& v) override { v.visit(supplier); }
+};
+
+// Inheritable AtomicReference base.
+struct McjAtomicRefObj : McjObj {
+    std::atomic<McjObj*> val{nullptr};
+    explicit McjAtomicRefObj(const McjClassInfo* k = &MCJ_CLS_java_util_concurrent_atomic_AtomicReference) noexcept
+        : McjObj(k) {}
+    McjString* j_toString() override;
+    void mcj_trace(McjGcVisitor& v) override { v.visit(val.load(std::memory_order_acquire)); }
+};
+
+// Inheritable ReentrantLock base (pimpl keeps <mutex>/<condition_variable>/<thread> out of mcj_rt.h;
+// intentionally NOT McjGcTrivialPayload so ~McjReentrantLockObj frees impl on sweep).
+struct McjReentrantLockImpl;
+struct McjReentrantLockObj : McjObj {
+    McjReentrantLockImpl* impl = nullptr;
+    explicit McjReentrantLockObj(const McjClassInfo* k = &MCJ_CLS_java_util_concurrent_locks_ReentrantLock);
+    ~McjReentrantLockObj() override;
+};
+
+#if MCJ_GC_MODE != 0
+template <> struct McjGcTrivialPayload<McjMapEntryObj> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjThreadLocalObj> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjAtomicRefObj> : std::true_type {};
+#endif
+static_assert(alignof(McjMapEntryObj) == 8 && (sizeof(McjMapEntryObj) & 7u) == 0);
+static_assert(alignof(McjThreadLocalObj) == 8 && (sizeof(McjThreadLocalObj) & 7u) == 0);
+static_assert(alignof(McjAtomicRefObj) == 8 && (sizeof(McjAtomicRefObj) & 7u) == 0);
+static_assert(alignof(McjReentrantLockObj) == 8 && (sizeof(McjReentrantLockObj) & 7u) == 0);
 
 #ifdef MCJ_PLUGIN_HOST
 // Subclasses need a real native URLClassLoader prefix, including GC tracing.

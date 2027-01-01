@@ -717,6 +717,40 @@ const BuiltinMethodSpec* AotContext::find_builtin_method(const std::string& owne
                                                          bool is_static,
                                                          bool is_ctor) const {
     auto it = builtin_methods_by_sig_.find(name + "#" + desc);
+    bool is_poly_sig =
+        (owner == "java/lang/invoke/VarHandle") ||
+        (owner == "java/lang/invoke/MethodHandle" && (name == "invoke" || name == "invokeExact"));
+    if (it == builtin_methods_by_sig_.end() && is_poly_sig && !is_static && !is_ctor) {
+        // @PolymorphicSignature: erase reference/array types to Ljava/lang/Object;
+        // (all reference and array values share the opaque `ptr` LLVM ABI).
+        std::string erased;
+        erased.reserve(desc.size());
+        bool ok = true;
+        for (size_t i = 0; i < desc.size(); ) {
+            if (desc[i] == 'L') {
+                size_t semi = desc.find(';', i);
+                if (semi == std::string::npos) { ok = false; break; }
+                erased += "Ljava/lang/Object;";
+                i = semi + 1;
+            } else if (desc[i] == '[') {
+                while (i < desc.size() && desc[i] == '[') ++i;
+                if (i < desc.size() && desc[i] == 'L') {
+                    size_t semi = desc.find(';', i);
+                    if (semi == std::string::npos) { ok = false; break; }
+                    i = semi + 1;
+                } else if (i < desc.size()) {
+                    ++i;
+                } else {
+                    ok = false;
+                    break;
+                }
+                erased += "Ljava/lang/Object;";
+            } else {
+                erased += desc[i++];
+            }
+        }
+        if (ok) it = builtin_methods_by_sig_.find(name + "#" + erased);
+    }
     if (it == builtin_methods_by_sig_.end()) return nullptr;
     const auto& candidates = it->second;
 
@@ -1917,7 +1951,8 @@ std::string AotContext::resolve_declared_pkg_private_owner(const std::string& ow
 bool AotContext::needs_vdisp(const std::string& owner, const std::string& name, const std::string& desc,
                              std::string& scope_pkg_out) const {
     scope_pkg_out.clear();
-    if (is_final_builtin_class(owner)) return false;
+    if (is_final_builtin_class(owner) || owner == "java/lang/invoke/VarHandle" ||
+        (owner == "java/lang/invoke/MethodHandle" && (name == "invoke" || name == "invokeExact"))) return false;
     std::string pp_owner = resolve_declared_pkg_private_owner(owner, name, desc);
     if (!pp_owner.empty()) {
         scope_pkg_out = pp_owner;
