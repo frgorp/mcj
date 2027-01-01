@@ -5571,6 +5571,7 @@ static void init_default_sys_props_locked() {
     props["path.separator"] = ":";
     props["line.separator"] = "\n";
     props["file.encoding"] = "UTF-8";
+    props["native.encoding"] = "UTF-8";
     props["sun.jnu.encoding"] = "UTF-8";
     props["os.name"] = "Linux";
 #if defined(__aarch64__)
@@ -5588,7 +5589,33 @@ static void init_default_sys_props_locked() {
     else props["user.home"] = "/tmp";
     if (const char* u = std::getenv("USER")) props["user.name"] = u;
     else props["user.name"] = "user";
-    if (const char* jh = std::getenv("JAVA_HOME"); jh && *jh) props["java.home"] = jh;
+    if (const char* jh = std::getenv("JAVA_HOME"); jh && *jh) {
+        props["java.home"] = jh;
+        std::string rel = std::string(jh) + "/release";
+        if (FILE* fp = std::fopen(rel.c_str(), "r")) {
+            char buf[256];
+            while (std::fgets(buf, sizeof(buf), fp)) {
+                constexpr const char kKey[] = "JAVA_VERSION=";
+                if (std::strncmp(buf, kKey, sizeof(kKey) - 1) != 0) continue;
+                std::string_view v(buf + sizeof(kKey) - 1);
+                while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ' || v.back() == '\t')) {
+                    v.remove_suffix(1);
+                }
+                if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+                    v.remove_prefix(1);
+                    v.remove_suffix(1);
+                }
+                if (!v.empty() && std::isdigit(static_cast<unsigned char>(v.front()))) {
+                    std::string vs(v);
+                    size_t dot = vs.find('.');
+                    props["java.version"] = vs;
+                    props["java.specification.version"] = (dot != std::string::npos) ? vs.substr(0, dot) : vs;
+                }
+                break;
+            }
+            std::fclose(fp);
+        }
+    }
 #if defined(__linux__)
     char cwd[4096];
     if (getcwd(cwd, sizeof(cwd))) props["user.dir"] = cwd;

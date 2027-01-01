@@ -505,6 +505,7 @@ public final class McjNosToolWorker {
         List<Path> sources = new ArrayList<>();
         int release = Runtime.version().feature();
         Charset charset = Charset.defaultCharset();
+        boolean hasProcessorPath = false;
         if (output != null && cp == null) cp = ".";
         for (var it = args.iterator(); it.hasNext();) {
             String arg = it.next();
@@ -536,6 +537,10 @@ public final class McjNosToolWorker {
                         case "--source-path", "-sourcepath" -> {
                             if (!value.isEmpty()) value = pathList(cwd, value);
                         }
+                        case "--processor-path", "-processorpath" -> {
+                            value = resolveOption(cwd, name, value);
+                            hasProcessorPath = true;
+                        }
                         default -> {
                             value = resolveOption(cwd, name, value);
                             cached = false;
@@ -550,7 +555,8 @@ public final class McjNosToolWorker {
                     cli.add(arg);
                     options.add(arg);
                     if (!CACHED_FLAGS.contains(arg)
-                            && !arg.startsWith("-g:") && !arg.startsWith("-Xlint:") && !arg.startsWith("-XD"))
+                            && !arg.startsWith("-g:") && !arg.startsWith("-Xlint:") && !arg.startsWith("-XD")
+                            && !arg.startsWith("-Xplugin:") && !arg.startsWith("--should-stop="))
                         cached = false;
                 }
             }
@@ -558,7 +564,7 @@ public final class McjNosToolWorker {
         if (output != null && (!options.contains("-proc:none") || sources.isEmpty()))
             throw new IOException("fused javac requires -proc:none and Java source files");
         List<Root> roots = null;
-        if (cached && cp != null && !sources.isEmpty() && options.contains("-proc:none")) {
+        if (cached && cp != null && !sources.isEmpty() && (options.contains("-proc:none") || hasProcessorPath)) {
             try {
                 roots = openJars(paths(cwd, cp), release);
             } catch (IOException e) {
@@ -760,7 +766,7 @@ public final class McjNosToolWorker {
             int status;
             try {
                 status = job(frame, cached);
-            } catch (ClassNotFoundException | LinkageError e) {
+            } catch (ClassNotFoundException | LinkageError | ServiceConfigurationError e) {
                 System.err.println("worker: missing or incompatible tool adapter or JAR: " + e);
                 status = 2;
             } catch (Exception e) {

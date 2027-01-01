@@ -4814,6 +4814,15 @@ static void resolve_baked_jars(McjUrlClassLoaderObj* loader) {
             std::string digest;
             if (path.starts_with('/') && path.find('\0') == std::string::npos && fs::is_regular_file(path, ec))
                 digest = mcj::file_sha256_hex(path);
+            else if (sealed_services_only() && path.starts_with('/') && path.find('\0') == std::string::npos &&
+                     fs::is_directory(path, ec)) {
+                std::error_code sec;
+                if (fs::is_directory(fs::path(path) / "META-INF" / "services", sec)) {
+                    mcj_throw_cnfe((std::string("Unsealed plugin directory: ") + url->spec +
+                                    "; rebuild with --seal-plugins <jar>").c_str());
+                }
+                continue; // ignore default/plain directories without services (no classes loaded from them)
+            }
             const auto& jars = baked_jars();
             auto it = std::find_if(jars.begin(), jars.end(), [&](const auto& jar) { return jar.digest == digest; });
             if (it == jars.end()) {
