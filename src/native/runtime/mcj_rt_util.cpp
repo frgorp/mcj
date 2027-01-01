@@ -3454,14 +3454,14 @@ struct McjMapKeySetObj : McjSetBase {
         if (!synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
             if (backing->impl->is_flat() && (!reversed_view || backing->impl->is_linked())) {
                 auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_KEYS,
-                                                  backing->impl->mod_count, false,
+                                                  backing->impl->mod_count, unmodifiable,
                                                   &MCJ_CLS_java_util_Iterator, reversed_view);
                 it->cursor = reversed_view ? backing->impl->flat_rbegin() : backing->impl->flat_begin();
                 return it;
             }
             if (backing->impl->is_tree_small()) {
                 auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_KEYS,
-                                                  backing->impl->mod_count, false,
+                                                  backing->impl->mod_count, unmodifiable,
                                                   &MCJ_CLS_java_util_Iterator, reversed_view);
                 uint32_t len = backing->impl->flat_len;
                 it->cursor = len > 0u ? (reversed_view ? len - 1u : 0u) : McjMapImpl::kFlatEnd;
@@ -3476,6 +3476,7 @@ struct McjMapKeySetObj : McjSetBase {
                     it->use_map_it = true;
                 }
                 it->is_map_keys = true;
+                it->map_unmod = unmodifiable;
                 it->check_map_mod = true;
                 it->expected_mod = backing->impl->mod_count;
                 return it;
@@ -3508,6 +3509,7 @@ struct McjMapKeySetObj : McjSetBase {
         }
         it->live_map = backing;
         it->is_map_keys = true;
+        it->map_unmod = unmodifiable;
         it->check_map_mod = false;
         it->expected_mod = mod;
         return it;
@@ -3536,12 +3538,12 @@ struct McjMapEntrySetObj : McjSetBase {
         }
         if (!synchronized_ops && !backing->impl->synchronized_ops && !backing->impl->is_sharded()) {
             if (backing->impl->is_flat()) {
-                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_ENTRIES, backing->impl->mod_count);
+                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::FLAT_ENTRIES, backing->impl->mod_count, unmodifiable);
                 it->cursor = backing->impl->flat_begin();
                 return it;
             }
             if (backing->impl->is_tree_small()) {
-                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_ENTRIES, backing->impl->mod_count);
+                auto* it = mcj_alloc<McjFastIter>(backing, McjFastIter::Kind::TREE_ENTRIES, backing->impl->mod_count, unmodifiable);
                 it->cursor = backing->impl->flat_len > 0u ? 0u : McjMapImpl::kFlatEnd;
                 return it;
             }
@@ -3553,6 +3555,7 @@ struct McjMapEntrySetObj : McjSetBase {
                 it->use_map_it = true;
             }
             it->is_map_entries = true;
+            it->map_unmod = unmodifiable;
             it->check_map_mod = true;
             it->expected_mod = backing->impl->mod_count;
             return it;
@@ -3591,6 +3594,7 @@ struct McjMapEntrySetObj : McjSetBase {
         }
         it->live_map = backing;
         it->is_map_entries = true;
+        it->map_unmod = unmodifiable;
         it->check_map_mod = false;
         it->expected_mod = mod;
         return it;
@@ -3751,6 +3755,39 @@ static inline McjMapBase* as_map_base(McjObj* o) {
     if (k->cls_id < MCJ_CID_USER_BASE) [[likely]] return static_cast<McjMapBase*>(o);
     if (k->hooks) return k->hooks->base_kind == MCJ_BASE_MAP ? static_cast<McjMapBase*>(o) : nullptr;
     return as_map_base_slow(o);
+}
+
+// Returns the overridden entrySet() trampoline for a user Map subclass, or nullptr for
+// plain builtin maps and subclasses that inherit entrySet().
+// Note: rt_Map_entrySet itself must stay raw for McjMapBase receivers because invokespecial
+// (super.entrySet()) calls it directly.
+static inline McjTrampolineFn map_entry_set_override(const McjObj* o) {
+    const McjClassInfo* k = o->klass;
+    if (k->cls_id < MCJ_CID_USER_BASE) [[likely]] return nullptr;
+    return find_user_method_rec(k, "entrySet", "()Ljava/util/Set;");
+}
+
+static inline int32_t map_dyn_size(McjObj* o) {
+    if (o->klass->cls_id >= MCJ_CID_USER_BASE) {
+        if (auto fn = find_user_method_rec(o->klass, "size", "()I")) return fn(o, nullptr, 0).i;
+    }
+    return rt_Map_size(o);
+}
+static inline McjObj* map_dyn_get(McjObj* o, McjObj* k) {
+    if (o->klass->cls_id >= MCJ_CID_USER_BASE) {
+        if (auto fn = find_user_method_rec(o->klass, "get", "(Ljava/lang/Object;)Ljava/lang/Object;")) {
+            McjSlot a[1]; a[0].r = k; return fn(o, a, 1).r;
+        }
+    }
+    return rt_Map_get(o, k);
+}
+static inline bool map_dyn_contains_key(McjObj* o, McjObj* k) {
+    if (o->klass->cls_id >= MCJ_CID_USER_BASE) {
+        if (auto fn = find_user_method_rec(o->klass, "containsKey", "(Ljava/lang/Object;)Z")) {
+            McjSlot a[1]; a[0].r = k; return fn(o, a, 1).i != 0;
+        }
+    }
+    return rt_Map_containsKey(o, k) != 0;
 }
 
 inline void check_sublist_comod(McjListBase* l) {
@@ -4124,10 +4161,56 @@ bool McjMapBase::j_equals(McjObj* other) {
     McjGcKeep _mcj_kthis(this);
     if (klass && klass->hooks && klass->hooks->j_equals) return klass->hooks->j_equals(this, other) != 0;
     if (this == other) return true;
-    ColDepthGuard dg;
     if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Map)) return false;
+    if (map_entry_set_override(this)) return rt_AbstractMap_equals(this, other) != 0;
+    ColDepthGuard dg;
     auto* om = as_map_base(other);
-    if (!om) return false;
+    if (!om || map_entry_set_override(other)) {
+        McjGcKeep _ko(other);
+        try {
+            if (impl->synchronized_ops || impl->is_sharded()) {
+                size_t est = 0;
+                {
+                    std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+                    if (impl->synchronized_ops) lk.lock();
+                    est = impl->size();
+                }
+                GcObjBuf snap;
+                if (est > 0u) snap.reserve_exact(est * 2u);
+                {
+                    std::unique_lock<std::recursive_mutex> lk(impl->mu, std::defer_lock);
+                    if (impl->synchronized_ops) lk.lock();
+                    size_t n = impl->size();
+                    if (n * 2u > snap.capacity()) snap.reserve_exact(n * 2u);
+                    impl->for_each_kv_snapshot([&](McjObj* k, McjObj* v) {
+                        snap.push_back(k);
+                        snap.push_back(v);
+                    });
+                }
+                McjGcKeep _ksnap(snap.array());
+                if (static_cast<int64_t>(snap.size() / 2u) != static_cast<int64_t>(map_dyn_size(other))) return false;
+                for (size_t i = 0; i + 1 < snap.size(); i += 2) {
+                    McjObj* k = snap[i];
+                    McjObj* v = snap[i + 1];
+                    if (!v ? (map_dyn_get(other, k) != nullptr || !map_dyn_contains_key(other, k))
+                           : !java_eq(v, map_dyn_get(other, k))) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (static_cast<int64_t>(impl->size()) != static_cast<int64_t>(map_dyn_size(other))) return false;
+            return !impl->any_kv([&](McjObj* k, McjObj* v) {
+                McjGcKeep _kk(k), _kv(v);
+                if (!v) return map_dyn_get(other, k) != nullptr || !map_dyn_contains_key(other, k);
+                return !java_eq(v, map_dyn_get(other, k));
+            });
+        } catch (McjObj* ex) {
+            if (mcj_instanceof(ex, &MCJ_CLS_java_lang_ClassCastException) ||
+                mcj_instanceof(ex, &MCJ_CLS_java_lang_NullPointerException)) return false;
+            throw;
+        }
+    }
     if (impl->synchronized_ops || impl->is_sharded() || om->impl->synchronized_ops || om->impl->is_sharded()) {
         size_t est = 0;
         {
@@ -5292,7 +5375,7 @@ int32_t rt_Collection_remove_Obj(McjObj* self, McjObj* o) {
         return 0;
     }
     if (auto* mes = as_map_entry_set(self)) {
-        if (mes->backing->impl->unmodifiable) mcj_throw_uoe();
+        if (mes->unmodifiable || mes->backing->impl->unmodifiable) mcj_throw_uoe();
         auto* e = as_map_entry(o);
         if (!e) return 0;
         std::unique_lock<std::recursive_mutex> lk(mes->backing->impl->mu, std::defer_lock);
@@ -6122,7 +6205,7 @@ void rt_Map_init_IFI(McjObj* self, int32_t cap, float lf, int32_t concurrency_le
     rt_Map_init_IF(self, cap, lf);
     if (concurrency_level <= 0) mcj_throw_iae("Illegal concurrency level");
 }
-static void map_put_all(McjObj* self, McjObj* other, bool evict);
+static void map_put_all(McjObj* self, McjObj* other, bool evict, bool raw_src = false);
 void rt_Map_init_Map(McjObj* self, McjObj* m) {
     mcj_check_null(self);
     mcj_check_null(m);
@@ -6133,9 +6216,20 @@ void rt_TreeMap_init_Cmp(McjObj* self, McjObj* cmp) {
 }
 void rt_TreeMap_init_SortedMap(McjObj* self, McjObj* sm) {
     auto* dst = static_cast<McjMapBase*>(mcj_check_null(self));
-    auto* src = static_cast<McjMapBase*>(mcj_check_null(sm));
-    dst->impl->comparator = src->impl->comparator;
-    rt_Map_putAll(self, sm);
+    mcj_check_null(sm);
+    McjGcKeep _kd(dst), _ks(sm);
+    McjObj* cmp = nullptr;
+    if (sm->klass->cls_id >= MCJ_CID_USER_BASE) {
+        if (auto fn = find_user_method_rec(sm->klass, "comparator", "()Ljava/util/Comparator;")) {
+            cmp = fn(sm, nullptr, 0).r;
+        } else if (auto* src = as_map_base(sm)) {
+            cmp = src->impl->comparator;
+        }
+    } else if (auto* src = as_map_base(sm)) {
+        cmp = src->impl->comparator;
+    }
+    dst->impl->comparator = cmp;
+    map_put_all(self, sm, false);
 }
 
 namespace {
@@ -6803,12 +6897,13 @@ McjObj* rt_Map_putIfAbsent(McjObj* self, McjObj* k, McjObj* v) {
     }
     return rt_Map_putIfAbsent_slow(self, m, k, v);
 }
-static void map_put_all(McjObj* self, McjObj* other, bool evict) {
+static void map_put_all(McjObj* self, McjObj* other, bool evict, bool raw_src) {
     mcj_check_null(self);
     mcj_check_null(other);
     auto* m = as_map_base(self);
     auto* om = as_map_base(other);
-    if (m && om) {
+    McjTrampolineFn other_es_fn = (om && !raw_src) ? map_entry_set_override(other) : nullptr;
+    if (m && om && !other_es_fn) {
         if (m == om) {
             MCJ_MAP_LOCK(m);
             std::vector<std::pair<McjObj*, McjObj*>> snap;
@@ -6879,25 +6974,54 @@ static void map_put_all(McjObj* self, McjObj* other, bool evict) {
             McjSlot a[1]; a[0].r = other; fn(self, a, 1); return;
         }
     }
-    McjGcKeep _ks(self);
-    McjObj* it = rt_Map_entrySet(other)->j_iterator();
+    McjGcKeep _ks(self), _ko(other);
+    McjObj* es = other_es_fn ? other_es_fn(other, nullptr, 0).r : rt_Map_entrySet(other);
+    if (!es) mcj_throw_npe();
+    McjGcKeep _kes(es);
+    McjObj* it = es->j_iterator();
+    if (!it) mcj_throw_npe();
     McjGcKeep _kit(it);
-    while (it->j_hasNext()) {
-        McjObj* e = it->j_next();
-        McjGcKeep _ke(e);
-        McjObj* k = rt_MapEntry_getKey(e);
-        McjGcKeep _kk(k);
-        McjObj* v = rt_MapEntry_getValue(e);
+    auto put_kv = [&](McjObj* k, McjObj* v) {
+        McjGcKeep _kk(k), _kv(v);
         if (m && !evict) {
             MCJ_MAP_LOCK(m);
             m->impl->put(k, v);
         } else {
             rt_Map_put(self, k, v);
         }
+    };
+    if (self == other) {
+        // Snapshot when an overriding entrySet() may return a live view of self (e.g. super.entrySet()).
+        GcObjBuf snap;
+        while (true) {
+            McjGcKeep _ksnap(snap.array());
+            if (!it->j_hasNext()) break;
+            McjObj* e = it->j_next();
+            McjGcKeep _ke(e);
+            McjObj* k = rt_MapEntry_getKey(e);
+            McjGcKeep _kk(k);
+            McjObj* v = rt_MapEntry_getValue(e);
+            McjGcKeep _kv(v);
+            snap.push_back(k);
+            snap.push_back(v);
+        }
+        McjGcKeep _ksnap(snap.array());
+        for (size_t i = 0; i + 1 < snap.size(); i += 2) {
+            put_kv(snap[i], snap[i + 1]);
+        }
+        return;
+    }
+    while (it->j_hasNext()) {
+        McjObj* e = it->j_next();
+        McjGcKeep _ke(e);
+        McjObj* k = rt_MapEntry_getKey(e);
+        McjGcKeep _kk(k);
+        McjObj* v = rt_MapEntry_getValue(e);
+        put_kv(k, v);
     }
 }
 void rt_Map_putAll(McjObj* self, McjObj* other) { map_put_all(self, other, true); }
-extern "C" void mcj_map_put_all_noevict(McjObj* self, McjObj* other) { map_put_all(self, other, false); }
+extern "C" void mcj_map_put_all_noevict(McjObj* self, McjObj* other) { map_put_all(self, other, false, /*raw_src=*/true); }
 McjObj* rt_Map_remove(McjObj* self, McjObj* k) {
     mcj_check_null(self);
     auto* m = as_map_base(self);
@@ -7961,26 +8085,41 @@ McjObj* rt_Collections_unmodifiableList(McjObj* list) {
 }
 McjObj* rt_Collections_unmodifiableSet(McjObj* set) {
     mcj_check_null(set);
+    McjGcKeep _ks(set);
+    if (auto* mes = as_map_entry_set(set)) {
+        auto* c = mcj_alloc<McjMapEntrySetObj>(mes->backing);
+        c->unmodifiable = true;
+        return c;
+    }
+    if (auto* mks = as_map_key_set(set)) {
+        auto* c = mcj_alloc<McjMapKeySetObj>(mks->backing, &MCJ_CLS_java_util_Set, mks->reversed_view);
+        c->unmodifiable = true;
+        return c;
+    }
     if (auto* s = as_set_base(set)) {
         auto* c = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_AbstractSet, s->backing);
         c->unmodifiable = true;
         return c;
     }
     auto* c = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_AbstractSet);
+    McjGcKeep _kc(c);
     McjObj* it = set->j_iterator();
+    McjGcKeep _kit(it);
     while (it->j_hasNext()) c->backing->impl->put(it->j_next(), mcj_bool_true());
     c->unmodifiable = true;
     return c;
 }
 McjObj* rt_Collections_unmodifiableMap(McjObj* map) {
     mcj_check_null(map);
-    if (auto* m = as_map_base(map)) {
+    McjGcKeep _km(map);
+    if (auto* m = as_map_base(map); m && !map_entry_set_override(map)) {
         auto* c = static_cast<McjMapBase*>(m->j_clone());
         c->klass = &MCJ_CLS_java_util_AbstractMap;
         c->impl->unmodifiable = true;
         return c;
     }
     auto* c = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_AbstractMap);
+    McjGcKeep _kc(c);
     rt_Map_putAll(c, map);
     c->impl->unmodifiable = true;
     return c;
@@ -13590,17 +13729,27 @@ int32_t rt_AbstractMap_equals(McjObj* self, McjObj* other) {
     if (self == other) return 1;
     if (!other || !mcj_instanceof(other, &MCJ_CLS_java_util_Map)) return 0;
     ColDepthGuard dg;
-    if (rt_Map_size(other) != rt_Map_size(self)) return 0;
+    McjGcKeep _ks(self), _ko(other);
+    if (map_dyn_size(other) != map_dyn_size(self)) return 0;
     try {
-        McjObj* it = rt_Map_entrySet(self)->j_iterator();
+        McjTrampolineFn self_es_fn = as_map_base(self) ? map_entry_set_override(self) : nullptr;
+        McjObj* es = self_es_fn ? self_es_fn(self, nullptr, 0).r : rt_Map_entrySet(self);
+        if (!es) mcj_throw_npe();
+        McjGcKeep _kes(es);
+        McjObj* it = es->j_iterator();
+        if (!it) mcj_throw_npe();
+        McjGcKeep _kit(it);
         while (it->j_hasNext()) {
             McjObj* e = it->j_next();
+            McjGcKeep _ke(e);
             McjObj* k = rt_MapEntry_getKey(e);
+            McjGcKeep _kk(k);
             McjObj* v = rt_MapEntry_getValue(e);
+            McjGcKeep _kv(v);
             if (!v) {
-                if (rt_Map_get(other, k) != nullptr || !rt_Map_containsKey(other, k)) return 0;
+                if (map_dyn_get(other, k) != nullptr || !map_dyn_contains_key(other, k)) return 0;
             } else {
-                if (!java_eq(v, rt_Map_get(other, k))) return 0;
+                if (!java_eq(v, map_dyn_get(other, k))) return 0;
             }
         }
         return 1;
