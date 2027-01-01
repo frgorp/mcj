@@ -27,21 +27,6 @@
 
 ---
 
-## FR-38 (P1): On-Demand Pure-Java JDK Module Bytecode Compilation (`jmods/*.jmod`) & `URLClassLoader` Polish for Open-World AOT
-
-**Current status (`8f0e0e0` + `a1039dd` + `ac6257d` + `cb88c5b` + `bf16b3c` landed; `turbine.jar` and `javac` run bit-exact, `manifest-merger.jar` cleared all native refusals):**
-- On-demand `--jdk-home <JAVA_HOME>` `.jmod` pure-Java loading (`java.{base,compiler,xml,...}.jmod`), `URLClassLoader.getResourceAsStream`/`getResource` JAR lookup (unblocking bytecode-inspection tools like `trace_event_adder`), and the `use_baked_jars` tree-shaking guard have landed (`8f0e0e0`).
-- Combined with `ByteArrayInputStream`/`ByteArrayOutputStream` protected fields (`b6642ad`, `af27ba1`) and `Runtime.version()`/`Runtime$Version` + `List extends SequencedCollection` (`a1039dd`, `ac6257d`), AOT-compiled Chromium **`turbine.jar` runs end-to-end with bit-exact SHA-256 parity** against OpenJDK 23 in both non-AP mode and scoped `--open-pkg` AP mode on `--release 17` fixtures.
-- **Remaining gap:**
-  - **`manifest-merger.jar`**: FR-47 Stage 1 + Stage 2 (`Unsafe` + `Reflection`, `bf16b3c`) dropped reachable native refusals from `56` (20 classes) → **`0` native refusals** (`--emit-llvm` exits `0`). Remaining step: link and run a 2-manifest merge parity check vs. OpenJDK 23.
-  - **`javac` (`jdk.compiler.jmod`)**: **Resolved in FR-47 Stage 1 & Stage 2** — plain OpenJDK 23 `javac` (`com.sun.tools.javac.Main`) and `javac` + `ErrorProne` + `NullAway` now AOT-compile via `--jdk-home` with 0 native refusals and bit-exact `.class` parity (including `--release 17` via `ct.sym`).
-
-**Remaining acceptance criteria:**
-- Implement or stub the remaining native JDK methods required for `manifest-merger.jar` so AOT-compiled `manifest-merger.jar` runs cleanly with semantically identical output vs. OpenJDK 23.
-- Document or resolve the remaining native gaps for `jdk.compiler.jmod` `javac`.
-
----
-
 ## FR-41 (P1): Optimize AOT `CustomD8` Throughput on ~1,000-JAR `final_dex` Merges (`chrome_public_apk.mergeddex.jar`)
 
 **Current status (`290c8c1` landed `−4.6 s` / `−17.1%` on `final_dex`, narrowing the gap vs. JDK 23 to `~3.6 s`):**
