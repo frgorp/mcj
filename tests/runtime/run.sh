@@ -65,9 +65,11 @@ if [[ -n "$java_major" && "$java_major" -ge 21 ]]; then
   if [[ -z "${JAVA_HOME:-}" && -f "$jdk21_home/jmods/java.base.jmod" ]]; then
     JAVA_HOME="$jdk21_home" run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
     JAVA_HOME="$jdk21_home" run_case LinkedHashMapFlatTest LINKED_HASH_MAP_FLAT_OK
+    JAVA_HOME="$jdk21_home" run_case ColFastPathTest COL_FAST_PATH_OK
   else
     run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
     run_case LinkedHashMapFlatTest LINKED_HASH_MAP_FLAT_OK
+    run_case ColFastPathTest COL_FAST_PATH_OK
   fi
 
   # JdkStubsTest exercises --jdk-home jmods (SimpleFileVisitor), ResourceBundle
@@ -101,6 +103,7 @@ if [[ -n "$java_major" && "$java_major" -ge 21 ]]; then
 else
   echo "TurbineStdlibJdk21Test: SKIP (requires JDK 21+; active java major=${java_major:-none})"
   echo "LinkedHashMapFlatTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
+  echo "ColFastPathTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
   echo "JdkStubsTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
 fi
 
@@ -268,6 +271,28 @@ if [[ -n "$javac_bin" ]]; then
     echo "UnwindFrameTest: SKIP (requires JDK 17+ with jmods/java.base.jmod)"
   fi
 
+  # AotHotLoopTest (JDK 17+ compatible, no --jdk-home required): exercises two-pass
+  # vdisp-hub unwind-frames guards, per-edge notail, clinit_covered_by, 16-slot
+  # mixed vdisp cache, and $assertionsDisabled branch weights.
+  ahl_src="$root/tests/runtime/AotHotLoopTest.java"
+  ahl_cls="$t/ahl_classes"
+  ahl_jar="$t/ahl.jar"
+  mkdir -p "$ahl_cls"
+  "$javac_bin" -d "$ahl_cls" "$ahl_src"
+  if [[ -n "$java_bin" ]]; then
+    ref=$("$java_bin" -cp "$ahl_cls" AotHotLoopTest)
+    [[ "$ref" == "AOT_HOT_LOOP_OK" ]] || { echo "FAIL (AotHotLoopTest JVM ref): $ref"; exit 1; }
+    echo "AotHotLoopTest JVM ref: $ref"
+  fi
+  (cd "$ahl_cls" && "$jar_bin" cf "$ahl_jar" .)
+  for gc in stw none; do
+    bin="$t/AotHotLoopTest_jar_${gc}"
+    "$mcj" aot --no-android --main AotHotLoopTest --aot-opt=+unwind-frames --gc="$gc" -O1 "$ahl_jar" -o "$bin"
+    out=$("$bin")
+    [[ "$out" == "AOT_HOT_LOOP_OK" ]] || { echo "FAIL (AotHotLoopTest jar --gc=$gc): $out"; exit 1; }
+    echo "AotHotLoopTest (javac jar) AOT --gc=$gc: $out"
+  done
+
   # UnsafeVarHandleTest exercises JDK 22+ byteArrayViewVarHandle CAS UOE semantics
   # and --jdk-home jmods (Atomic*FieldUpdater, VarHandle, Unsafe, Reflection, java.time).
   if [[ -n "$java_major" && "$java_major" -ge 22 ]]; then
@@ -312,6 +337,7 @@ else
   echo "InlineFastOpsTest: SKIP (javac not found)"
   echo "AotDevirtTest: SKIP (javac not found)"
   echo "UnwindFrameTest: SKIP (javac not found)"
+  echo "AotHotLoopTest: SKIP (javac not found)"
   echo "UnsafeVarHandleTest: SKIP (javac not found)"
 fi
 
