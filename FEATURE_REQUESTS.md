@@ -109,3 +109,25 @@
 **Acceptance criteria:**
 - Profile AOT `CustomD8` (`10k–39k` single-JAR classes) and AOT `turbine_stw` (`5k–12k` `.java` files) with `MCJ_GC_STATS=1` and `perf` against OpenJDK 23 to separate STW GC pause time from hot-loop codegen/runtime overhead.
 - Close the large-input gap so AOT `CustomD8` matches or beats Stock JDK 23 at `10k+` classes (`<= 12.9 s`) and AOT `turbine_stw` / `McjNosTurbineWorker` matches or beats Stock JDK 23 at `5k+` `.java` files (`<= 3.9 s`).
+
+---
+
+## FR-47 (P1): Closed-World AOT-Sealing of `javac` + Static Plugin/AP Registration (`ErrorProne` + `NullAway` + Fixed APs) & `--exec` Pool Worker
+
+**Current status / motivation:**
+- Today, Chromium's `javac` (`830` steps) and `ErrorProne` + `NullAway` static analysis run on JVM workers (`mcj-nos` / `mcj-nos pool`). Cold Stock `javac + ErrorProne + NullAway` takes **`~2.7 s`** per target vs. **`~204 ms`** warm, and JVM snapshots still carry higher RSS and OS-update checkpoint sensitivity (though FR-45 mitigated `locale-archive`).
+- Crucially, Chromium's `javac` plugins and annotation processors are a **fixed, closed set of checked-in JARs** — not arbitrary runtime plugins:
+  - **Error Prone + NullAway + Chromium checkers** (`build/android/gyp/errorprone.py` & `compile_java.py`):
+    - `third_party/android_build_tools/error_prone/cipd/error_prone_core.jar` (`15.5 MB`, `META-INF/services/com.sun.source.util.Plugin`: `com.google.errorprone.ErrorProneJavacPlugin`)
+    - `third_party/android_build_tools/nullaway/cipd/nullaway.jar` (`5.7 MB`, `META-INF/services/com.google.errorprone.bugpatterns.BugChecker`: `com.uber.nullaway.NullAway`, `RequireExplicitNullMarking`)
+    - `errorprone_plugin.javac.jar` (`0.06 MB`, `12` Chromium `BugChecker`s + `META-INF/services/com.uber.nullaway.LibraryModels`: `ChromeNullAwayLibraryModel`)
+    - Invoked with `-processorpath <jars>`, `-XDcompilePolicy=simple`, `'-Xplugin:ErrorProne -XepOpt:NullAway:OnlyNullMarked -XepOpt:NullAway:JSpecifyMode=true -XepAllErrorsAsWarnings -Xep:<check>:OFF|WARN ...'`, and `-J--add-exports=jdk.compiler/com.sun.tools.javac.{api,file,main,model,parser,processing,tree,util}=ALL-UNNAMED` + `-J--add-opens=jdk.compiler/com.sun.tools.javac.{code,comp}=ALL-UNNAMED`.
+  - **Annotation processors (`6/830` targets in `chrome_public_apk`, incl. `chrome_java`):** fixed checked-in processors such as `org.chromium.components.module_installer.builder.ModuleInterfaceProcessor` (and Dagger/AutoService in other targets) invoked via `-processor` / `-processorpath`.
+- Closed-world AOT-sealing of `jdk.compiler` (`javac`) together with those fixed plugin/AP JARs avoids open-world runtime `URLClassLoader` DSO compilation, unlocks full `--aot-opt=all` devirtualization across `javac` + `ErrorProne` + `NullAway`, eliminates JPMS `--add-exports`/`--add-opens` friction, and pairs directly with `mcj-nos pool --exec` (following FR-42's `McjNosTurbineWorker` pattern: zero JVM, zero checkpoint files, flat `~150–200 MiB` RSS, instant cold start).
+- *(Dependencies: builds on **FR-38**'s remaining `jdk.compiler.jmod` native JDK methods [`65` methods / `21` classes], and benefits from **FR-44**'s large-input AOT scaling before replacing HotSpot C2 on 1,804-file `chrome_java` clean compiles — whereas Error Prone/NullAway and Chromium's `724/829` tiny `<=10`-file / `1f`/`10f` partial compiles win immediately.)*
+
+**Acceptance criteria:**
+- **Closed-world `javac` + plugin/AP sealing:** Compile `jdk.compiler` (`com.sun.tools.javac.Main` / `javax.tools.ToolProvider.getSystemJavaCompiler()`) plus explicit sealed plugin/AP JARs at AOT compile time (e.g., `--seal-plugins` / `--bake-services` scanning and rooting `META-INF/services/com.sun.source.util.Plugin`, `javax.annotation.processing.Processor`, `com.google.errorprone.bugpatterns.BugChecker`, `com.uber.nullaway.LibraryModels`, etc., into a static compile-time registry, ignoring `-J--add-exports`/`-J--add-opens` cleanly).
+- **Static `ServiceLoader` / `ClassLoader` resolution:** Intercept `ServiceLoader.load(...)`, `ClassLoader.getPlatformClassLoader()`, and `URLClassLoader` lookups for `-Xplugin:` and `-processor` / `-processorpath` so sealed plugins/APs resolve directly from the AOT binary without dynamic bytecode loading, emitting a clear diagnostic/non-zero exit if an unsealed runtime plugin/AP is requested.
+- **Resident `mcj-nos pool --exec` worker:** Provide a persistent framed AOT `javac` (+ sealed Error Prone/NullAway/AP) worker (following FR-42's `McjNosTurbineWorker` pattern: bounded `(fileKey, mtime_ns, size)` in-RAM JAR cache + pre-warmed `ct.sym` / `jmods`, `~150–200 MiB` flat RSS, `0` idle JAR FDs) achieving 100% `.class` SHA-256 and diagnostic parity vs. OpenJDK 23 on Chromium `javac`, `ErrorProne + NullAway`, and `ModuleInterfaceProcessor` targets.
+- **Stretch (native zero-JVM FR-43):** Support sealing `javac` + `CustomD8` together into a single `--exec` AOT binary with zero-copy in-RAM `.class -> .dex` handoff (native zero-JVM equivalent of `McjNosMultiWorker` / `PoolFusedRunner`).
