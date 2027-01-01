@@ -147,8 +147,35 @@ if [[ -n "$javac_bin" ]]; then
     [[ "$out" == "FUNCTIONAL_HOOKS_OK" ]] || { echo "FAIL (FunctionalHooksTest jar --gc=$gc): $out"; exit 1; }
     echo "FunctionalHooksTest (javac jar) AOT --gc=$gc: $out"
   done
+
+  # Compile StringInlineGcTest with javac so StringConcatFactory (mcj_str_concat)
+  # and AbstractStringBuilder.substring(II) are exercised, and run STW under an
+  # 8M arena to stress GC slab refills & unpinned-source snapshots.
+  si_src="$root/tests/runtime/StringInlineGcTest.java"
+  si_cls="$t/si_classes"
+  si_jar="$t/si.jar"
+  mkdir -p "$si_cls"
+  "$javac_bin" -d "$si_cls" "$si_src"
+  if [[ -n "$java_bin" ]]; then
+    ref=$("$java_bin" -cp "$si_cls" StringInlineGcTest)
+    [[ "$ref" == "STRING_INLINE_GC_OK" ]] || { echo "FAIL (StringInlineGcTest JVM ref): $ref"; exit 1; }
+    echo "StringInlineGcTest JVM ref: $ref"
+  fi
+  (cd "$si_cls" && "$jar_bin" cf "$si_jar" .)
+  for gc in stw none; do
+    bin="$t/StringInlineGcTest_jar_${gc}"
+    "$mcj" aot --no-android --main StringInlineGcTest --gc="$gc" -O1 "$si_jar" -o "$bin"
+    if [[ "$gc" == "stw" ]]; then
+      out=$("$bin" --mcj-gc-arena=8M)
+    else
+      out=$("$bin")
+    fi
+    [[ "$out" == "STRING_INLINE_GC_OK" ]] || { echo "FAIL (StringInlineGcTest jar --gc=$gc): $out"; exit 1; }
+    echo "StringInlineGcTest (javac jar) AOT --gc=$gc: $out"
+  done
 else
   echo "FunctionalHooksTest: SKIP (javac not found; requires javac for invokedynamic LambdaMetafactory)"
+  echo "StringInlineGcTest: SKIP (javac not found)"
 fi
 
 # C++ STW GC regression test: GcLargeObj landing between two arenas.
