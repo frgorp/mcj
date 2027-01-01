@@ -526,7 +526,9 @@ struct alignas(64) GcSlab {
     uint64_t drain_bits[kSlabBitmapWords];
     uint32_t draining_count;
     uint8_t free_list_dirty;
+    uint8_t scan_word; // next alloc_bits word [0..kSlabBitmapWords] to scan while free_list_dirty != 0
 };
+static_assert(kSlabBitmapWords <= UINT8_MAX, "scan_word requires kSlabBitmapWords <= 255");
 static_assert(offsetof(GcSlab, alloc_bits) == kMcjGcAllocBitsOff, "alloc_bits offset mismatch");
 static_assert(offsetof(GcSlab, mark_bits) == kMcjGcMarkBitsOff, "mark_bits offset mismatch");
 static_assert(offsetof(GcSlab, dtor_bits) == kMcjGcDtorBitsOff, "dtor_bits offset mismatch");
@@ -980,19 +982,29 @@ void gc_flush_slot_locked(GcGlobal& g, GcThreadSlot* slot, bool to_lists) {
         GcSlab* s = slot->cur_slab[sc];
         if (!s) continue;
         uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
-        if (tls && tls->bump_cur[sc] >= data_base) {
-            uint32_t b = static_cast<uint32_t>((tls->bump_cur[sc] - data_base) / s->slot_size);
-            if (b > s->capacity) b = s->capacity;
-            s->bump_idx = b;
+        if (s->free_list_dirty != 0) {
+            // While dirty, tls->bump_cur/bump_end covers only a scanned sub-run inside
+            // [0, s->bump_idx), not the slab high-water mark. Preserve s->bump_idx and
+            // reset scan_word so the next refill/GC re-scans ~alloc_bits from word 0.
+            if (tls) {
+                tls->bump_cur[sc] = nullptr;
+                tls->bump_end[sc] = nullptr;
+                tls->free_head[sc] = nullptr;
+            }
+            s->free_head = nullptr;
+            s->scan_word = 0;
+        } else if (tls) {
+            if (tls->bump_cur[sc] >= data_base) {
+                uint32_t b = static_cast<uint32_t>((tls->bump_cur[sc] - data_base) / s->slot_size);
+                if (b > s->capacity) b = s->capacity;
+                if (b > s->bump_idx) s->bump_idx = b;
+            }
             s->free_head = tls->free_head[sc];
             tls->bump_cur[sc] = nullptr;
             tls->bump_end[sc] = nullptr;
             tls->free_head[sc] = nullptr;
         }
         slot->cur_slab[sc] = nullptr;
-        if (s->free_list_dirty != 0) {
-            s->free_head = nullptr;
-        }
         if (to_lists) {
             if (s->bump_idx < s->capacity || s->free_head != nullptr || s->free_list_dirty != 0) {
                 s->store_state_release(SLAB_PARTIAL);
@@ -1065,6 +1077,7 @@ void gc_init_slab_for_class(GcSlab* s, uint32_t sc) noexcept {
     s->live_count = 0;
     s->draining_count = 0;
     s->free_list_dirty = 0;
+    s->scan_word = 0;
     s->size_class = static_cast<uint8_t>(sc);
     s->free_head = nullptr;
     // Callers only pass virgin mmap slabs or SLAB_FREE slabs returned from sweep /
@@ -1135,6 +1148,121 @@ void gc_rebuild_free_list(GcSlab* s) noexcept {
     *tail = nullptr;
     s->free_head = head;
     s->free_list_dirty = 0;
+    s->scan_word = 0;
+}
+
+// Lock-free ascending bitmap-run refill for a dirty partial slab owned by the
+// calling thread's TLS slot (caller MUST hold McjGcDeferGuard with empty TLS
+// bump_cur/bump_end and free_head[sc] == nullptr).
+// Contiguous all-free 64-slot words are handed straight to TLS bump_cur/bump_end
+// with zero writes to the slab payload; mixed/sparse words are linked in small
+// ascending-FIFO batches (capped at ~16 KiB / 8 words to stay L1d-resident and
+// stopping before any all-free word). Keeps free_list_dirty == 1 until all [0, bump_idx) words are consumed so a mid-run
+// STW flush or thread exit never shrinks s->bump_idx or drops unscanned slots.
+static bool gc_refill_dirty_slab_tls(GcSlab* s, uint32_t sc) noexcept {
+    const uint32_t bump = s->bump_idx;
+    const uint32_t cap = s->capacity;
+    const uint32_t full_words = bump >> 6;
+    const uint32_t rem = bump & 63u;
+    const uint32_t words = full_words + (rem ? 1u : 0u);
+    uint8_t* const data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
+    const size_t ss = s->slot_size;
+
+    uint32_t wi = s->scan_word;
+    while (wi < full_words) {
+        uint64_t avail = ~s->alloc_bits[wi];
+        if (avail == 0ULL) {
+            ++wi;
+            continue;
+        }
+        if (avail == ~0ULL) {
+            const uint32_t run_start_slot = wi << 6;
+            ++wi;
+            while (wi < full_words && s->alloc_bits[wi] == 0ULL) ++wi;
+            uint32_t run_end_slot = wi << 6;
+            if (wi == full_words && rem != 0u) {
+                const uint64_t rem_mask = (1ULL << rem) - 1ULL;
+                if ((s->alloc_bits[full_words] & rem_mask) == 0ULL) {
+                    run_end_slot = bump;
+                    wi = words;
+                }
+            }
+            s->scan_word = static_cast<uint8_t>(wi);
+            g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(run_start_slot) * ss;
+            g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(run_end_slot) * ss;
+            return true;
+        }
+        constexpr uint32_t kDirtyBatchBytes = 16384u;
+        constexpr uint32_t kDirtyBatchMaxWords = 8u;
+        const uint32_t max_linked = static_cast<uint32_t>(kDirtyBatchBytes / ss);
+        void* head = nullptr;
+        void** tail = &head;
+        uint32_t batch_words = 0u;
+        uint32_t linked = 0u;
+        while (wi < full_words && (linked == 0u || (batch_words < kDirtyBatchMaxWords && linked < max_linked))) {
+            uint64_t av = ~s->alloc_bits[wi];
+            if (av == ~0ULL) break;
+            if (av != 0ULL) {
+                uint8_t* word_base = data_base + static_cast<size_t>(wi << 6) * ss;
+                while (av) {
+                    uint32_t b = static_cast<uint32_t>(__builtin_ctzll(av));
+                    av &= av - 1ULL;
+                    void* p = word_base + static_cast<size_t>(b) * ss;
+                    *tail = p;
+                    tail = reinterpret_cast<void**>(p);
+                    ++linked;
+                }
+                ++batch_words;
+            }
+            ++wi;
+        }
+        *tail = nullptr;
+        s->scan_word = static_cast<uint8_t>(wi);
+        g_mcj_gc_tls.bump_cur[sc] = nullptr;
+        g_mcj_gc_tls.bump_end[sc] = nullptr;
+        g_mcj_gc_tls.free_head[sc] = head;
+        return head != nullptr;
+    }
+
+    if (wi == full_words && rem != 0u) {
+        const uint64_t rem_mask = (1ULL << rem) - 1ULL;
+        uint64_t av = (~s->alloc_bits[full_words]) & rem_mask;
+        s->scan_word = static_cast<uint8_t>(words);
+        if (av == rem_mask) {
+            g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(full_words << 6) * ss;
+            g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(bump) * ss;
+            return true;
+        }
+        if (av != 0ULL) {
+            void* head = nullptr;
+            void** tail = &head;
+            uint8_t* word_base = data_base + static_cast<size_t>(full_words << 6) * ss;
+            while (av) {
+                uint32_t b = static_cast<uint32_t>(__builtin_ctzll(av));
+                av &= av - 1ULL;
+                void* p = word_base + static_cast<size_t>(b) * ss;
+                *tail = p;
+                tail = reinterpret_cast<void**>(p);
+            }
+            *tail = nullptr;
+            g_mcj_gc_tls.bump_cur[sc] = nullptr;
+            g_mcj_gc_tls.bump_end[sc] = nullptr;
+            g_mcj_gc_tls.free_head[sc] = head;
+            return true;
+        }
+    }
+
+    s->scan_word = static_cast<uint8_t>(words);
+    s->free_list_dirty = 0;
+    g_mcj_gc_tls.free_head[sc] = nullptr;
+    if (bump < cap) {
+        g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(bump) * ss;
+        g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(cap) * ss;
+        return true;
+    }
+    g_mcj_gc_tls.bump_cur[sc] = nullptr;
+    g_mcj_gc_tls.bump_end[sc] = nullptr;
+    return false;
 }
 
 GcLargeObj* gc_find_large_locked(GcGlobal& g, uintptr_t addr) noexcept {
@@ -1662,6 +1790,7 @@ void gc_run_sweep_worker(GcGlobal& g, GcMarkWorker& w) {
                     s->bump_idx = 0;
                     s->free_head = nullptr;
                     s->free_list_dirty = 0;
+                    s->scan_word = 0;
                     s->store_state_release(SLAB_FREE);
                     w.local_free.push(s);
                     ++freed_in_seg;
@@ -1670,11 +1799,13 @@ void gc_run_sweep_worker(GcGlobal& g, GcMarkWorker& w) {
                         s->free_head = nullptr;
                         s->free_list_dirty = 1;
                     }
+                    s->scan_word = 0;
                     s->store_state_release(SLAB_PARTIAL);
                     w.local_partial[s->size_class].push(s);
                 } else {
                     s->free_head = nullptr;
                     s->free_list_dirty = 0;
+                    s->scan_word = 0;
                     s->store_state_release(SLAB_FULL);
                     w.local_full.push(s);
                 }
@@ -2324,6 +2455,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
             s->bump_idx = 0;
             s->free_head = nullptr;
             s->free_list_dirty = 0;
+            s->scan_word = 0;
             s->store_state_release(SLAB_FREE);
             g.free_slabs.push_front(s);
             if (s->arena) ++s->arena->free_count;
@@ -2332,11 +2464,13 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
                 s->free_head = nullptr;
                 s->free_list_dirty = 1;
             }
+            s->scan_word = 0;
             s->store_state_release(SLAB_PARTIAL);
             g.partial_slabs[s->size_class].push_front(s);
         } else {
             s->free_head = nullptr;
             s->free_list_dirty = 0;
+            s->scan_word = 0;
             s->store_state_release(SLAB_FULL);
             g.full_slabs.push_front(s);
         }
@@ -2429,12 +2563,14 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
             s->bump_idx = 0;
             s->free_head = nullptr;
             s->free_list_dirty = 0;
+            s->scan_word = 0;
             s->store_state_release(SLAB_FREE);
             g.free_slabs.push_front(s);
             if (s->arena) ++s->arena->free_count;
         } else {
             s->free_head = nullptr;
             s->free_list_dirty = 1;
+            s->scan_word = 0;
             s->store_state_release(SLAB_PARTIAL);
             g.partial_slabs[s->size_class].push_front(s);
         }
@@ -2751,7 +2887,7 @@ void mcj_gc_unregister_current_thread() {
     g_mcj_gc_slot = nullptr;
 }
 
-void* mcj_gc_alloc_slow(size_t size) {
+[[gnu::noinline]] static void* mcj_gc_alloc_slow_cold(size_t size) {
     GcGlobal& g = gc_global();
     if (g_mcj_gc_slot == nullptr) {
         mcj_gc_register_current_thread();
@@ -2882,6 +3018,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                 old->bump_idx = old->capacity;
                 old->free_head = nullptr;
                 old->free_list_dirty = 0;
+                old->scan_word = 0;
                 old->store_state_release(SLAB_FULL);
                 g.full_slabs.push_front(old);
                 slot->cur_slab[sc] = nullptr;
@@ -2945,11 +3082,7 @@ void* mcj_gc_alloc_slow(size_t size) {
                     g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
                 }
                 if (!s && !need_gc && !wait_drain) {
-                    if (g.draining_slabs.count > 0 &&
-                        __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u) {
-                        // A GC just swept and is running deferred destructors; wait for slab recycle.
-                        wait_drain = true;
-                    } else if (!did_gc && g.enabled &&
+                    if (!did_gc && g.enabled &&
                                __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u &&
                                std::uncaught_exceptions() == 0 &&
                                g.arena_count.load(std::memory_order_relaxed) > 0 &&
@@ -2970,10 +3103,19 @@ void* mcj_gc_alloc_slow(size_t size) {
                 }
                 if (s && slot) {
                     uint8_t* data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
-                    g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(s->bump_idx) * ss;
-                    g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(s->capacity) * ss;
-                    g_mcj_gc_tls.free_head[sc] = s->free_head;
-                    need_rebuild = (s->free_list_dirty != 0);
+                    if (s->free_list_dirty != 0) {
+                        // Defer sub-run and trailing un-bumped tail refill to
+                        // gc_refill_dirty_slab_tls outside heap_mu for ascending FIFO
+                        // locality without touching the full 64 KiB payload.
+                        g_mcj_gc_tls.bump_cur[sc] = nullptr;
+                        g_mcj_gc_tls.bump_end[sc] = nullptr;
+                        g_mcj_gc_tls.free_head[sc] = nullptr;
+                        need_rebuild = true;
+                    } else {
+                        g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(s->bump_idx) * ss;
+                        g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(s->capacity) * ss;
+                        g_mcj_gc_tls.free_head[sc] = s->free_head;
+                    }
                     s->free_head = nullptr;
                     slot->cur_slab[sc] = s;
                 }
@@ -2984,9 +3126,7 @@ void* mcj_gc_alloc_slow(size_t size) {
             // in case a STW GC flushed (or unmapped) s in the tiny window after heap_mu unlocked.
             McjGcDeferGuard _gd;
             if (slot && slot->cur_slab[sc] == s && s->free_list_dirty) {
-                gc_rebuild_free_list(s);
-                g_mcj_gc_tls.free_head[sc] = s->free_head;
-                s->free_head = nullptr;
+                (void)gc_refill_dirty_slab_tls(s, sc);
             }
         }
         if (wait_drain) {
@@ -3032,6 +3172,27 @@ void* mcj_gc_alloc_slow(size_t size) {
         }
         // Loop if popped partial slab happened to have 0 free slots.
     }
+}
+
+void* mcj_gc_alloc_slow(size_t size) {
+    if (size <= kMcjGcMaxSmall) [[likely]] {
+        GcThreadSlot* slot = g_mcj_gc_slot;
+        if (slot != nullptr) [[likely]] {
+            uint32_t sc = mcj_gc_size_class(size);
+            McjGcDeferGuard _gd;
+            if (void* mem = mcj_gc_try_alloc_tls_sc(sc)) {
+                return mem;
+            }
+            GcSlab* cur = slot->cur_slab[sc];
+            if (cur != nullptr && cur->free_list_dirty != 0 &&
+                gc_refill_dirty_slab_tls(cur, sc)) {
+                if (void* mem = mcj_gc_try_alloc_tls_sc(sc)) {
+                    return mem;
+                }
+            }
+        }
+    }
+    return mcj_gc_alloc_slow_cold(size);
 }
 
 void mcj_gc_publish_large(McjObj* obj, size_t /*size*/, bool needs_dtor) {
