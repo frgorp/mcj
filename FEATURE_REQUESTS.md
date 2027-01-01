@@ -88,25 +88,6 @@
 
 ---
 
-## FR-43 (P1): Multi-Tool `McjNosToolWorker` + In-RAM Fused `javac -> D8` Mode on `mcj-nos pool`
-
-**Current status:**
-- `src/nos/pool.cpp` is already tool-agnostic (`R` opaque frames + `--exec` direct-exec workers), and `runner/McjNosToolWorker.java` + `runner/McjNosTurbineWorker.java` now cover `javac` and `turbine` separately.
-- However, `McjNosToolWorker.java` is hardcoded to `javac` only (`ToolProvider.getSystemJavaCompiler()`), forcing builds that run `javac`, `turbine`, and `d8` (including Chromium's 828 1-to-1 `compile_java -> dex` targets where minSdk 29 library `__dex` needs only its own `.javac.jar` + `.compliment.jar`) to maintain 3 separate pools (`~23` workers) with duplicated classpath JAR caches and `.javac.jar` zip -> disk -> re-read round-trips between `javac` and `D8`.
-- Live Chromium prototype proof (`PoolFusedRunner` on `cd7f6c2`, `368 MiB` image, `42.2 ms` restore, `gc=2, ci=2`, single `(fileKey, mtime_ns, size)` `byte[]` `JarCache` shared zero-copy between `javac` and `D8`, with `--exclude-r` keeping `R$*.class` on D8's classpath provider):
-  - `tab_java` 1f (`558` CP JARs): **`41.6 ms`** (`58×` vs Stock `2,415.8 ms`, `3.6×` vs separate FR-40+AOT `149.3 ms`).
-  - `base_java` 1f (`53` CP JARs): **`77.7 ms`** (`28×` vs Stock `2,177.3 ms`, `2.4×` vs separate FR-40+AOT `183.9 ms`).
-  - `chrome_java` 1f (`963` CP JARs): **`171.7 ms`** (`29.5×` vs Stock `5,056.7 ms`, `2.4×` vs separate FR-40+AOT `412.8 ms`).
-  - `chrome_java` 10f (`963` CP JARs): **`316.1 ms`** (`14.6×` vs Stock `4,629.3 ms`, `1.9×` vs separate FR-40+AOT `591.2 ms`).
-  - Achieved **`9/9` 100% SHA-256 parity** across small, medium, and clean `chrome_java` (`1,804` files / `3,708` dex) while collapsing 3 pools (`23 -> ~8–12` workers, ~half RAM).
-
-**Acceptance criteria:**
-- Extend `McjNosToolWorker.java` (or add a unified multi-tool worker on `mcj-nos pool`) with a tool selector supporting `javac`, `turbine`, `d8`, and compound `fuse-javac-d8` sharing a single bounded `(fileKey, mtime_ns, size)` `byte[]` `JarCache`.
-- In `fuse-javac-d8`, hand freshly compiled `.class` bytes directly in RAM from `javac` to `D8` (supporting `--exclude-r` / compliment JARs so `R$*.class` stays on D8's classpath provider, plus optional concurrent background thread writing/patching `.javac.jar` while `D8` runs).
-- Verify 100% SHA-256 parity on both `.javac.jar` and `.dex.jar` (incremental 1-file, 10-file, and clean targets) and `>= 2×` faster incremental `javac + dex` wall latency than separate `javac` + `D8` invocations.
-
----
-
 ## FR-44 (P1): Large-Input Scaling in AOT `CustomD8` (`> 5k` Classes) & AOT `turbine_stw` (`> 1.3k` `.java` Files)
 
 **Current status:**
