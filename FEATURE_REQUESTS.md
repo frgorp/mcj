@@ -82,8 +82,9 @@
 - Profiling Chromium's `chrome_public_apk__final_dex` (`1,033` `.dex.jar` archives, `39,007` `STORED` entries -> `10` `classes*.dex`, `10/10` bit-exact SHA-256 parity) ruled out `ZipFile` `mmap`/`madvise` (`0.014 s` total) and landed (`290c8c1`): O(log N) sorted `GcLargeRange` lookup, exact leaf/`mcj_trace` skip, lazy ascending partial-slab free-list rebuild, `mcjc_new_obj_{32..128}`, pure-pointer `mcj_identity_hash_ptr`, lock-free `IdentityHashMap` pre-checks, single-word `McjExecutorObj` futexes, cached string literals + concrete self-`<clinit>` elision, removing `MADV_HUGEPAGE`, and glibc `mallopt(M_TOP_PAD, 64 MiB)` (`mprotect` `120,522 -> 50`):
   - **`final_dex` (`512M` arena):** `26.93 s ->` **`22.33 s`** median (`21.27 s` best, **`−4.60 s` / `−17.1%`**), GC pause `2,531 -> 1,127 ms` (`2.2×`), sweep `399 -> 104 ms` (`3.8×`), `vol_cs` `277k -> 171k`.
   - **`final_dex` (`4G` arena):** `27.06 s ->` **`21.97 s`** median (`−4.62 s` / `−17.4%`), GC pause `2,209 -> 665 ms` (`3.3×`), sweep `411 -> 83 ms` (`5.0×`), `user` CPU **`57.6 s`** vs **`77.7 s`** JDK 23 (`−26%` lower CPU).
-  - **`chrome_java.dex.jar` (`512M`):** improved `3.77 -> 3.35 s` median (`3.20 s` best), beating both baseline and JDK 23 across all rounds.
-- **Remaining gap (`21.97 s` vs. `18.35 s` JDK 23 = `~3.6 s`):** flat profile dominated by single-threaded `Distribute` (`Reference2IntOpenHashMap` L3/DRAM misses on 8-byte uncompressed refs), `McjMapImpl::put`/`get_val` (directly targeted by FR-44 Wave B's flat-table `LinkedHashMap`), and residual `sys`/`minflt` (`382k` vs `42k`, large-object `mmap`s `> 64 KiB`).
+  - **`chrome_java.dex.jar` (`512M`):** improved `3.77 -> 3.35 s` (`290c8c1`) and **`2.97 s`** median / `2.75 s` best (`084f65a`) vs `3.95 s` JDK 23 (**`1.33×`**), beating both baseline and JDK 23 across all rounds.
+- Follow-up (`084f65a`) added closed-world no-op `<clinit>`, expanded `nothrow-frame` (`579 -> 5,040`), outlined cold `vdisp` slow paths (`builtin_caches` `98 -> 219`), a bounded `mincore`+`MADV_DONTNEED` `GcLargeObj` cache (`final_dex` `512M` `sys` `−1.88 s`, `minflt` `598k -> 465k`, `live_MB` `−95 MB`), and `McjString::j_compareTo` SWAR, while FR-44 Waves B–C (`afc31a4`, `5add357`) eliminated `OrderedData` C++ heap churn for `LinkedHashMap`/`TreeMap`.
+- **Remaining gap:** close the remaining `~3.6 s` gap on `final_dex` vs. JDK 23 (`McjObj` `32 -> 24 B` header shrink, lazy cold-path `McjStackFrame` pushes on hot non-leaf array methods, and `> 16 MiB` large-buffer reuse).
 
 **Remaining acceptance criteria:**
 - Close the remaining `~3.6 s` gap so AOT `CustomD8` matches or beats Stock JDK 23 (`<= 17.8–18.3 s` on `chrome_public_apk__final_dex`, target `<= 12 s`), enabling 100% AOT `CustomD8` across all `1,036` Chromium DEX targets without needing an `aot_d8_max_inputs` fallback threshold.
@@ -104,9 +105,12 @@
     - `1.3k` `.java` files: `1.60 s` vs `0.86 s` pooled
     - `5.6k` `.java` files: `5.22 s` vs `3.96 s` Stock / `1.95 s` pooled
     - `11.7k` `.java` files: **`30.45 s` vs `11.99 s` Stock (`0.39×`)**
-- Likely causes include STW GC arena/mark-sweep overhead as live IR grows into hundreds of MiB (`--gc=stw`) plus AOT virtual-dispatch/collection throughput lagging HotSpot C2/Tiered1 on long single-threaded or mega-archive passes.
+- **Progress landed (`01dac67`, `afc31a4`, `084f65a`, `5add357`):**
+  - **Codegen & GC (`084f65a`):** closed-world no-op `<clinit>`, expanded `nothrow-frame` (`579 -> 5,040`, `8.7×`), outlined cold `vdisp` slow paths (`builtin_caches` `98 -> 219`), bounded `mincore`+`MADV_DONTNEED` `GcLargeObj` cache, and `McjString::j_compareTo` SWAR (`10.2k`-class single-JAR `CustomD8` improved to `13.80 s` at `1G` / `13.16 s` at `2G`, `chrome_java` to `2.97 s` vs `3.95 s` JDK 23).
+  - **Runtime heap-churn elimination (`01dac67`, `afc31a4`, `5add357`):** `rt_DOS_writeUTF` stack buffer/BAOS fast path, `McjString`/`StringBuilder` SWAR + cached-hash fast reject, flat GC-managed `LinkedHashMap` (`MapMode::LINKED`), and compact GC-managed small `TreeMap`/`EnumSet` (`<= 64` sorted KV array + trimmed `TreeData`, removing `OrderedData` / `std::list` / unused `std::unordered_map`). On a 5k-file synthetic `turbine_stw` bundle, C++ `operator new` calls dropped **`−75.1%` cumulative** (`7.55M -> 1.88M`) alongside lower GC `dtor_ms` and RSS.
+- **Remaining gap:** `McjString`/`StringBuilder` heap spill (`~1.57M` remaining `operator new`s on 5k `turbine_stw`), `McjObj` `32 -> 24 B` header shrink, and lazy cold-path `McjStackFrame` pushes to close the remaining gap vs. JDK 23 on `10k+` `CustomD8` and `5k+` `turbine_stw`.
 
-**Acceptance criteria:**
+**Remaining acceptance criteria:**
 - Profile AOT `CustomD8` (`10k–39k` single-JAR classes) and AOT `turbine_stw` (`5k–12k` `.java` files) with `MCJ_GC_STATS=1` and `perf` against OpenJDK 23 to separate STW GC pause time from hot-loop codegen/runtime overhead.
 - Close the large-input gap so AOT `CustomD8` matches or beats Stock JDK 23 at `10k+` classes (`<= 12.9 s`) and AOT `turbine_stw` / `McjNosTurbineWorker` matches or beats Stock JDK 23 at `5k+` `.java` files (`<= 3.9 s`).
 

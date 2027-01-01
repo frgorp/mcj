@@ -36,6 +36,7 @@ run_case() {
 
 run_case SubListClearTest SUBLIST_CLEAR_OK
 run_case TreeMapIterRemoveTest TREEMAP_ITER_REMOVE_OK
+run_case TreeMapCompactTest TREE_MAP_COMPACT_OK
 run_case ConcurrentJoinTest CONCURRENT_JOIN_OK
 run_case CollectionSuperclassTest COLLECTION_SUPERCLASS_OK
 run_case ArraysRangeTest ARRAYS_RANGE_OK
