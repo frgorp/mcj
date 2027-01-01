@@ -49,8 +49,8 @@ run_case ObjectOutputStreamTest OBJECT_OUTPUT_STREAM_OK
 run_case GcLargeAndLazySlabTest GC_LARGE_LAZY_SLAB_OK
 run_case TurbineStdlibTest TURBINE_STDLIB_OK
 
-# TurbineStdlibJdk21Test uses JDK 21 APIs (SequencedSet, StringBuilder.repeat,
-# Duration.isPositive, MatchException); gate on active JDK major version >= 21.
+# TurbineStdlibJdk21Test and LinkedHashMapFlatTest use JDK 21 APIs (SequencedSet,
+# StringBuilder.repeat, Duration.isPositive, MatchException); gate on JDK >= 21.
 java_major=""
 if [[ -n "$java_bin" ]]; then
   java_major=$("$java_bin" -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n1 || true)
@@ -60,14 +60,18 @@ if [[ -n "$java_major" && "$java_major" -ge 21 ]]; then
     jdk21_home=$(cd "$(dirname "$(readlink -f "$java_bin")")/.." && pwd)
     if [[ -f "$jdk21_home/jmods/java.base.jmod" ]]; then
       JAVA_HOME="$jdk21_home" run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
+      JAVA_HOME="$jdk21_home" run_case LinkedHashMapFlatTest LINKED_HASH_MAP_FLAT_OK
     else
       run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
+      run_case LinkedHashMapFlatTest LINKED_HASH_MAP_FLAT_OK
     fi
   else
     run_case TurbineStdlibJdk21Test TURBINE_JDK21_OK
+    run_case LinkedHashMapFlatTest LINKED_HASH_MAP_FLAT_OK
   fi
 else
   echo "TurbineStdlibJdk21Test: SKIP (requires JDK 21+; active java major=${java_major:-none})"
+  echo "LinkedHashMapFlatTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
 fi
 
 # ReferenceTest: MCJ_BK_REF subclass layout, ReferenceQueue, and pressure-gated SoftReference.
