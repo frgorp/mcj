@@ -527,6 +527,7 @@ struct alignas(64) GcSlab {
     uint32_t draining_count;
     uint8_t free_list_dirty;
     uint8_t scan_word; // next alloc_bits word [0..kSlabBitmapWords] to scan while free_list_dirty != 0
+    uint8_t scan_bit;  // next bit [0..63] inside alloc_bits[scan_word]
 };
 static_assert(kSlabBitmapWords <= UINT8_MAX, "scan_word requires kSlabBitmapWords <= 255");
 static_assert(offsetof(GcSlab, alloc_bits) == kMcjGcAllocBitsOff, "alloc_bits offset mismatch");
@@ -985,7 +986,7 @@ void gc_flush_slot_locked(GcGlobal& g, GcThreadSlot* slot, bool to_lists) {
         if (s->free_list_dirty != 0) {
             // While dirty, tls->bump_cur/bump_end covers only a scanned sub-run inside
             // [0, s->bump_idx), not the slab high-water mark. Preserve s->bump_idx and
-            // reset scan_word so the next refill/GC re-scans ~alloc_bits from word 0.
+            // reset scan cursor so the next refill/GC re-scans ~alloc_bits from slot 0.
             if (tls) {
                 tls->bump_cur[sc] = nullptr;
                 tls->bump_end[sc] = nullptr;
@@ -993,8 +994,9 @@ void gc_flush_slot_locked(GcGlobal& g, GcThreadSlot* slot, bool to_lists) {
             }
             s->free_head = nullptr;
             s->scan_word = 0;
+            s->scan_bit = 0;
         } else if (tls) {
-            if (tls->bump_cur[sc] >= data_base) {
+            if (tls->bump_cur[sc] != nullptr && tls->bump_cur[sc] >= data_base) {
                 uint32_t b = static_cast<uint32_t>((tls->bump_cur[sc] - data_base) / s->slot_size);
                 if (b > s->capacity) b = s->capacity;
                 if (b > s->bump_idx) s->bump_idx = b;
@@ -1078,6 +1080,7 @@ void gc_init_slab_for_class(GcSlab* s, uint32_t sc) noexcept {
     s->draining_count = 0;
     s->free_list_dirty = 0;
     s->scan_word = 0;
+    s->scan_bit = 0;
     s->size_class = static_cast<uint8_t>(sc);
     s->free_head = nullptr;
     // Callers only pass virgin mmap slabs or SLAB_FREE slabs returned from sweep /
@@ -1149,17 +1152,23 @@ void gc_rebuild_free_list(GcSlab* s) noexcept {
     s->free_head = head;
     s->free_list_dirty = 0;
     s->scan_word = 0;
+    s->scan_bit = 0;
 }
 
 // Lock-free ascending bitmap-run refill for a dirty partial slab owned by the
 // calling thread's TLS slot (caller MUST hold McjGcDeferGuard with empty TLS
 // bump_cur/bump_end and free_head[sc] == nullptr).
-// Contiguous all-free 64-slot words are handed straight to TLS bump_cur/bump_end
-// with zero writes to the slab payload; mixed/sparse words are linked in small
-// ascending-FIFO batches (capped at ~16 KiB / 8 words to stay L1d-resident and
-// stopping before any all-free word). Keeps free_list_dirty == 1 until all [0, bump_idx) words are consumed so a mid-run
+// Contiguous free runs of >= kMinBumpRun slots (including sub-word runs and runs
+// crossing 64-bit word boundaries or extending into a trailing remainder word)
+// are handed straight to TLS bump_cur/bump_end with zero writes to the slab
+// payload. Shorter sparse runs are linked in ascending FIFO batches capped at
+// ~16 KiB / 8 non-empty words (stopping before any bumpable run). Keeps
+// free_list_dirty == 1 until all [0, bump_idx) words are consumed so a mid-run
 // STW flush or thread exit never shrinks s->bump_idx or drops unscanned slots.
 static bool gc_refill_dirty_slab_tls(GcSlab* s, uint32_t sc) noexcept {
+    constexpr uint32_t kMinBumpRun = 16u;
+    constexpr uint32_t kDirtyBatchBytes = 16384u;
+    constexpr uint32_t kDirtyBatchMaxWords = 8u;
     const uint32_t bump = s->bump_idx;
     const uint32_t cap = s->capacity;
     const uint32_t full_words = bump >> 6;
@@ -1168,91 +1177,145 @@ static bool gc_refill_dirty_slab_tls(GcSlab* s, uint32_t sc) noexcept {
     uint8_t* const data_base = reinterpret_cast<uint8_t*>(s) + kMcjGcSlabDataOff;
     const size_t ss = s->slot_size;
 
-    uint32_t wi = s->scan_word;
-    while (wi < full_words) {
-        uint64_t avail = ~s->alloc_bits[wi];
-        if (avail == 0ULL) {
-            ++wi;
-            continue;
+    // Caller ensures w < words (so w == full_words implies rem in [1, 63]).
+    auto word_avail = [&](uint32_t w) noexcept -> uint64_t {
+        uint64_t av = ~s->alloc_bits[w];
+        if (w == full_words) av &= (1ULL << rem) - 1ULL;
+        return av;
+    };
+    // Caller ensures av != 0 and lo in [0, 63] with bit lo set in av.
+    auto ones_run_from = [](uint64_t av, uint32_t lo) noexcept -> uint32_t {
+        uint64_t sh = av >> lo;
+        return (sh == ~0ULL) ? (64u - lo) : static_cast<uint32_t>(__builtin_ctzll(~sh));
+    };
+    auto is_bumpable_run = [&](uint32_t w, uint32_t lo, uint32_t rlen) noexcept -> bool {
+        if (rlen >= kMinBumpRun) return true;
+        if (lo + rlen == 64u && w + 1u < words) {
+            uint64_t nav = word_avail(w + 1u);
+            if ((nav & 1ULL) != 0ULL) return (rlen + ones_run_from(nav, 0u)) >= kMinBumpRun;
         }
-        if (avail == ~0ULL) {
-            const uint32_t run_start_slot = wi << 6;
-            ++wi;
-            while (wi < full_words && s->alloc_bits[wi] == 0ULL) ++wi;
-            uint32_t run_end_slot = wi << 6;
-            if (wi == full_words && rem != 0u) {
-                const uint64_t rem_mask = (1ULL << rem) - 1ULL;
-                if ((s->alloc_bits[full_words] & rem_mask) == 0ULL) {
-                    run_end_slot = bump;
-                    wi = words;
+        return false;
+    };
+    auto emit_bump_run = [&](uint32_t w, uint32_t lo, uint32_t first_run) noexcept -> void {
+        const uint32_t run_start = (w << 6) + lo;
+        uint32_t end_bit = lo + first_run;
+        uint32_t run_end = run_start + first_run;
+        if (end_bit == 64u) {
+            ++w;
+            end_bit = 0u;
+            while (w < full_words && s->alloc_bits[w] == 0ULL) ++w;
+            run_end = w << 6;
+            if (w < words) {
+                uint64_t nav = word_avail(w);
+                if ((nav & 1ULL) != 0ULL) {
+                    // For w < full_words, alloc_bits[w] != 0 guarantees nr in [1, 63].
+                    // For w == full_words, rem in [1, 63] guarantees nr in [1, rem].
+                    uint32_t nr = ones_run_from(nav, 0u);
+                    run_end += nr;
+                    if (w == full_words && nr == rem) {
+                        w = words;
+                        end_bit = 0u;
+                    } else {
+                        end_bit = nr;
+                    }
                 }
             }
-            s->scan_word = static_cast<uint8_t>(wi);
-            g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(run_start_slot) * ss;
-            g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(run_end_slot) * ss;
+        } else if (w == full_words && end_bit >= rem) {
+            w = words;
+            end_bit = 0u;
+        }
+        s->scan_word = static_cast<uint8_t>(w);
+        s->scan_bit = static_cast<uint8_t>(end_bit);
+        g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(run_start) * ss;
+        g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(run_end) * ss;
+    };
+
+    uint32_t wi = s->scan_word;
+    uint32_t bi = s->scan_bit;
+    while (wi < words) {
+        uint64_t av = word_avail(wi) & (~0ULL << bi);
+        if (av == 0ULL) {
+            ++wi;
+            bi = 0u;
+            continue;
+        }
+        uint32_t lo = static_cast<uint32_t>(__builtin_ctzll(av));
+        uint32_t run = ones_run_from(av, lo);
+        if (is_bumpable_run(wi, lo, run) || (wi == full_words && lo == 0u && run == rem)) {
+            emit_bump_run(wi, lo, run);
             return true;
         }
-        constexpr uint32_t kDirtyBatchBytes = 16384u;
-        constexpr uint32_t kDirtyBatchMaxWords = 8u;
         const uint32_t max_linked = static_cast<uint32_t>(kDirtyBatchBytes / ss);
         void* head = nullptr;
         void** tail = &head;
         uint32_t batch_words = 0u;
         uint32_t linked = 0u;
-        while (wi < full_words && (linked == 0u || (batch_words < kDirtyBatchMaxWords && linked < max_linked))) {
-            uint64_t av = ~s->alloc_bits[wi];
-            if (av == ~0ULL) break;
-            if (av != 0ULL) {
-                uint8_t* word_base = data_base + static_cast<size_t>(wi << 6) * ss;
-                while (av) {
-                    uint32_t b = static_cast<uint32_t>(__builtin_ctzll(av));
-                    av &= av - 1ULL;
+        while (wi < words && (linked == 0u || (batch_words < kDirtyBatchMaxWords && linked < max_linked))) {
+            uint64_t wav = word_avail(wi) & (~0ULL << bi);
+            if (wav == 0ULL) {
+                ++wi;
+                bi = 0u;
+                continue;
+            }
+            uint8_t* word_base = data_base + static_cast<size_t>(wi << 6) * ss;
+            // SWAR test for any run >= kMinBumpRun inside wav (plus top-bit cross-word guard).
+            uint64_t r2 = wav & (wav >> 1);
+            uint64_t r4 = r2 & (r2 >> 2);
+            uint64_t r8 = r4 & (r4 >> 4);
+            static_assert(kMinBumpRun == 16u, "SWAR r16 check requires kMinBumpRun == 16");
+            uint64_t r16 = r8 & (r8 >> 8);
+            if (r16 == 0ULL && (wav >> 63) == 0ULL) {
+                while (wav != 0ULL) {
+                    uint32_t b = static_cast<uint32_t>(__builtin_ctzll(wav));
+                    wav &= wav - 1ULL;
                     void* p = word_base + static_cast<size_t>(b) * ss;
                     *tail = p;
                     tail = reinterpret_cast<void**>(p);
                     ++linked;
                 }
                 ++batch_words;
+                ++wi;
+                bi = 0u;
+                continue;
             }
+            bool stopped_for_run = false;
+            while (wav != 0ULL) {
+                uint32_t rlo = static_cast<uint32_t>(__builtin_ctzll(wav));
+                uint32_t rlen = ones_run_from(wav, rlo);
+                if (is_bumpable_run(wi, rlo, rlen)) {
+                    bi = rlo;
+                    stopped_for_run = true;
+                    break;
+                }
+                uint8_t* p = word_base + static_cast<size_t>(rlo) * ss;
+#if defined(__clang__)
+                #pragma clang loop unroll(disable)
+#endif
+                for (uint32_t k = 0u; k < rlen; ++k) {
+                    *tail = p;
+                    tail = reinterpret_cast<void**>(p);
+                    p += ss;
+                }
+                linked += rlen;
+                uint32_t rhi = rlo + rlen;
+                wav = (rhi >= 64u) ? 0ULL : (wav & (~0ULL << rhi));
+            }
+            ++batch_words;
+            if (stopped_for_run) break;
             ++wi;
+            bi = 0u;
         }
         *tail = nullptr;
         s->scan_word = static_cast<uint8_t>(wi);
+        s->scan_bit = static_cast<uint8_t>(bi);
         g_mcj_gc_tls.bump_cur[sc] = nullptr;
         g_mcj_gc_tls.bump_end[sc] = nullptr;
         g_mcj_gc_tls.free_head[sc] = head;
         return head != nullptr;
     }
 
-    if (wi == full_words && rem != 0u) {
-        const uint64_t rem_mask = (1ULL << rem) - 1ULL;
-        uint64_t av = (~s->alloc_bits[full_words]) & rem_mask;
-        s->scan_word = static_cast<uint8_t>(words);
-        if (av == rem_mask) {
-            g_mcj_gc_tls.bump_cur[sc] = data_base + static_cast<size_t>(full_words << 6) * ss;
-            g_mcj_gc_tls.bump_end[sc] = data_base + static_cast<size_t>(bump) * ss;
-            return true;
-        }
-        if (av != 0ULL) {
-            void* head = nullptr;
-            void** tail = &head;
-            uint8_t* word_base = data_base + static_cast<size_t>(full_words << 6) * ss;
-            while (av) {
-                uint32_t b = static_cast<uint32_t>(__builtin_ctzll(av));
-                av &= av - 1ULL;
-                void* p = word_base + static_cast<size_t>(b) * ss;
-                *tail = p;
-                tail = reinterpret_cast<void**>(p);
-            }
-            *tail = nullptr;
-            g_mcj_gc_tls.bump_cur[sc] = nullptr;
-            g_mcj_gc_tls.bump_end[sc] = nullptr;
-            g_mcj_gc_tls.free_head[sc] = head;
-            return true;
-        }
-    }
-
     s->scan_word = static_cast<uint8_t>(words);
+    s->scan_bit = 0u;
     s->free_list_dirty = 0;
     g_mcj_gc_tls.free_head[sc] = nullptr;
     if (bump < cap) {
@@ -1791,6 +1854,7 @@ void gc_run_sweep_worker(GcGlobal& g, GcMarkWorker& w) {
                     s->free_head = nullptr;
                     s->free_list_dirty = 0;
                     s->scan_word = 0;
+                    s->scan_bit = 0;
                     s->store_state_release(SLAB_FREE);
                     w.local_free.push(s);
                     ++freed_in_seg;
@@ -1800,12 +1864,14 @@ void gc_run_sweep_worker(GcGlobal& g, GcMarkWorker& w) {
                         s->free_list_dirty = 1;
                     }
                     s->scan_word = 0;
+                    s->scan_bit = 0;
                     s->store_state_release(SLAB_PARTIAL);
                     w.local_partial[s->size_class].push(s);
                 } else {
                     s->free_head = nullptr;
                     s->free_list_dirty = 0;
                     s->scan_word = 0;
+                    s->scan_bit = 0;
                     s->store_state_release(SLAB_FULL);
                     w.local_full.push(s);
                 }
@@ -2456,6 +2522,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
             s->free_head = nullptr;
             s->free_list_dirty = 0;
             s->scan_word = 0;
+            s->scan_bit = 0;
             s->store_state_release(SLAB_FREE);
             g.free_slabs.push_front(s);
             if (s->arena) ++s->arena->free_count;
@@ -2465,12 +2532,14 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
                 s->free_list_dirty = 1;
             }
             s->scan_word = 0;
+            s->scan_bit = 0;
             s->store_state_release(SLAB_PARTIAL);
             g.partial_slabs[s->size_class].push_front(s);
         } else {
             s->free_head = nullptr;
             s->free_list_dirty = 0;
             s->scan_word = 0;
+            s->scan_bit = 0;
             s->store_state_release(SLAB_FULL);
             g.full_slabs.push_front(s);
         }
@@ -2564,6 +2633,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
             s->free_head = nullptr;
             s->free_list_dirty = 0;
             s->scan_word = 0;
+            s->scan_bit = 0;
             s->store_state_release(SLAB_FREE);
             g.free_slabs.push_front(s);
             if (s->arena) ++s->arena->free_count;
@@ -2571,6 +2641,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle, boo
             s->free_head = nullptr;
             s->free_list_dirty = 1;
             s->scan_word = 0;
+            s->scan_bit = 0;
             s->store_state_release(SLAB_PARTIAL);
             g.partial_slabs[s->size_class].push_front(s);
         }
@@ -3019,6 +3090,7 @@ void mcj_gc_unregister_current_thread() {
                 old->free_head = nullptr;
                 old->free_list_dirty = 0;
                 old->scan_word = 0;
+                old->scan_bit = 0;
                 old->store_state_release(SLAB_FULL);
                 g.full_slabs.push_front(old);
                 slot->cur_slab[sc] = nullptr;
