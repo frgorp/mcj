@@ -273,6 +273,68 @@ with detached():
     wait_server(pid, workers)
     client('--shutdown').check_returncode()
 
+# Two direct pools can share a private directory, but only one server can
+# own a given socket. Keep the same lock inode on clean and crash restarts.
+shared = Path.cwd() / 'shared'
+shared.mkdir(mode=0o700)
+a, b = (shared / name for name in ('a.sock', 'b.sock'))
+a_lock, b_lock = (Path(str(path) + '.lock') for path in (a, b))
+
+def start_direct(path):
+    return client('start', '--daemon', '--socket', path, *options)
+
+with detached():
+    a_lock.symlink_to(script)
+    assert start_direct(a).returncode != 0 and a_lock.is_symlink()
+    a_lock.unlink()
+    a_lock.write_text('unrelated')
+    assert start_direct(a).returncode != 0 and a_lock.read_text() == 'unrelated'
+    a_lock.unlink()
+    a_lock.touch(mode=0o600)
+    os.link(a_lock, shared / 'alias')
+    assert start_direct(a).returncode != 0 and not a.exists()
+    (shared / 'alias').unlink()
+    a_lock.chmod(0o644)
+    assert start_direct(a).returncode != 0 and not a.exists()
+    a_lock.unlink()
+    with ThreadPoolExecutor(2) as clients:
+        for result in clients.map(start_direct, (a, b)):
+            result.check_returncode()
+    apid = status('--socket', a)['pid']
+    bpid = status('--socket', b)['pid']
+    assert apid != bpid
+    for path, lock_path, pid in ((a, a_lock, apid), (b, b_lock, bpid)):
+        assert path.is_socket() and int(Path(str(path) + '.pid').read_text()) == pid
+        assert lock_path.is_file() and lock_path.stat().st_mode & 0o777 == 0o600
+    inodes = (a_lock.stat().st_ino, b_lock.stat().st_ino)
+    assert inodes[0] != inodes[1]
+    duplicate = start_direct(a)
+    assert duplicate.returncode != 0 and b'pool socket in use' in duplicate.stderr, duplicate
+    aw = job('a', options=('--socket', a))
+    bw = job('b', options=('--socket', b))
+    assert aw != bw
+    client('--shutdown', '--socket', a).check_returncode()
+    wait_server(apid, [aw])
+    assert not a.exists() and not (shared / 'a.sock.pid').exists()
+    assert job('b-still-live', options=('--socket', b)) == bw
+    status('--socket', b, pid=bpid, jobs=2)
+    with ThreadPoolExecutor(2) as clients:
+        starts = list(clients.map(start_direct, (a, a)))
+    assert sum(s.returncode == 0 for s in starts) == 1, starts
+    apid = status('--socket', a)['pid']
+    os.kill(apid, signal.SIGKILL)
+    wait_server(apid, expected=-signal.SIGKILL)
+    assert a.is_socket() and a_lock.is_file()
+    aw = job('a-autostart', options=('--autostart', '--socket', a, *options))
+    apid = status('--socket', a, jobs=1)['pid']
+    client('--shutdown', '--socket', b).check_returncode()
+    wait_server(bpid, [bw])
+    assert not b.exists() and not (shared / 'b.sock.pid').exists()
+    assert job('a-still-live', options=('--socket', a)) == aw
+    client('--shutdown', '--socket', a).check_returncode()
+    wait_server(apid, [aw])
+    assert (a_lock.stat().st_ino, b_lock.stat().st_ino) == inodes
+
 # A scrubbed build and an interactive shell must find the same deep endpoint
 # regardless of which side created it. Canonicalize aliases of its ancestors.
 deep = Path.cwd() / ('long-' * 24)
@@ -304,7 +366,9 @@ try:
             assert not endpoint.exists() and not (fallback / 'pid').exists()
             client('--shutdown').check_returncode()
 finally:
-    if fallback.exists(): fallback.rmdir()
+    if fallback.exists():
+        (fallback / 'control.sock.lock').unlink(missing_ok=True)
+        fallback.rmdir()
 
 base = Path.cwd() / 'autostart'
 base.mkdir()
@@ -338,6 +402,7 @@ try:
         client('--shutdown').check_returncode()
 finally:
     if fallback.exists():
+        (fallback / 'control.sock.lock').unlink(missing_ok=True)
         fallback.rmdir()
 
 # FR-45: Propagate stale-image exit code 42 and exact backing-file path through

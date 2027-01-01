@@ -120,9 +120,9 @@ sockaddr_un address(const Config& cfg) {
     copy(addr.sun_path, cfg.socket);
     return addr;
 }
-struct stat private_dir(const string& path) {
+struct stat private_dir(const string& path, int fd = -1) {
     struct stat st{};
-    check(lstat(path.c_str(), &st), path);
+    check(fd < 0 ? lstat(path.c_str(), &st) : fstat(fd, &st), path);
     require(S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0700,
             path + " must be an owned private directory (0700)");
     return st;
@@ -133,8 +133,8 @@ bool same_user(int fd) {
     return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &n) == 0 && peer.uid == getuid();
 }
 
-// Each endpoint has its own private parent. Reject symlinks even when a
-// same-named directory already exists in the shared temporary directory.
+// Endpoints may share an owned private parent. Reject symlinks even when
+// a same-named directory already exists in the shared temporary directory.
 void ensure_private(const string& dir, bool create) {
     if (create && mkdir(dir.c_str(), 0700) < 0 && errno != EEXIST) check(-1, dir);
     struct stat st{};
@@ -181,6 +181,8 @@ bool connect_pool(const Config& cfg, Fd& fd) {
     return true;
 }
 
+constexpr char SocketBusy[] = "pool socket in use";
+
 struct Endpoint {
     Fd lock, listener;
     string path, pidfile;
@@ -191,26 +193,43 @@ struct Endpoint {
         if (!pidfile.empty()) unlink(pidfile.c_str());
         path.clear();
         pidfile.clear();
+        // Keep the lock inode across restarts. Unlinking it could leave a
+        // concurrent starter holding a lock on a different, unlinked inode.
         lock.reset();
     }
     void start(const Config& cfg) {
-        string dir = fs::path(cfg.socket).parent_path();
-        ensure_private(dir, true);
-        lock.reset(check(open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC), dir));
-        check(flock(lock.fd, LOCK_EX | LOCK_NB), "pool directory in use");
-        struct stat locked{};
-        check(fstat(lock.fd, &locked), "stat locked directory");
-        auto current = private_dir(dir);
-        require(locked.st_dev == current.st_dev && locked.st_ino == current.st_ino,
-                "pool directory changed during startup");
         auto addr = address(cfg);
+        const fs::path endpoint(cfg.socket);
+        const string dir = endpoint.parent_path();
+        ensure_private(dir, true);
+        Fd parent(check(open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC), dir));
+        const auto opened = private_dir(dir, parent.fd);
+        const string name = endpoint.filename().string() + ".lock";
+        const string lock_path = cfg.socket + ".lock";
+        lock.reset(check(openat(parent.fd, name.c_str(),
+                                O_CREAT | O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600), lock_path));
+        if (flock(lock.fd, LOCK_EX | LOCK_NB) < 0) {
+            if (errno == EWOULDBLOCK) throw std::runtime_error(string(SocketBusy) + ": " + cfg.socket);
+            check(-1, "lock pool socket");
+        }
+        struct stat held{};
+        check(fstat(lock.fd, &held), lock_path);
+        require(S_ISREG(held.st_mode) && held.st_uid == getuid() && held.st_nlink == 1 &&
+                (held.st_mode & 07777) == 0600 && held.st_size == 0, "invalid pool socket lock");
+        auto current = private_dir(dir);
+        require(opened.st_dev == current.st_dev && opened.st_ino == current.st_ino,
+                "pool directory changed during startup");
+        struct stat named{};
+        check(lstat(lock_path.c_str(), &named), lock_path);
+        require(held.st_dev == named.st_dev && held.st_ino == named.st_ino,
+                "pool socket lock changed during startup");
         listener.reset(check(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), "socket"));
         struct stat st{};
         bool stale = !lstat(cfg.socket.c_str(), &st);
         if (stale) {
             require(S_ISSOCK(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0600,
                     "invalid stale pool socket");
-            // The directory lock excludes other pool servers. A custom path
+            // The socket lock excludes other servers on this endpoint. A custom path
             // may also belong to an unrelated service; never displace it.
             Fd probe(check(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), "socket"));
             require(connect(probe.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0 &&
@@ -724,8 +743,8 @@ int submit(const Config& cfg, char op, const string& body) {
             try {
                 daemonize(cfg, deadline);
             } catch (const std::runtime_error& e) {
-                // A manual foreground start or an exiting stale pool can hold the directory lock.
-                if (!std::string_view(e.what()).starts_with("pool directory in use")) throw;
+                // A manual start or a draining pool may still hold this socket's lock.
+                if (!std::string_view(e.what()).starts_with(SocketBusy)) throw;
                 poll(nullptr, 0, std::min(backoff_ms, startup_ms(deadline)));
                 backoff_ms = std::min(backoff_ms * 2, 200);
                 continue;
@@ -758,7 +777,7 @@ int pool_main(int argc, char** argv) {
                              "       mcj-nos pool --status|--shutdown IMAGE\n"
                              "       pool options: [-W N] [--max-jobs N] [--idle-timeout SEC] [--job-timeout SEC] [--key-file KEY] [--inherit-cwd]\n"
                              "       use a private state directory instead of IMAGE with --exec PATH [--exec-arg ARG]...\n"
-                             "       all commands accept --socket PATH (private pool directory)\n");
+                             "       all commands accept --socket PATH (private directory; PATH.lock persists)\n");
         return argc == 3 && !std::strcmp(argv[2], "--help") ? 0 : 2;
     }
     require(getuid() == geteuid() && getgid() == getegid(), "no set-id execution");
