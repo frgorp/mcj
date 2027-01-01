@@ -33,6 +33,7 @@ inline McjObj* alloc_plain_obj_sc(const McjClassInfo* ci) {
 template <uint32_t kSc>
 inline McjObj* alloc_plain_obj_sc(const McjClassInfo* ci) {
     constexpr size_t kSlot = (kSc == 0) ? 32u : (32u + kSc * 16u);
+    static_assert(kSlot >= sizeof(McjObj), "invalid object size class");
     void* mem = mcj_tlab_alloc(kSlot, 16u);
     auto* obj = ::new (mem) McjObj(ci);
     if constexpr (kSlot > sizeof(McjObj)) {

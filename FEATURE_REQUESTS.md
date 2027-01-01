@@ -77,14 +77,16 @@
 
 ## FR-41 (P1): Optimize AOT `CustomD8` Throughput on ~1,000-JAR `final_dex` Merges (`chrome_public_apk.mergeddex.jar`)
 
-**Current status:**
-- FR-39 (`214da27`, `3833332`) eliminated the `McjMonitor`/`McjExecutorObj` futex convoy and `mmap`-backed `ZipFile`, making AOT `CustomD8` (`--gc=stw --aot-opt=all`) beat OpenJDK 23 `-XX:TieredStopAtLevel=1` on single-archive multi-thousand-entry merges (`chrome_java.dex.jar`: 1 JAR, `3,707` `.dex` entries -> `3.34 s` vs `3.70 s` JDK 23 = `1.11×`, `−47%` user CPU, `17.7×` fewer vol_cs).
-- However, on Chromium's real full-APK `final_dex` target (`chrome_public_apk__final_dex`, merging **`~1,013` separate `.dex.jar` archives** into `chrome_public_apk.mergeddex.jar` on the critical path of standalone/clean `chrome_public_apk` builds), AOT `CustomD8` (`--mcj-gc-arena=512M`) still takes **`25.1–26.3 s`** vs. **`17.8 s`** Stock JDK 23 (`TieredStopAtLevel=1`) and **`~9–10 s`** C2-warmed pooled `d8` (`1.4×` slower than cold JDK 23, `~2.6×` slower than pooled `d8`).
-- Because `final_dex` opens ~1,013 distinct `ZipFile`s and performs a huge cross-DEX global merge/dedup + large multi-DEX output write, the bottleneck likely shifts from single-ZIP contention to per-archive `mmap`/`munmap`/`madvise(MADV_WILLNEED)` overhead across 1,013 JARs, global merge GC/allocation pressure (`512M` arena pause/sweep cost on large live DEX IR), or multi-DEX writing/sorting.
+**Current status (`290c8c1` landed `−4.6 s` / `−17.1%` on `final_dex`, narrowing the gap vs. JDK 23 to `~3.6 s`):**
+- FR-39 (`214da27`, `3833332`) eliminated the `McjMonitor`/`McjExecutorObj` futex convoy and `mmap`-backed `ZipFile`, making AOT `CustomD8` (`--gc=stw --aot-opt=all`) beat OpenJDK 23 `-XX:TieredStopAtLevel=1` on single-archive multi-thousand-entry merges (`chrome_java.dex.jar`: 1 JAR, `3,707` `.dex` entries -> `3.35 s` median / `3.20 s` best vs `3.70 s` JDK 23, `−47%` user CPU, `17.7×` fewer vol_cs).
+- Profiling Chromium's `chrome_public_apk__final_dex` (`1,033` `.dex.jar` archives, `39,007` `STORED` entries -> `10` `classes*.dex`, `10/10` bit-exact SHA-256 parity) ruled out `ZipFile` `mmap`/`madvise` (`0.014 s` total) and landed (`290c8c1`): O(log N) sorted `GcLargeRange` lookup, exact leaf/`mcj_trace` skip, lazy ascending partial-slab free-list rebuild, `mcjc_new_obj_{32..128}`, pure-pointer `mcj_identity_hash_ptr`, lock-free `IdentityHashMap` pre-checks, single-word `McjExecutorObj` futexes, cached string literals + concrete self-`<clinit>` elision, removing `MADV_HUGEPAGE`, and glibc `mallopt(M_TOP_PAD, 64 MiB)` (`mprotect` `120,522 -> 50`):
+  - **`final_dex` (`512M` arena):** `26.93 s ->` **`22.33 s`** median (`21.27 s` best, **`−4.60 s` / `−17.1%`**), GC pause `2,531 -> 1,127 ms` (`2.2×`), sweep `399 -> 104 ms` (`3.8×`), `vol_cs` `277k -> 171k`.
+  - **`final_dex` (`4G` arena):** `27.06 s ->` **`21.97 s`** median (`−4.62 s` / `−17.4%`), GC pause `2,209 -> 665 ms` (`3.3×`), sweep `411 -> 83 ms` (`5.0×`), `user` CPU **`57.6 s`** vs **`77.7 s`** JDK 23 (`−26%` lower CPU).
+  - **`chrome_java.dex.jar` (`512M`):** improved `3.77 -> 3.35 s` median (`3.20 s` best), beating both baseline and JDK 23 across all rounds.
+- **Remaining gap (`21.97 s` vs. `18.35 s` JDK 23 = `~3.6 s`):** flat profile dominated by single-threaded `Distribute` (`Reference2IntOpenHashMap` L3/DRAM misses on 8-byte uncompressed refs), `McjMapImpl::put`/`get_val` (directly targeted by FR-44 Wave B's flat-table `LinkedHashMap`), and residual `sys`/`minflt` (`382k` vs `42k`, large-object `mmap`s `> 64 KiB`).
 
-**Acceptance criteria:**
-- Profile AOT `CustomD8` (`--gc=stw --aot-opt=all`) on a ~1,000-JAR multi-DEX merge (repro: Chromium `chrome_public_apk__final_dex` or a synthetic 1,000-JAR `.dex.jar` merge) vs. OpenJDK 23 `-XX:TieredStopAtLevel=1` (`wall`, `usr`, `sys`, `vol_cs`, `MCJ_GC_STATS=1`, `perf`/`strace` breakdown).
-- Eliminate the ~1,000-JAR merge regression so AOT `CustomD8` matches or beats Stock JDK 23 (`<= 17.8 s` on `chrome_public_apk__final_dex`, target `<= 12 s`), enabling 100% AOT `CustomD8` across all `1,036` Chromium DEX targets without needing an `aot_d8_max_inputs` fallback threshold.
+**Remaining acceptance criteria:**
+- Close the remaining `~3.6 s` gap so AOT `CustomD8` matches or beats Stock JDK 23 (`<= 17.8–18.3 s` on `chrome_public_apk__final_dex`, target `<= 12 s`), enabling 100% AOT `CustomD8` across all `1,036` Chromium DEX targets without needing an `aot_d8_max_inputs` fallback threshold.
 
 ---
 

@@ -2058,6 +2058,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     std::string ret_desc = parse_method_return_desc(m.descriptor);
     std::string ret_ty = llvm_type_for_desc(ret_desc);
     bool is_static = (m.access_flags & ACC_STATIC) != 0;
+    const bool is_iface = (cls.access_flags & ACC_INTERFACE) != 0;
     bool is_sync = (m.access_flags & ACC_SYNCHRONIZED) != 0;
     bool is_native = (m.access_flags & ACC_NATIVE) != 0;
     bool has_ex = !m.code.exceptions.empty();
@@ -2937,9 +2938,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
                 std::string fo;
                 if (ctx.resolve_field(o, n, dc, true, fo)) {
-                    // Per JVMS §5.5, cls is already initialized (or being initialized on this
-                    // thread) before any instance method/<init> of cls executes.
-                    if (is_static || fo != cls.name) {
+                    // Per JVMS §5.5, concrete cls is already initialized (or being initialized on
+                    // this thread) before any instance method/<init> of cls executes. Keep
+                    // <clinit> on interfaces (default methods on indirect superinterfaces/lambdas).
+                    if (is_static || is_iface || fo != cls.name) {
                         std::string cln = aot_clinit_name(fo);
                         em.decl_fn(cln, "void", "");
                         llvm_emit_call(em, "void", cln, "", lp);
@@ -2964,9 +2966,10 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 int vsp = is_wide_desc(dc) ? (sp - 2) : (sp - 1);
                 std::string fo;
                 if (ctx.resolve_field(o, n, dc, true, fo)) {
-                    // Per JVMS §5.5, cls is already initialized (or being initialized on this
-                    // thread) before any instance method/<init> of cls executes.
-                    if (is_static || fo != cls.name) {
+                    // Per JVMS §5.5, concrete cls is already initialized (or being initialized on
+                    // this thread) before any instance method/<init> of cls executes. Keep
+                    // <clinit> on interfaces (default methods on indirect superinterfaces/lambdas).
+                    if (is_static || is_iface || fo != cls.name) {
                         std::string cln = aot_clinit_name(fo);
                         em.decl_fn(cln, "void", "");
                         llvm_emit_call(em, "void", cln, "", lp);
@@ -3050,7 +3053,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
                 std::string r;
                 if (const auto* cl = lay.find_class_layout(cn)) {
-                    if (is_static || cn != cls.name) {
+                    if (is_static || is_iface || cn != cls.name) {
                         std::string cln = aot_clinit_name(cn);
                         em.decl_fn(cln, "void", "");
                         llvm_emit_call(em, "void", cln, "", lp);
