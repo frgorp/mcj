@@ -5594,10 +5594,14 @@ static void init_default_sys_props_locked() {
         std::string rel = std::string(jh) + "/release";
         if (FILE* fp = std::fopen(rel.c_str(), "r")) {
             char buf[256];
+            bool at_line_start = true;
             while (std::fgets(buf, sizeof(buf), fp)) {
+                size_t len = std::strlen(buf);
+                bool is_start = at_line_start;
+                at_line_start = (len > 0 && buf[len - 1] == '\n');
                 constexpr const char kKey[] = "JAVA_VERSION=";
-                if (std::strncmp(buf, kKey, sizeof(kKey) - 1) != 0) continue;
-                std::string_view v(buf + sizeof(kKey) - 1);
+                if (!is_start || std::strncmp(buf, kKey, sizeof(kKey) - 1) != 0) continue;
+                std::string_view v(buf + sizeof(kKey) - 1, len - (sizeof(kKey) - 1));
                 while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ' || v.back() == '\t')) {
                     v.remove_suffix(1);
                 }
@@ -5607,9 +5611,9 @@ static void init_default_sys_props_locked() {
                 }
                 if (!v.empty() && std::isdigit(static_cast<unsigned char>(v.front()))) {
                     std::string vs(v);
-                    size_t dot = vs.find('.');
+                    size_t sep = vs.find_first_of(".-+");
                     props["java.version"] = vs;
-                    props["java.specification.version"] = (dot != std::string::npos) ? vs.substr(0, dot) : vs;
+                    props["java.specification.version"] = (sep != std::string::npos) ? vs.substr(0, sep) : vs;
                 }
                 break;
             }

@@ -290,7 +290,7 @@ try:
     uns_args = ['-cp', 'ann.jar', '-processorpath', 'unsealed.jar', '-Xplugin:UnsealedPlugin', cwd / 'src/Clean.java']
     rc, out_b, err_b, _, _ = run_job(uns_args, (1, 0))
     assert rc != 0, ('unsealed plugin JAR unexpectedly succeeded', rc, out_b, err_b)
-    assert re.search(rb'seal-plugins|unsealed|plug-in not found|ServiceConfigurationError|ClassNotFoundException', err_b, re.I), err_b
+    assert re.search(rb'seal-plugins|unsealed', err_b, re.I), err_b
     assert pid == before_pid, ('worker restarted on unsealed JAR', before_pid, pid)
     rc, out_b, err_b, h, _ = run_job(clean_args, (1, 0))
     assert (rc, out_b, err_b, h) == ref_clean, 'worker unhealthy after unsealed JAR refusal'
@@ -300,9 +300,32 @@ try:
     dir_args = ['-cp', 'ann.jar', '-processorpath', 'unsealed_cls', '-Xplugin:UnsealedPlugin', cwd / 'src/Clean.java']
     rc, out_b, err_b, _, _ = run_job(dir_args, (1, 0))
     assert rc != 0, ('unsealed plugin dir unexpectedly succeeded', rc, out_b, err_b)
-    assert re.search(rb'seal-plugins|unsealed|plug-in not found|ServiceConfigurationError|ClassNotFoundException', err_b, re.I), err_b
+    assert re.search(rb'seal-plugins|unsealed', err_b, re.I), err_b
     assert pid == before_pid, ('worker restarted on unsealed dir', before_pid, pid)
     print('PASS: unsealed plugin directory refused, worker stayed alive')
+
+    # 6b. SHA-256 stat-cache invalidation on in-place overwrite (even with mtime restored)
+    import shutil
+    pp_parts = pp.split(':')
+    copy_na = cwd / 'copy_na.jar'
+    shutil.copyfile(pp_parts[1], copy_na)
+    copy_pp = ':'.join([pp_parts[0], str(copy_na), *pp_parts[2:]])
+    copy_flags = [copy_pp if x == pp else x for x in ep_flags] + [cwd / 'src/Clean.java']
+    for rep in range(2):
+        rc, out_b, err_b, h, _ = run_job(copy_flags, (1, 0))
+        assert (rc, out_b, err_b, h) == ref_clean, (f'copy sealed JAR #{rep} failed', rc, err_b)
+    orig_st = copy_na.stat()
+    orig_bytes = copy_na.read_bytes()
+    tampered = bytearray(orig_bytes)
+    tampered[-1] ^= 0xFF
+    with open(copy_na, 'r+b') as fh:
+        fh.write(tampered)
+    os.utime(copy_na, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    rc, out_b, err_b, _, _ = run_job(copy_flags, (1, 0))
+    assert rc != 0, ('tampered sealed JAR copy unexpectedly succeeded', rc, out_b, err_b)
+    assert re.search(rb'seal-plugins|unsealed', err_b, re.I), err_b
+    assert pid == before_pid, ('worker restarted on tampered JAR', before_pid, pid)
+    print('PASS: SHA-256 stat-cache invalidated on same-size/same-mtime in-place tamper')
 
     # 7. Repeated jobs: parity + idle FDs + bounded RSS/HWM
     for i in range(12):

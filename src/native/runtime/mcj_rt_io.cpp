@@ -4801,6 +4801,123 @@ static const std::vector<McjBakedJar>& baked_jars() {
     return jars;
 }
 
+// Stat-keyed SHA-256 cache for sealed plugin JARs (bounded to 256 entries).
+// Key includes both mtime and ctime (nanoseconds) so in-place writes and
+// utimensat timestamp resets invalidate; misses hash from the same fstat'd FD
+// and verify fstat is unchanged before inserting.
+namespace {
+struct BakedStatKey {
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    int64_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    int64_t ctime_sec = 0;
+    int64_t ctime_nsec = 0;
+    bool operator==(const BakedStatKey&) const = default;
+};
+struct BakedStatKeyHash {
+    size_t operator()(const BakedStatKey& k) const noexcept {
+        uint64_t h = k.dev;
+        auto mix = [&](uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(k.ino);
+        mix(static_cast<uint64_t>(k.size));
+        mix(static_cast<uint64_t>(k.mtime_sec));
+        mix(static_cast<uint64_t>(k.mtime_nsec));
+        mix(static_cast<uint64_t>(k.ctime_sec));
+        mix(static_cast<uint64_t>(k.ctime_nsec));
+        return static_cast<size_t>(h);
+    }
+};
+BakedStatKey baked_key_from_stat(const struct stat& st) noexcept {
+    return BakedStatKey{
+        static_cast<uint64_t>(st.st_dev),
+        static_cast<uint64_t>(st.st_ino),
+        static_cast<int64_t>(st.st_size),
+        static_cast<int64_t>(st.st_mtim.tv_sec),
+        static_cast<int64_t>(st.st_mtim.tv_nsec),
+        static_cast<int64_t>(st.st_ctim.tv_sec),
+        static_cast<int64_t>(st.st_ctim.tv_nsec),
+    };
+}
+std::mutex& baked_sha_mu() {
+    static std::mutex mu;
+    return mu;
+}
+std::unordered_map<BakedStatKey, std::string, BakedStatKeyHash>& baked_sha_cache() {
+    static std::unordered_map<BakedStatKey, std::string, BakedStatKeyHash> m;
+    return m;
+}
+bool baked_sha_lookup(const BakedStatKey& key, std::string& out) {
+    McjGcDeferGuard _gd;
+    std::lock_guard<std::mutex> lk(baked_sha_mu());
+    auto& c = baked_sha_cache();
+    auto it = c.find(key);
+    if (it == c.end()) return false;
+    out = it->second;
+    return true;
+}
+std::string baked_file_sha256_cached(const std::string& path, bool& is_dir_out) {
+    is_dir_out = false;
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return {};
+    if (S_ISDIR(st.st_mode)) {
+        is_dir_out = true;
+        return {};
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) return {};
+    std::string cached;
+    if (baked_sha_lookup(baked_key_from_stat(st), cached)) return cached;
+#if MCJ_HAS_OPENSSL
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return {};
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } guard{fd};
+    struct stat fst{};
+    if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0) return {};
+    BakedStatKey fkey = baked_key_from_stat(fst);
+    if (baked_sha_lookup(fkey, cached)) return cached;
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) return {};
+    unsigned char buf[65536];
+    uint64_t total = 0;
+    for (;;) {
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (EVP_DigestUpdate(ctx.get(), buf, static_cast<size_t>(n)) != 1) return {};
+            total += static_cast<uint64_t>(n);
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            return {};
+        }
+    }
+    unsigned char raw[EVP_MAX_MD_SIZE];
+    if (EVP_DigestFinal_ex(ctx.get(), raw, nullptr) != 1) return {};
+    std::string digest = mcj::sha256_hex(raw);
+    struct stat fst2{};
+    if (total == static_cast<uint64_t>(fst.st_size) &&
+        ::fstat(fd, &fst2) == 0 && S_ISREG(fst2.st_mode) && baked_key_from_stat(fst2) == fkey) {
+        constexpr size_t kMaxBakedShaEntries = 256;
+        McjGcDeferGuard _gd;
+        std::lock_guard<std::mutex> lk(baked_sha_mu());
+        auto& c = baked_sha_cache();
+        if (c.size() >= kMaxBakedShaEntries) c.clear();
+        c.emplace(fkey, digest);
+    }
+    return digest;
+#else
+    return {};
+#endif
+}
+} // namespace
+
 // Bind once on first use. Validate every URL before publishing any result,
 // including when a class of the requested name already exists in the host.
 static void resolve_baked_jars(McjUrlClassLoaderObj* loader) {
@@ -4810,14 +4927,15 @@ static void resolve_baked_jars(McjUrlClassLoaderObj* loader) {
         for (auto* elem : loader->urls->elems) {
             auto* url = dynamic_cast<McjUrlObj*>(mcj_check_null(elem));
             auto path = url ? file_uri_to_path(url->spec) : std::string{};
-            std::error_code ec;
             std::string digest;
-            if (path.starts_with('/') && path.find('\0') == std::string::npos && fs::is_regular_file(path, ec))
-                digest = mcj::file_sha256_hex(path);
-            else if (sealed_services_only() && path.starts_with('/') && path.find('\0') == std::string::npos &&
-                     fs::is_directory(path, ec)) {
+            bool is_dir = false;
+            if (path.starts_with('/') && path.find('\0') == std::string::npos)
+                digest = baked_file_sha256_cached(path, is_dir);
+            if (sealed_services_only() && is_dir) {
                 std::error_code sec;
-                if (fs::is_directory(fs::path(path) / "META-INF" / "services", sec)) {
+                fs::file_status sst = fs::symlink_status(fs::path(path) / "META-INF" / "services", sec);
+                if (sec ? (sec != std::errc::no_such_file_or_directory && sec != std::errc::not_a_directory)
+                        : fs::exists(sst)) {
                     mcj_throw_cnfe((std::string("Unsealed plugin directory: ") + url->spec +
                                     "; rebuild with --seal-plugins <jar>").c_str());
                 }
