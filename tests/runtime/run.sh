@@ -173,9 +173,48 @@ if [[ -n "$javac_bin" ]]; then
     [[ "$out" == "STRING_INLINE_GC_OK" ]] || { echo "FAIL (StringInlineGcTest jar --gc=$gc): $out"; exit 1; }
     echo "StringInlineGcTest (javac jar) AOT --gc=$gc: $out"
   done
+
+  # UnsafeVarHandleTest exercises JDK 22+ byteArrayViewVarHandle CAS UOE semantics
+  # and --jdk-home jmods (Atomic*FieldUpdater, VarHandle, Unsafe, Reflection, java.time).
+  if [[ -n "$java_major" && "$java_major" -ge 22 ]]; then
+    uvh_jdk="${JAVA_HOME:-$(cd "$(dirname "$(readlink -f "$javac_bin")")/.." && pwd)}"
+    if [[ -f "$uvh_jdk/jmods/java.base.jmod" ]]; then
+      uvh_src="$root/tests/runtime/UnsafeVarHandleTest.java"
+      uvh_cls="$t/uvh_classes"
+      uvh_jar="$t/uvh.jar"
+      mkdir -p "$uvh_cls"
+      "$javac_bin" -d "$uvh_cls" "$uvh_src"
+      if [[ -n "$java_bin" ]]; then
+        ref=$("$java_bin" \
+          --add-exports java.base/jdk.internal.misc=ALL-UNNAMED \
+          --add-exports java.base/jdk.internal.reflect=ALL-UNNAMED \
+          --add-opens java.base/java.lang=ALL-UNNAMED \
+          -cp "$uvh_cls" UnsafeVarHandleTest)
+        [[ "$ref" == "UNSAFE_VARHANDLE_OK" ]] || { echo "FAIL (UnsafeVarHandleTest JVM ref): $ref"; exit 1; }
+        echo "UnsafeVarHandleTest JVM ref: $ref"
+      fi
+      (cd "$uvh_cls" && "$jar_bin" cf "$uvh_jar" .)
+      for gc in stw none; do
+        bin="$t/UnsafeVarHandleTest_jar_${gc}"
+        "$mcj" aot --no-android --jdk-home "$uvh_jdk" --main UnsafeVarHandleTest --gc="$gc" -O1 "$uvh_jar" -o "$bin"
+        if [[ "$gc" == "stw" ]]; then
+          out=$("$bin" --mcj-gc-arena=4M)
+        else
+          out=$("$bin")
+        fi
+        [[ "$out" == "UNSAFE_VARHANDLE_OK" ]] || { echo "FAIL (UnsafeVarHandleTest jar --gc=$gc): $out"; exit 1; }
+        echo "UnsafeVarHandleTest (javac jar) AOT --gc=$gc: $out"
+      done
+    else
+      echo "UnsafeVarHandleTest: SKIP (requires JDK 22+ with jmods/java.base.jmod)"
+    fi
+  else
+    echo "UnsafeVarHandleTest: SKIP (requires JDK 22+ with jmods/java.base.jmod; active java major=${java_major:-none})"
+  fi
 else
   echo "FunctionalHooksTest: SKIP (javac not found; requires javac for invokedynamic LambdaMetafactory)"
   echo "StringInlineGcTest: SKIP (javac not found)"
+  echo "UnsafeVarHandleTest: SKIP (javac not found)"
 fi
 
 # C++ STW GC regression test: GcLargeObj landing between two arenas.
