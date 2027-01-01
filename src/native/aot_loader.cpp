@@ -1269,10 +1269,16 @@ struct LoaderState {
             {"combiner", "()Ljava/util/function/BinaryOperator;"},
             {"finisher", "()Ljava/util/function/Function;"},
             {"characteristics", "()Ljava/util/Set;"},
-            // java.util.List / Collection hooks (invoked via McjMethodInfo::invoke)
+            // java.util.List / Collection / AbstractQueue hooks (invoked via McjMethodInfo::invoke)
             {"size", "()I"},
             {"get", "(I)Ljava/lang/Object;"},
             {"add", "(ILjava/lang/Object;)V"},
+            {"offer", "(Ljava/lang/Object;)Z"},
+            {"poll", "()Ljava/lang/Object;"},
+            {"peek", "()Ljava/lang/Object;"},
+            // java.util.ListResourceBundle / java.nio.file hooks
+            {"getContents", "()[[Ljava/lang/Object;"},
+            {"accept", "(Ljava/lang/Object;)Z"},
             // java.util.concurrent.Callable hook (invoked via McjMethodInfo::invoke)
             {"call", "()Ljava/lang/Object;"},
             // java.lang.Number hooks

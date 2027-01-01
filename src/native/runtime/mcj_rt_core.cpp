@@ -4249,6 +4249,20 @@ struct ClassRegistry {
             &MCJ_CLS_java_nio_file_attribute_FileTime,
             &MCJ_CLS_java_util_ServiceLoader_Provider,
             &MCJ_CLS_java_lang_reflect_Parameter,
+            // cls_ids 607..619 defined in mcj_rt_jdk_stubs.cpp
+            &MCJ_CLS_java_lang_Module,
+            &MCJ_CLS_java_util_ResourceBundle,
+            &MCJ_CLS_java_util_ListResourceBundle,
+            &MCJ_CLS_java_util_PropertyResourceBundle,
+            &MCJ_CLS_java_util_MissingResourceException,
+            &MCJ_CLS_sun_security_util_Debug,
+            &MCJ_CLS_java_lang_module_ModuleFinder,
+            &MCJ_CLS_java_util_TimeZone,
+            &MCJ_CLS_jdk_internal_misc_VM,
+            &MCJ_CLS_jdk_internal_misc_CDS,
+            &MCJ_CLS_jdk_internal_loader_BootLoader,
+            &MCJ_CLS_java_net_InetAddress,
+            &MCJ_CLS_java_net_UnknownHostException,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }
