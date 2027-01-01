@@ -240,6 +240,33 @@ if [[ -n "$javac_bin" ]]; then
     echo "AotDevirtTest (javac jar) AOT --gc=$gc: $out"
   done
 
+  # UnwindFrameTest (JDK 17+ with jmods/java.base.jmod for AtomicIntegerFieldUpdater):
+  # exercises opt-in --aot-opt=+unwind-frames native unwind stack traces, StackWalker,
+  # synchronized/try-catch unwind, and SCC stack-limit SOE guards.
+  uw_jdk="${JAVA_HOME:-$(cd "$(dirname "$(readlink -f "$javac_bin")")/.." && pwd)}"
+  if [[ -f "$uw_jdk/jmods/java.base.jmod" ]]; then
+    uw_src="$root/tests/runtime/UnwindFrameTest.java"
+    uw_cls="$t/uw_classes"
+    uw_jar="$t/uw.jar"
+    mkdir -p "$uw_cls"
+    "$javac_bin" -d "$uw_cls" "$uw_src"
+    if [[ -n "$java_bin" ]]; then
+      ref=$("$java_bin" -cp "$uw_cls" UnwindFrameTest)
+      [[ "$ref" == "UNWIND_FRAME_OK" ]] || { echo "FAIL (UnwindFrameTest JVM ref): $ref"; exit 1; }
+      echo "UnwindFrameTest JVM ref: $ref"
+    fi
+    (cd "$uw_cls" && "$jar_bin" cf "$uw_jar" .)
+    for gc in stw none; do
+      bin="$t/UnwindFrameTest_jar_${gc}"
+      "$mcj" aot --no-android --jdk-home "$uw_jdk" --main UnwindFrameTest --aot-opt=+unwind-frames --gc="$gc" -O1 "$uw_jar" -o "$bin"
+      out=$("$bin")
+      [[ "$out" == "UNWIND_FRAME_OK" ]] || { echo "FAIL (UnwindFrameTest jar --gc=$gc): $out"; exit 1; }
+      echo "UnwindFrameTest (javac jar) AOT --gc=$gc: $out"
+    done
+  else
+    echo "UnwindFrameTest: SKIP (requires JDK 17+ with jmods/java.base.jmod)"
+  fi
+
   # UnsafeVarHandleTest exercises JDK 22+ byteArrayViewVarHandle CAS UOE semantics
   # and --jdk-home jmods (Atomic*FieldUpdater, VarHandle, Unsafe, Reflection, java.time).
   if [[ -n "$java_major" && "$java_major" -ge 22 ]]; then
@@ -283,6 +310,7 @@ else
   echo "LazyFrameTraceTest: SKIP (javac not found)"
   echo "InlineFastOpsTest: SKIP (javac not found)"
   echo "AotDevirtTest: SKIP (javac not found)"
+  echo "UnwindFrameTest: SKIP (javac not found)"
   echo "UnsafeVarHandleTest: SKIP (javac not found)"
 fi
 
