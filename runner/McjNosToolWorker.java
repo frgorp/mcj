@@ -7,10 +7,11 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.*;
-import java.util.jar.Attributes;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
+import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
 import javax.tools.*;
 import javax.tools.JavaFileObject.Kind;
 
@@ -18,10 +19,16 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static javax.tools.StandardLocation.CLASS_PATH;
 
 /**
- * Stock JDK 17 javac harness for mcj-nos pool. Checkpoint with --wait-stdin READY_FILE.
+ * Stock JDK 17 javac harness for mcj-nos pool. Checkpoint with --wait-stdin READY_FILE,
+ * or pass --aot instead of READY_FILE to run directly under pool --exec (no checkpoint).
+ * See tests/nos/test_javac_aot_pool.sh for native JDK 23 compilation and invocation.
+ * Use --cache-jars with an explicit classpath and -proc:none for the in-memory JAR path.
+ * --warm-jdk prepares the resident module filesystem and reads release 17 signatures
+ * once at direct-worker startup. Use a dedicated pool per JDK and set JAVA_HOME before
+ * starting it; change the pool key and restart when the toolchain changes.
  * Each job supplies ordinary javac arguments (including @argfiles). Use trusted
- * inputs only: processors/plugins run in this JVM. Their process cwd and environment are
- * those of the snapshot; we resolve javac paths and CLASSPATH explicitly per request.
+ * inputs only: processors/plugins run with the worker's cwd and environment; we
+ * resolve javac paths and CLASSPATH explicitly per request.
  *
  * <p>With optional adapters, prefix a job with {@code --tool javac}, {@code --tool turbine},
  * {@code --tool d8} or {@code --tool fuse-javac-d8}. See McjNosD8Bridge.java and
@@ -30,8 +37,8 @@ import static javax.tools.StandardLocation.CLASS_PATH;
  */
 public final class McjNosToolWorker {
     private static final int MAX_FRAME = 64 << 20;
-    private static final Set<String> CACHED_FLAGS = Set.of(
-            "-proc:none", "-g", "-parameters", "-nowarn", "-Werror", "-Xlint");
+    private static final Set<String> CACHED_FLAGS = Set.of(new String[]{
+            "-proc:none", "-g", "-parameters", "-nowarn", "-Werror", "-Xlint"});
     private final JavaCompiler javac = Objects.requireNonNull(ToolProvider.getSystemJavaCompiler());
     private final JarCache cache;
     private Tool turbine;
@@ -102,8 +109,9 @@ public final class McjNosToolWorker {
             if (versions.isEmpty() || versions.firstKey() > release) return base;
             var view = new Index();
             view.packages.putAll(base.packages);
-            for (Index index : versions.headMap(release, true).values()) {
-                index.packages.forEach((pkg, entries) -> {
+            for (var version : versions.entrySet()) {
+                if (version.getKey() > release) break;
+                version.getValue().packages.forEach((pkg, entries) -> {
                     var merged = new LinkedHashMap<>(view.packages.getOrDefault(pkg, Map.of()));
                     merged.putAll(entries);
                     view.packages.put(pkg, merged);
@@ -117,25 +125,30 @@ public final class McjNosToolWorker {
             var versions = new TreeMap<Integer, Index>();
             boolean multiRelease = false, implicitPath = false;
             long size = 0;
-            try (var zip = new ZipFile(path.toFile())) {
-                var entries = zip.entries();
-                while (entries.hasMoreElements()) {
-                    var item = entries.nextElement();
+            // Sequential reads handle data descriptors without keeping files open
+            // or introducing a virtual ZipFile.getInputStream edge to JarVerifier.
+            // Check the central directory too: ZipInputStream alone accepts
+            // missing/truncated archives as an empty or partial classpath.
+            try (var directory = new ZipFile(path.toFile());
+                 var zip = new ZipInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
+                int count = 0;
+                for (ZipEntry item; (item = zip.getNextEntry()) != null;) {
+                    count++;
                     if (item.isDirectory()) continue;
                     String name = item.getName();
-                    long length = item.getSize();
+                    var indexed = directory.getEntry(name);
+                    if (indexed == null) return null;
+                    long length = indexed.getSize();
                     if (length < 0 || length >= Integer.MAX_VALUE || length > limit - size) return null;
                     byte[] data = new byte[(int) length];
-                    try (var input = zip.getInputStream(item)) {
-                        if (input.readNBytes(data, 0, data.length) != data.length || input.read() != -1)
-                            throw new IOException("bad entry: " + name);
-                    }
-                    size += length;
+                    if (zip.readNBytes(data, 0, data.length) != data.length || zip.read() != -1)
+                        throw new IOException("bad entry: " + name);
+                    size += data.length;
                     if (name.equalsIgnoreCase("META-INF/MANIFEST.MF")) {
                         var attrs = new Manifest(new ByteArrayInputStream(data)).getMainAttributes();
                         // Delegate the entire search path to javac for implicit dependencies.
-                        implicitPath = attrs.containsKey(Attributes.Name.CLASS_PATH);
-                        multiRelease = Boolean.parseBoolean(attrs.getValue(Attributes.Name.MULTI_RELEASE));
+                        implicitPath = attrs.getValue("Class-Path") != null;
+                        multiRelease = Boolean.parseBoolean(attrs.getValue("Multi-Release"));
                     }
                     var entry = new Entry(data, item.getTime());
                     base.put(name, entry);
@@ -144,8 +157,12 @@ public final class McjNosToolWorker {
                         int slash = name.indexOf('/', prefix.length());
                         if (slash < 0) continue;
                         String digits = name.substring(prefix.length(), slash);
-                        if (digits.isEmpty() || digits.charAt(0) == '0' ||
-                            !digits.chars().allMatch(c -> c >= '0' && c <= '9')) continue;
+                        if (digits.isEmpty() || digits.charAt(0) < '1' || digits.charAt(0) > '9') continue;
+                        boolean decimal = true;
+                        for (int i = 1; i < digits.length(); i++) {
+                            if (digits.charAt(i) < '0' || digits.charAt(i) > '9') { decimal = false; break; }
+                        }
+                        if (!decimal) continue;
                         int version;
                         try { version = Integer.parseInt(digits); }
                         catch (NumberFormatException ignored) { continue; }
@@ -154,6 +171,7 @@ public final class McjNosToolWorker {
                             versions.computeIfAbsent(version, k -> new Index()).put(logical, entry);
                     }
                 }
+                if (count != directory.size()) return null;
             }
             if (!multiRelease) versions.clear();
             return new Archive(base, versions, Math.max(size, 1), implicitPath);
@@ -230,7 +248,7 @@ public final class McjNosToolWorker {
         }
 
         private static URI uri(Path jar, String name) {
-            try { return new URI("archive", null, jar + "!/" + name, null); }
+            try { return new URI("archive", jar + "!/" + name, null); }
             catch (URISyntaxException e) { throw new IllegalArgumentException(e); }
         }
 
@@ -554,7 +572,7 @@ public final class McjNosToolWorker {
                 else options.addAll(List.of("-classpath", pathList(cwd, cp)));
                 if (output != null) manager = new MemoryOutput(manager, output);
                 var units = files.getJavaFileObjectsFromPaths(sources);
-                var diagnostics = new PrintWriter(System.err, true, UTF_8);
+                var diagnostics = new PrintWriter(new OutputStreamWriter(System.err, UTF_8), true);
                 try {
                     return javac.getTask(diagnostics, manager, null, options, null, units).call() ? 0 : 1;
                 } finally {
@@ -568,7 +586,7 @@ public final class McjNosToolWorker {
         }
         // javac.run expands command files itself. Preserve any escaped literal '@'.
         cli.replaceAll(s -> s.startsWith("@") ? "@" + s : s);
-        return javac.run(InputStream.nullInputStream(), System.out, System.err, cli.toArray(String[]::new));
+        return javac.run(new ByteArrayInputStream(new byte[0]), System.out, System.err, cli.toArray(String[]::new));
     }
 
     private static String resolveOption(Path cwd, String name, String value) {
@@ -581,6 +599,25 @@ public final class McjNosToolWorker {
             }
             default -> pathList(cwd, value);
         };
+    }
+
+    // Avoid marker files or writes in a build action's directory. Keep jrt's
+    // default module index hot but close each job's release-specific filesystem.
+    private void warmJdk() throws IOException {
+        var source = new SimpleJavaFileObject(URI.create("mem:///Warm.java"), Kind.SOURCE) {
+            @Override public CharSequence getCharContent(boolean ignoreErrors) {
+                return "class Warm { String text; }";
+            }
+        };
+        for (boolean release : new boolean[]{false, true}) {
+            try (var files = javac.getStandardFileManager(null, null, UTF_8)) {
+                files.setLocationFromPaths(CLASS_PATH, List.of());
+                var sink = new MemoryOutput(files, new HashMap<>());
+                var opts = release ? List.of("-proc:none", "--release", "17") : List.of("-proc:none");
+                if (!javac.getTask(null, sink, null, opts, null, List.of(source)).call())
+                    throw new IOException("javac boot classpath warmup failed");
+            }
+        }
     }
 
     private void warmup(Path ready) throws IOException {
@@ -605,7 +642,9 @@ public final class McjNosToolWorker {
     private static String string(DataInputStream in) throws IOException {
         int n = in.readInt();
         if (n < 0 || n > in.available()) throw new IOException("bad string length");
-        return new String(in.readNBytes(n), UTF_8);
+        byte[] data = new byte[n];
+        in.readFully(data);
+        return new String(data, UTF_8);
     }
 
     private int fuse(Path cwd, String cp, List<String> args, JarCache jobCache) throws Exception {
@@ -690,12 +729,23 @@ public final class McjNosToolWorker {
     }
 
     private void serve(boolean cached, boolean stats) throws IOException {
-        var in = new DataInputStream(System.in);
-        var wire = new DataOutputStream(System.out);
+        var stdin = System.in;
+        var stdout = System.out;
+        var stderr = System.err;
+        try {
+            serveFrames(new DataInputStream(stdin), new DataOutputStream(stdout), cached, stats);
+        } finally {
+            System.setIn(stdin);
+            System.setOut(stdout);
+            System.setErr(stderr);
+        }
+    }
+
+    private void serveFrames(DataInputStream in, DataOutputStream wire, boolean cached, boolean stats) throws IOException {
         // Keep the stream identities stable: javac's file manager may retain a diagnostic writer.
         var out = new Capture();
         var err = new Capture();
-        System.setIn(InputStream.nullInputStream());
+        System.setIn(new ByteArrayInputStream(new byte[0]));
         System.setOut(new PrintStream(out, true, UTF_8));
         System.setErr(new PrintStream(err, true, UTF_8));
         // Network byte order; length excludes itself. Only EOF between frames is clean.
@@ -744,12 +794,17 @@ public final class McjNosToolWorker {
     }
 
     public static void main(String[] args) throws IOException {
-        boolean cached = false, stats = false;
+        boolean cached = false, stats = false, warm = false;
         long maxMb = 512;
-        String usage = "usage: McjNosToolWorker READY_FILE [--cache-jars] [--cache-max-mb N] [--cache-stats]";
+        String usage = "usage: McjNosToolWorker (READY_FILE | --aot [--warm-jdk]) "
+                + "[--cache-jars] [--cache-max-mb N] [--cache-stats]";
         if (args.length == 0) throw new IllegalArgumentException(usage);
         for (int i = 1; i < args.length; i++) {
             switch (args[i]) {
+                case "--warm-jdk" -> {
+                    if (!args[0].equals("--aot")) throw new IllegalArgumentException(usage);
+                    warm = true;
+                }
                 case "--cache-jars" -> cached = true;
                 case "--cache-stats" -> stats = true;
                 case "--cache-max-mb" -> {
@@ -760,6 +815,12 @@ public final class McjNosToolWorker {
             }
         }
         long limit = Math.multiplyExact(maxMb, 1L << 20);
+        if (args[0].equals("--aot")) {
+            var worker = new McjNosToolWorker(limit);
+            if (warm) worker.warmJdk();
+            worker.serve(cached, stats);
+            return;
+        }
         var marker = Path.of(args[0]).toAbsolutePath();
         new McjNosToolWorker(limit).warmup(marker);
         var worker = new McjNosToolWorker(limit);
