@@ -49,6 +49,7 @@ run_case ByteArrayStreamSubTest BYTE_ARRAY_STREAM_SUB_OK
 run_case ObjectOutputStreamTest OBJECT_OUTPUT_STREAM_OK
 run_case GcLargeAndLazySlabTest GC_LARGE_LAZY_SLAB_OK
 run_case TurbineStdlibTest TURBINE_STDLIB_OK
+run_case MapFastPathTest MAP_FAST_PATH_OK
 
 # TurbineStdlibJdk21Test, LinkedHashMapFlatTest, and JdkStubsTest use JDK 19–21
 # APIs (SequencedSet, StringBuilder.repeat, Duration.isPositive, MatchException,
@@ -216,6 +217,28 @@ if [[ -n "$javac_bin" ]]; then
     echo "InlineFastOpsTest (javac jar) AOT --gc=$gc: $out"
   done
 
+  # AotDevirtTest (JDK 17+ compatible): exercises widened closed-world devirt,
+  # IndyLambda method-ref devirt, leaf klass==ci, cached string literals, and
+  # lazy-frame inline clinit stack traces (requires javac -g for line check).
+  dev_src="$root/tests/runtime/AotDevirtTest.java"
+  dev_cls="$t/dev_classes"
+  dev_jar="$t/dev.jar"
+  mkdir -p "$dev_cls"
+  "$javac_bin" -g -d "$dev_cls" "$dev_src"
+  if [[ -n "$java_bin" ]]; then
+    ref=$("$java_bin" -cp "$dev_cls" AotDevirtTest)
+    [[ "$ref" == "AOT_DEVIRT_OK" ]] || { echo "FAIL (AotDevirtTest JVM ref): $ref"; exit 1; }
+    echo "AotDevirtTest JVM ref: $ref"
+  fi
+  (cd "$dev_cls" && "$jar_bin" cf "$dev_jar" .)
+  for gc in stw none; do
+    bin="$t/AotDevirtTest_jar_${gc}"
+    "$mcj" aot --no-android --main AotDevirtTest --aot-opt=+lazy-frame,+inline-fast-ops --gc="$gc" -O1 "$dev_jar" -o "$bin"
+    out=$("$bin")
+    [[ "$out" == "AOT_DEVIRT_OK" ]] || { echo "FAIL (AotDevirtTest jar --gc=$gc): $out"; exit 1; }
+    echo "AotDevirtTest (javac jar) AOT --gc=$gc: $out"
+  done
+
   # UnsafeVarHandleTest exercises JDK 22+ byteArrayViewVarHandle CAS UOE semantics
   # and --jdk-home jmods (Atomic*FieldUpdater, VarHandle, Unsafe, Reflection, java.time).
   if [[ -n "$java_major" && "$java_major" -ge 22 ]]; then
@@ -258,6 +281,7 @@ else
   echo "StringInlineGcTest: SKIP (javac not found)"
   echo "LazyFrameTraceTest: SKIP (javac not found)"
   echo "InlineFastOpsTest: SKIP (javac not found)"
+  echo "AotDevirtTest: SKIP (javac not found)"
   echo "UnsafeVarHandleTest: SKIP (javac not found)"
 fi
 
