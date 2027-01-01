@@ -3486,10 +3486,9 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     uint32_t scc_id = (unwind && !trivial_getter && !is_native) ? ctx.recursive_scc_id(m) : 0;
     bool is_reflective = unwind && !trivial_getter && !is_native && ctx.is_reflective_caller(m);
     bool stack_sensitive = unwind && !trivial_getter && !is_native && ctx.is_stack_sensitive(m);
-    bool split_target = unwind && !trivial_getter && !is_native && ctx.is_split_vdisp_target(m);
     if (safe && any_can_throw && !trivial_getter) ctx.stats.frames_elided.fetch_add(1, std::memory_order_relaxed);
     if (lazy) ctx.stats.frames_lazy.fetch_add(1, std::memory_order_relaxed);
-    if (stack_sensitive || split_target) ctx.stats.unwind_noinline.fetch_add(1, std::memory_order_relaxed);
+    if (stack_sensitive) ctx.stats.unwind_noinline.fetch_add(1, std::memory_order_relaxed);
     bool need_personality = has_frame || lazy || is_sync || has_ex;
 
     // Emit McjMethodMeta + LineNumberTable as private TU globals when has_meta
@@ -3545,7 +3544,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         }
     }
     fn_hdr << ") " << (unwind ? "local_unnamed_addr " : "") << "uwtable";
-    if (stack_sensitive || split_target) {
+    if (stack_sensitive) {
         fn_hdr << " noinline";
     }
     if (safe && !has_frame && !is_sync && !has_ex && !is_native && !need_guard) {

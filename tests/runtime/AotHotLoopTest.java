@@ -120,6 +120,7 @@ public class AotHotLoopTest {
         @Override public int hashCode() { return 31; }
         @Override public boolean equals(Object o) { return o instanceof LeafEqB; }
     }
+    static int directCyclicHash(CyclicEq c) { return c.hashCode(); }
 
     static void runSoeSuite(String tag) {
         boolean caught = false;
@@ -204,6 +205,9 @@ public class AotHotLoopTest {
         Object la = new LeafEqA(), lb = new LeafEqB();
         check(la.hashCode() == 17 && lb.hashCode() == 31, tag + "/leaf-hash");
         check(la.equals(new LeafEqA()) && !la.equals(lb), tag + "/leaf-eq");
+        CyclicEq ceDirect = new CyclicEq();
+        ceDirect.peer = la;
+        check(directCyclicHash(ceDirect) == 17, tag + "/direct-cyclic-hash");
         CyclicEq ce = new CyclicEq();
         ce.peer = ce;
         Object ceo = ce;

@@ -193,7 +193,6 @@ public:
     bool is_guarded_vdisp(size_t vi) const { return vi < guarded_vdisp_.size() && guarded_vdisp_[vi] != 0; }
     bool is_guarded_vdisp(const std::string& scope_pkg, const std::string& name, const std::string& desc) const;
     bool is_split_vdisp(size_t vi) const { return vi < split_vdisp_.size() && split_vdisp_[vi] != 0; }
-    bool is_split_vdisp_target(const ParsedMethod& method) const { return split_vdisp_targets_.contains(&method); }
     bool is_split_vdisp_target(const ParsedClass& cls, std::string_view name, std::string_view desc) const;
     bool is_split_vdisp_lambda(size_t li, size_t bi) const {
         return split_vdisp_lambdas_.contains(split_lambda_key(li, bi));

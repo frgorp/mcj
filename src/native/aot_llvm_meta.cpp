@@ -763,8 +763,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             for (size_t i = 0; i < call_params.size(); ++i) {
                 em.body() << ", " << llvm_type_for_desc(call_params[i]) << " %a" << i;
             }
-            em.body() << ") " << (!ctx.open_world ? "local_unnamed_addr " : "") << "uwtable"
-                      << (guard_sam ? " noinline" : "") << " {\nentry:\n";
+            em.body() << ") " << (!ctx.open_world ? "local_unnamed_addr " : "") << "uwtable {\nentry:\n";
             if (guard_sam) {
                 em.decl_fn("llvm.stacksave.p0", "ptr", "", false, false, true);
                 em.decl_fn("mcjc_stack_check", "void", "ptr");
@@ -772,7 +771,6 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
                 em.body() << "  " << sp_reg << " = call ptr @llvm.stacksave.p0()\n"
                           << "  call void @mcjc_stack_check(ptr " << sp_reg << ")\n";
                 ctx.stats.unwind_guards.fetch_add(1, std::memory_order_relaxed);
-                ctx.stats.unwind_noinline.fetch_add(1, std::memory_order_relaxed);
             }
 
             std::vector<std::string> raw_regs;
@@ -1101,14 +1099,19 @@ struct VdispCase {
     bool notail = false;
 };
 
+// Attach call-site `noinline` whenever `notail` is set (split-vdisp cut edges,
+// including indirect flat-vtable calls so devirtualization cannot inline the
+// target and drop `notail` into a tail-call loop) while leaving targets
+// inlineable at direct call sites outside the dispatcher.
 void emit_dispatch_tail(LlvmTuEmitter& em, const std::string& rty, const std::string& callee,
                         const std::string& args, bool notail = false) {
     const char* kind = notail ? "notail call " : "tail call ";
+    const char* attr = notail ? " noinline" : "";
     if (rty == "void") {
-        em.body() << "  " << kind << "void " << callee << "(" << args << ")\n  ret void\n";
+        em.body() << "  " << kind << "void " << callee << "(" << args << ")" << attr << "\n  ret void\n";
     } else {
         std::string rv = em.next_reg();
-        em.body() << "  " << rv << " = " << kind << rty << " " << callee << "(" << args << ")\n"
+        em.body() << "  " << rv << " = " << kind << rty << " " << callee << "(" << args << ")" << attr << "\n"
                   << "  ret " << rty << " " << rv << "\n";
     }
 }

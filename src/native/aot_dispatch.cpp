@@ -2402,18 +2402,32 @@ void AotContext::analyze_unwind_frames() {
         }
     }
 
-    // 3b. Split builtin-backed, callback-free vdisp hubs with bounded
-    // intra-SCC user fan-out (and at most a small number of lambda SAM
-    // targets, e.g. Iterable.iterator(), excluding large functional-interface
-    // hubs like accept/apply). Leaving the hub inlineable and unguarded avoids
-    // a call + stack check on every builtin fast-path hit, while marking each
-    // intra-SCC compiled user target and each lambda SAM/bridge target
-    // noinline + stack-guarded and calling it with `notail` from the hub
-    // ensures every cycle crossing the hub executes a guard with a real frame
-    // regardless of inlining. Both guarded and split hubs are removed from G'.
+    // 3b. Split callback-free, non-caller-sensitive vdisp hubs with bounded
+    // intra-SCC user fan-out (builtin-backed hubs, including wider cap for
+    // Object.hashCode/equals, plus high-fan-in/small-fan-out pure-user hubs,
+    // and at most a small number of lambda SAM targets, e.g. Iterable.iterator(),
+    // excluding large functional-interface hubs like accept/apply). Leaving the
+    // hub inlineable and unguarded avoids a call + stack check on every builtin
+    // or leaf fast-path hit, while placing stack guards on each intra-SCC
+    // compiled user target and lambda SAM/bridge target and calling them with
+    // call-site `notail call ... noinline` from the hub (including flat-vtable
+    // indirect calls, so devirtualization cannot inline them) ensures every
+    // cycle crossing the hub executes a guard with a real frame regardless of
+    // inlining — without blocking LLVM from inlining those targets at direct
+    // call sites. Both guarded and split hubs are removed from G'.
     constexpr size_t kMaxSplitOut = 128;
     constexpr size_t kMaxObjSplitOut = 512;
+    constexpr size_t kMaxUserSplitOut = 16;
+    constexpr size_t kMinUserSplitIn = 16;
     constexpr size_t kMaxSplitLambdas = 32;
+    std::vector<uint32_t> vdisp_in_deg(n_vdisp, 0);
+    for (uint32_t u = 0; u < n_methods; ++u) {
+        for (uint32_t v : adj[u]) {
+            if (v >= n_methods && v < n_methods + n_vdisp) {
+                ++vdisp_in_deg[v - n_methods];
+            }
+        }
+    }
     split_vdisp_.assign(n_vdisp, 0);
     if (!uses_proxy_) {
         std::vector<uint32_t> intra_m;
@@ -2421,7 +2435,8 @@ void AotContext::analyze_unwind_frames() {
             if (!guarded_vdisp_[vi] || cs_vdisp[vi]) continue;
             const auto& vk = vdisp_list_[vi];
             if (vk.name == "getCallerClass" && vk.desc == "()Ljava/lang/Class;") continue;
-            if (find_all_builtin_virtuals(vk.name, vk.desc).empty()) continue;
+            const bool is_builtin = !find_all_builtin_virtuals(vk.name, vk.desc).empty();
+            if (!is_builtin && vdisp_in_deg[vi] < kMinUserSplitIn) continue;
             bool has_cb = false;
             for (const auto& pd : parse_method_param_descs(vk.desc)) {
                 const char* cd = nullptr;
@@ -2436,11 +2451,13 @@ void AotContext::analyze_unwind_frames() {
                 }
             }
             const size_t n_lams = lams ? lams->size() : 0;
-            if (n_lams > kMaxSplitLambdas) continue;
-            const bool is_obj_hash_eq = vk.scope_pkg.empty() &&
+            const size_t max_lams = is_builtin ? kMaxSplitLambdas : kMaxUserSplitOut;
+            if (n_lams > max_lams) continue;
+            const bool is_obj_hash_eq = is_builtin && vk.scope_pkg.empty() &&
                 ((vk.name == "hashCode" && vk.desc == "()I") ||
                  (vk.name == "equals" && vk.desc == "(Ljava/lang/Object;)Z"));
-            const size_t max_out = is_obj_hash_eq ? kMaxObjSplitOut : kMaxSplitOut;
+            const size_t max_out = !is_builtin ? kMaxUserSplitOut
+                                 : (is_obj_hash_eq ? kMaxObjSplitOut : kMaxSplitOut);
             const uint32_t vn = n_methods + vi;
             const uint32_t sid1 = scc1[vn];
             intra_m.clear();
