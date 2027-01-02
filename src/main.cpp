@@ -13,14 +13,20 @@
 #include "native/aot_compiler.h"
 #include "native/aot_loader.h"
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -43,6 +49,10 @@ void print_usage() {
         "Options:\n"
         "  -d <dir>                   Output directory for .class files (default: .)\n"
         "  -cp, -classpath <cp>       Colon-separated classpath (.jar, .aar, .jmod, dirs, or dir/*)\n"
+        "  --super-index              Force bundled mmap classpath super-index (.mcjsidx)\n"
+        "  --no-super-index           Disable bundled classpath super-index (auto for >= 16 archives)\n"
+        "  --no-cache                 Disable all classpath disk caches (.mcjidx and .mcjsidx)\n"
+        "  --worker[=line|pool]       Run persistent stateless Java compiler worker (line or mcj-nos pool framing)\n"
         "  --android-sdk <path>       Android SDK path (auto-detected from $ANDROID_HOME)\n"
         "  --api <level>              Android API level for android.jar (default: latest)\n"
         "  --no-android               Do not auto-load android.jar (use JDK stdlib)\n"
@@ -102,17 +112,18 @@ bool compile_sources_in_memory(
     double* ms_parse_out = nullptr,
     double* ms_sema_out = nullptr,
     double* ms_emit_out = nullptr,
-    size_t* cp_count_out = nullptr) {
+    size_t* cp_count_out = nullptr,
+    const mcj::ClasspathOptions& cp_opts = {}) {
     mcj::Diagnostics diag;
 
     mcj::Timer t_cp;
     mcj::Classpath cp;
-    for (const auto& cpe : cp_entries) cp.add_classpath(cpe);
+    std::vector<std::string> full_cp = cp_entries;
     if (use_android) {
         std::string ajar = mcj::find_android_jar(android_sdk, api_level);
-        if (!ajar.empty()) cp.add_entry(ajar);
+        if (!ajar.empty()) full_cp.push_back(std::move(ajar));
     }
-    cp.add_jdk_stdlib();
+    cp.load_entries(full_cp, /*append_jdk_stdlib=*/true, cp_opts);
     if (ms_cp_out) *ms_cp_out = t_cp.elapsed_ms();
     if (cp_count_out) *cp_count_out = cp.class_count();
 
@@ -1243,6 +1254,560 @@ int run_repack_subcommand(int argc, char** argv) {
     return 0;
 }
 
+std::string format_diagnostics_string(const mcj::Diagnostics& diag) {
+    std::ostringstream oss;
+    for (const auto& d : diag.items) {
+        if (!d.file.empty()) {
+            oss << d.file;
+            if (d.line > 0) {
+                oss << ":" << d.line;
+                if (d.col > 0) oss << ":" << d.col;
+            }
+            oss << ": ";
+        }
+        oss << (d.is_warning ? "warning: " : "error: ") << d.message << "\n";
+    }
+    return oss.str();
+}
+
+std::string format_cp_stats_suffix(const mcj::Classpath& cp) {
+    std::ostringstream oss;
+    oss << cp.class_count() << " cls";
+    if (cp.worker_cache_reused()) {
+        oss << ", sidx=" << (cp.using_super_index() ? "reuse" : "mem-reuse");
+        if (cp.using_super_index()) oss << ", dec=" << cp.decoded_class_count();
+    } else if (cp.using_super_index()) {
+        oss << ", sidx=" << (cp.super_index_hit() ? "hit" : "build")
+            << ", dec=" << cp.decoded_class_count();
+    }
+    return oss.str();
+}
+
+std::string resolve_job_path(const std::string& p, const std::string& job_cwd) {
+    if (p.empty()) return p;
+    fs::path fp(p);
+    if (fp.is_relative() && !job_cwd.empty()) {
+        return (fs::path(job_cwd) / fp).lexically_normal().string();
+    }
+    return fp.lexically_normal().string();
+}
+
+bool tokenize_worker_line(const std::string& line, std::vector<std::string>& out, std::string& err) {
+    out.clear();
+    std::string cur;
+    bool in_tok = false;
+    char quote = 0;
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+        if (quote == '\'') {
+            if (c == '\'') quote = 0;
+            else cur.push_back(c);
+        } else if (quote == '"') {
+            if (c == '"') {
+                quote = 0;
+            } else if (c == '\\' && i + 1 < line.size()) {
+                char nxt = line[i + 1];
+                if (nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`') {
+                    cur.push_back(nxt);
+                    ++i;
+                } else {
+                    cur.push_back(c);
+                }
+            } else {
+                cur.push_back(c);
+            }
+        } else {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                if (in_tok) {
+                    out.push_back(std::move(cur));
+                    cur.clear();
+                    in_tok = false;
+                }
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+                in_tok = true;
+            } else if (c == '\\' && i + 1 < line.size()) {
+                cur.push_back(line[++i]);
+                in_tok = true;
+            } else {
+                cur.push_back(c);
+                in_tok = true;
+            }
+        }
+    }
+    if (quote != 0) {
+        err = "mcj --worker: unterminated quote in request line\n";
+        return false;
+    }
+    if (in_tok) out.push_back(std::move(cur));
+    return true;
+}
+
+bool expand_worker_args(const std::vector<std::string>& raw_args,
+                        const std::string& job_cwd,
+                        std::vector<std::string>& out,
+                        std::string& err) {
+    out.clear();
+    for (const auto& a : raw_args) {
+        if (!a.empty() && a[0] == '@' && a.size() > 1) {
+            std::string arg_path = resolve_job_path(a.substr(1), job_cwd);
+            std::string content;
+            if (!mcj::read_file_string(arg_path, content)) {
+                err = "mcj: failed to read argfile: " + arg_path + "\n";
+                return false;
+            }
+            std::string cur;
+            char quote = 0;
+            for (char c : content) {
+                if (quote) {
+                    if (c == quote) quote = 0;
+                    else cur.push_back(c);
+                } else if (c == '"' || c == '\'') {
+                    quote = c;
+                } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                    if (!cur.empty()) {
+                        out.push_back(std::move(cur));
+                        cur.clear();
+                    }
+                } else {
+                    cur.push_back(c);
+                }
+            }
+            if (!cur.empty()) out.push_back(std::move(cur));
+        } else {
+            out.push_back(a);
+        }
+    }
+    return true;
+}
+
+int compile_java_request(const std::vector<std::string>& raw_args,
+                         const std::string& initial_cwd,
+                         const std::unordered_map<std::string, std::string>& job_env,
+                         mcj::Classpath& persistent_cp,
+                         std::string& out_buf,
+                         std::string& err_buf) {
+    mcj::Timer total_timer;
+    out_buf.clear();
+    err_buf.clear();
+
+    struct SourceClassResetGuard {
+        mcj::Classpath& cp;
+        ~SourceClassResetGuard() { cp.clear_source_classes(); }
+    } reset_guard{persistent_cp};
+
+    std::error_code ec;
+    const std::string base_cwd = initial_cwd.empty() ? fs::current_path(ec).string() : initial_cwd;
+    std::string job_cwd = base_cwd;
+
+    // Pre-scan --cwd so @argfile paths resolve relative to it if passed in line worker mode
+    for (size_t i = 0; i + 1 < raw_args.size(); ++i) {
+        if (raw_args[i] == "--cwd") {
+            job_cwd = resolve_job_path(raw_args[i + 1], base_cwd);
+        }
+    }
+
+    std::vector<std::string> args;
+    if (!expand_worker_args(raw_args, job_cwd, args, err_buf)) {
+        return 1;
+    }
+
+    auto env_get = [&](const char* key) -> std::string {
+        auto it = job_env.find(key);
+        if (it != job_env.end()) return it->second;
+        if (const char* v = std::getenv(key)) return v;
+        return {};
+    };
+
+    std::string out_dir = ".";
+    std::string dex_out;
+    bool write_classes = true;
+    bool use_android = true;
+    bool show_stats = false;
+    int api_level = 0;
+    std::string android_sdk;
+    mcj::ClasspathOptions cp_opts;
+    std::vector<std::string> cp_entries;
+    std::vector<std::string> java_files;
+
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "-h" || a == "--help") {
+            out_buf = "mcj persistent Java worker (--worker=line | --worker=pool)\n";
+            return 0;
+        }
+        if (a == "-v" || a == "--version" || a == "-version") {
+            out_buf = "mcj 0.4.0\n";
+            return 0;
+        }
+        if (a == "--cwd" && i + 1 < args.size()) {
+            job_cwd = resolve_job_path(args[++i], base_cwd);
+        } else if (a == "-d" && i + 1 < args.size()) {
+            out_dir = args[++i];
+        } else if ((a == "-cp" || a == "-classpath" || a == "--class-path") && i + 1 < args.size()) {
+            cp_entries.push_back(args[++i]);
+        } else if (a == "--super-index") {
+            cp_opts.super_index = mcj::SuperIndexMode::FORCE;
+        } else if (a == "--no-super-index") {
+            cp_opts.super_index = mcj::SuperIndexMode::DISABLE;
+        } else if (a == "--no-cache") {
+            cp_opts.no_cache = true;
+        } else if (a == "--android-sdk" && i + 1 < args.size()) {
+            android_sdk = resolve_job_path(args[++i], job_cwd);
+        } else if (a == "--api" && i + 1 < args.size()) {
+            api_level = std::atoi(args[++i].c_str());
+        } else if (a == "--no-android") {
+            use_android = false;
+        } else if (a == "--no-java-fallback") {
+            continue;
+        } else if (a == "--dex" && i + 1 < args.size()) {
+            dex_out = args[++i];
+        } else if (a == "--dex-only" && i + 1 < args.size()) {
+            dex_out = args[++i];
+            write_classes = false;
+        } else if (a == "--stats") {
+            show_stats = true;
+        } else if (a == "-source" || a == "-target" || a == "-release" || a == "-encoding" ||
+                   a == "-sourcepath" || a == "-bootclasspath") {
+            if (i + 1 < args.size()) ++i;
+        } else if (mcj::starts_with(a, "-g") || mcj::starts_with(a, "-X") ||
+                   mcj::starts_with(a, "-J") || a == "-nowarn" || a == "-deprecation" ||
+                   a == "-parameters" || a == "-proc:none") {
+            continue;
+        } else if (a == "--native" || mcj::ends_with(a, ".kt")) {
+            err_buf = "mcj --worker: only Java -> .class/.dex compilation is supported in persistent worker mode\n";
+            return 2;
+        } else if (mcj::ends_with(a, ".java")) {
+            java_files.push_back(resolve_job_path(a, job_cwd));
+        } else {
+            std::string candidate = resolve_job_path(a, job_cwd);
+            if (fs::is_directory(candidate, ec)) {
+                for (const auto& entry : fs::recursive_directory_iterator(candidate, ec)) {
+                    if (!entry.is_regular_file(ec)) continue;
+                    std::string p = entry.path().string();
+                    if (mcj::ends_with(p, ".java")) java_files.push_back(std::move(p));
+                }
+            } else {
+                err_buf = "mcj: unknown option or input: " + a + "\n";
+                return 1;
+            }
+        }
+    }
+
+    if (java_files.empty()) {
+        err_buf = "mcj: no source files specified\n";
+        return 1;
+    }
+
+    out_dir = resolve_job_path(out_dir, job_cwd);
+    if (!dex_out.empty()) dex_out = resolve_job_path(dex_out, job_cwd);
+
+    cp_opts.base_dir = job_cwd;
+    if (auto it = job_env.find("MCJ_CACHE_DIR"); it != job_env.end() && !it->second.empty()) {
+        cp_opts.cache_dir = resolve_job_path(it->second, job_cwd);
+    }
+    if (auto it = job_env.find("JAVA_HOME"); it != job_env.end() && !it->second.empty()) {
+        cp_opts.java_home = resolve_job_path(it->second, job_cwd);
+    }
+
+    std::vector<std::string> full_cp = cp_entries;
+    if (use_android) {
+        if (android_sdk.empty()) {
+            std::string ah = env_get("ANDROID_HOME");
+            if (ah.empty()) ah = env_get("ANDROID_SDK_ROOT");
+            android_sdk = ah.empty() ? mcj::detect_android_sdk() : resolve_job_path(ah, job_cwd);
+        }
+        std::string ajar = mcj::find_android_jar(android_sdk, api_level);
+        if (!ajar.empty()) full_cp.push_back(std::move(ajar));
+    }
+
+    mcj::Diagnostics diag;
+
+    // 1. Validate/reuse persistent Classpath
+    mcj::Timer t_cp;
+    persistent_cp.prepare_for_request(full_cp, /*append_jdk_stdlib=*/true, cp_opts);
+    double ms_cp = t_cp.elapsed_ms();
+
+    // 2. Parse Java sources in parallel
+    mcj::Timer t_parse;
+    size_t total_files = java_files.size();
+    std::vector<std::unique_ptr<mcj::CompilationUnit>> units(total_files);
+    std::vector<mcj::Diagnostics> per_file_diag(total_files);
+    mcj::parallel_for(total_files, [&](size_t i) {
+        std::string src;
+        if (!mcj::read_file_string(java_files[i], src)) {
+            per_file_diag[i].error(java_files[i], 0, 0, "failed to read source file");
+            return;
+        }
+        units[i] = mcj::parse_java(java_files[i], src, per_file_diag[i]);
+    });
+    for (auto& d : per_file_diag) {
+        for (auto& item : d.items) diag.items.push_back(std::move(item));
+    }
+    if (diag.has_errors()) {
+        err_buf = format_diagnostics_string(diag);
+        return 1;
+    }
+    double ms_parse = t_parse.elapsed_ms();
+
+    // 3. Semantic analysis & lowering
+    mcj::Timer t_sema;
+    std::vector<std::unique_ptr<mcj::ClassDecl>> extra_classes;
+    std::vector<std::pair<std::string, mcj::ClassDecl*>> all_classes;
+    if (!mcj::analyze_java(units, persistent_cp, extra_classes, all_classes, diag)) {
+        err_buf = format_diagnostics_string(diag);
+        return 1;
+    }
+    double ms_sema = t_sema.elapsed_ms();
+
+    // 4. Emit .class bytecode in parallel
+    mcj::Timer t_emit;
+    std::vector<mcj::EmittedClass> emitted(all_classes.size());
+    std::vector<mcj::Diagnostics> emit_diags(all_classes.size());
+    mcj::parallel_for(all_classes.size(), [&](size_t i) {
+        mcj::emit_class_file(*all_classes[i].second, all_classes[i].first, persistent_cp, emitted[i], emit_diags[i]);
+    });
+    for (auto& d : emit_diags) {
+        for (auto& item : d.items) diag.items.push_back(std::move(item));
+    }
+    if (diag.has_errors()) {
+        err_buf = format_diagnostics_string(diag);
+        return 1;
+    }
+
+    if (write_classes) {
+        std::vector<uint8_t> write_ok(emitted.size(), 1);
+        mcj::parallel_for(emitted.size(), [&](size_t i) {
+            std::string path = out_dir + "/" + emitted[i].internal_name + ".class";
+            if (!mcj::write_file_bytes(path, emitted[i].bytes)) {
+                write_ok[i] = 0;
+            }
+        });
+        for (size_t i = 0; i < emitted.size(); ++i) {
+            if (!write_ok[i]) {
+                err_buf = "mcj: failed to write class output: " + out_dir + "/" +
+                          emitted[i].internal_name + ".class\n";
+                return 1;
+            }
+        }
+    }
+    double ms_emit = t_emit.elapsed_ms();
+
+    // 5. Optional DEX output
+    double ms_dex = 0.0;
+    if (!dex_out.empty()) {
+        mcj::Timer t_dex;
+        std::vector<std::vector<uint8_t>> bufs;
+        bufs.reserve(emitted.size());
+        for (const auto& ec_item : emitted) bufs.push_back(ec_item.bytes);
+        std::vector<uint8_t> dex_bytes;
+        if (!mcj::compile_classes_to_dex(bufs, dex_bytes) || !mcj::write_file_bytes(dex_out, dex_bytes)) {
+            err_buf = "mcj: failed to write DEX output: " + dex_out + "\n";
+            return 1;
+        }
+        ms_dex = t_dex.elapsed_ms();
+    }
+
+    if (!diag.items.empty()) {
+        err_buf += format_diagnostics_string(diag);
+    }
+    if (show_stats) {
+        std::ostringstream oss;
+        oss << "[mcj] compiled " << total_files << " file(s) -> " << emitted.size()
+            << " class(es) in " << total_timer.elapsed_ms() << " ms "
+            << "(cp=" << ms_cp << "ms [" << format_cp_stats_suffix(persistent_cp) << "], "
+            << "parse=" << ms_parse << "ms, sema=" << ms_sema << "ms, emit=" << ms_emit << "ms";
+        if (!dex_out.empty()) oss << ", dex=" << ms_dex << "ms";
+        oss << ")\n";
+        err_buf += oss.str();
+    }
+    return 0;
+}
+
+bool read_exact_fd(int fd, uint8_t* dst, size_t n, bool& eof_at_start) {
+    eof_at_start = false;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = ::read(fd, dst + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) {
+            if (got == 0) eof_at_start = true;
+            return false;
+        }
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool write_all_fd(int fd, const void* data, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = ::write(fd, p + sent, n - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        sent += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+inline uint32_t read_u32_be(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+inline void append_u32_be(std::string& dst, uint32_t v) {
+    char b[4] = {
+        static_cast<char>((v >> 24) & 0xFFU),
+        static_cast<char>((v >> 16) & 0xFFU),
+        static_cast<char>((v >> 8) & 0xFFU),
+        static_cast<char>(v & 0xFFU),
+    };
+    dst.append(b, 4);
+}
+
+// Persistent worker speaking the mcj-nos pool --exec big-endian length-prefixed framing:
+//   req  = field(field(cwd) + u32(env_count) + field("K=V")... + nul_terminated_argv_payload)
+//   resp = field(u32(exit_code 0..255) + field(stdout) + stderr)
+int run_pool_worker() {
+    constexpr size_t kMaxFrame = 64U << 20;
+    std::signal(SIGPIPE, SIG_IGN);
+    mcj::Classpath persistent_cp;
+
+    for (;;) {
+        uint8_t len_hdr[4];
+        bool eof_clean = false;
+        if (!read_exact_fd(STDIN_FILENO, len_hdr, 4, eof_clean)) {
+            return eof_clean ? 0 : 1;
+        }
+        uint32_t frame_len = read_u32_be(len_hdr);
+        if (frame_len > kMaxFrame) return 1;
+
+        std::vector<uint8_t> frame(frame_len);
+        bool body_eof = false;
+        if (frame_len > 0 && !read_exact_fd(STDIN_FILENO, frame.data(), frame_len, body_eof)) {
+            return 1;
+        }
+
+        size_t pos = 0;
+        auto take_u32 = [&](uint32_t& out) -> bool {
+            if (pos + 4 > frame.size()) return false;
+            out = read_u32_be(frame.data() + pos);
+            pos += 4;
+            return true;
+        };
+        auto take_field = [&](std::string& out) -> bool {
+            uint32_t n = 0;
+            if (!take_u32(n) || n > frame.size() - pos) return false;
+            out.assign(reinterpret_cast<const char*>(frame.data() + pos), n);
+            pos += n;
+            return true;
+        };
+
+        std::string job_cwd;
+        uint32_t env_count = 0;
+        std::unordered_map<std::string, std::string> job_env;
+        bool parse_ok = take_field(job_cwd) && take_u32(env_count);
+        for (uint32_t i = 0; parse_ok && i < env_count; ++i) {
+            std::string kv;
+            if (!take_field(kv)) {
+                parse_ok = false;
+                break;
+            }
+            auto eq = kv.find('=');
+            if (eq != std::string::npos && eq > 0) {
+                job_env[kv.substr(0, eq)] = kv.substr(eq + 1);
+            }
+        }
+
+        std::string out_buf;
+        std::string err_buf;
+        int rc = 2;
+        if (!parse_ok) {
+            err_buf = "mcj --worker=pool: malformed request frame\n";
+        } else {
+            std::string payload(reinterpret_cast<const char*>(frame.data() + pos), frame.size() - pos);
+            std::vector<std::string> raw_args;
+            if (payload.find('\0') != std::string::npos) {
+                size_t p = 0;
+                while (p < payload.size()) {
+                    size_t nul = payload.find('\0', p);
+                    if (nul == std::string::npos) {
+                        raw_args.push_back(payload.substr(p));
+                        break;
+                    }
+                    raw_args.push_back(payload.substr(p, nul - p));
+                    p = nul + 1;
+                }
+            } else if (!mcj::trim(payload).empty()) {
+                if (!tokenize_worker_line(payload, raw_args, err_buf)) {
+                    raw_args.clear();
+                }
+            }
+            if (err_buf.empty()) {
+                rc = compile_java_request(raw_args, job_cwd, job_env, persistent_cp, out_buf, err_buf);
+            }
+        }
+
+        uint32_t wire_rc = static_cast<uint32_t>(std::clamp(rc, 0, 255));
+        if (8U + out_buf.size() + err_buf.size() > kMaxFrame) {
+            size_t cap = kMaxFrame - 8U;
+            if (out_buf.size() > cap) {
+                out_buf.resize(cap);
+                err_buf.clear();
+            } else {
+                err_buf.resize(cap - out_buf.size());
+            }
+        }
+        std::string reply;
+        reply.reserve(12U + out_buf.size() + err_buf.size());
+        append_u32_be(reply, static_cast<uint32_t>(8U + out_buf.size() + err_buf.size()));
+        append_u32_be(reply, wire_rc);
+        append_u32_be(reply, static_cast<uint32_t>(out_buf.size()));
+        reply.append(out_buf);
+        reply.append(err_buf);
+        if (!write_all_fd(STDOUT_FILENO, reply.data(), reply.size())) {
+            return 1;
+        }
+    }
+}
+
+// Standalone stdin/stdout line worker:
+//   req  = one command line per line (shell quotes & @argfiles supported)
+//   resp = "RESULT <rc> <out_len> <err_len>\n<out_bytes><err_bytes>"
+int run_line_worker() {
+    std::signal(SIGPIPE, SIG_IGN);
+    mcj::Classpath persistent_cp;
+    std::unordered_map<std::string, std::string> empty_env;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (mcj::trim(line).empty()) continue;
+
+        std::vector<std::string> raw_args;
+        std::string out_buf;
+        std::string err_buf;
+        int rc = 2;
+        if (tokenize_worker_line(line, raw_args, err_buf)) {
+            rc = compile_java_request(raw_args, {}, empty_env, persistent_cp, out_buf, err_buf);
+        }
+        std::cout << "RESULT " << rc << " " << out_buf.size() << " " << err_buf.size() << "\n";
+        if (!out_buf.empty()) std::cout.write(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
+        if (!err_buf.empty()) std::cout.write(err_buf.data(), static_cast<std::streamsize>(err_buf.size()));
+        std::cout.flush();
+        if (!std::cout.good()) return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1259,6 +1824,24 @@ int main(int argc, char** argv) {
     if (sub == "lint") return run_lint_subcommand(argc, argv);
     if (sub == "repack") return run_repack_subcommand(argc, argv);
     if (sub == "aot") return run_aot_subcommand(argc, argv);
+    if (sub == "--worker" || sub == "--worker=line") {
+        if (argc != 2) {
+            std::cerr << "mcj: --worker takes no additional positional arguments\n";
+            return 2;
+        }
+        return run_line_worker();
+    }
+    if (sub == "--worker=pool") {
+        if (argc != 2) {
+            std::cerr << "mcj: --worker=pool takes no additional positional arguments\n";
+            return 2;
+        }
+        return run_pool_worker();
+    }
+    if (mcj::starts_with(sub, "--worker=")) {
+        std::cerr << "mcj: unknown worker mode: " << sub << " (expected --worker=line or --worker=pool)\n";
+        return 2;
+    }
 
     // Expand @argfiles
     std::vector<std::string> args = expand_cli_args(argc, argv, 1);
@@ -1287,7 +1870,8 @@ int main(int argc, char** argv) {
     const char* njf_env = std::getenv("MCJ_NO_JAVA_FALLBACK");
     bool no_java_fallback = (njf_env && std::string(njf_env) == "1");
     int api_level = 0;
-    std::string android_sdk = mcj::detect_android_sdk();
+    std::string android_sdk;
+    mcj::ClasspathOptions cp_opts;
     std::vector<std::string> cp_entries;
     std::vector<std::string> java_files;
     std::vector<std::string> kt_files;
@@ -1312,6 +1896,9 @@ int main(int argc, char** argv) {
         else if (a == "--api" && i + 1 < args.size()) { api_level = std::atoi(args[++i].c_str()); }
         else if (a == "--no-android") { use_android = false; }
         else if (a == "--no-java-fallback") { no_java_fallback = true; }
+        else if (a == "--super-index") { cp_opts.super_index = mcj::SuperIndexMode::FORCE; }
+        else if (a == "--no-super-index") { cp_opts.super_index = mcj::SuperIndexMode::DISABLE; }
+        else if (a == "--no-cache") { cp_opts.no_cache = true; }
         else if (a == "--dex" && i + 1 < args.size()) { dex_out = args[++i]; }
         else if (a == "--dex-only" && i + 1 < args.size()) { dex_out = args[++i]; write_classes = false; }
         else if (a == "--native" && i + 1 < args.size()) { native_out = args[++i]; }
@@ -1404,6 +1991,7 @@ int main(int argc, char** argv) {
             dir_guard.path = kt_out_dir;
         }
         std::string stdlib_jar;
+        if (use_android && android_sdk.empty()) android_sdk = mcj::detect_android_sdk();
         if (!run_k2_cli(kt_files, java_files, cp_entries, {}, use_android, android_sdk, api_level, kt_out_dir, &stdlib_jar)) {
             return 1;
         }
@@ -1411,7 +1999,8 @@ int main(int argc, char** argv) {
         if (!java_files.empty()) {
             std::vector<std::string> java_cp = cp_entries;
             java_cp.push_back(kt_out_dir);
-            if (!compile_sources_in_memory(java_files, java_cp, use_android, android_sdk, api_level, java_emitted)) {
+            if (!compile_sources_in_memory(java_files, java_cp, use_android, android_sdk, api_level, java_emitted,
+                                           nullptr, nullptr, nullptr, nullptr, nullptr, cp_opts)) {
                 return 1;
             }
             if (write_classes && !use_temp_kt_dir) {
@@ -1483,15 +2072,16 @@ int main(int argc, char** argv) {
 
     mcj::Diagnostics diag;
 
-    // 1. Load Classpath (parallel + binary .mcjidx cache!)
+    // 1. Load Classpath (bundled mmap .mcjsidx super-index or parallel .mcjidx cache)
     mcj::Timer t_cp;
     mcj::Classpath cp;
-    for (const auto& cpe : cp_entries) cp.add_classpath(cpe);
+    std::vector<std::string> full_cp = cp_entries;
     if (use_android) {
+        if (android_sdk.empty()) android_sdk = mcj::detect_android_sdk();
         std::string ajar = mcj::find_android_jar(android_sdk, api_level);
-        if (!ajar.empty()) cp.add_entry(ajar);
+        if (!ajar.empty()) full_cp.push_back(std::move(ajar));
     }
-    cp.add_jdk_stdlib();
+    cp.load_entries(full_cp, /*append_jdk_stdlib=*/true, cp_opts);
     double ms_cp = t_cp.elapsed_ms();
 
     // 2. Read & Parse all Java files in parallel natively in C++!
@@ -1634,7 +2224,7 @@ int main(int argc, char** argv) {
     if (show_stats) {
         std::cerr << "[mcj] compiled " << total_files << " file(s) -> " << emitted.size()
                   << " class(es) in " << total_timer.elapsed_ms() << " ms "
-                  << "(cp=" << ms_cp << "ms [" << cp.class_count() << " cls], "
+                  << "(cp=" << ms_cp << "ms [" << format_cp_stats_suffix(cp) << "], "
                   << "parse=" << ms_parse << "ms, sema=" << ms_sema << "ms, emit=" << ms_emit << "ms";
         if (!dex_out.empty()) std::cerr << ", dex=" << ms_dex << "ms";
         if (!native_out.empty()) std::cerr << ", aot=" << ms_aot << "ms";
