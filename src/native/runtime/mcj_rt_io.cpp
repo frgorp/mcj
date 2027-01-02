@@ -2001,8 +2001,61 @@ McjObj* rt_File_list(McjObj* self) {
     if (!fs::is_directory(p, ec)) return nullptr;
     std::vector<std::string> names;
     for (const auto& e : fs::directory_iterator(p, ec)) names.push_back(e.path().filename().string());
+    if (ec) return nullptr;
     auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_String, static_cast<int32_t>(names.size()));
+    McjGcKeep _ka(arr);
     for (size_t i = 0; i < names.size(); ++i) arr->elems[i] = mcj_str_from_utf8(names[i]);
+    return arr;
+}
+static bool invoke_filename_filter(McjObj* filter, McjObj* dir, McjObj* name) {
+    mcj_check_null(filter);
+    for (const McjClassInfo* ci = filter->klass; ci; ci = ci->super_class) {
+        for (uint32_t i = 0; i < ci->method_count; ++i) {
+            const auto& m = ci->methods[i];
+            if (m.invoke && !(m.flags & (MCJ_ACC_STATIC | MCJ_ACC_PRIVATE)) &&
+                std::strcmp(m.name, "accept") == 0 &&
+                std::strcmp(m.desc, "(Ljava/io/File;Ljava/lang/String;)Z") == 0) {
+                McjSlot args[2]{};
+                args[0].r = dir;
+                args[1].r = name;
+                return m.invoke(filter, args, 2).i != 0;
+            }
+        }
+    }
+    if (filter->klass && filter->klass->hooks && filter->klass->hooks->j_compare &&
+        mcj_instanceof(filter, &MCJ_CLS_java_io_FilenameFilter) &&
+        !mcj_instanceof(filter, &MCJ_CLS_java_util_Comparator)) {
+        return filter->klass->hooks->j_compare(filter, dir, name) != 0;
+    }
+    mcj_throw_uoe("FilenameFilter.accept(File, String) not retained by AOT");
+}
+int32_t rt_FilenameFilter_accept(McjObj* self, McjObj* dir, McjObj* name) {
+    return invoke_filename_filter(self, dir, name) ? 1 : 0;
+}
+McjObj* rt_File_list_FF(McjObj* self, McjObj* filter) {
+    auto* dir = static_cast<McjFileObj*>(mcj_check_null(self));
+    if (!filter) return rt_File_list(dir);
+    McjGcKeep _kd(dir);
+    McjGcKeep _kf(filter);
+    std::string p = dir->path;
+    std::error_code ec;
+    if (!fs::is_directory(p, ec)) return nullptr;
+    std::vector<std::string> names;
+    fs::directory_iterator it(p, ec);
+    if (ec) return nullptr;
+    for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        names.push_back(it->path().filename().string());
+    }
+    std::vector<std::string> kept;
+    kept.reserve(names.size());
+    for (const auto& nm : names) {
+        McjObj* s = mcj_str_from_utf8(nm);
+        McjGcKeep _ks(s);
+        if (invoke_filename_filter(filter, dir, s)) kept.push_back(nm);
+    }
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_String, static_cast<int32_t>(kept.size()));
+    McjGcKeep _ka(arr);
+    for (size_t i = 0; i < kept.size(); ++i) arr->elems[i] = mcj_str_from_utf8(kept[i]);
     return arr;
 }
 McjObj* rt_File_listFiles(McjObj* self) {
@@ -2011,8 +2064,36 @@ McjObj* rt_File_listFiles(McjObj* self) {
     if (!fs::is_directory(p, ec)) return nullptr;
     std::vector<std::string> paths;
     for (const auto& e : fs::directory_iterator(p, ec)) paths.push_back(e.path().string());
+    if (ec) return nullptr;
     auto* arr = mcj_new_obj_array(&MCJ_CLS_java_io_File, static_cast<int32_t>(paths.size()));
+    McjGcKeep _ka(arr);
     for (size_t i = 0; i < paths.size(); ++i) arr->elems[i] = mcj_alloc<McjFileObj>(paths[i]);
+    return arr;
+}
+McjObj* rt_File_listFiles_FF(McjObj* self, McjObj* filter) {
+    auto* dir = static_cast<McjFileObj*>(mcj_check_null(self));
+    if (!filter) return rt_File_listFiles(dir);
+    McjGcKeep _kd(dir);
+    McjGcKeep _kf(filter);
+    std::string p = dir->path;
+    std::error_code ec;
+    if (!fs::is_directory(p, ec)) return nullptr;
+    std::vector<std::pair<std::string, std::string>> entries;
+    fs::directory_iterator it(p, ec);
+    if (ec) return nullptr;
+    for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        entries.emplace_back(it->path().filename().string(), it->path().string());
+    }
+    std::vector<std::string> kept;
+    kept.reserve(entries.size());
+    for (const auto& [nm, full] : entries) {
+        McjObj* s = mcj_str_from_utf8(nm);
+        McjGcKeep _ks(s);
+        if (invoke_filename_filter(filter, dir, s)) kept.push_back(full);
+    }
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_io_File, static_cast<int32_t>(kept.size()));
+    McjGcKeep _ka(arr);
+    for (size_t i = 0; i < kept.size(); ++i) arr->elems[i] = mcj_alloc<McjFileObj>(kept[i]);
     return arr;
 }
 #ifdef _WIN32

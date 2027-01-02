@@ -577,6 +577,9 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_KEY_PAIR = 663,
     MCJ_CID_KEY_PAIR_GENERATOR = 664,
     MCJ_CID_EXECUTOR = 665,
+    MCJ_CID_RUNNABLE_FUTURE = 666,
+    MCJ_CID_FUTURE_TASK = 667,
+    MCJ_CID_FILENAME_FILTER = 668,
 
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
@@ -624,7 +627,8 @@ enum McjBaseKind : int32_t {
     MCJ_BASE_ATOMIC_REF = 23,
     MCJ_BASE_REENTRANT_LOCK = 24,
     MCJ_BASE_EXECUTOR = 25,
-    MCJ_BASE_COUNT = 26,
+    MCJ_BASE_FUTURE_TASK = 26,
+    MCJ_BASE_COUNT = 27,
 };
 
 struct McjObjHooks {
@@ -1694,6 +1698,9 @@ extern const McjClassInfo MCJ_CLS_java_security_SecureRandom;
 extern const McjClassInfo MCJ_CLS_java_security_KeyPair;
 extern const McjClassInfo MCJ_CLS_java_security_KeyPairGenerator;
 extern const McjClassInfo MCJ_CLS_java_util_concurrent_Executor;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_RunnableFuture;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_FutureTask;
+extern const McjClassInfo MCJ_CLS_java_io_FilenameFilter;
 extern const McjClassInfo MCJ_CLS_java_nio_charset_Charset;
 extern const McjClassInfo MCJ_CLS_java_nio_charset_StandardCharsets;
 extern const McjClassInfo MCJ_CLS_java_nio_ByteOrder;
@@ -3606,6 +3613,18 @@ struct McjExecutorObj : McjObj {
     void mcj_trace(McjGcVisitor& v) override;
 };
 
+// Inheritable FutureTask base (pimpl keeps <mutex>/<condition_variable> out of mcj_rt.h;
+// intentionally NOT McjGcTrivialPayload so ~McjFutureTaskObj frees impl on sweep).
+struct McjFutureTaskImpl;
+struct McjFutureTaskObj : McjObj {
+    McjFutureTaskImpl* impl = nullptr;
+    explicit McjFutureTaskObj(const McjClassInfo* k = &MCJ_CLS_java_util_concurrent_FutureTask);
+    ~McjFutureTaskObj() override;
+    void j_run() override;
+    McjString* j_toString() override;
+    void mcj_trace(McjGcVisitor& v) override;
+};
+
 #if MCJ_GC_MODE != 0
 template <> struct McjGcTrivialPayload<McjMapEntryObj> : std::true_type {};
 template <> struct McjGcTrivialPayload<McjThreadLocalObj> : std::true_type {};
@@ -3616,6 +3635,7 @@ static_assert(alignof(McjThreadLocalObj) == 8 && (sizeof(McjThreadLocalObj) & 7u
 static_assert(alignof(McjAtomicRefObj) == 8 && (sizeof(McjAtomicRefObj) & 7u) == 0);
 static_assert(alignof(McjReentrantLockObj) == 8 && (sizeof(McjReentrantLockObj) & 7u) == 0);
 static_assert(alignof(McjExecutorObj) == 8 && (sizeof(McjExecutorObj) & 7u) == 0);
+static_assert(alignof(McjFutureTaskObj) == 8 && (sizeof(McjFutureTaskObj) & 7u) == 0);
 
 #ifdef MCJ_PLUGIN_HOST
 // Subclasses need a real native URLClassLoader prefix, including GC tracing.

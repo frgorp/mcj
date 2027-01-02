@@ -2182,8 +2182,17 @@ int32_t rt_ExecutorService_isTerminated(McjObj* self) {
     return ex->impl->terminated ? 1 : 0;
 }
 
+static int64_t clamp_wait_nanos(int64_t nanos) noexcept {
+    if (nanos <= 0) return 0;
+    // Cap at 1 year to prevent steady_clock::now() + LLONG_MAX signed overflow.
+    constexpr int64_t kMaxWaitNs = int64_t(1000) * 1000 * 1000 * 60 * 60 * 24 * 365;
+    return nanos > kMaxWaitNs ? kMaxWaitNs : nanos;
+}
+
 McjObj* rt_Future_get(McjObj* self) {
-    auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
+    McjObj* obj = mcj_check_null(self);
+    if (auto* ft = dynamic_cast<McjFutureTaskObj*>(obj)) return rt_FutureTask_get(ft);
+    auto* f = static_cast<McjFutureObj*>(obj);
     McjGcKeep _kf(f);
     if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
     uint8_t st = f->state.load(std::memory_order_acquire);
@@ -2259,12 +2268,63 @@ McjObj* rt_Future_get(McjObj* self) {
     if (f->exception) throw_execution_exception(f->exception);
     return f->result;
 }
+McjObj* rt_Future_get_JTU(McjObj* self, int64_t timeout, McjObj* unit) {
+    McjObj* obj = mcj_check_null(self);
+    if (auto* ft = dynamic_cast<McjFutureTaskObj*>(obj)) return rt_FutureTask_get_JTU(ft, timeout, unit);
+    mcj_check_null(unit);
+    auto* f = static_cast<McjFutureObj*>(obj);
+    McjGcKeep _kf(f);
+    uint8_t st = f->state.load(std::memory_order_acquire);
+    if (st < 2) {
+        if (mcj_rt_internal::thread_check_and_clear_interrupt()) mcj_throw_interrupted();
+        int64_t nanos = clamp_wait_nanos(timeunit_to_nanos_raw(unit, timeout));
+        std::unique_lock<std::mutex> lk(f->mu);
+        st = f->state.load(std::memory_order_acquire);
+        if (st < 2) {
+            if (nanos == 0) {
+                lk.unlock();
+                mcj_throw(mcj_new_TimeoutException());
+            }
+            f->waiters.fetch_add(1, std::memory_order_seq_cst);
+            mcj_rt_internal::thread_set_waiting_cv(&f->cv);
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(nanos);
+            f->cv.wait_until(lk, deadline, [&]() {
+                return f->state.load(std::memory_order_seq_cst) >= 2 ||
+                       mcj_rt_internal::thread_is_interrupted();
+            });
+            mcj_rt_internal::thread_set_waiting_cv(nullptr);
+            f->waiters.fetch_sub(1, std::memory_order_release);
+            if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+                lk.unlock();
+                mcj_throw_interrupted();
+            }
+            st = f->state.load(std::memory_order_acquire);
+            if (st < 2) {
+                lk.unlock();
+                mcj_throw(mcj_new_TimeoutException());
+            }
+        }
+    }
+    if (st == 3) mcj_throw(mcj_new_CancellationException());
+    if (f->exception) throw_execution_exception(f->exception);
+    return f->result;
+}
 int32_t rt_Future_isDone(McjObj* self) {
-    auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
+    McjObj* obj = mcj_check_null(self);
+    if (auto* ft = dynamic_cast<McjFutureTaskObj*>(obj)) return rt_FutureTask_isDone(ft);
+    auto* f = static_cast<McjFutureObj*>(obj);
     return f->state.load(std::memory_order_acquire) >= 2 ? 1 : 0;
 }
-int32_t rt_Future_cancel(McjObj* self, int32_t /*may_interrupt*/) {
-    auto* f = static_cast<McjFutureObj*>(mcj_check_null(self));
+int32_t rt_Future_isCancelled(McjObj* self) {
+    McjObj* obj = mcj_check_null(self);
+    if (auto* ft = dynamic_cast<McjFutureTaskObj*>(obj)) return rt_FutureTask_isCancelled(ft);
+    auto* f = static_cast<McjFutureObj*>(obj);
+    return f->state.load(std::memory_order_acquire) == 3 ? 1 : 0;
+}
+int32_t rt_Future_cancel(McjObj* self, int32_t may_interrupt) {
+    McjObj* obj = mcj_check_null(self);
+    if (auto* ft = dynamic_cast<McjFutureTaskObj*>(obj)) return rt_FutureTask_cancel(ft, may_interrupt);
+    auto* f = static_cast<McjFutureObj*>(obj);
     uint8_t exp = 0;
     if (f->state.compare_exchange_strong(exp, 3, std::memory_order_seq_cst)) {
         if (f->waiters.load(std::memory_order_seq_cst) > 0) {
@@ -2274,6 +2334,388 @@ int32_t rt_Future_cancel(McjObj* self, int32_t /*may_interrupt*/) {
         return 1;
     }
     return 0;
+}
+
+// java.util.concurrent.FutureTask
+namespace {
+enum FtState : int32_t {
+    FT_NEW = 0,
+    FT_COMPLETING = 1,
+    FT_NORMAL = 2,
+    FT_EXCEPTIONAL = 3,
+    FT_CANCELLED = 4,
+    FT_INTERRUPTING = 5,
+    FT_INTERRUPTED = 6,
+};
+} // namespace
+
+struct McjFutureTaskImpl {
+    std::mutex mu;
+    std::condition_variable cv;
+    int32_t state = FT_NEW;
+    McjObj* callable = nullptr;
+    McjObj* outcome = nullptr;
+    McjObj* exception = nullptr;
+    McjObj* runner = nullptr;
+};
+
+McjFutureTaskObj::McjFutureTaskObj(const McjClassInfo* k)
+    : McjObj(k), impl(new McjFutureTaskImpl()) {}
+
+McjFutureTaskObj::~McjFutureTaskObj() {
+    delete impl;
+    impl = nullptr;
+}
+
+void McjFutureTaskObj::j_run() {
+    if (klass && klass->hooks && klass->hooks->j_run) {
+        klass->hooks->j_run(this);
+        return;
+    }
+    rt_FutureTask_run(this);
+}
+
+McjString* McjFutureTaskObj::j_toString() {
+    if (klass && klass->hooks && klass->hooks->j_toString) {
+        return static_cast<McjString*>(klass->hooks->j_toString(this));
+    }
+    return static_cast<McjString*>(rt_FutureTask_toString(this));
+}
+
+void McjFutureTaskObj::mcj_trace(McjGcVisitor& v) {
+    if (!impl) return;
+    if (impl->callable) v.visit(impl->callable);
+    if (impl->outcome) v.visit(impl->outcome);
+    if (impl->exception) v.visit(impl->exception);
+    if (impl->runner) v.visit(impl->runner);
+}
+
+namespace {
+static void invoke_future_task_done(McjFutureTaskObj* ft) {
+    for (const McjClassInfo* ci = ft->klass; ci; ci = ci->super_class) {
+        for (uint32_t i = 0; i < ci->method_count; ++i) {
+            const auto& m = ci->methods[i];
+            if (m.invoke && !(m.flags & (MCJ_ACC_STATIC | MCJ_ACC_PRIVATE)) &&
+                std::strcmp(m.name, "done") == 0 && std::strcmp(m.desc, "()V") == 0) {
+                m.invoke(ft, nullptr, 0);
+                return;
+            }
+        }
+    }
+}
+
+struct FtClearCallableGuard {
+    McjFutureTaskObj* ft;
+    ~FtClearCallableGuard() {
+        std::lock_guard<std::mutex> lk(ft->impl->mu);
+        ft->impl->callable = nullptr;
+    }
+};
+
+struct FtRunnerGuard {
+    McjFutureTaskObj* ft;
+    int32_t* out_state = nullptr;
+    bool released = false;
+    void release() {
+        if (released) return;
+        released = true;
+        std::unique_lock<std::mutex> lk(ft->impl->mu);
+        ft->impl->runner = nullptr;
+        ft->impl->cv.wait(lk, [&]() { return ft->impl->state != FT_INTERRUPTING; });
+        if (out_state) *out_state = ft->impl->state;
+    }
+    ~FtRunnerGuard() { release(); }
+};
+
+static void finish_future_task(McjFutureTaskObj* ft) {
+    McjGcKeep _kft(ft);
+    FtClearCallableGuard _ccg{ft};
+    invoke_future_task_done(ft);
+}
+
+static McjObj* ft_report(int32_t st, McjObj* outcome, McjObj* exception) {
+    if (st == FT_NORMAL) return outcome;
+    if (st >= FT_CANCELLED) mcj_throw(mcj_new_CancellationException());
+    throw_execution_exception(exception);
+}
+
+static McjObj* ft_await_and_get(McjFutureTaskObj* ft, bool timed, int64_t nanos) {
+    McjGcKeep _kft(ft);
+    McjFutureTaskImpl* imp = ft->impl;
+    int32_t st = FT_NEW;
+    McjObj* out = nullptr;
+    McjObj* ex = nullptr;
+    {
+        std::unique_lock<std::mutex> lk(imp->mu);
+        if (imp->state <= FT_COMPLETING) {
+            if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+                lk.unlock();
+                mcj_throw_interrupted();
+            }
+            if (!timed) {
+                mcj_rt_internal::thread_set_waiting_cv(&imp->cv);
+                imp->cv.wait(lk, [&]() {
+                    return imp->state > FT_COMPLETING || mcj_rt_internal::thread_is_interrupted();
+                });
+                mcj_rt_internal::thread_set_waiting_cv(nullptr);
+            } else {
+                int64_t clamped = clamp_wait_nanos(nanos);
+                if (clamped == 0) {
+                    lk.unlock();
+                    mcj_throw(mcj_new_TimeoutException());
+                }
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(clamped);
+                mcj_rt_internal::thread_set_waiting_cv(&imp->cv);
+                imp->cv.wait_until(lk, deadline, [&]() {
+                    return imp->state > FT_COMPLETING || mcj_rt_internal::thread_is_interrupted();
+                });
+                mcj_rt_internal::thread_set_waiting_cv(nullptr);
+            }
+            if (mcj_rt_internal::thread_check_and_clear_interrupt()) {
+                lk.unlock();
+                mcj_throw_interrupted();
+            }
+            if (imp->state <= FT_COMPLETING) {
+                lk.unlock();
+                mcj_throw(mcj_new_TimeoutException());
+            }
+        }
+        st = imp->state;
+        out = imp->outcome;
+        ex = imp->exception;
+    }
+    return ft_report(st, out, ex);
+}
+} // namespace
+
+McjObj* mcj_new_FutureTask() {
+    return mcj_alloc<McjFutureTaskObj>(&MCJ_CLS_java_util_concurrent_FutureTask);
+}
+
+void rt_FutureTask_init_C(McjObj* self, McjObj* callable) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    if (!callable) mcj_throw_npe();
+    std::lock_guard<std::mutex> lk(ft->impl->mu);
+    ft->impl->callable = callable;
+    ft->impl->outcome = nullptr;
+    ft->impl->exception = nullptr;
+    ft->impl->runner = nullptr;
+    ft->impl->state = FT_NEW;
+}
+
+void rt_FutureTask_init_RO(McjObj* self, McjObj* runnable, McjObj* result) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    if (!runnable) mcj_throw_npe();
+    McjGcKeep _kft(ft);
+    McjGcKeep _kr(runnable);
+    McjGcKeep _kres(result);
+    McjObj* c = mcj_alloc<McjRunnableCallableObj>(runnable, result);
+    std::lock_guard<std::mutex> lk(ft->impl->mu);
+    ft->impl->callable = c;
+    ft->impl->outcome = nullptr;
+    ft->impl->exception = nullptr;
+    ft->impl->runner = nullptr;
+    ft->impl->state = FT_NEW;
+}
+
+void rt_FutureTask_set(McjObj* self, McjObj* v) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    McjGcKeep _kft(ft);
+    McjGcKeep _kv(v);
+    bool finished = false;
+    {
+        std::lock_guard<std::mutex> lk(ft->impl->mu);
+        if (ft->impl->state == FT_NEW) {
+            ft->impl->outcome = v;
+            ft->impl->state = FT_NORMAL;
+            ft->impl->cv.notify_all();
+            finished = true;
+        }
+    }
+    if (finished) finish_future_task(ft);
+}
+
+void rt_FutureTask_setException(McjObj* self, McjObj* t) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    McjGcKeep _kft(ft);
+    McjGcKeep _kt(t);
+    bool finished = false;
+    {
+        std::lock_guard<std::mutex> lk(ft->impl->mu);
+        if (ft->impl->state == FT_NEW) {
+            ft->impl->exception = t;
+            ft->impl->state = FT_EXCEPTIONAL;
+            ft->impl->cv.notify_all();
+            finished = true;
+        }
+    }
+    if (finished) finish_future_task(ft);
+}
+
+void rt_FutureTask_done(McjObj* self) {
+    mcj_check_null(self);
+}
+
+void rt_FutureTask_run(McjObj* self) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    McjGcKeep _kft(ft);
+    McjObj* cur = rt_Thread_currentThread();
+    McjGcKeep _kcur(cur);
+    McjObj* c = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(ft->impl->mu);
+        if (ft->impl->state != FT_NEW || ft->impl->runner != nullptr) return;
+        ft->impl->runner = cur;
+        c = ft->impl->callable;
+    }
+    FtRunnerGuard _rg{ft};
+    if (!c) return;
+    McjGcKeep _kc(c);
+    McjObj* res = nullptr;
+    McjObj* err = nullptr;
+    bool ran = false;
+    try {
+        res = invoke_callable(c);
+        ran = true;
+    } catch (McjObj* e) {
+        err = e;
+    }
+    if (ran) {
+        McjGcKeep _kres(res);
+        rt_FutureTask_set(ft, res);
+    } else if (err) {
+        McjGcKeep _kerr(err);
+        rt_FutureTask_setException(ft, err);
+    }
+}
+
+int32_t rt_FutureTask_runAndReset(McjObj* self) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    McjGcKeep _kft(ft);
+    McjObj* cur = rt_Thread_currentThread();
+    McjGcKeep _kcur(cur);
+    McjObj* c = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(ft->impl->mu);
+        if (ft->impl->state != FT_NEW || ft->impl->runner != nullptr) return 0;
+        ft->impl->runner = cur;
+        c = ft->impl->callable;
+    }
+    int32_t end_state = FT_NEW;
+    bool ran = false;
+    {
+        FtRunnerGuard _rg{ft, &end_state};
+        if (c) {
+            McjGcKeep _kc(c);
+            McjObj* err = nullptr;
+            try {
+                (void)invoke_callable(c);
+                ran = true;
+            } catch (McjObj* e) {
+                err = e;
+            }
+            if (err) {
+                McjGcKeep _kerr(err);
+                rt_FutureTask_setException(ft, err);
+            }
+        }
+    }
+    return (ran && end_state == FT_NEW) ? 1 : 0;
+}
+
+int32_t rt_FutureTask_cancel(McjObj* self, int32_t may_interrupt) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    McjGcKeep _kft(ft);
+    McjObj* runner = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(ft->impl->mu);
+        if (ft->impl->state != FT_NEW) return 0;
+        if (may_interrupt) {
+            ft->impl->state = FT_INTERRUPTING;
+            runner = ft->impl->runner;
+        } else {
+            ft->impl->state = FT_CANCELLED;
+            ft->impl->cv.notify_all();
+        }
+    }
+    if (may_interrupt) {
+        McjGcKeep _krun(runner);
+        try {
+            if (runner) rt_Thread_interrupt(runner);
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(ft->impl->mu);
+                ft->impl->state = FT_INTERRUPTED;
+                ft->impl->cv.notify_all();
+            }
+            finish_future_task(ft);
+            throw;
+        }
+        {
+            std::lock_guard<std::mutex> lk(ft->impl->mu);
+            ft->impl->state = FT_INTERRUPTED;
+            ft->impl->cv.notify_all();
+        }
+    }
+    finish_future_task(ft);
+    return 1;
+}
+
+int32_t rt_FutureTask_isCancelled(McjObj* self) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(ft->impl->mu);
+    return ft->impl->state >= FT_CANCELLED ? 1 : 0;
+}
+
+int32_t rt_FutureTask_isDone(McjObj* self) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    std::lock_guard<std::mutex> lk(ft->impl->mu);
+    return ft->impl->state != FT_NEW ? 1 : 0;
+}
+
+McjObj* rt_FutureTask_get(McjObj* self) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    return ft_await_and_get(ft, false, 0);
+}
+
+McjObj* rt_FutureTask_get_JTU(McjObj* self, int64_t timeout, McjObj* unit) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    mcj_check_null(unit);
+    return ft_await_and_get(ft, true, timeunit_to_nanos_raw(unit, timeout));
+}
+
+McjObj* rt_FutureTask_toString(McjObj* self) {
+    auto* ft = static_cast<McjFutureTaskObj*>(mcj_check_null(self));
+    int32_t st = FT_NEW;
+    McjObj* ex = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(ft->impl->mu);
+        st = ft->impl->state;
+        ex = ft->impl->exception;
+    }
+    McjGcKeep _kft(ft);
+    McjGcKeep _kex(ex);
+    char hex[32];
+    std::snprintf(hex, sizeof(hex), "@%x", static_cast<uint32_t>(rt_System_identityHashCode(ft)));
+    std::string out(ft->klass && ft->klass->dot_name ? ft->klass->dot_name : "java.util.concurrent.FutureTask");
+    out += hex;
+    if (st == FT_NORMAL) {
+        out += "[Completed normally]";
+    } else if (st == FT_EXCEPTIONAL) {
+        out += "[Completed exceptionally: ";
+        if (ex) {
+            if (McjString* es = ex->j_toString()) out += es->to_utf8();
+            else out += "null";
+        } else {
+            out += "null";
+        }
+        out += "]";
+    } else if (st >= FT_CANCELLED) {
+        out += "[Cancelled]";
+    } else {
+        out += "[Not completed]";
+    }
+    return mcj_str_from_utf8(out);
 }
 
 // ===========================================================================

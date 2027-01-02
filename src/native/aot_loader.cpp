@@ -1532,6 +1532,9 @@ struct LoaderState {
             {"initialValue", "()Ljava/lang/Object;"},
             {"newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;"},
             {"rejectedExecution", "(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V"},
+            {"done", "()V"},
+            // java.io.FilenameFilter hook
+            {"accept", "(Ljava/io/File;Ljava/lang/String;)Z"},
             // java.lang.Number hooks
             {"intValue", "()I"},
             {"longValue", "()J"},

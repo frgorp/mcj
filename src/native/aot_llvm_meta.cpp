@@ -508,6 +508,17 @@ void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const Ll
             hook_slots[HK_BI_ACCEPT] = "@" + fn;
         }
     }
+    if (hook_slots[HK_COMPARE].empty() && ctx.class_has_superiface(c->name, "java/io/FilenameFilter") &&
+        !ctx.class_has_superiface(c->name, "java/util/Comparator") &&
+        ctx.has_defining_class_for_sig("accept", "(Ljava/io/File;Ljava/lang/String;)Z")) {
+        const ParsedClass* impl =
+            ctx.resolve_virtual_impl(c->name, c->name, "accept", "(Ljava/io/File;Ljava/lang/String;)Z");
+        if (impl && ctx.is_sig_compiled(impl, "accept", "(Ljava/io/File;Ljava/lang/String;)Z")) {
+            std::string fn = aot_fn_name(impl->name, "accept", "(Ljava/io/File;Ljava/lang/String;)Z");
+            em.decl_fn(fn, "i32", "ptr, ptr, ptr");
+            hook_slots[HK_COMPARE] = "@" + fn;
+        }
+    }
     for (const auto& pa : kPrimAdapters) {
         if (!hook_slots[pa.slot].empty()) continue; // boxed override wins
         if (!ctx.has_defining_class_for_sig(pa.jname, pa.jdesc)) continue;
@@ -908,6 +919,12 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
                                      "(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V");
                 !f.empty()) {
                 lslots[HK_BI_ACCEPT] = "@" + f;
+            }
+        }
+        if (lslots[HK_COMPARE].empty() && lam_has_superiface("java/io/FilenameFilter") &&
+            !lam_has_superiface("java/util/Comparator")) {
+            if (auto f = lam_hook_fn("accept", "(Ljava/io/File;Ljava/lang/String;)Z"); !f.empty()) {
+                lslots[HK_COMPARE] = "@" + f;
             }
         }
         for (const auto& pa : kPrimAdapters) {

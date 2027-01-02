@@ -1470,7 +1470,10 @@ void rt_File_deleteOnExit(McjObj* self);
 int32_t rt_File_renameTo(McjObj* self, McjObj* dest);
 int32_t rt_File_createNewFile(McjObj* self);
 McjObj* rt_File_list(McjObj* self);
+McjObj* rt_File_list_FF(McjObj* self, McjObj* filter);
 McjObj* rt_File_listFiles(McjObj* self);
+McjObj* rt_File_listFiles_FF(McjObj* self, McjObj* filter);
+int32_t rt_FilenameFilter_accept(McjObj* self, McjObj* dir, McjObj* name);
 int32_t rt_File_canRead(McjObj* self);
 int32_t rt_File_canWrite(McjObj* self);
 int32_t rt_File_canExecute(McjObj* self);
@@ -1737,8 +1740,24 @@ int32_t rt_ExecutorService_awaitTermination(McjObj* self, int64_t timeout, McjOb
 int32_t rt_ExecutorService_isShutdown(McjObj* self);
 int32_t rt_ExecutorService_isTerminated(McjObj* self);
 McjObj* rt_Future_get(McjObj* self);
+McjObj* rt_Future_get_JTU(McjObj* self, int64_t timeout, McjObj* unit);
 int32_t rt_Future_isDone(McjObj* self);
+int32_t rt_Future_isCancelled(McjObj* self);
 int32_t rt_Future_cancel(McjObj* self, int32_t may_interrupt);
+McjObj* mcj_new_FutureTask();
+void rt_FutureTask_init_C(McjObj* self, McjObj* callable);
+void rt_FutureTask_init_RO(McjObj* self, McjObj* runnable, McjObj* result);
+void rt_FutureTask_run(McjObj* self);
+int32_t rt_FutureTask_runAndReset(McjObj* self);
+int32_t rt_FutureTask_cancel(McjObj* self, int32_t may_interrupt);
+int32_t rt_FutureTask_isCancelled(McjObj* self);
+int32_t rt_FutureTask_isDone(McjObj* self);
+McjObj* rt_FutureTask_get(McjObj* self);
+McjObj* rt_FutureTask_get_JTU(McjObj* self, int64_t timeout, McjObj* unit);
+void rt_FutureTask_set(McjObj* self, McjObj* v);
+void rt_FutureTask_setException(McjObj* self, McjObj* t);
+void rt_FutureTask_done(McjObj* self);
+McjObj* rt_FutureTask_toString(McjObj* self);
 
 // ===========================================================================
 // 9. java.math.* (BigInteger, BigDecimal) & java.util.zip.*

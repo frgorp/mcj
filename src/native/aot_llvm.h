@@ -41,7 +41,8 @@ enum McjBaseKindId : int32_t {
     MCJ_BK_ATOMIC_REF              = 23, // McjAtomicRefObj
     MCJ_BK_REENTRANT_LOCK          = 24, // McjReentrantLockObj
     MCJ_BK_EXECUTOR                = 25, // McjExecutorObj
-    MCJ_BK_COUNT                   = 26,
+    MCJ_BK_FUTURE_TASK             = 26, // McjFutureTaskObj
+    MCJ_BK_COUNT                   = 27,
 };
 
 // Target ABI struct sizes & offsets parsed from cached mcj_rt_layout_probe.cpp LLVM IR.
@@ -276,7 +277,7 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
                                      const std::string& res_desc,
                                      const std::string& unwind_lpad);
 
-// Parse mcj_rt_layout_info[44] from clang++ -S -emit-llvm output of mcj_rt_layout_probe.cpp.
+// Parse mcj_rt_layout_info[45] from clang++ -S -emit-llvm output of mcj_rt_layout_probe.cpp.
 bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, std::string& err_out);
 
 // Top-level pure LLVM IR unit emitters

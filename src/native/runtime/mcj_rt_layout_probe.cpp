@@ -35,6 +35,7 @@ static_assert(alignof(McjRefObj) <= 16);
 static_assert(alignof(McjByteArrayIS) <= 16);
 static_assert(alignof(McjByteArrayOS) <= 16);
 static_assert(alignof(McjExecutorObj) <= 16);
+static_assert(alignof(McjFutureTaskObj) <= 16);
 static_assert(offsetof(McjByteArrayIS, buf) == sizeof(McjInputStream));
 static_assert(offsetof(McjByteArrayIS, pos) == offsetof(McjByteArrayIS, buf) + sizeof(McjByteArray*));
 static_assert(offsetof(McjByteArrayIS, mark_pos) == offsetof(McjByteArrayIS, pos) + sizeof(int32_t));
@@ -68,7 +69,7 @@ static_assert(offsetof(McjArrayStorage<int32_t>, count) == 8);
 static_assert(offsetof(McjArrayStorage<McjObj*>, ptr) == 0);
 static_assert(offsetof(McjArrayStorage<McjObj*>, count) == 8);
 
-extern "C" const uint32_t mcj_rt_layout_info[44] = {
+extern "C" const uint32_t mcj_rt_layout_info[45] = {
     ru8(sizeof(McjObj)),                  // [0]  MCJ_BASE_OBJ
     ru8(sizeof(McjThrowable)),            // [1]  MCJ_BASE_THROWABLE
     ru8(sizeof(McjEnumBase)),             // [2]  MCJ_BASE_ENUM
@@ -117,6 +118,7 @@ extern "C" const uint32_t mcj_rt_layout_info[44] = {
     static_cast<uint32_t>(offsetof(McjArrayBase, length)),    // [41]
     static_cast<uint32_t>(offsetof(McjObjArray, elems)),      // [42] elems.ptr (elems.count is +8)
     static_cast<uint32_t>(offsetof(McjObj, monitor_bits)),    // [43]
+    ru8(sizeof(McjFutureTaskObj)),                            // [44] MCJ_BASE_FUTURE_TASK
 };
 
 #pragma GCC diagnostic pop

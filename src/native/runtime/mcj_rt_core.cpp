@@ -5860,6 +5860,11 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_SecureRandom, MCJ_CID_SECURE_RANDOM,
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_KeyPair, MCJ_CID_KEY_PAIR, "java/security/KeyPair", "java.security.KeyPair", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_KeyPairGenerator, MCJ_CID_KEY_PAIR_GENERATOR, "java/security/KeyPairGenerator", "java.security.KeyPairGenerator", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Executor, MCJ_CID_EXECUTOR, "java/util/concurrent/Executor", "java.util.concurrent.Executor", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfRunnableFuture[] = { &MCJ_CLS_java_lang_Runnable, &MCJ_CLS_java_util_concurrent_Future };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_RunnableFuture, MCJ_CID_RUNNABLE_FUTURE, "java/util/concurrent/RunnableFuture", "java.util.concurrent.RunnableFuture", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfRunnableFuture, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfFutureTask[] = { &MCJ_CLS_java_util_concurrent_RunnableFuture, &MCJ_CLS_java_lang_Runnable, &MCJ_CLS_java_util_concurrent_Future };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_FutureTask, MCJ_CID_FUTURE_TASK, "java/util/concurrent/FutureTask", "java.util.concurrent.FutureTask", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfFutureTask, 3, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjFutureTaskObj), nullptr, mcj_new_FutureTask);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_FilenameFilter, MCJ_CID_FILENAME_FILTER, "java/io/FilenameFilter", "java.io.FilenameFilter", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 #undef MCJ_DEF_EX
 
 #undef MCJ_DEFINE_CLASS_INFO
@@ -6178,6 +6183,10 @@ struct ClassRegistry {
             &MCJ_CLS_java_security_KeyPair,
             &MCJ_CLS_java_security_KeyPairGenerator,
             &MCJ_CLS_java_util_concurrent_Executor,
+            // cls_ids 666..668
+            &MCJ_CLS_java_util_concurrent_RunnableFuture,
+            &MCJ_CLS_java_util_concurrent_FutureTask,
+            &MCJ_CLS_java_io_FilenameFilter,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }
