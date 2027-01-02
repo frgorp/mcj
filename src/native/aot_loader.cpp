@@ -168,6 +168,27 @@ bool match_keep_pattern(std::string_view raw_pattern, std::string_view internal_
     return match_pattern_impl(pat, 0, internal_cls, 0);
 }
 
+std::unordered_set<std::string> build_keep_anno_set(const std::vector<std::string>& raw_list) {
+    std::unordered_set<std::string> out;
+    out.reserve(raw_list.size());
+    for (const auto& item : raw_list) {
+        std::string norm = normalize_annotation_desc(item);
+        if (!norm.empty()) out.insert(std::move(norm));
+    }
+    return out;
+}
+
+bool has_keep_annotation(const std::vector<ParsedAnnotation>& annos,
+                         const std::unordered_set<std::string>& keep_descs) {
+    if (keep_descs.empty()) return false;
+    for (const auto& a : annos) {
+        if ((a.visibility == 0 || a.visibility == 1) && keep_descs.count(a.type_desc) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string extract_class_from_cp_class(std::string_view s) {
     if (s.empty()) return {};
     if (s[0] != '[') return std::string(s);
@@ -1247,6 +1268,25 @@ struct LoaderState {
                 if (match_keep_pattern(pat, loaded_classes[i].cls.name)) mark(loaded_classes[i].cls.name);
             }
         }
+        const auto keep_anno_descs = build_keep_anno_set(opts.keep_annotations);
+        if (!keep_anno_descs.empty()) {
+            const size_t cur_n = loaded_classes.size();
+            for (size_t i = 0; i < cur_n; ++i) {
+                const auto& c = loaded_classes[i].cls;
+                bool matched = has_keep_annotation(c.annotations, keep_anno_descs);
+                if (!matched) {
+                    for (const auto& f : c.fields) {
+                        if (has_keep_annotation(f.annotations, keep_anno_descs)) { matched = true; break; }
+                    }
+                }
+                if (!matched) {
+                    for (const auto& m : c.methods) {
+                        if (has_keep_annotation(m.annotations, keep_anno_descs)) { matched = true; break; }
+                    }
+                }
+                if (matched) mark(c.name);
+            }
+        }
         if (jmod_index && !opts.keep_patterns.empty()) {
             const auto& bclasses = builtin_hierarchy().classes;
             std::vector<std::string> matched;
@@ -1398,11 +1438,12 @@ struct LoaderState {
 
     // Method-level Rapid Type Analysis (when shake_methods == true).
     // Uses dense integer node/signature IDs, memoized ancestor sets, inverted
-    // instantiated/dispatch indexes, 128-bit runtime-hook masks, and default-method
+    // instantiated/dispatch indexes, 256-bit runtime-hook masks, and default-method
     // existence flags to stay near-linear even on 6,500+-class JARs like d8.jar/r8.jar.
     void tree_shake_methods_rta(bool keep_all_non_jmod = false) {
         const BuiltinHierarchy& builtins = builtin_hierarchy();
         const bool track_callers = (jmod_index != nullptr && extra.jmod_native_callers_out != nullptr);
+        const auto keep_anno_descs = build_keep_anno_set(opts.keep_annotations);
 
         static constexpr uint32_t kInvalidId = 0xFFFFFFFFU;
         static constexpr std::pair<const char*, const char*> kRuntimeHooks[] = {
@@ -1548,16 +1589,16 @@ struct LoaderState {
             {"read", "(Ljava/nio/CharBuffer;)I"},
         };
         static constexpr size_t kNumHooks = sizeof(kRuntimeHooks) / sizeof(kRuntimeHooks[0]);
-        static_assert(kNumHooks <= 128, "HookBits supports up to 128 hooks");
+        static constexpr size_t kMaxHooks = 256;
+        static constexpr size_t kHookWords = kMaxHooks / 64;
+        static_assert(kNumHooks <= kMaxHooks, "HookBits supports up to 256 hooks");
 
         struct HookBits {
-            uint64_t w0 = 0;
-            uint64_t w1 = 0;
-            void set(size_t b) {
-                if (b < 64) w0 |= (uint64_t(1) << b);
-                else w1 |= (uint64_t(1) << (b - 64));
+            uint64_t w[kHookWords] = {};
+            void set(size_t b) { w[b >> 6] |= (uint64_t(1) << (b & 63)); }
+            void or_with(const HookBits& o) {
+                for (size_t i = 0; i < kHookWords; ++i) w[i] |= o.w[i];
             }
-            void or_with(const HookBits& o) { w0 |= o.w0; w1 |= o.w1; }
         };
 
         struct SvPair {
@@ -2231,12 +2272,18 @@ struct LoaderState {
 
             bool has_reflective_member_anno = false;
             for (const auto& f : pc->fields) {
+                bool keep_f = false;
                 for (const auto& a : f.annotations) {
                     if (a.visibility == 1) {
                         for_each_anno_class(a, mark_class);
                         if (!is_jmod_cls && is_reflective_runtime_anno(a)) has_reflective_member_anno = true;
                     }
+                    if (!keep_f && (a.visibility == 0 || a.visibility == 1) &&
+                        keep_anno_descs.count(a.type_desc) != 0) {
+                        keep_f = true;
+                    }
                 }
+                if (keep_f) for_each_desc_class(f.descriptor, mark_class);
                 if (!is_jmod_cls &&
                     (f.access_flags & (ACC_STATIC | ACC_FINAL)) == (ACC_STATIC | ACC_FINAL) &&
                     f.const_value.kind == ConstValue::STRING &&
@@ -2252,6 +2299,7 @@ struct LoaderState {
             bool is_anno_type = (pc->access_flags & ACC_ANNOTATION) != 0;
             for (const auto& m : pc->methods) {
                 bool keep_m = false;
+                bool keep_m_explicit = false;
                 for (const auto& a : m.annotations) {
                     if (a.visibility == 1) {
                         for_each_anno_class(a, mark_class);
@@ -2260,13 +2308,26 @@ struct LoaderState {
                             has_reflective_member_anno = true;
                         }
                     }
+                    if ((a.visibility == 0 || a.visibility == 1) &&
+                        keep_anno_descs.count(a.type_desc) != 0) {
+                        keep_m = true;
+                        keep_m_explicit = true;
+                    }
                 }
                 if (is_anno_type && m.has_annotation_default) {
                     for_each_anno_value_class(m.annotation_default, mark_class);
                 }
                 if (keep_m) {
-                    mark_method_id(cid, find_sig(m.name, m.descriptor));
-                    if (m.name == "<init>" && !(pc->access_flags & (ACC_ABSTRACT | ACC_INTERFACE))) {
+                    uint32_t msid = find_sig(m.name, m.descriptor);
+                    if (!(keep_m_explicit && (m.access_flags & ACC_ABSTRACT))) {
+                        mark_method_id(cid, msid);
+                    }
+                    if (keep_m_explicit && m.name != "<init>" &&
+                        !(m.access_flags & (ACC_STATIC | ACC_PRIVATE | ACC_FINAL))) {
+                        mark_virtual_dispatch_id(cid, msid);
+                    }
+                    if ((m.name == "<init>" || (keep_m_explicit && !(m.access_flags & ACC_STATIC))) &&
+                        !(pc->access_flags & (ACC_ABSTRACT | ACC_INTERFACE))) {
                         mark_instantiated_id(cid);
                     }
                 }
@@ -2393,19 +2454,16 @@ struct LoaderState {
             }
 
             // Always preserve standard Object / runtime virtual hooks present in cid's hierarchy
-            // (checked in O(1) via 128-bit HookBits mask).
+            // (checked in O(1) via 256-bit HookBits mask).
             HookBits hb = nodes[cid].anc_hooks;
-            uint64_t w0 = hb.w0;
-            while (w0 != 0) {
-                int b = __builtin_ctzll(w0);
-                w0 &= (w0 - 1);
-                mark_resolved(cid, hook_sig_ids[b], ResolveKind::VIRTUAL, cid);
-            }
-            uint64_t w1 = hb.w1;
-            while (w1 != 0) {
-                int b = __builtin_ctzll(w1);
-                w1 &= (w1 - 1);
-                mark_resolved(cid, hook_sig_ids[64 + b], ResolveKind::VIRTUAL, cid);
+            for (size_t wi = 0; wi < kHookWords; ++wi) {
+                uint64_t word = hb.w[wi];
+                while (word != 0) {
+                    int b = __builtin_ctzll(word);
+                    word &= (word - 1);
+                    mark_resolved(cid, hook_sig_ids[(wi << 6) + static_cast<size_t>(b)],
+                                  ResolveKind::VIRTUAL, cid);
+                }
             }
 
             // Satisfy only virtual/interface dispatches whose declared owner is an ancestor of cid
@@ -2627,6 +2685,38 @@ struct LoaderState {
                 std::string nm = loaded_classes[i].cls.name;
                 if (match_keep_pattern(pat, nm)) {
                     mark_all_methods_of_id(find_node(nm));
+                }
+            }
+        }
+        if (!keep_anno_descs.empty()) {
+            for (size_t i = 0; i < initial_loaded_count; ++i) {
+                std::string nm = loaded_classes[i].cls.name;
+                uint32_t cid = find_node(nm);
+                if (cid == kInvalidId || !nodes[cid].pc) continue;
+                const ParsedClass* pc = nodes[cid].pc;
+                if (has_keep_annotation(pc->annotations, keep_anno_descs)) {
+                    CallerGuard cg(cur_caller_key, cur_caller_reason, kRootCaller, "--keep-annotated " + nm);
+                    mark_all_methods_of_id(cid);
+                    continue;
+                }
+                bool has_annotated_member = false;
+                for (const auto& f : pc->fields) {
+                    if (has_keep_annotation(f.annotations, keep_anno_descs)) {
+                        has_annotated_member = true;
+                        break;
+                    }
+                }
+                if (!has_annotated_member) {
+                    for (const auto& m : pc->methods) {
+                        if (has_keep_annotation(m.annotations, keep_anno_descs)) {
+                            has_annotated_member = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_annotated_member) {
+                    CallerGuard cg(cur_caller_key, cur_caller_reason, kRootCaller, "--keep-annotated " + nm);
+                    mark_class_id(cid);
                 }
             }
         }
@@ -2877,6 +2967,19 @@ struct LoaderState {
 
 } // namespace
 
+std::string normalize_annotation_desc(std::string_view raw) {
+    std::string s = dot_to_slash(trim(raw));
+    if (s.size() >= 2 && s.front() == 'L' && s.back() == ';') {
+        s = s.substr(1, s.size() - 2);
+    }
+    if (s.empty() || s.front() == '-' || s.front() == '/' || s.back() == '/' ||
+        s.find("//") != std::string::npos ||
+        s.find_first_of(" \t\r\n;[*<>()@") != std::string::npos) {
+        return {};
+    }
+    return "L" + s + ";";
+}
+
 std::unordered_map<std::string, std::string> parse_jar_manifest(std::string_view text) {
     std::unordered_map<std::string, std::string> attrs;
 
@@ -3043,7 +3146,8 @@ bool load_aot_program(const AotLoadOptions& opts,
     }
     if (out.main_class.empty()) state.bake_inputs.clear();
     bool do_shake = opts.tree_shake && !opts.all_classes &&
-                    (!out.main_class.empty() || !opts.keep_patterns.empty());
+                    (!out.main_class.empty() || !opts.keep_patterns.empty() ||
+                     !opts.keep_annotations.empty());
     if (do_shake) {
         if (opts.shake_methods) {
             state.tree_shake_methods_rta();
@@ -3104,6 +3208,7 @@ bool load_aot_program(const std::vector<std::string>& inputs,
 #if __has_include("native/aot_types.h")
     lopts.classpath = opts.classpath;
     lopts.keep_patterns = opts.keep_patterns;
+    lopts.keep_annotations = opts.keep_annotations;
     lopts.all_classes = opts.all_classes || opts.shared_lib;
     lopts.bake_plugins = !opts.allow_plugins && !opts.shared_lib;
     lopts.embed_resources = opts.embed_resources;

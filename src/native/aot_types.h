@@ -49,6 +49,7 @@ struct AotLoadOptions {
     std::vector<std::vector<uint8_t>> memory_classes;
     std::string main_class;
     std::vector<std::string> keep_patterns;
+    std::vector<std::string> keep_annotations;
     bool all_classes = false;
     bool tree_shake = true;
     bool shake_methods = true;
@@ -192,6 +193,7 @@ struct AotOptions {
     bool all_classes = false;        // disable reachability tree-shaking
     bool embed_resources = true;     // embed non-.class JAR/APK resources
     std::vector<std::string> keep_patterns; // extra class/package roots to preserve (--keep)
+    std::vector<std::string> keep_annotations; // annotation descriptors/names to preserve (--keep-annotated)
     std::vector<std::string> classpath;     // extra -cp JARs/dirs
     std::vector<std::string> native_libs;   // extra native .a/.lib/.o/.obj/.so/.dll (--native-lib)
     std::vector<std::string> link_args;     // extra flags forwarded to final link (--link-arg)

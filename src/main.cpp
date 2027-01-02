@@ -67,6 +67,7 @@ void print_usage() {
         "  --plugin-host PATH         --shared: import host ABI, then ordered parent ABIs (repeatable)\n"
         "  --main <class>             Explicit main class for AOT entry point (overrides MANIFEST.MF)\n"
         "  --keep <class|glob>        Preserve class/package pattern during AOT tree-shaking (repeatable)\n"
+        "  --keep-annotated <name>    Preserve classes/members carrying this annotation (desc, internal, or dotted; repeatable)\n"
         "  --all-classes              Disable AOT reachability tree-shaking\n"
         "  --shake-methods            Enable method-level RTA tree-shaking in AOT loader\n"
         "  --no-shake-methods         Disable method-level RTA tree-shaking (use class-level only)\n"
@@ -393,6 +394,35 @@ bool try_parse_aot_target_flag(const std::vector<std::string>& args, size_t& i,
     return false;
 }
 
+bool try_parse_keep_annotated_flag(const std::vector<std::string>& args, size_t& i,
+                                   const char* prefix, std::vector<std::string>& out,
+                                   bool& ok_out) {
+    const std::string& a = args[i];
+    ok_out = true;
+    std::string raw;
+    if (a == "--keep-annotated") {
+        if (i + 1 >= args.size() || args[i + 1].empty()) {
+            std::cerr << prefix << ": --keep-annotated requires a non-empty annotation descriptor or name\n";
+            ok_out = false;
+            return true;
+        }
+        raw = args[++i];
+    } else if (mcj::starts_with(a, "--keep-annotated=")) {
+        raw = a.substr(17);
+    } else {
+        return false;
+    }
+    std::string norm = mcj::normalize_annotation_desc(raw);
+    if (norm.empty()) {
+        std::cerr << prefix << ": invalid --keep-annotated value '" << raw
+                  << "' (expected descriptor La/b/C;, internal a/b/C, or dotted a.b.C)\n";
+        ok_out = false;
+        return true;
+    }
+    out.push_back(std::move(norm));
+    return true;
+}
+
 // Resolve after the entire command line: --target may come after --aot-opt=all.
 // A return value means exit before loading or compiling any inputs.
 std::optional<int> resolve_aot_opts(const char* prefix, const std::vector<std::string_view>& specs,
@@ -587,6 +617,7 @@ int run_aot_subcommand(int argc, char** argv) {
     std::vector<std::string> bin_inputs;
     std::vector<std::string> cp_entries;
     std::vector<std::string> keep_patterns;
+    std::vector<std::string> keep_annotations;
     bool all_classes = false;
     std::vector<std::string> sealed_plugins;
     bool bake_plugins = true;
@@ -657,6 +688,9 @@ int run_aot_subcommand(int argc, char** argv) {
         else if (a == "--no-shake-methods") shake_methods = false;
         else if (a == "--no-resources") embed_resources = false;
         else if (a == "--keep" && i + 1 < args.size()) keep_patterns.push_back(args[++i]);
+        else if (bool ka_ok = true; try_parse_keep_annotated_flag(args, i, "mcj aot", keep_annotations, ka_ok)) {
+            if (!ka_ok) return 2;
+        }
         else if ((a == "--release-version" || a == "--java-version") && i + 1 < args.size()) {
             release_version = std::atoi(args[++i].c_str());
         }
@@ -740,6 +774,7 @@ int run_aot_subcommand(int argc, char** argv) {
     load_opts.classpath = cp_entries;
     load_opts.main_class = opts.main_class;
     load_opts.keep_patterns = keep_patterns;
+    load_opts.keep_annotations = keep_annotations;
     load_opts.all_classes = all_classes || opts.shared_lib;
     load_opts.tree_shake = !load_opts.all_classes;
     load_opts.shake_methods = shake_methods;
@@ -848,6 +883,7 @@ int run_aot_subcommand(int argc, char** argv) {
     // needed by the system ClassLoader, but no unrelated resources.
     opts.embed_resources = embed_resources || !load_extra.sealed_plugins.empty();
     opts.keep_patterns = keep_patterns;
+    opts.keep_annotations = keep_annotations;
     opts.classpath = cp_entries;
     opts.verbose = verbose;
     mcj::AotCompileExtra compile_extra;
@@ -1197,6 +1233,7 @@ int main(int argc, char** argv) {
     mcj::AotOptions aot_opts;
     std::vector<std::string_view> opt_specs;
     std::vector<std::string> aot_keep_patterns;
+    std::vector<std::string> aot_keep_annotations;
     bool aot_all_classes = false;
     bool aot_shake_methods = mcj::AotLoadOptions{}.shake_methods;
     bool aot_embed_resources = true;
@@ -1247,6 +1284,9 @@ int main(int argc, char** argv) {
         else if (a == "--shared") { aot_opts.shared_lib = true; }
         else if (a == "--main" && i + 1 < args.size()) { aot_opts.main_class = args[++i]; }
         else if (a == "--keep" && i + 1 < args.size()) { aot_keep_patterns.push_back(args[++i]); }
+        else if (bool ka_ok = true; try_parse_keep_annotated_flag(args, i, "mcj", aot_keep_annotations, ka_ok)) {
+            if (!ka_ok) return 2;
+        }
         else if (a == "--all-classes") { aot_all_classes = true; }
         else if (a == "--shake-methods") { aot_shake_methods = true; }
         else if (a == "--no-shake-methods") { aot_shake_methods = false; }
@@ -1352,6 +1392,7 @@ int main(int argc, char** argv) {
             if (!stdlib_jar.empty()) lopts.classpath.push_back(stdlib_jar);
             lopts.main_class = aot_opts.main_class;
             lopts.keep_patterns = aot_keep_patterns;
+            lopts.keep_annotations = aot_keep_annotations;
             lopts.all_classes = aot_all_classes || aot_opts.shared_lib;
             lopts.tree_shake = !lopts.all_classes;
             lopts.shake_methods = aot_shake_methods;
@@ -1380,6 +1421,7 @@ int main(int argc, char** argv) {
             aot_opts.all_classes = aot_all_classes || aot_opts.shared_lib;
             aot_opts.embed_resources = aot_embed_resources;
             aot_opts.keep_patterns = aot_keep_patterns;
+            aot_opts.keep_annotations = aot_keep_annotations;
             aot_opts.classpath = lopts.classpath;
             aot_opts.verbose = aot_verbose;
             if (aot_opts.main_class.empty() && !program.main_class.empty()) {
@@ -1492,6 +1534,7 @@ int main(int argc, char** argv) {
         lopts.classpath = cp_entries;
         lopts.main_class = aot_opts.main_class;
         lopts.keep_patterns = aot_keep_patterns;
+        lopts.keep_annotations = aot_keep_annotations;
         lopts.all_classes = aot_all_classes || aot_opts.shared_lib;
         lopts.tree_shake = !lopts.all_classes;
         lopts.shake_methods = aot_shake_methods;
@@ -1512,6 +1555,7 @@ int main(int argc, char** argv) {
         aot_opts.all_classes = aot_all_classes || aot_opts.shared_lib;
         aot_opts.embed_resources = aot_embed_resources;
         aot_opts.keep_patterns = aot_keep_patterns;
+        aot_opts.keep_annotations = aot_keep_annotations;
         aot_opts.classpath = cp_entries;
         aot_opts.verbose = aot_verbose;
         if (aot_opts.main_class.empty() && !program.main_class.empty()) {
@@ -1524,6 +1568,7 @@ int main(int argc, char** argv) {
 #else
         (void)aot_gc_mode;
         (void)aot_keep_patterns;
+        (void)aot_keep_annotations;
         (void)aot_all_classes;
         (void)aot_shake_methods;
         (void)aot_embed_resources;

@@ -42,6 +42,7 @@ struct AotLoadOptions {
     std::vector<std::vector<uint8_t>> memory_classes;
     std::string main_class;
     std::vector<std::string> keep_patterns;
+    std::vector<std::string> keep_annotations;
     bool all_classes = false;
     bool tree_shake = true;
     bool shake_methods = false;
@@ -73,6 +74,10 @@ struct AotLoadExtra {
     size_t* jmod_classes_loaded_out = nullptr;
     std::vector<std::string> sealed_plugins; // Explicit provider-only JARs, in service discovery order.
 };
+
+// Normalize an annotation name or descriptor (dotted "a.b.C", internal "a/b/C",
+// or JVM descriptor "La/b/C;") to canonical "La/b/C;". Returns empty on invalid input.
+std::string normalize_annotation_desc(std::string_view raw);
 
 // Parse a JAR META-INF/MANIFEST.MF (handling CRLF/LF/CR and 72-byte continuation lines)
 // into main-section header key->value pairs.
