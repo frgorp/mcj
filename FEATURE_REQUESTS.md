@@ -11,3 +11,27 @@
 
 **Remaining acceptance criteria:**
 - `r8 --release --min-api 26 ...` shrinks and dexes full 154-JAR `memories` end-to-end natively with `--no-java-fallback` faster than JVM `R8` (`< 70 s` wall) and passes `dexdump -f`.
+
+---
+
+## FR-52 (P1): Closed-World AOT Escape Analysis & Stack Allocation / Scalar Replacement (SROA)
+
+**Goal:** Eliminate short-lived heap allocations (`Iterator`, `Optional`, `Pair`, `StringBuilder`, boxed `Integer`/`Long`, small varargs `Object[]`) at AOT compile time instead of adding a complex concurrent/generational GC. Because this runs purely in the AOT compiler / LLVM pipeline, it adds **zero runtime write barriers** and speeds up both short ephemeral CLI tools (`50 ms–2 s`) and heavy compilers (`javac`, `d8`/`CustomD8`, `ErrorProne`, `r8`).
+
+**Suggested phased approach:**
+1. **Intra-procedural escape analysis (post-devirt & inlining):** Identify `mcj_alloc` and bounded `mcj_alloc_array` calls whose results never escape the current frame (never stored to heap/static fields, never returned or thrown, and only passed to inlined functions or helpers annotated `nocapture`).
+2. **Stack lowering & LLVM SROA:** Replace non-escaping allocations with stack `alloca` + `llvm.lifetime.start` / `llvm.lifetime.end` so LLVM's SROA decomposes primitive and scalar fields directly into SSA registers — eliminating object-header initialization, GC allocation traffic, and GC root/heap tracing.
+3. **Prioritize highest-frequency patterns:**
+   - `for-each` `Iterator` instances
+   - Non-escaping varargs `Object[]` arrays
+   - `StringBuilder` concatenation chains
+   - `Optional` wrappers
+   - Boxed primitives (`Integer`, `Long`, etc.) outside the cache range
+4. **Soundness guardrails:**
+   - Cap stack-allocated array sizes (e.g., `<= 256 B`).
+   - Skip objects with escaping identity (`System.identityHashCode` / reference comparisons escaping the frame), `synchronized` monitors, or finalizers.
+   - Ensure any non-SROA'd stack object holding heap references across a safepoint stays visible to GC root scanning — or restrict v1 strictly to safepoint-free / primitive-only objects.
+
+**Acceptance criteria:**
+- Non-escaping allocations matching the priority patterns above lower to stack `alloca` / SSA registers under `--aot-opt=all` (measurable reduction in `alloc_MB` and GC cycles under `MCJ_GC_STATS=1` on allocation-heavy microbenchmarks as well as `d8` / `r8` / `javac`).
+- Full `tests/aot_spec/`, `tests/runtime/`, and `r8` `mem154` deterministic parity (`dexdump -f`) remain 100% green under ASan/UBSan and `--gc=stw` / `--gc=none`.
