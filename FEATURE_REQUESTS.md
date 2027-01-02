@@ -152,9 +152,15 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 3. **Customizable `System.loadLibrary` / `System.load` & JNI symbol hook (`src/native/runtime/mcj_rt_jni.h`, `src/native/runtime/mcj_rt_jni.cpp:675-745`):**
    - Expose a C ABI registration hook in `libmcj_rt.a` (e.g., `mcj_jni_set_library_hooks(load_fn, resolve_fn)` invoked by `mcjc_jni_load_library`, `mcjc_jni_load`, and `mcjc_jni_resolve` prior to OS `dlopen`/`LoadLibraryA`, with a return convention indicating handled vs. fallback-to-OS).
    - Enables host runtimes (such as `realart`'s ELF/Bionic `.so` loader) to intercept `System.loadLibrary("chrome")` / `System.load(...)`, run `JNI_OnLoad`, and resolve `Java_*` symbols from custom-loaded libraries.
-4. **On-demand `libcore` / JDK extras surfaced by Chromium 147 `ContentShell.apk` (AOT compilation audit):**
+4. **On-demand `libcore` / JDK extras surfaced by Chromium 147 `ContentShell.apk` (AOT compilation & live boot audit):**
    - Without `--jdk-home` (6,323-class core build): 48 missing `java.*` methods, notably `FutureTask.<init>`, `ThreadPoolExecutor.<init>(..., ThreadFactory)`, `Executors.*(ThreadFactory)`, `Atomic*FieldUpdater`, `StringBuilder.insert`, `FileDescriptor` (`initIDs`/`getHandle`/`getAppend`/`close0`/`getInt$`/`setInt$`), `Number.*Value`, `Checksum.*`, and `Locale.*`.
    - With `--jdk-home` (7,147-class `content.browser.**` + `J.N` build): 40 reachable JDK native methods across 13 classes from 3 callers (`ProcessBuilder`/`ProcessImpl`, `java.net.Socket`/`AbstractPlainSocketImpl`/`PlainSocketImpl`/`sun.nio.ch.*`, `java.net.NetworkInterface`).
+   - Live `ContentShell.apk` execution gaps (`libcontent_shell_content_view.so` booting through Blink/Skia/Viz):
+     - `java.lang.reflect.Field.getLong(Object)` missing (`src/native/runtime/mcj_rt_builtins.def:2492-2494`).
+     - Builtin JDK JNI `GetMethodID`/`GetStaticMethodID` returns `NULL` for `ClassLoader.loadClass`, `Class.getName`, `Collection.*`/`List.*`/`Map.*`, `Arrays.asList`, `Runnable.run`, `ByteBuffer.allocateDirect`, boxed `*Value`/`valueOf`, `Object.toString`, and builtin no-arg `<init>()V` (`ArrayList`, `HashMap`, `HashSet`, `Object`, `RuntimeException`, `Exception`, `Throwable`, `StringBuilder`).
+     - `Thread.getState()` and `Thread.getDefaultUncaughtExceptionHandler()` missing.
+     - `File.setReadable`/`setWritable`/`setExecutable` missing.
+     - `KeyStore.load(KeyStore.LoadStoreParameter)` missing (only `load(InputStream, char[])` exists).
 
 **Acceptance criteria:**
 - Runtime tests in `tests/runtime/` verify:
