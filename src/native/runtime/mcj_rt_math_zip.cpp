@@ -15,9 +15,23 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+#else
+#include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -2431,7 +2445,11 @@ void rt_ZipEntry_setTime(McjObj* self, int64_t t) {
     e->time_ms = t;
     std::time_t tt = static_cast<std::time_t>(t / 1000LL);
     struct tm lt{};
+#ifdef _WIN32
+    localtime_s(&lt, &tt);
+#else
     localtime_r(&tt, &lt);
+#endif
     encode_dos_datetime(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
                         lt.tm_hour, lt.tm_min, lt.tm_sec > 59 ? 59 : lt.tm_sec,
                         e->dos_time, e->dos_date);
@@ -2452,6 +2470,23 @@ struct ZipCdRecord {
 };
 
 static bool pread_all(int fd, uint8_t* dst, size_t len, uint64_t off) {
+#ifdef _WIN32
+    HANDLE h = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+    if (h == INVALID_HANDLE_VALUE) return false;
+    size_t got = 0;
+    while (got < len) {
+        uint64_t cur_off = off + got;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+        size_t rem = len - got;
+        DWORD chunk = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : static_cast<DWORD>(rem);
+        DWORD n = 0;
+        if (!ReadFile(h, dst + got, chunk, &n, &ov) || n == 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+#else
     size_t got = 0;
     while (got < len) {
         ssize_t r = ::pread(fd, dst + got, len - got, static_cast<off_t>(off + got));
@@ -2460,6 +2495,7 @@ static bool pread_all(int fd, uint8_t* dst, size_t len, uint64_t off) {
         got += static_cast<size_t>(r);
     }
     return true;
+#endif
 }
 
 struct ZipBacking {
@@ -2471,8 +2507,20 @@ struct ZipBacking {
     std::unordered_map<std::string, size_t> index;
 
     ~ZipBacking() {
-        if (data && map_len > 0) ::munmap(const_cast<uint8_t*>(data), map_len);
-        if (fd >= 0) ::close(fd);
+        if (data && map_len > 0) {
+#ifdef _WIN32
+            UnmapViewOfFile(data);
+#else
+            ::munmap(const_cast<uint8_t*>(data), map_len);
+#endif
+        }
+        if (fd >= 0) {
+#ifdef _WIN32
+            ::_close(fd);
+#else
+            ::close(fd);
+#endif
+        }
     }
 
     const uint8_t* slice(uint64_t off, size_t len) const noexcept {
@@ -2620,6 +2668,15 @@ void rt_ZipFile_init_S(McjObj* self, McjObj* path_obj) {
     McjGcKeep _kp(path_obj);
     zf->j_close();
     zf->path = static_cast<McjString*>(mcj_check_null(path_obj))->to_utf8();
+#ifdef _WIN32
+    int fd = ::_open(zf->path.c_str(), _O_RDONLY | _O_BINARY);
+    if (fd < 0) mcj_throw_fnfe(zf->path.c_str());
+    struct __stat64 st {};
+    if (::_fstat64(fd, &st) != 0 || st.st_size < 22) {
+        ::_close(fd);
+        mcj_throw_zip(("zip file too small: " + zf->path).c_str());
+    }
+#else
     int fd = ::open(zf->path.c_str(), O_RDONLY);
     if (fd < 0) mcj_throw_fnfe(zf->path.c_str());
     struct stat st {};
@@ -2627,11 +2684,28 @@ void rt_ZipFile_init_S(McjObj* self, McjObj* path_obj) {
         ::close(fd);
         mcj_throw_zip(("zip file too small: " + zf->path).c_str());
     }
+#endif
     uint64_t fsz = static_cast<uint64_t>(st.st_size);
     auto backing = std::make_unique<ZipBacking>();
     backing->file_size = fsz;
     if (S_ISREG(st.st_mode) && fsz <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         size_t mlen = static_cast<size_t>(fsz);
+#ifdef _WIN32
+        HANDLE h = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+        if (h != INVALID_HANDLE_VALUE) {
+            HANDLE mh = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            if (mh != nullptr) {
+                void* mapped = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, mlen);
+                CloseHandle(mh);
+                if (mapped != nullptr) {
+                    backing->data = static_cast<const uint8_t*>(mapped);
+                    backing->map_len = mlen;
+                    ::_close(fd);
+                    fd = -1;
+                }
+            }
+        }
+#else
         void* mapped = ::mmap(nullptr, mlen, PROT_READ, MAP_PRIVATE, fd, 0);
         if (mapped != MAP_FAILED) {
             backing->data = static_cast<const uint8_t*>(mapped);
@@ -2642,6 +2716,7 @@ void rt_ZipFile_init_S(McjObj* self, McjObj* path_obj) {
             constexpr size_t kWillNeedLimit = 64u * 1024u * 1024u;
             ::madvise(mapped, mlen, mlen <= kWillNeedLimit ? MADV_WILLNEED : MADV_RANDOM);
         }
+#endif
     }
     if (fd >= 0) backing->fd = fd;
 

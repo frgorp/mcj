@@ -4,15 +4,28 @@
 #include "mcj_rt.h"
 
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <dlfcn.h>
+#include <unistd.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <unordered_map>
-#include <unistd.h>
 
 // Like Class.forName, never synthesize a placeholder class for a missing type.
 const McjClassInfo* mcj_find_class_info_exact(const char* name);
@@ -657,6 +670,100 @@ std::string escape(std::string_view s) {
     }
     return out;
 }
+#ifdef _WIN32
+bool win32_is_abs_path(const std::string& p) {
+    if (p.size() >= 3 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':' &&
+        (p[2] == '\\' || p[2] == '/')) {
+        return true;
+    }
+    if (p.size() >= 2 && ((p[0] == '\\' && p[1] == '\\') || (p[0] == '/' && p[1] == '/'))) {
+        return true;
+    }
+    return false;
+}
+
+std::string win32_error_msg(DWORD err) {
+    char* buf = nullptr;
+    DWORD n = FormatMessageA(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        reinterpret_cast<LPSTR>(&buf), 0, nullptr);
+    if (n > 0 && buf) {
+        std::string s(buf, n);
+        LocalFree(buf);
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+        if (!s.empty()) return s;
+    }
+    return "Win32 error " + std::to_string(err);
+}
+
+void* win32_dlsym_default(const char* sym) {
+    if (HMODULE self = GetModuleHandleA(nullptr)) {
+        if (FARPROC p = GetProcAddress(self, sym)) {
+            return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(p));
+        }
+    }
+    HANDLE proc = GetCurrentProcess();
+    std::vector<HMODULE> mods(128);
+    DWORD needed = 0;
+    for (;;) {
+        DWORD cap = static_cast<DWORD>(mods.size() * sizeof(HMODULE));
+        if (!EnumProcessModules(proc, mods.data(), cap, &needed)) return nullptr;
+        if (needed <= cap) break;
+        mods.resize(needed / sizeof(HMODULE) + 16);
+    }
+    size_t count = needed / sizeof(HMODULE);
+    for (size_t i = 0; i < count; ++i) {
+        if (FARPROC p = GetProcAddress(mods[i], sym)) {
+            return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(p));
+        }
+    }
+    return nullptr;
+}
+
+void* jni_dlsym(void* handle, const char* sym) {
+    if (!handle) return win32_dlsym_default(sym);
+    FARPROC p = GetProcAddress(static_cast<HMODULE>(handle), sym);
+    return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(p));
+}
+
+void* jni_dlopen(const char* path) {
+    return static_cast<void*>(LoadLibraryA(path));
+}
+
+void jni_dlclose(void* handle) {
+    if (handle) FreeLibrary(static_cast<HMODULE>(handle));
+}
+
+std::string jni_exe_dir() {
+    std::string buf(MAX_PATH, '\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameA(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size()) {
+            buf.resize(n);
+            break;
+        }
+        if (buf.size() >= 32768) return {};
+        buf.resize(buf.size() * 2);
+    }
+    size_t sl = buf.find_last_of("\\/");
+    return (sl == std::string::npos) ? std::string() : buf.substr(0, sl + 1);
+}
+#else
+void* jni_dlsym(void* handle, const char* sym) {
+    return dlsym(handle ? handle : RTLD_DEFAULT, sym);
+}
+
+void* jni_dlopen(const char* path) {
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+}
+
+void jni_dlclose(void* handle) {
+    if (handle) dlclose(handle);
+}
+#endif
+
 void* resolve(const char* owner, const char* name, const char* desc, Int stat, void** cache) {
     Class cls = mcj_find_class_info_exact(owner);
     Method m = cls ? declared(cls, name, desc) : nullptr;
@@ -675,10 +782,10 @@ void* resolve(const char* owner, const char* name, const char* desc, Int stat, v
         if (!binding.target) {
             for (const auto* candidate : {symbol.c_str(), overload.c_str()}) {
                 for (auto handle : r.handles) {
-                    binding.target = dlsym(handle, candidate);
+                    binding.target = jni_dlsym(handle, candidate);
                     if (binding.target) break;
                 }
-                if (!binding.target) binding.target = dlsym(RTLD_DEFAULT, candidate);
+                if (!binding.target) binding.target = jni_dlsym(nullptr, candidate);
                 if (binding.target) break;
             }
         }
@@ -692,6 +799,33 @@ void* resolve(const char* owner, const char* name, const char* desc, Int stat, v
 
 void load(std::string name, bool by_name) {
     std::vector<std::string> paths;
+#ifdef _WIN32
+    if (by_name) {
+        if (name.empty() || name.find('/') != std::string::npos || name.find('\\') != std::string::npos) {
+            mcj_throw_unsatisfied_link(name.c_str());
+        }
+        name += ".dll";
+        auto append = [&](const std::string& list) {
+            for (size_t i = 0; i < list.size();) {
+                size_t j = list.find(';', i);
+                size_t len = (j == std::string::npos) ? (list.size() - i) : (j - i);
+                if (len > 0) {
+                    std::string dir = list.substr(i, len);
+                    if (!dir.empty() && dir.back() != '\\' && dir.back() != '/') dir.push_back('\\');
+                    paths.push_back(dir + name);
+                }
+                if (j == std::string::npos) break;
+                i = j + 1;
+            }
+        };
+        auto* path = rt_System_getProperty(mcj_str_from_utf8("java.library.path"));
+        if (path) append(mcj_obj_to_utf8(path));
+        std::string ed = jni_exe_dir();
+        if (!ed.empty()) paths.push_back(ed + name);
+    } else if (!win32_is_abs_path(name)) {
+        mcj_throw_unsatisfied_link("System.load requires an absolute path");
+    }
+#else
     if (by_name) {
         if (name.empty() || name.find('/') != std::string::npos) mcj_throw_unsatisfied_link(name.c_str());
         name = "lib" + name + ".so";
@@ -715,24 +849,37 @@ void load(std::string name, bool by_name) {
     } else if (name.empty() || name[0] != '/') {
         mcj_throw_unsatisfied_link("System.load requires an absolute path");
     }
+#endif
     paths.push_back(name);
     auto& r = registry();
     std::lock_guard serial(r.load_mu);
     void* handle = nullptr;
+#ifdef _WIN32
+    DWORD last_err = 0;
+#endif
     for (const auto& file : paths) {
-        handle = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);
+        handle = jni_dlopen(file.c_str());
         if (handle) break;
+#ifdef _WIN32
+        last_err = GetLastError();
+#endif
     }
-    if (!handle) mcj_throw_unsatisfied_link(dlerror());
+    if (!handle) {
+#ifdef _WIN32
+        mcj_throw_unsatisfied_link(win32_error_msg(last_err).c_str());
+#else
+        mcj_throw_unsatisfied_link(dlerror());
+#endif
+    }
     {
         std::lock_guard lock(r.mu);
         if (std::find(r.handles.begin(), r.handles.end(), handle) != r.handles.end()) {
-            dlclose(handle);
+            jni_dlclose(handle);
             return;
         }
     }
     using Loader = Int (*)(VM*, void*);
-    auto on_load = reinterpret_cast<Loader>(dlsym(handle, "JNI_OnLoad"));
+    auto on_load = reinterpret_cast<Loader>(jni_dlsym(handle, "JNI_OnLoad"));
     Updates updates;
     if (on_load) {
         mcjc_jni_env();
@@ -740,7 +887,7 @@ void load(std::string name, bool by_name) {
         Int version = on_load(machine(), nullptr);
         loading = parent;
         if (!compatible(version) || ctx.pending()) {
-            dlclose(handle);
+            jni_dlclose(handle);
             mcjc_jni_check_exception();
             mcj_throw_unsatisfied_link("unsupported JNI_OnLoad version");
         }

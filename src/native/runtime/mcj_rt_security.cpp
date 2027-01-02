@@ -456,7 +456,11 @@ static int64_t asn1_time_to_epoch_ms(const ASN1_TIME* t) {
     if (!t) return 0;
     struct tm tmv {};
     if (ASN1_TIME_to_tm(t, &tmv) != 1) return 0;
+#ifdef _WIN32
+    return static_cast<int64_t>(::_mkgmtime(&tmv)) * 1000LL;
+#else
     return static_cast<int64_t>(::timegm(&tmv)) * 1000LL;
+#endif
 }
 
 struct McjX509CertObj : McjObj {

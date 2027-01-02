@@ -5,6 +5,7 @@
 #include "mcj_rt.h"
 
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -943,14 +944,28 @@ McjObj* rt_VM_getSavedProperties() { return rt_System_getProperties(); }
 McjObj* rt_VM_getRuntimeArguments() { return mcj_new_obj_array(&MCJ_CLS_java_lang_String, 0); }
 void rt_VM_initialize() {}
 int64_t rt_VM_getNanoTimeAdjustment(int64_t offset_in_seconds) {
+#ifdef _WIN32
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    auto secs = std::chrono::duration_cast<std::chrono::seconds>(now);
+    auto nsecs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - secs);
+    int64_t sec_val = secs.count();
+    int64_t nsec_val = nsecs.count();
+    if (nsec_val < 0) {
+        --sec_val;
+        nsec_val += 1000000000LL;
+    }
+#else
     struct timespec ts{};
     ::clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t sec_val = static_cast<int64_t>(ts.tv_sec);
+    int64_t nsec_val = static_cast<int64_t>(ts.tv_nsec);
+#endif
     __extension__ using i128 = __int128;
-    i128 diff = static_cast<i128>(ts.tv_sec) - static_cast<i128>(offset_in_seconds);
+    i128 diff = static_cast<i128>(sec_val) - static_cast<i128>(offset_in_seconds);
     if (diff < -static_cast<i128>(4294967296LL) || diff > static_cast<i128>(4294967295LL)) {
         return -1;
     }
-    return static_cast<int64_t>(diff * 1000000000LL + static_cast<i128>(ts.tv_nsec));
+    return static_cast<int64_t>(diff * 1000000000LL + static_cast<i128>(nsec_val));
 }
 McjObj* rt_VM_latestUserDefinedLoader() { return rt_ClassLoader_getSystemClassLoader(); }
 int32_t rt_VM_isDirectMemoryPageAligned() { return 0; }
