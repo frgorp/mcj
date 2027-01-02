@@ -118,3 +118,52 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
   - `FileDescriptor.getInt$` / `setInt$` round-trip cleanly and interoperate with `FileInputStream` / `FileOutputStream`.
   - A registered custom `System.loadLibrary` + symbol hook intercepts library loads and JNI symbol resolution without invoking OS `dlopen` / `LoadLibraryA`.
 - Zero missing `java.*` builtin method/field errors when AOT-compiling `ContentShell.apk` + `realart` Android framework shims.
+
+---
+
+## FR-58 (P0): `java.lang.reflect.{Field,Method,Constructor}` Must Extend `AccessibleObject`
+
+**Repro & impact (`ChromePublic.apk` 147 / `realart` M6):**
+- `src/native/runtime/mcj_rt_builtins.def:270,274,275` declares `java/lang/reflect/Field`, `java/lang/reflect/Method`, and `java/lang/reflect/Constructor` with superclass `java/lang/Object` instead of `java/lang/reflect/AccessibleObject` (which is currently absent from `mcj_rt_builtins.def` and `src/native/runtime/*.cpp`).
+- `sun.misc.Unsafe` / `theUnsafe` is already implemented (`src/native/runtime/mcj_rt_core.cpp:5793`), and `setAccessible(Z)V` already exists individually on `Field` (`mcj_rt_builtins.def:2541`, `mcj_rt_reflect.cpp:1237`), `Method` (`2571`, `1336`), and `Constructor` (`2936`, `2158`).
+- Protobuf-lite `UnsafeUtil` (`yzd.a()`) casts `Field` to `AccessibleObject` and invokes `AccessibleObject.setAccessible(Z)V`; that `checkcast` fails under the current hierarchy, leaving `MessageSchema.UNSAFE == null`.
+- In `ChromePublic.apk`, focusing `UrlBar` triggers `AutocompleteResult.fromNative` -> `GroupsInfo.parseFrom` -> `NPE: Null receiver in virtual call objectFieldOffset` across JNI -> `SIGABRT` (also hits `UsageStatsBridge`), blocking `UrlBar` focus, autocomplete, and Enter navigation.
+
+**Minimal expected behavior:**
+- Register builtin `java/lang/reflect/AccessibleObject` (superclass `java/lang/Object`) with virtual `setAccessible(Z)V`, `isAccessible()Z`, and `trySetAccessible()Z` (and `setAccessible([Ljava/lang/reflect/AccessibleObject;Z)V` if trivial), sharing the existing `accessible` flag.
+- Change the superclass of `java/lang/reflect/Field`, `java/lang/reflect/Method`, and `java/lang/reflect/Constructor` in `mcj_rt_builtins.def:270,274,275` to `java/lang/reflect/AccessibleObject` (and keep `checkcast`/`instanceof` + `invokevirtual AccessibleObject.setAccessible(Z)V` working across all three).
+
+**Acceptance criteria:**
+- Runtime test verifies `Field`, `Method`, and `Constructor` are instances of `AccessibleObject`, `((AccessibleObject) member).setAccessible(true)` succeeds without `ClassCastException`, and protobuf-lite-style `UnsafeUtil` lookup via `Field` + `AccessibleObject.setAccessible(true)` resolves `sun.misc.Unsafe.theUnsafe`.
+
+---
+
+## FR-59 (P0): Missing `java.io.FileInputStream.getChannel()`
+
+**Repro & impact (`ChromePublic.apk` 147 / `realart` M6):**
+- `src/native/runtime/mcj_rt_builtins.def:1775-1777` registers `FileInputStream.<init>(String)`, `<init>(File)`, and `getFD()`, but omits `getChannel()Ljava/nio/channels/FileChannel;`.
+- By contrast, `java/io/FileOutputStream.getChannel()Ljava/nio/channels/FileChannel;` is already implemented (`mcj_rt_builtins.def:1834`, `mcj_rt_io.cpp:3815-3822` via `McjFileOS::sfd` + `McjFileChannelObj`).
+- `McjFileIS` (`mcj_rt_io.cpp:256-260`) still stores a `FILE* fp` without a `SharedFd` / `McjFileChannelObj* channel`.
+- In `ChromePublic.apk`, second-launch persistence fails when `TabStateFileManager` reads `flatbufferv1_tab0` via `FileInputStream.getChannel()` -> `AbstractMethodError` -> `SIGABRT` (even though `shared_prefs/` writes cleanly on run 1).
+
+**Minimal expected behavior:**
+- Register `MCJ_BUILTIN_METHOD("java/io/FileInputStream", "getChannel", "()Ljava/nio/channels/FileChannel;", "rt_FIS_getChannel", MCJ_BM_VIRTUAL)` in `mcj_rt_builtins.def`.
+- Mirror `rt_FOS_getChannel` (`mcj_rt_io.cpp:3815`) / `rt_RAF_getChannel` (`3823`): back `McjFileIS` with a shared fd (or wrap the `fileno(fp)` in a cached `McjFileChannelObj`) supporting `read`, `position`, `size`, `map(MapMode.READ_ONLY, ...)`, and coordinated `close()`.
+
+**Acceptance criteria:**
+- Runtime test verifies `new FileInputStream(f).getChannel()` returns a non-null `FileChannel` supporting `size()`, `position()`, `read(ByteBuffer)`, and `map(MapMode.READ_ONLY, ...)` without `AbstractMethodError`, and `ChromePublic` re-launches cleanly with a persisted `flatbufferv1_tab0`.
+
+---
+
+## FR-60 (P1): JNI Symbol Lookup Order Checks Short Name Before Overloaded Name
+
+**Repro & impact (`realart` M6):**
+- `src/native/runtime/mcj_rt_jni.cpp:1257-1278` checks `{symbol.c_str(), overload.c_str()}` (short `Java_<cls>_<method>` before mangled `Java_<cls>_<method>__<args>`), both when calling `resolve_hook` (`1259`) and `jni_dlsym` (`1270`).
+- Per the JNI Specification ("Resolving Native Method Names"), overloaded native methods must match the long mangled name (`__<args>`) when distinguishing overloads; checking the short name first causes a zero-arg overload (e.g., `HostBridge.nativeShouldClose()Z`) to erroneously bind to an existing overloaded export (`Java_org_realart_HostBridge_nativeShouldClose(long)`).
+- `realart` currently works around this in `HostBridge.shouldClose()`.
+
+**Minimal expected behavior:**
+- Prefer the exact mangled `overload` symbol or check `{overload.c_str(), symbol.c_str()}` when overloads exist — specifically, checking `overload` before `symbol` guarantees overloaded methods never bind to the wrong C signature while preserving standard short-name lookup for non-overloaded natives (note: verify the `resolve_hook` and `jni_dlsym` loops at `mcj_rt_jni.cpp:1259` and `1270` stay consistent).
+
+**Acceptance criteria:**
+- Runtime JNI test defines both `nativeFoo()Z` and `nativeFoo(J)Z` on a class (with matching `Java_*_nativeFoo__` and `Java_*_nativeFoo__J` exports, or a `Java_*_nativeFoo` export for the `long` overload) and verifies `nativeFoo()Z` resolves to `Java_*_nativeFoo__` rather than `Java_*_nativeFoo`.
