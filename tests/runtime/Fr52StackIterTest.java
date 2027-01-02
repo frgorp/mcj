@@ -772,6 +772,47 @@ public class Fr52StackIterTest {
         check(gcMidMapIteration() == 24 * 25 / 2, "gcMidMapIteration");
     }
 
+    private static long earlyReturnBeforeIter(boolean skip, List<String> list) {
+        if (skip) return -1L;
+        long s = 0;
+        for (String v : list) s += v.length();
+        return s;
+    }
+
+    private static void removeAfterExhausted(List<String> list) {
+        Iterator<String> it = list.iterator();
+        while (it.hasNext()) {
+            sinkObj = it.next();
+        }
+        it.remove();
+    }
+
+    private static synchronized void throwMidIter(List<String> list) {
+        for (String v : list) {
+            if ("boom".equals(v)) throw new IllegalStateException("mid-iter");
+            sinkObj = v;
+        }
+    }
+
+    private static void testExitUnpinEdgeCases() {
+        List<String> list = new ArrayList<>(Arrays.asList("ab", "cde", "boom", "f"));
+        check(earlyReturnBeforeIter(true, list) == -1L, "earlyReturnBeforeIter skip");
+        check(earlyReturnBeforeIter(false, list) == 10L, "earlyReturnBeforeIter run");
+
+        List<String> rem = new ArrayList<>(Arrays.asList("one", "two"));
+        removeAfterExhausted(rem);
+        check(rem.size() == 1 && "one".equals(rem.get(0)), "removeAfterExhausted");
+
+        boolean caught = false;
+        try {
+            throwMidIter(list);
+        } catch (IllegalStateException expected) {
+            caught = true;
+        }
+        check(caught, "throwMidIter caught");
+        System.gc();
+    }
+
     private static long bench(int iters) {
         List<String> list = new ArrayList<>(Arrays.asList("a", "bb", "ccc", "dddd"));
         Map<String, Integer> map = new HashMap<>();
@@ -801,6 +842,7 @@ public class Fr52StackIterTest {
         testSubclassesAndNulls();
         testCme();
         testEscapesAndLiveRanges();
+        testExitUnpinEdgeCases();
         System.out.println("FR52_STACK_ITER_OK " + b);
     }
 }

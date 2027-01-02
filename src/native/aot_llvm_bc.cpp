@@ -5205,6 +5205,18 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     std::ostringstream prev_body = std::move(em.body());
     em.body() = std::ostringstream();
 
+    // Keep EaKind::Iter slots live from entry when STW unpinning is enabled so
+    // the volatile null store on early-return/unwind paths stays inside lifetime.
+    const bool unpin_iter = (lay.target().gc_mode != 0u);
+    const uint32_t iter_ref_off = lay.target().base_user_offset[MCJ_BK_OBJ];
+    for (const auto& s : ea_plan.slots) {
+        if (unpin_iter && s.kind == EaKind::Iter &&
+            s.alloc_bytes >= 8u && iter_ref_off <= s.alloc_bytes - 8u && (iter_ref_off & 7u) == 0u) {
+            em.body() << "  call void @llvm.lifetime.start.p0(i64 " << s.alloc_bytes
+                      << ", ptr %__ea_" << s.slot_id << ")\n";
+        }
+    }
+
     // Zero-init locals & stack slots (safe for conservative STW stack scanning; DSE'd by LLVM at -O1+)
     for (int i = 0; i < nloc; ++i) {
         em.body() << "  store i64 0, ptr %L_" << i << ", align 8\n";
@@ -5277,6 +5289,18 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
 
     auto emit_ea_lifetime_ends = [&]() {
         for (const auto& s : ea_plan.slots) {
+            if (unpin_iter && s.kind == EaKind::Iter &&
+                s.alloc_bytes >= 8u && iter_ref_off <= s.alloc_bytes - 8u && (iter_ref_off & 7u) == 0u) {
+                // Clear McjFastIter::container / McjSingletonIterObj::elem before
+                // lifetime.end so conservative STW scanning cannot pin a dead
+                // collection graph after an inlined iterator scope returns/unwinds.
+                // Kept strictly on EaKind::Iter (already address-taken) so SROA on
+                // Obj/Array/Lambda allocas stays intact.
+                std::string rp = em.next_reg();
+                em.body() << "  " << rp << " = getelementptr inbounds i8, ptr %__ea_"
+                          << s.slot_id << ", i64 " << iter_ref_off << "\n"
+                          << "  store volatile ptr null, ptr " << rp << ", align 8\n";
+            }
             em.body() << "  call void @llvm.lifetime.end.p0(i64 " << s.alloc_bytes
                       << ", ptr %__ea_" << s.slot_id << ")\n";
         }
