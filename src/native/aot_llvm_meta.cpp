@@ -1618,7 +1618,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
 
 void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
                          const std::string& main_cls, bool emit_exe_main,
-                         bool embed_resources, bool emit_per_class_meta) {
+                         bool embed_resources, bool emit_per_class_meta, bool no_main) {
     const auto& bits = ctx.subtype_bits();
     if (!bits.empty()) {
         em.mark_defined_global("mcj_subtypes");
@@ -2005,13 +2005,23 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         em.decl_fn(main_clinit, "void", "");
         em.decl_fn(main_fn, "void", "ptr");
 
-        if (emit_exe_main) {
-            em.mark_defined_fn("main");
+        em.mark_defined_fn("mcj_host_post_init");
+        em.body() << "define weak dso_local void @mcj_host_post_init(i32 %argc, ptr %argv) {\nentry:\n"
+                  << "  ret void\n"
+                  << "}\n\n";
+
+        if (emit_exe_main || no_main) {
+            const char* entry_sym = no_main ? "mcj_aot_main" : "main";
+            em.mark_defined_fn(entry_sym);
             em.decl_fn("mcjc_make_main_args", "ptr", "i32, ptr");
-            em.body() << "define i32 @main(i32 %argc, ptr %argv) uwtable personality ptr @" << em.personality_sym() << " {\nentry:\n"
+            em.body() << "define " << (no_main ? "dso_local " : "")
+                      << (no_main && em.is_windows() ? "dllexport " : "")
+                      << "i32 @" << entry_sym << "(i32 %argc, ptr %argv) uwtable personality ptr @"
+                      << em.personality_sym() << " {\nentry:\n"
                       << "  %ti = call ptr @mcjc_mcjobj_ptr_typeinfo()\n"
                       << "  call void @mcjc_rt_init(i32 %argc, ptr %argv)\n"
                       << "  call void @mcj_program_init()\n"
+                      << "  call void @mcj_host_post_init(i32 %argc, ptr %argv)\n"
                       << "  invoke void @" << main_clinit << "() to label %mkargs unwind label %lpad\n"
                       << "mkargs:\n"
                       << "  %args = invoke ptr @mcjc_make_main_args(i32 %argc, ptr %argv) to label %runmain unwind label %lpad\n"
@@ -2048,6 +2058,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
                       << "  %ti = call ptr @mcjc_mcjobj_ptr_typeinfo()\n"
                       << "  call void @mcjc_rt_init(i32 1, ptr @.empty_argv)\n"
                       << "  call void @mcj_program_init()\n"
+                      << "  call void @mcj_host_post_init(i32 1, ptr @.empty_argv)\n"
                       << "  invoke void @" << main_clinit << "() to label %mkargs unwind label %lpad\n"
                       << "mkargs:\n"
                       << "  %args = invoke ptr @mcjc_new_obj_array(ptr @MCJ_CLS_java_lang_String, i32 0) to label %runmain unwind label %lpad\n"

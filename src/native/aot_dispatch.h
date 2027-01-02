@@ -172,6 +172,7 @@ public:
     // Set before analysis. Imported host classes are available for resolution,
     // but the plugin's local numbering is never a runtime class ID.
     bool open_world = false;
+    bool allow_unsupported_define_class = false;
     std::vector<std::string> open_packages; // slash-separated prefixes, empty means all
     bool is_sealed(const ParsedClass& cls) const;
     std::unordered_set<std::string> imports;
@@ -330,8 +331,10 @@ public:
     const std::vector<AnnoBindingSpec>& anno_bindings() const { return anno_bindings_; }
     const std::unordered_map<std::string, std::vector<size_t>>& anno_bindings_by_class() const { return anno_bindings_by_class_; }
 
-    // Reject unsupported dynamic class generation and discover proxy support
+    // Reject unsupported dynamic class generation (or warn when
+    // allow_unsupported_define_class is set) and discover proxy support
     // before runtime selection and dispatch planning.
+    bool is_forbidden_api(const std::string& owner, const std::string& name, const std::string& desc) const;
     bool check_forbidden_apis(std::string& err_out);
     bool uses_proxy() const { return uses_proxy_; }
     bool dynamic_dispatch() const { return open_world || uses_proxy_; }

@@ -312,6 +312,19 @@ void emit_throw_no_such_field(LlvmTuEmitter& em, const std::string& detail, cons
     llvm_emit_call(em, "void", "mcjc_throw", "ptr " + ex, unwind_lpad, true, false);
 }
 
+void emit_throw_unsupported_op(LlvmTuEmitter& em, const std::string& detail, const std::string& unwind_lpad) {
+    em.decl_fn("mcj_new_UnsupportedOperationException", "ptr", "");
+    em.decl_fn("mcjc_str_literal", "ptr", "ptr, i64");
+    em.decl_fn("rt_Throwable_init_S", "void", "ptr, ptr");
+    em.decl_fn("mcjc_throw", "void", "ptr", false, true, false);
+    std::string ex = llvm_emit_call(em, "ptr", "mcj_new_UnsupportedOperationException", "", unwind_lpad);
+    std::string cs = em.intern_cstr(detail);
+    std::string ms = llvm_emit_call(em, "ptr", "mcjc_str_literal",
+                                    "ptr " + cs + ", i64 " + std::to_string(detail.size()), unwind_lpad);
+    llvm_emit_call(em, "void", "rt_Throwable_init_S", "ptr " + ex + ", ptr " + ms, unwind_lpad);
+    llvm_emit_call(em, "void", "mcjc_throw", "ptr " + ex, unwind_lpad, true, false);
+}
+
 // Evaluate a MCJ_BUILTIN_SFIELD expression directly into an LLVM value register/constant.
 std::string emit_builtin_sfield_val(LlvmTuEmitter& em, const AotContext& ctx,
                                     const BuiltinSFieldSpec& bsf, const std::string& unwind_lpad) {
@@ -1548,6 +1561,13 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
     bool is_static = (ref_kind == 6);
     bool is_ctor = (ref_kind == 8);
 
+    if (ctx.allow_unsupported_define_class && ctx.is_forbidden_api(owner, name, desc)) {
+        emit_throw_unsupported_op(em, "Unsupported dynamic classloading API in AOT mode: " +
+                                          slash_to_dot(owner) + "." + name + desc, unwind_lpad);
+        em.body() << "dead_uoe_" << em.next_tu_id() << ":\n";
+        return res_desc == "V" ? "" : llvm_zero_for_desc(res_desc);
+    }
+
     if (const char* loader = aot_jni_loader(owner, name, desc);
         loader && is_static == (owner == "java/lang/System") && arg_regs.size() == (is_static ? 1u : 2u)) {
         if (!is_static) emit_null_check(em, arg_regs.front(), "Null Runtime", unwind_lpad);
@@ -1814,6 +1834,12 @@ bool emit_llvm_invoke_op(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     auto store_ret = [&](const std::string& r) {
         if (ret != "V") store_slot(em, "%S_" + std::to_string(base), ret, r);
     };
+
+    if (ctx.allow_unsupported_define_class && ctx.is_forbidden_api(o, n, dc)) {
+        emit_throw_unsupported_op(em, "Unsupported dynamic classloading API in AOT mode: " +
+                                          slash_to_dot(o) + "." + n + dc, unwind_lpad);
+        return true;
+    }
 
     if (const char* loader = aot_jni_loader(o, n, dc); loader && is_static == (o == "java/lang/System")) {
         if (!is_static) {

@@ -180,6 +180,8 @@ struct AotOptions {
     std::vector<std::string> plugin_hosts; // root ABI, then parent DSO ABIs
     std::vector<std::string> open_packages; // slash-separated host extension prefixes
     bool shared_lib = false;         // emit .so instead of executable
+    bool no_main = false;            // omit main() and emit mcj_aot_main(int argc, char** argv)
+    bool allow_unsupported_define_class = false; // warn on defineClass and throw UnsupportedOperationException at runtime
     bool emit_llvm_only = false;     // write merged generated LLVM IR (.ll) directly to output_path
     bool keep_ir = false;            // keep intermediate generated .ll files alongside binary
     int opt_level = 3;               // -O0..-O3
@@ -191,6 +193,8 @@ struct AotOptions {
     bool embed_resources = true;     // embed non-.class JAR resources
     std::vector<std::string> keep_patterns; // extra class/package roots to preserve (--keep)
     std::vector<std::string> classpath;     // extra -cp JARs/dirs
+    std::vector<std::string> native_libs;   // extra native .a/.lib/.o/.obj/.so/.dll (--native-lib)
+    std::vector<std::string> link_args;     // extra flags forwarded to final link (--link-arg)
     bool stats = false;
     bool verbose = false;
     AotOptFlags opt_flags;

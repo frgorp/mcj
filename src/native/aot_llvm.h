@@ -287,6 +287,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                            size_t begin, size_t end);
 void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
                          const std::string& main_cls, bool emit_exe_main,
-                         bool embed_resources, bool emit_per_class_meta);
+                         bool embed_resources, bool emit_per_class_meta,
+                         bool no_main = false);
 
 } // namespace mcj

@@ -1887,7 +1887,9 @@ void AotContext::analyze_nothrow() {
                     safe = resolve_field(ref.owner, ref.name, ref.desc, false, resolved);
                 } else if (op == 0xb8) {
                     auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
-                    if (const ParsedClass* target = resolve_static_impl(ref.owner, ref.name, ref.desc)) {
+                    if (is_forbidden_api(ref.owner, ref.name, ref.desc)) {
+                        safe = false;
+                    } else if (const ParsedClass* target = resolve_static_impl(ref.owner, ref.name, ref.desc)) {
                         safe = false;
                         if (clinit_is_noop(target->name) || (!is_static && !is_iface && target->name == cls->name)) {
                             for (const auto& called : target->methods) {
@@ -1906,7 +1908,9 @@ void AotContext::analyze_nothrow() {
                     }
                 } else if (on_this && (op == 0xb6 || op == 0xb7 || op == 0xb9)) {
                     auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
-                    if (op == 0xb7 && ref.owner == "java/lang/Object" &&
+                    if (is_forbidden_api(ref.owner, ref.name, ref.desc)) {
+                        safe = false;
+                    } else if (op == 0xb7 && ref.owner == "java/lang/Object" &&
                         ref.name == "<init>" && ref.desc == "()V") {
                         safe = true;
                     } else if (!ref.desc.starts_with("()")) {
@@ -2028,7 +2032,8 @@ void AotContext::analyze_lazy_frame() {
                     safe = resolve_field(ref.owner, ref.name, ref.desc, false, resolved);
                 } else if (op == 0xb8) {
                     auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
-                    if (aot_jni_loader(ref.owner, ref.name, ref.desc)) {
+                    if (aot_jni_loader(ref.owner, ref.name, ref.desc) ||
+                        is_forbidden_api(ref.owner, ref.name, ref.desc)) {
                         safe = false;
                     } else if (const ParsedClass* target = resolve_static_impl(ref.owner, ref.name, ref.desc)) {
                         safe = is_nothrow_target(target, ref.name, ref.desc);
@@ -2039,6 +2044,7 @@ void AotContext::analyze_lazy_frame() {
                 } else if (op == 0xb6 || op == 0xb7 || op == 0xb9) {
                     auto ref = cls->cp_member_ref((uint16_t(bc[pc + 1]) << 8) | bc[pc + 2]);
                     if (aot_jni_loader(ref.owner, ref.name, ref.desc) ||
+                        is_forbidden_api(ref.owner, ref.name, ref.desc) ||
                         (!ref.owner.empty() && ref.owner[0] == '[')) {
                         safe = false;
                     } else if (op == 0xb7) {
@@ -2774,30 +2780,35 @@ bool AotContext::needs_vdisp(const std::string& owner, const std::string& name, 
     return false;
 }
 
+bool AotContext::is_forbidden_api(const std::string& owner, const std::string& name,
+                                  const std::string& desc) const {
+    if (name == "defineClass" && ends_with(desc, ")Ljava/lang/Class;")) {
+        if (owner == "java/lang/ClassLoader" ||
+            owner == "java/security/SecureClassLoader" ||
+            owner == "java/net/URLClassLoader" ||
+            is_subclass_of(owner, "java/lang/ClassLoader") ||
+            is_subclass_of(owner, "java/security/SecureClassLoader") ||
+            is_subclass_of(owner, "java/net/URLClassLoader")) {
+            return !open_world || desc != "(Ljava/lang/String;[BII)Ljava/lang/Class;";
+        }
+    }
+    if (owner == "java/lang/invoke/MethodHandles$Lookup" &&
+        (name == "defineClass" || name == "defineHiddenClass" || name == "defineHiddenClassWithClassData")) {
+        return true;
+    }
+    if ((owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe") &&
+        (name == "defineClass" || name == "defineAnonymousClass")) {
+        return true;
+    }
+    return false;
+}
+
 bool AotContext::check_forbidden_apis(std::string& err_out) {
     auto proxy_type = [](std::string_view cls) {
         return cls == "java/lang/reflect/Proxy" || cls == "java/lang/reflect/InvocationHandler";
     };
     auto is_forbidden = [&](const std::string& owner, const std::string& name, const std::string& desc) -> bool {
-        if (name == "defineClass" && ends_with(desc, ")Ljava/lang/Class;")) {
-            if (owner == "java/lang/ClassLoader" ||
-                owner == "java/security/SecureClassLoader" ||
-                owner == "java/net/URLClassLoader" ||
-                is_subclass_of(owner, "java/lang/ClassLoader") ||
-                is_subclass_of(owner, "java/security/SecureClassLoader") ||
-                is_subclass_of(owner, "java/net/URLClassLoader")) {
-                return !open_world || desc != "(Ljava/lang/String;[BII)Ljava/lang/Class;";
-            }
-        }
-        if (owner == "java/lang/invoke/MethodHandles$Lookup" &&
-            (name == "defineClass" || name == "defineHiddenClass" || name == "defineHiddenClassWithClassData")) {
-            return true;
-        }
-        if ((owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe") &&
-            (name == "defineClass" || name == "defineAnonymousClass")) {
-            return true;
-        }
-        return false;
+        return is_forbidden_api(owner, name, desc);
     };
 
     std::vector<std::string> hits;
@@ -2851,6 +2862,22 @@ bool AotContext::check_forbidden_apis(std::string& err_out) {
 
     if (hits.empty()) return true;
 
+    if (allow_unsupported_define_class) {
+        std::ostringstream oss;
+        oss << "warning: allowing " << hits.size() << " unsupported dynamic classloading call"
+            << (hits.size() == 1 ? "" : "s")
+            << " (will throw java.lang.UnsupportedOperationException if executed):\n";
+        size_t shown = std::min(hits.size(), kMaxShown);
+        for (size_t i = 0; i < shown; ++i) {
+            oss << "  - " << hits[i] << "\n";
+        }
+        if (hits.size() > shown) {
+            oss << "  ... and " << (hits.size() - shown) << " more\n";
+        }
+        err_out = oss.str();
+        return true;
+    }
+
     std::ostringstream oss;
     oss << "closed-world AOT compilation refused: reachable bytecode invokes unsupported dynamic classloading API"
         << (hits.size() == 1 ? "" : "s") << ":\n";
@@ -2862,7 +2889,8 @@ bool AotContext::check_forbidden_apis(std::string& err_out) {
         oss << "  ... and " << (hits.size() - shown) << " more\n";
     }
     oss << "Runtime bytecode generation (ClassLoader.defineClass, Lookup.defineClass, Unsafe.defineClass) "
-        << "is not supported for these calls in mcj's AOT compiler.";
+        << "is not supported for these calls in mcj's AOT compiler. "
+        << "Pass --allow-unsupported-define-class to warn and throw UnsupportedOperationException at runtime.";
     err_out = oss.str();
     return false;
 }

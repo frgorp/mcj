@@ -43,6 +43,25 @@ std::string shell_arg_if_needed(std::string_view value) {
     return shell_arg(value);
 }
 
+std::string ascii_lower(std::string_view value) {
+    std::string out(value);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+bool is_static_archive_lib(const std::string& path) {
+    std::string name = ascii_lower(fs::path(path).filename().string());
+    return (ends_with(name, ".a") && !ends_with(name, ".dll.a")) || ends_with(name, ".lib");
+}
+
+bool is_shared_native_lib(const std::string& path) {
+    std::string name = ascii_lower(fs::path(path).filename().string());
+    return ends_with(name, ".so") || name.find(".so.") != std::string::npos ||
+           ends_with(name, ".dll") || ends_with(name, ".dll.a");
+}
+
 bool run_shell_cmd(const std::string& cmd, std::string& out_log) {
     FILE* p = popen(("( " + cmd + " ) 2>&1").c_str(), "r");
     if (!p) {
@@ -178,6 +197,23 @@ bool probe_mingw_candidate(fs::path cand, MingwSysroot& out) {
         return true;
     }
     return false;
+}
+
+bool mingw_libstdcxx_uses_emutls(const std::string& clangxx_bin,
+                                 const std::string& target_triple,
+                                 const std::string& sysroot) {
+    std::string out;
+    std::string cmd = shell_arg(clangxx_bin) + " --target=" + target_triple +
+                      " --sysroot=" + shell_arg(sysroot) + " -print-file-name=libstdc++.a 2>/dev/null";
+    if (!run_shell_cmd(cmd, out)) return false;
+    std::string lib_path = trim(out);
+    std::error_code ec;
+    if (lib_path.empty() || lib_path == "libstdc++.a" || !fs::is_regular_file(lib_path, ec)) {
+        return false;
+    }
+    std::string bytes;
+    if (!read_file_string(lib_path, bytes)) return false;
+    return bytes.find("__emutls_v._ZSt11__once_call") != std::string::npos;
 }
 
 bool detect_mingw_sysroot(MingwSysroot& out, std::string& err_out) {
@@ -955,6 +991,19 @@ bool compile_program_to_native(
         err_out = "--open-world and --plugin-host are only supported for --target host";
         return false;
     }
+    if (plugin && (opts.no_main || !opts.native_libs.empty() || !opts.link_args.empty())) {
+        err_out = "--no-main, --native-lib, and --link-arg cannot be used with --plugin-host";
+        return false;
+    }
+    if (!opts.emit_llvm_only) {
+        std::error_code lib_ec;
+        for (const auto& lib : opts.native_libs) {
+            if (!fs::is_regular_file(lib, lib_ec)) {
+                err_out = "--native-lib not found: " + lib;
+                return false;
+            }
+        }
+    }
     AotPluginAbi abi;
     AotProgram combined;
     uint64_t rt_hdr_hash = hash_runtime_headers(rt_dir, open_world);
@@ -974,6 +1023,7 @@ bool compile_program_to_native(
     // Pass 1 (early, fail-fast): Context, Indy discovery, closed-world forbidden API refusal & dep detection
     AotContext ctx(program, opts.opt_flags);
     ctx.open_world = open_world;
+    ctx.allow_unsupported_define_class = opts.allow_unsupported_define_class;
     ctx.open_packages = opts.open_packages;
     if (open_world) ctx.enable_plugin_builtins();
     for (const auto& [name, id] : abi.host_ids) ctx.imports.emplace(name);
@@ -1004,8 +1054,13 @@ bool compile_program_to_native(
                   << " native-cpu=" << ctx.opts.native_cpu << "\n";
     };
     aot_discover_indy_sites(ctx);
-    if (!ctx.check_forbidden_apis(err_out)) {
+    std::string forbidden_msg;
+    if (!ctx.check_forbidden_apis(forbidden_msg)) {
+        err_out = std::move(forbidden_msg);
         return false;
+    }
+    if (!forbidden_msg.empty()) {
+        std::cerr << "[mcj aot] " << forbidden_msg;
     }
     if (extra.jmod_classes && !extra.jmod_classes->empty()) {
         std::vector<std::string> native_hits;
@@ -1111,7 +1166,9 @@ bool compile_program_to_native(
 
         clang_bin = tc.clang;
         clangxx_bin = tc.clangxx;
-        fs::path clang_dir = fs::path(tc.clang).parent_path();
+        std::error_code tc_ec;
+        fs::path canon_clang = fs::weakly_canonical(tc.clang, tc_ec);
+        fs::path clang_dir = tc_ec ? fs::path(tc.clang).parent_path() : canon_clang.parent_path();
         if (is_exec_file(clang_dir / "llvm-ar")) {
             ar_tool = (clang_dir / "llvm-ar").string();
         } else if (!mingw.bin_dir.empty() && is_exec_file(fs::path(mingw.bin_dir) / "ar")) {
@@ -1124,6 +1181,13 @@ bool compile_program_to_native(
 
         target_triple = "x86_64-w64-windows-gnu";
         ir_target_flag = " --target=" + target_triple + " --sysroot=" + shell_arg(mingw.sysroot);
+        // MinGW-w64 GCC libstdc++.a exports emutls symbols (e.g. __emutls_v._ZSt11__once_call
+        // for std::call_once), whereas Clang defaults to native COFF TLS on windows-gnu.
+        // Place -femulated-tls on ir_target_flag before copying to gcc_dir_flag so it covers
+        // libmcj_rt.a, -c -x ir, final/ThinLTO linking, and both cache keys.
+        if (mingw_libstdcxx_uses_emutls(clangxx_bin, target_triple, mingw.sysroot)) {
+            ir_target_flag += " -femulated-tls";
+        }
         // Do not reuse host tc.gcc_dir_flag; Clang resolves MinGW GCC/libstdc++ headers from --sysroot.
         gcc_dir_flag = ir_target_flag;
         if (!mingw.bin_dir.empty()) {
@@ -1279,7 +1343,8 @@ bool compile_program_to_native(
     std::string main_cls = plugin ? "" : ctx.resolve_main_class(opts.main_class);
     auto emit_meta = [&](LlvmTuEmitter& em, bool per_class) {
         if (open_world) abi.emit(em, opts);
-        llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib, opts.embed_resources, per_class);
+        llvm_emit_meta_unit(em, ctx, layout_table, main_cls, !opts.shared_lib && !opts.no_main,
+                            opts.embed_resources, per_class, opts.no_main);
         if (!program.baked_plugins.empty()) emit_baked_plugins(em, program.baked_plugins);
     };
 
@@ -1622,9 +1687,12 @@ bool compile_program_to_native(
     }
     double ms_cc = t_cc.elapsed_ms();
 
-    // mcj_rt_jni.cpp is a separate archive member. Only TUs with JNI calls pull
-    // it in; export executable symbols for native resolution via RTLD_DEFAULT.
-    if (std::any_of(tus.begin(), tus.end(), [](const GeneratedTu& tu) { return tu.has_jni; })) {
+    // mcj_rt_jni.cpp is a separate archive member. Only TUs with JNI calls or
+    // explicit --native-lib inputs pull it in; export executable symbols so
+    // mcjc_jni_resolve finds them via RTLD_DEFAULT / GetModuleHandleA(nullptr).
+    const bool need_jni_exports = !opts.native_libs.empty() ||
+        std::any_of(tus.begin(), tus.end(), [](const GeneratedTu& tu) { return tu.has_jni; });
+    if (need_jni_exports) {
         if (opts.target == "windows-x86_64") {
             if (!opts.shared_lib) ld_extra += " -Wl,--export-all-symbols";
         } else {
@@ -1658,10 +1726,32 @@ bool compile_program_to_native(
             ld_cmd << " --no-as-needed " << shell_arg(so.string());
         }
     } else {
+        // Place static archives (with --whole-archive so unreferenced Java_*/JNI_OnLoad
+        // symbols survive) and object files before libmcj_rt.a so they can reference
+        // mcj_rt_jni and runtime symbols under single-pass archive linkers.
+        for (const auto& lib : opts.native_libs) {
+            if (is_shared_native_lib(lib)) continue;
+            if (is_static_archive_lib(lib)) {
+                ld_cmd << " -Wl,--whole-archive " << shell_arg(lib) << " -Wl,--no-whole-archive";
+            } else {
+                ld_cmd << " " << shell_arg(lib);
+            }
+        }
         if (opts.allow_plugins) ld_cmd << " -Wl,--whole-archive";
         ld_cmd << " \"" << rt_lib_path << "\"";
         if (opts.allow_plugins) ld_cmd << " -Wl,--no-whole-archive";
+        for (const auto& lib : opts.native_libs) {
+            if (!is_shared_native_lib(lib)) continue;
+            if (opts.target != "windows-x86_64") {
+                ld_cmd << " -Wl,--no-as-needed " << shell_arg(lib) << " -Wl,--as-needed";
+            } else {
+                ld_cmd << " " << shell_arg(lib);
+            }
+        }
         ld_cmd << ld_extra;
+        for (const auto& arg : opts.link_args) {
+            ld_cmd << " " << shell_arg(arg);
+        }
     }
     ld_cmd << " -o " << shell_arg(opts.output_path);
     std::string ld_out;

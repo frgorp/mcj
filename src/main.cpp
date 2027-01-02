@@ -53,10 +53,14 @@ void print_usage() {
         "  --target <arch>            AOT target: host (default), android-arm64 (NDK), or windows-x86_64\n"
         "  --subsystem <kind>         Windows AOT subsystem: console (default) or windows\n"
         "  --shared                   AOT-compile as shared library (.so, or .dll on windows-x86_64)\n"
+        "  --no-main                  Omit main() and emit mcj_aot_main(int argc, char** argv) for native hosts\n"
+        "  --native-lib <path>        Link native .a/.lib/.o/.obj/.so/.dll (repeatable; preserves archive symbols)\n"
+        "  --link-arg <flag>          Forward extra flag to final AOT link command (repeatable)\n"
         "  --open-world, --allow-plugins  mcj aot: trusted Linux plugin host (retains all classes)\n"
         "  --seal-plugins <jar>       Seal declared service providers, not the whole JAR (repeatable)\n"
         "  --bake-plugins             Force-retain secondary positional JARs for URLClassLoader lookups\n"
         "  --no-bake-plugins          Do not bind URL/service lookups to sealed input JARs\n"
+        "  --allow-unsupported-define-class  Warn on defineClass and throw UnsupportedOperationException at runtime\n"
         "  --jdk-home <path>          mcj aot: JDK root (with jmods/*.jmod) for on-demand pure-Java JDK classes\n"
         "  --open-pkg PREFIX          Open only this host package and descendants (repeatable)\n"
         "  --emit-host-manifest PATH  Host ABI manifest (default: <output>.mcjhost)\n"
@@ -338,6 +342,52 @@ bool try_parse_aot_target_flag(const std::vector<std::string>& args, size_t& i,
     if (mcj::starts_with(a, "--subsystem=")) {
         opts.subsystem = a.substr(12);
         ok_out = validate_aot_subsystem(opts.subsystem, prefix);
+        return true;
+    }
+    if (a == "--no-main") {
+        opts.no_main = true;
+        return true;
+    }
+    if (a == "--allow-unsupported-define-class") {
+        opts.allow_unsupported_define_class = true;
+        return true;
+    }
+    if (a == "--native-lib") {
+        if (i + 1 >= args.size() || args[i + 1].empty()) {
+            std::cerr << prefix << ": --native-lib requires a non-empty path\n";
+            ok_out = false;
+            return true;
+        }
+        opts.native_libs.push_back(args[++i]);
+        return true;
+    }
+    if (mcj::starts_with(a, "--native-lib=")) {
+        std::string val = a.substr(13);
+        if (val.empty()) {
+            std::cerr << prefix << ": --native-lib requires a non-empty path\n";
+            ok_out = false;
+            return true;
+        }
+        opts.native_libs.push_back(std::move(val));
+        return true;
+    }
+    if (a == "--link-arg") {
+        if (i + 1 >= args.size() || args[i + 1].empty()) {
+            std::cerr << prefix << ": --link-arg requires a non-empty flag\n";
+            ok_out = false;
+            return true;
+        }
+        opts.link_args.push_back(args[++i]);
+        return true;
+    }
+    if (mcj::starts_with(a, "--link-arg=")) {
+        std::string val = a.substr(11);
+        if (val.empty()) {
+            std::cerr << prefix << ": --link-arg requires a non-empty flag\n";
+            ok_out = false;
+            return true;
+        }
+        opts.link_args.push_back(std::move(val));
         return true;
     }
     return false;
@@ -647,6 +697,10 @@ int run_aot_subcommand(int argc, char** argv) {
     }
 
     const bool plugin = !opts.plugin_hosts.empty();
+    if (plugin && (opts.no_main || !opts.native_libs.empty() || !opts.link_args.empty())) {
+        std::cerr << "mcj aot: --no-main, --native-lib, and --link-arg cannot be used with --plugin-host\n";
+        return 1;
+    }
     if (!sealed_plugins.empty() && (opts.allow_plugins || plugin || opts.shared_lib ||
                                     bake_mode != mcj::AotBakeMode::Auto)) {
         std::cerr << "mcj aot: --seal-plugins requires a closed-world executable without bake overrides\n";
