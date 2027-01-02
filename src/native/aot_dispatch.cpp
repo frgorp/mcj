@@ -1496,6 +1496,7 @@ void AotContext::build_dispatch_tables() {
         if (opts.lazy_frame && !opts.unwind_frames && !open_world) analyze_lazy_frame();
     }
     if (opts.unwind_frames && !open_world) analyze_unwind_frames();
+    if (opts.escape_analysis && !open_world) analyze_escape_params();
 }
 
 // Reserve a deterministic upper bound per selector in the sorted dispatch
@@ -1591,6 +1592,746 @@ bool AotContext::is_pure_nothrow_static_builtin(std::string_view owner, std::str
                name == "isFinite" || name == "compare" || name == "hashCode";
     }
     return false;
+}
+
+uint64_t AotContext::builtin_method_noescape_mask(std::string_view owner, std::string_view name,
+                                                  std::string_view desc, bool is_static, bool is_ctor) {
+    // Strictly non-capturing, non-returning, non-synchronizing, non-pinning builtins.
+    // Note: in LLVM IR, returning a parameter counts as capturing it, so methods like
+    // StringBuilder.append (returning `this`) or Objects.requireNonNull never mark `this`/arg0.
+    if (is_ctor) {
+        if (desc == "()V" && (owner == "java/lang/Object" || owner == "java/lang/Number" ||
+                              owner == "java/lang/Record")) {
+            return 0x1ULL;
+        }
+        if (owner == "java/lang/StringBuilder") {
+            if (desc == "()V" || desc == "(I)V") return 0x1ULL;
+            if (desc == "(Ljava/lang/String;)V") return 0x3ULL;
+        }
+        if (owner == "java/lang/StringBuffer" && desc == "(Ljava/lang/String;)V") {
+            return 0x2ULL;
+        }
+        if (owner == "java/lang/String") {
+            if (desc == "([C)V" || desc == "([CII)V" || desc == "([B)V" || desc == "([BII)V" ||
+                desc == "(Ljava/lang/String;)V") {
+                return 0x3ULL;
+            }
+        }
+        return 0ULL;
+    }
+    if (is_static) {
+        if (owner == "java/lang/String" && (name == "valueOf" || name == "copyValueOf") &&
+            (desc == "([C)Ljava/lang/String;" || desc == "([CII)Ljava/lang/String;")) {
+            return 0x1ULL;
+        }
+        if (owner == "java/util/Arrays") {
+            if ((name == "fill" || name == "sort" || name == "hashCode") &&
+                desc.size() >= 3 && desc[1] == '[' &&
+                std::string_view("ZBCSIJFD").find(desc[2]) != std::string_view::npos) {
+                return 0x1ULL;
+            }
+            if (name == "equals" && desc.size() >= 6 && desc[1] == '[' && desc[3] == '[' &&
+                std::string_view("ZBCSIJFD").find(desc[2]) != std::string_view::npos) {
+                return 0x3ULL;
+            }
+        }
+        return 0ULL;
+    }
+    if (owner == "java/lang/Object") {
+        if (name == "getClass" && desc == "()Ljava/lang/Class;") return 0x1ULL;
+        return 0ULL;
+    }
+    if (owner == "java/lang/String") {
+        if (name == "length" || name == "isEmpty" || name == "isBlank" || name == "charAt" ||
+            name == "codePointAt" || name == "codePointBefore" || name == "codePointCount" ||
+            name == "offsetByCodePoints" || name == "hashCode" ||
+            ((name == "indexOf" || name == "lastIndexOf") && (desc == "(I)I" || desc == "(II)I")) ||
+            (name == "equals" && desc == "(Ljava/lang/Object;)Z")) {
+            return 0x1ULL;
+        }
+        if (((name == "indexOf" || name == "lastIndexOf") &&
+             (desc == "(Ljava/lang/String;)I" || desc == "(Ljava/lang/String;I)I")) ||
+            (name == "startsWith" && (desc == "(Ljava/lang/String;)Z" || desc == "(Ljava/lang/String;I)Z")) ||
+            (name == "endsWith" && desc == "(Ljava/lang/String;)Z") ||
+            (name == "equalsIgnoreCase" && desc == "(Ljava/lang/String;)Z") ||
+            ((name == "compareTo" || name == "compareToIgnoreCase") && desc == "(Ljava/lang/String;)I")) {
+            return 0x3ULL;
+        }
+        return 0ULL;
+    }
+    if (owner == "java/lang/StringBuilder") {
+        if (name == "length" || name == "isEmpty" || name == "capacity" || name == "ensureCapacity" ||
+            name == "setLength" || name == "charAt" || name == "setCharAt" ||
+            (name == "toString" && desc == "()Ljava/lang/String;")) {
+            return 0x1ULL;
+        }
+    }
+    if (owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer") {
+        if (name == "append" &&
+            (starts_with(desc, "(Ljava/lang/String;)") || starts_with(desc, "([C)") ||
+             starts_with(desc, "([CII)"))) {
+            return 0x2ULL; // arg1 copied; arg0 (this) is returned
+        }
+        if (name == "insert" &&
+            (starts_with(desc, "(ILjava/lang/String;)") || starts_with(desc, "(I[C)") ||
+             starts_with(desc, "(I[CII)"))) {
+            return 0x4ULL; // arg2 copied; arg0 (this) is returned
+        }
+        return 0ULL;
+    }
+    if ((owner == "java/lang/Integer" && name == "intValue" && desc == "()I") ||
+        (owner == "java/lang/Long" && name == "longValue" && desc == "()J") ||
+        (owner == "java/lang/Float" && name == "floatValue" && desc == "()F") ||
+        (owner == "java/lang/Double" && name == "doubleValue" && desc == "()D") ||
+        (owner == "java/lang/Boolean" && name == "booleanValue" && desc == "()Z") ||
+        (owner == "java/lang/Byte" && name == "byteValue" && desc == "()B") ||
+        (owner == "java/lang/Short" && name == "shortValue" && desc == "()S") ||
+        (owner == "java/lang/Character" && name == "charValue" && desc == "()C")) {
+        return 0x1ULL;
+    }
+    return 0ULL;
+}
+
+bool AotContext::collect_virtual_noescape_targets(const std::string& owner, const std::string& name,
+                                                  const std::string& desc,
+                                                  std::vector<const ParsedMethod*>& out) const {
+    if (open_world || owner.empty() || owner[0] == '[' || owner == "java/lang/Object") return false;
+    const ParsedClass* declared = find_class(owner);
+    if (!declared || find_builtin_class(owner)) return false;
+    auto find_compiled = [&](const ParsedClass* impl) -> const ParsedMethod* {
+        if (!impl) return nullptr;
+        for (const auto& m : impl->methods) {
+            if (m.name == name && m.descriptor == desc && is_method_compiled(*impl, m) &&
+                m.has_code && !(m.access_flags & ACC_NATIVE)) {
+                return &m;
+            }
+        }
+        return nullptr;
+    };
+    if (!is_sealed(*declared)) {
+        const ParsedMethod* fm = find_compiled(resolve_virtual_impl(owner, owner, name, desc));
+        if (fm && (fm->access_flags & ACC_FINAL)) {
+            out.push_back(fm);
+            return true;
+        }
+        return false;
+    }
+    MethodSigKey key{name, desc};
+    if (sig_indy_lambdas_.count(key) || sig_indy_defaults_.count(key) || sig_anno_attrs_.count(key)) {
+        if (declared->access_flags & ACC_INTERFACE) return false;
+    }
+    if (declared->access_flags & ACC_INTERFACE) {
+        if (declared->access_flags & ACC_ANNOTATION) return false;
+        if ((starts_with(owner, "java/") || starts_with(owner, "javax/") ||
+             starts_with(owner, "jdk/") || starts_with(owner, "sun/") ||
+             starts_with(owner, "org/w3c/") || starts_with(owner, "org/xml/") ||
+             starts_with(owner, "com/sun/")) &&
+            builtin_methods_by_sig_.count(name + "#" + desc)) {
+            return false;
+        }
+    }
+    auto found = concrete_subtypes_of_.find(owner);
+    if (found == concrete_subtypes_of_.end() || found->second.empty()) return false;
+    if (found->second.size() > 64u) return false;
+    std::string scope = resolve_declared_pkg_private_owner(owner, name, desc);
+    if (scope.empty()) scope = owner;
+    for (const ParsedClass* sub : found->second) {
+        const ParsedMethod* tm = find_compiled(resolve_virtual_impl(sub->name, scope, name, desc));
+        if (!tm) return false;
+        if (std::find(out.begin(), out.end(), tm) == out.end()) out.push_back(tm);
+    }
+    return !out.empty();
+}
+
+uint64_t AotContext::callee_noescape_mask(const ParsedClass& caller, uint8_t op,
+                                          const std::string& owner, const std::string& name,
+                                          const std::string& desc,
+                                          const std::string* exact_recv_cls) const {
+    if (open_world || (allow_unsupported_define_class && is_forbidden_api(owner, name, desc))) {
+        return 0ULL;
+    }
+    const bool is_static = (op == 0xB8);
+    if (aot_jni_loader(owner, name, desc)) return 0ULL;
+    auto find_compiled = [&](const ParsedClass* impl) -> const ParsedMethod* {
+        if (!impl) return nullptr;
+        for (const auto& m : impl->methods) {
+            if (m.name == name && m.descriptor == desc && is_method_compiled(*impl, m) &&
+                m.has_code && !(m.access_flags & ACC_NATIVE)) {
+                return &m;
+            }
+        }
+        return nullptr;
+    };
+    if (is_static) {
+        if (const ParsedClass* impl = resolve_static_impl(owner, name, desc)) {
+            const ParsedMethod* tm = find_compiled(impl);
+            return tm ? noescape_params(*tm) : 0ULL;
+        }
+        if (const auto* bm = find_builtin_method(owner, name, desc, true, false)) {
+            return builtin_method_noescape_mask(bm->owner, name, desc, true, false);
+        }
+        return 0ULL;
+    }
+    if (op == 0xB7) {
+        const bool is_ctor = (name == "<init>");
+        if (const ParsedClass* impl = resolve_special_impl(caller, owner, name, desc)) {
+            const ParsedMethod* tm = find_compiled(impl);
+            return tm ? noescape_params(*tm) : 0ULL;
+        }
+        if (const auto* bm = find_builtin_method(owner, name, desc, false, is_ctor)) {
+            return builtin_method_noescape_mask(bm->owner, name, desc, false, is_ctor);
+        }
+        return 0ULL;
+    }
+    if (!owner.empty() && owner[0] == '[') {
+        if (name == "getClass" && desc == "()Ljava/lang/Class;") return 0x1ULL;
+        return 0ULL;
+    }
+    if (exact_recv_cls && !exact_recv_cls->empty()) {
+        if ((*exact_recv_cls)[0] == '[') {
+            if (name == "getClass" && desc == "()Ljava/lang/Class;") return 0x1ULL;
+            return 0ULL;
+        }
+        if (*exact_recv_cls == owner) {
+            if (const ParsedClass* priv = find_private_method_owner(owner, name, desc)) {
+                const ParsedMethod* tm = find_compiled(priv);
+                return tm ? noescape_params(*tm) : 0ULL;
+            }
+        }
+        std::string scope = resolve_declared_pkg_private_owner(owner, name, desc);
+        if (scope.empty()) scope = owner;
+        if (const ParsedClass* impl = resolve_virtual_impl(*exact_recv_cls, scope, name, desc)) {
+            const ParsedMethod* tm = find_compiled(impl);
+            return tm ? noescape_params(*tm) : 0ULL;
+        }
+        if (const auto* bm = find_builtin_method(owner, name, desc, false, false)) {
+            return builtin_method_noescape_mask(bm->owner, name, desc, false, false);
+        }
+        if (const auto* bm = find_builtin_method("java/lang/Object", name, desc, false, false)) {
+            return builtin_method_noescape_mask(bm->owner, name, desc, false, false);
+        }
+        return 0ULL;
+    }
+    if (const ParsedClass* priv = find_private_method_owner(owner, name, desc)) {
+        const ParsedMethod* tm = find_compiled(priv);
+        return tm ? noescape_params(*tm) : 0ULL;
+    }
+    std::vector<const ParsedMethod*> targets;
+    if (collect_virtual_noescape_targets(owner, name, desc, targets)) {
+        uint64_t mask = ~0ULL;
+        for (const ParsedMethod* tm : targets) mask &= noescape_params(*tm);
+        return mask;
+    }
+    std::string scope_pkg;
+    if (!needs_vdisp(owner, name, desc, scope_pkg)) {
+        if (const auto* bm = find_builtin_method(owner, name, desc, false, false)) {
+            return builtin_method_noescape_mask(bm->owner, name, desc, false, false);
+        }
+    }
+    return 0ULL;
+}
+
+void AotContext::analyze_escape_params() {
+    noescape_params_.clear();
+    noescape_params_by_sym_.clear();
+    if (open_world || is_plugin()) return;
+
+    auto rd_u2 = [](const std::vector<uint8_t>& b, size_t p) -> uint16_t {
+        return static_cast<uint16_t>((uint16_t(b[p]) << 8) | b[p + 1]);
+    };
+    auto rd_s2 = [](const std::vector<uint8_t>& b, size_t p) -> int16_t {
+        return static_cast<int16_t>((uint16_t(b[p]) << 8) | b[p + 1]);
+    };
+    auto rd_s4 = [](const std::vector<uint8_t>& b, size_t p) -> int32_t {
+        return static_cast<int32_t>((uint32_t(b[p]) << 24) | (uint32_t(b[p + 1]) << 16) |
+                                    (uint32_t(b[p + 2]) << 8) | uint32_t(b[p + 3]));
+    };
+    auto is_wide = [](std::string_view d) { return d == "J" || d == "D"; };
+    auto is_ref = [](std::string_view d) { return !d.empty() && (d[0] == 'L' || d[0] == '['); };
+
+    struct DepEdge {
+        const ParsedMethod* callee;
+        uint8_t callee_param;
+        uint64_t caller_mask;
+    };
+    struct MethodSummary {
+        const ParsedClass* cls;
+        const ParsedMethod* m;
+        std::vector<DepEdge> deps;
+    };
+    std::vector<MethodSummary> summaries;
+
+    auto find_compiled = [&](const ParsedClass* impl, const std::string& name,
+                             const std::string& desc) -> const ParsedMethod* {
+        if (!impl) return nullptr;
+        for (const auto& mm : impl->methods) {
+            if (mm.name == name && mm.descriptor == desc && is_method_compiled(*impl, mm) &&
+                mm.has_code && !(mm.access_flags & ACC_NATIVE)) {
+                return &mm;
+            }
+        }
+        return nullptr;
+    };
+
+    for (const ParsedClass* cls : topo_order_) {
+        for (const auto& m : cls->methods) {
+            if (!is_method_compiled(*cls, m) || !m.has_code || m.code.bytecode.empty() ||
+                (m.access_flags & (ACC_NATIVE | ACC_ABSTRACT))) {
+                continue;
+            }
+            const bool is_static = (m.access_flags & ACC_STATIC) != 0;
+            const auto params = parse_method_param_descs(m.descriptor);
+            const size_t total_params = (is_static ? 0u : 1u) + params.size();
+            uint64_t ref_param_mask = 0ULL;
+            if (!is_static && !(m.access_flags & ACC_SYNCHRONIZED)) ref_param_mask |= 0x1ULL;
+            for (size_t i = 0; i < params.size(); ++i) {
+                size_t pi = (is_static ? 0u : 1u) + i;
+                if (pi < 64u && is_ref(params[i])) ref_param_mask |= (1ULL << pi);
+            }
+            if (ref_param_mask == 0ULL || total_params == 0u) continue;
+
+            const auto& bc = m.code.bytecode;
+            const int nloc = std::max<int>(m.code.max_locals, 1) + 2;
+            const int nstack = std::max<int>(m.code.max_stack, 1) + 4;
+            if (nloc > 256 || nstack > 256) continue;
+
+            std::vector<uint8_t> is_lbl(bc.size(), 0);
+            is_lbl[0] = 1;
+            bool malformed = false;
+            auto mark_rel = [&](size_t base_pc, int64_t off) {
+                int64_t t = static_cast<int64_t>(base_pc) + off;
+                if (t >= 0 && static_cast<size_t>(t) < bc.size()) is_lbl[static_cast<size_t>(t)] = 1;
+                else malformed = true;
+            };
+            for (size_t pc = 0; pc < bc.size();) {
+                size_t len = aot_jvm_insn_len(bc, pc);
+                if (!len || pc + len > bc.size()) { malformed = true; break; }
+                uint8_t op = bc[pc];
+                if (op == 0xA8 || op == 0xA9 || op == 0xC9 ||
+                    (op == 0xC4 && pc + 1 < bc.size() && bc[pc + 1] == 0xA9)) {
+                    malformed = true; break;
+                }
+                if ((op >= 0x99 && op <= 0xA7) || op == 0xC6 || op == 0xC7) {
+                    mark_rel(pc, rd_s2(bc, pc + 1));
+                    if (op != 0xA7 && pc + len < bc.size()) is_lbl[pc + len] = 1;
+                } else if (op == 0xC8) {
+                    mark_rel(pc, rd_s4(bc, pc + 1));
+                } else if (op == 0xAA) {
+                    size_t p = (pc + 4u) & ~size_t(3u);
+                    if (p + 12u > bc.size()) { malformed = true; break; }
+                    mark_rel(pc, rd_s4(bc, p));
+                    int32_t lo = rd_s4(bc, p + 4u), hi = rd_s4(bc, p + 8u);
+                    int64_t cnt = int64_t(hi) - int64_t(lo) + 1;
+                    if (cnt < 0 || p + 12u + size_t(cnt) * 4u > bc.size()) { malformed = true; break; }
+                    for (int64_t k = 0; k < cnt; ++k) mark_rel(pc, rd_s4(bc, p + 12u + size_t(k) * 4u));
+                } else if (op == 0xAB) {
+                    size_t p = (pc + 4u) & ~size_t(3u);
+                    if (p + 8u > bc.size()) { malformed = true; break; }
+                    mark_rel(pc, rd_s4(bc, p));
+                    int32_t np = rd_s4(bc, p + 4u);
+                    if (np < 0 || p + 8u + size_t(np) * 8u > bc.size()) { malformed = true; break; }
+                    for (int32_t k = 0; k < np; ++k) mark_rel(pc, rd_s4(bc, p + 8u + size_t(k) * 8u + 4u));
+                }
+                pc += len;
+            }
+            for (const auto& ex : m.code.exceptions) {
+                if (ex.handler_pc < bc.size()) is_lbl[ex.handler_pc] = 1;
+                else malformed = true;
+            }
+            if (malformed) continue;
+
+            size_t lbl_cnt = 0;
+            for (uint8_t b : is_lbl) lbl_cnt += b;
+            if (size_t(nloc + nstack) * lbl_cnt > 1000000u) continue;
+
+            struct BState {
+                std::vector<uint64_t> loc, stk;
+                int sp = -1;
+                bool in_q = false;
+            };
+            std::unordered_map<size_t, BState> states;
+            states.reserve(lbl_cnt);
+            std::vector<size_t> work;
+            size_t qh = 0;
+            auto merge_into = [&](size_t t, int sp, const std::vector<uint64_t>& loc,
+                                  const std::vector<uint64_t>& stk, bool is_ex) -> bool {
+                if (t >= bc.size() || sp < 0 || sp > nstack) return false;
+                auto [it, ins] = states.try_emplace(t);
+                BState& st = it->second;
+                bool chg = ins;
+                if (ins) {
+                    st.sp = sp;
+                    st.loc = loc;
+                    st.stk.assign(size_t(sp), 0ULL);
+                    if (!is_ex) {
+                        for (int i = 0; i < sp; ++i) st.stk[size_t(i)] = stk[size_t(i)];
+                    }
+                } else {
+                    if (st.sp != sp) return false;
+                    for (int i = 0; i < nloc; ++i) {
+                        uint64_t j = st.loc[size_t(i)] | loc[size_t(i)];
+                        if (j != st.loc[size_t(i)]) { st.loc[size_t(i)] = j; chg = true; }
+                    }
+                    if (!is_ex) {
+                        for (int i = 0; i < sp; ++i) {
+                            uint64_t j = st.stk[size_t(i)] | stk[size_t(i)];
+                            if (j != st.stk[size_t(i)]) { st.stk[size_t(i)] = j; chg = true; }
+                        }
+                    }
+                }
+                if (chg && !st.in_q) { st.in_q = true; work.push_back(t); }
+                return true;
+            };
+
+            std::vector<uint64_t> init_loc(size_t(nloc), 0ULL);
+            int li = 0;
+            if (!is_static) {
+                if (!(m.access_flags & ACC_SYNCHRONIZED) && li < nloc) init_loc[size_t(li)] = 0x1ULL;
+                ++li;
+            }
+            for (size_t i = 0; i < params.size(); ++i) {
+                size_t pi = (is_static ? 0u : 1u) + i;
+                bool w = is_wide(params[i]);
+                if (!w && pi < 64u && is_ref(params[i]) && li < nloc) init_loc[size_t(li)] = (1ULL << pi);
+                li += w ? 2 : 1;
+            }
+            std::vector<uint64_t> empty_stk;
+            merge_into(0, 0, init_loc, empty_stk, false);
+
+            std::vector<uint64_t> loc(static_cast<size_t>(nloc), 0ULL), stk(static_cast<size_t>(nstack), 0ULL);
+            uint64_t escaped = 0ULL;
+            std::vector<DepEdge> deps;
+            bool ok = true;
+            size_t steps = 0;
+            const size_t max_steps = std::max<size_t>(bc.size() * 16u, 8192u);
+            const bool has_ex = !m.code.exceptions.empty();
+
+            while (qh < work.size() && ok) {
+                size_t pc = work[qh++];
+                BState& st = states[pc];
+                st.in_q = false;
+                int sp = st.sp;
+                loc = st.loc;
+                for (int i = 0; i < sp; ++i) stk[size_t(i)] = st.stk[size_t(i)];
+                bool first = true;
+                auto push1 = [&](uint64_t v) -> bool { if (sp >= nstack) return false; stk[size_t(sp++)] = v; return true; };
+                auto pop1 = [&](uint64_t& v) -> bool { if (sp <= 0) return false; v = stk[size_t(--sp)]; return true; };
+                auto popn = [&](int k) -> bool { if (sp < k) return false; sp -= k; return true; };
+
+                while (pc < bc.size() && ok) {
+                    if (!first && is_lbl[pc]) {
+                        ok = merge_into(pc, sp, loc, stk, false);
+                        break;
+                    }
+                    first = false;
+                    if (++steps > max_steps) { ok = false; break; }
+                    uint8_t op = bc[pc];
+                    size_t len = aot_jvm_insn_len(bc, pc);
+                    if (has_ex && ((op >= 0x2E && op <= 0x35) || (op >= 0x4F && op <= 0x56) ||
+                                   op == 0x6C || op == 0x6D || op == 0x70 || op == 0x71 ||
+                                   (op >= 0xB2 && op <= 0xC3) || op == 0xC5 || (op >= 0x12 && op <= 0x14))) {
+                        for (const auto& ex : m.code.exceptions) {
+                            if (pc >= ex.start_pc && pc < ex.end_pc) {
+                                if (!merge_into(ex.handler_pc, 1, loc, empty_stk, true)) { ok = false; break; }
+                            }
+                        }
+                        if (!ok) break;
+                    }
+                    bool ft = true;
+                    uint64_t a = 0, b = 0, c = 0, d = 0;
+                    switch (op) {
+                        case 0x00: case 0x84: break;
+                        case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+                        case 0x0B: case 0x0C: case 0x0D: case 0x10: case 0x11: case 0x12: case 0x13:
+                            ok = push1(0); break;
+                        case 0x09: case 0x0A: case 0x0E: case 0x0F: case 0x14:
+                            ok = push1(0) && push1(0); break;
+                        case 0x15: case 0x17: ok = push1(0); break;
+                        case 0x16: case 0x18: ok = push1(0) && push1(0); break;
+                        case 0x19: ok = bc[pc + 1] < nloc && push1(loc[bc[pc + 1]]); break;
+                        case 0x1A: case 0x1B: case 0x1C: case 0x1D:
+                        case 0x22: case 0x23: case 0x24: case 0x25: ok = push1(0); break;
+                        case 0x1E: case 0x1F: case 0x20: case 0x21:
+                        case 0x26: case 0x27: case 0x28: case 0x29: ok = push1(0) && push1(0); break;
+                        case 0x2A: case 0x2B: case 0x2C: case 0x2D:
+                            ok = (op - 0x2A) < nloc && push1(loc[op - 0x2A]); break;
+                        case 0x2E: case 0x30: case 0x32: case 0x33: case 0x34: case 0x35:
+                            ok = popn(2) && push1(0); break;
+                        case 0x2F: case 0x31:
+                            ok = popn(2) && push1(0) && push1(0); break;
+                        case 0x36: case 0x38: ok = popn(1) && bc[pc + 1] < nloc; if (ok) loc[bc[pc + 1]] = 0; break;
+                        case 0x37: case 0x39: ok = popn(2) && bc[pc + 1] + 1 < nloc; if (ok) loc[bc[pc + 1]] = loc[bc[pc + 1] + 1] = 0; break;
+                        case 0x3A: ok = pop1(a) && bc[pc + 1] < nloc; if (ok) loc[bc[pc + 1]] = a; break;
+                        case 0x3B: case 0x3C: case 0x3D: case 0x3E:
+                            ok = popn(1) && (op - 0x3B) < nloc; if (ok) loc[op - 0x3B] = 0; break;
+                        case 0x3F: case 0x40: case 0x41: case 0x42:
+                            ok = popn(2) && (op - 0x3F + 1) < nloc; if (ok) loc[op - 0x3F] = loc[op - 0x3F + 1] = 0; break;
+                        case 0x43: case 0x44: case 0x45: case 0x46:
+                            ok = popn(1) && (op - 0x43) < nloc; if (ok) loc[op - 0x43] = 0; break;
+                        case 0x47: case 0x48: case 0x49: case 0x4A:
+                            ok = popn(2) && (op - 0x47 + 1) < nloc; if (ok) loc[op - 0x47] = loc[op - 0x47 + 1] = 0; break;
+                        case 0x4B: case 0x4C: case 0x4D: case 0x4E:
+                            ok = pop1(a) && (op - 0x4B) < nloc; if (ok) loc[op - 0x4B] = a; break;
+                        case 0x4F: case 0x51: case 0x54: case 0x55: case 0x56: ok = popn(3); break;
+                        case 0x50: case 0x52: ok = popn(4); break;
+                        case 0x53: ok = pop1(a) && popn(2); escaped |= a; break; // aastore value escapes
+                        case 0x57: ok = popn(1); break;
+                        case 0x58: ok = popn(2); break;
+                        case 0x59: ok = pop1(a) && push1(a) && push1(a); break;
+                        case 0x5A: ok = pop1(a) && pop1(b) && push1(a) && push1(b) && push1(a); break;
+                        case 0x5B: ok = pop1(a) && pop1(b) && pop1(c) && push1(a) && push1(c) && push1(b) && push1(a); break;
+                        case 0x5C: ok = pop1(a) && pop1(b) && push1(b) && push1(a) && push1(b) && push1(a); break;
+                        case 0x5D: ok = pop1(a) && pop1(b) && pop1(c) && push1(b) && push1(a) && push1(c) && push1(b) && push1(a); break;
+                        case 0x5E: ok = pop1(a) && pop1(b) && pop1(c) && pop1(d) && push1(b) && push1(a) && push1(d) && push1(c) && push1(b) && push1(a); break;
+                        case 0x5F: ok = pop1(a) && pop1(b) && push1(a) && push1(b); break;
+                        case 0x60: case 0x62: case 0x64: case 0x66: case 0x68: case 0x6A:
+                        case 0x6C: case 0x6E: case 0x70: case 0x72: case 0x78: case 0x7A:
+                        case 0x7C: case 0x7E: case 0x80: case 0x82:
+                            ok = popn(2) && push1(0); break;
+                        case 0x61: case 0x63: case 0x65: case 0x67: case 0x69: case 0x6B:
+                        case 0x6D: case 0x6F: case 0x71: case 0x73: case 0x7F: case 0x81: case 0x83:
+                            ok = popn(4) && push1(0) && push1(0); break;
+                        case 0x74: case 0x76: ok = popn(1) && push1(0); break;
+                        case 0x75: case 0x77: ok = popn(2) && push1(0) && push1(0); break;
+                        case 0x79: case 0x7B: case 0x7D: ok = popn(3) && push1(0) && push1(0); break;
+                        case 0x85: case 0x87: case 0x8C: case 0x8D: ok = popn(1) && push1(0) && push1(0); break;
+                        case 0x88: case 0x89: case 0x8E: case 0x90: ok = popn(2) && push1(0); break;
+                        case 0x8A: case 0x8F: ok = popn(2) && push1(0) && push1(0); break;
+                        case 0x86: case 0x8B: case 0x91: case 0x92: case 0x93: ok = popn(1) && push1(0); break;
+                        case 0x94: case 0x97: case 0x98: ok = popn(4) && push1(0); break;
+                        case 0x95: case 0x96: ok = popn(2) && push1(0); break;
+                        case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E:
+                        case 0xC6: case 0xC7:
+                            ok = popn(1) && merge_into(size_t(int64_t(pc) + rd_s2(bc, pc + 1)), sp, loc, stk, false);
+                            break;
+                        case 0x9F: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4:
+                            ok = popn(2) && merge_into(size_t(int64_t(pc) + rd_s2(bc, pc + 1)), sp, loc, stk, false);
+                            break;
+                        case 0xA5: case 0xA6:
+                            ok = pop1(a) && pop1(b);
+                            escaped |= (a | b);
+                            if (ok) ok = merge_into(size_t(int64_t(pc) + rd_s2(bc, pc + 1)), sp, loc, stk, false);
+                            break;
+                        case 0xA7:
+                            ok = merge_into(size_t(int64_t(pc) + rd_s2(bc, pc + 1)), sp, loc, stk, false);
+                            ft = false; break;
+                        case 0xC8:
+                            ok = merge_into(size_t(int64_t(pc) + rd_s4(bc, pc + 1)), sp, loc, stk, false);
+                            ft = false; break;
+                        case 0xAA: {
+                            ok = popn(1);
+                            size_t p = (pc + 4u) & ~size_t(3u);
+                            int32_t lo = rd_s4(bc, p + 4u), hi = rd_s4(bc, p + 8u);
+                            if (ok) ok = merge_into(size_t(int64_t(pc) + rd_s4(bc, p)), sp, loc, stk, false);
+                            for (int64_t k = 0; ok && k <= int64_t(hi) - int64_t(lo); ++k) {
+                                ok = merge_into(size_t(int64_t(pc) + rd_s4(bc, p + 12u + size_t(k) * 4u)), sp, loc, stk, false);
+                            }
+                            ft = false; break;
+                        }
+                        case 0xAB: {
+                            ok = popn(1);
+                            size_t p = (pc + 4u) & ~size_t(3u);
+                            int32_t np = rd_s4(bc, p + 4u);
+                            if (ok) ok = merge_into(size_t(int64_t(pc) + rd_s4(bc, p)), sp, loc, stk, false);
+                            for (int32_t k = 0; ok && k < np; ++k) {
+                                ok = merge_into(size_t(int64_t(pc) + rd_s4(bc, p + 8u + size_t(k) * 8u + 4u)), sp, loc, stk, false);
+                            }
+                            ft = false; break;
+                        }
+                        case 0xAC: case 0xAE: ok = popn(1); ft = false; break;
+                        case 0xAD: case 0xAF: ok = popn(2); ft = false; break;
+                        case 0xB0: ok = pop1(a); escaped |= a; ft = false; break;
+                        case 0xB1: ft = false; break;
+                        case 0xB2: {
+                            auto ref = cls->cp_member_ref(rd_u2(bc, pc + 1));
+                            ok = is_wide(ref.desc) ? (push1(0) && push1(0)) : push1(0);
+                            break;
+                        }
+                        case 0xB3: {
+                            auto ref = cls->cp_member_ref(rd_u2(bc, pc + 1));
+                            if (is_wide(ref.desc)) ok = popn(2);
+                            else { ok = pop1(a); escaped |= a; }
+                            break;
+                        }
+                        case 0xB4: {
+                            auto ref = cls->cp_member_ref(rd_u2(bc, pc + 1));
+                            ok = popn(1) && (is_wide(ref.desc) ? (push1(0) && push1(0)) : push1(0));
+                            break;
+                        }
+                        case 0xB5: {
+                            auto ref = cls->cp_member_ref(rd_u2(bc, pc + 1));
+                            if (is_wide(ref.desc)) ok = popn(3);
+                            else { ok = pop1(a) && popn(1); escaped |= a; }
+                            break;
+                        }
+                        case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
+                            auto ref = cls->cp_member_ref(rd_u2(bc, pc + 1));
+                            auto mp = parse_method_param_descs(ref.desc);
+                            std::string ret = parse_method_return_desc(ref.desc);
+                            bool st_call = (op == 0xB8);
+                            int slots = st_call ? 0 : 1;
+                            for (const auto& pd : mp) slots += is_wide(pd) ? 2 : 1;
+                            if (sp < slots) { ok = false; break; }
+                            int base = sp - slots;
+                            std::vector<uint64_t> arg_masks;
+                            arg_masks.reserve((st_call ? 0u : 1u) + mp.size());
+                            int cur = base;
+                            if (!st_call) arg_masks.push_back(stk[size_t(cur++)]);
+                            for (const auto& pd : mp) {
+                                arg_masks.push_back(is_wide(pd) ? 0ULL : stk[size_t(cur)]);
+                                cur += is_wide(pd) ? 2 : 1;
+                            }
+                            sp = base;
+                            bool any_tracked = false;
+                            for (uint64_t am : arg_masks) if (am) { any_tracked = true; break; }
+                            if (any_tracked) {
+                                std::vector<const ParsedMethod*> targets;
+                                uint64_t builtin_mask = 0ULL;
+                                bool has_user_targets = false;
+                                if (!aot_jni_loader(ref.owner, ref.name, ref.desc) &&
+                                    !(allow_unsupported_define_class && is_forbidden_api(ref.owner, ref.name, ref.desc))) {
+                                    if (st_call) {
+                                        if (const ParsedClass* impl = resolve_static_impl(ref.owner, ref.name, ref.desc)) {
+                                            if (const ParsedMethod* tm = find_compiled(impl, ref.name, ref.desc)) {
+                                                targets.push_back(tm); has_user_targets = true;
+                                            }
+                                        } else if (const auto* bm = find_builtin_method(ref.owner, ref.name, ref.desc, true, false)) {
+                                            builtin_mask = builtin_method_noescape_mask(bm->owner, ref.name, ref.desc, true, false);
+                                        }
+                                    } else if (op == 0xB7) {
+                                        bool ic = (ref.name == "<init>");
+                                        if (const ParsedClass* impl = resolve_special_impl(*cls, ref.owner, ref.name, ref.desc)) {
+                                            if (const ParsedMethod* tm = find_compiled(impl, ref.name, ref.desc)) {
+                                                targets.push_back(tm); has_user_targets = true;
+                                            }
+                                        } else if (const auto* bm = find_builtin_method(ref.owner, ref.name, ref.desc, false, ic)) {
+                                            builtin_mask = builtin_method_noescape_mask(bm->owner, ref.name, ref.desc, false, ic);
+                                        }
+                                    } else if (!ref.owner.empty() && ref.owner[0] == '[') {
+                                        if (ref.name == "getClass" && ref.desc == "()Ljava/lang/Class;") builtin_mask = 0x1ULL;
+                                    } else if (const ParsedClass* priv = find_private_method_owner(ref.owner, ref.name, ref.desc)) {
+                                        if (const ParsedMethod* tm = find_compiled(priv, ref.name, ref.desc)) {
+                                            targets.push_back(tm); has_user_targets = true;
+                                        }
+                                    } else if (collect_virtual_noescape_targets(ref.owner, ref.name, ref.desc, targets)) {
+                                        has_user_targets = true;
+                                    } else {
+                                        std::string spkg;
+                                        if (!needs_vdisp(ref.owner, ref.name, ref.desc, spkg)) {
+                                            if (const auto* bm = find_builtin_method(ref.owner, ref.name, ref.desc, false, false)) {
+                                                builtin_mask = builtin_method_noescape_mask(bm->owner, ref.name, ref.desc, false, false);
+                                            }
+                                        }
+                                    }
+                                }
+                                for (size_t k = 0; k < arg_masks.size(); ++k) {
+                                    uint64_t am = arg_masks[k];
+                                    if (!am) continue;
+                                    if (k >= 64u) { escaped |= am; continue; }
+                                    if (has_user_targets) {
+                                        for (const ParsedMethod* tm : targets) {
+                                            deps.push_back({tm, static_cast<uint8_t>(k), am});
+                                        }
+                                    } else if (!(builtin_mask & (1ULL << k))) {
+                                        escaped |= am;
+                                    }
+                                }
+                            }
+                            if (ret != "V") ok = is_wide(ret) ? (push1(0) && push1(0)) : push1(0);
+                            break;
+                        }
+                        case 0xBA: {
+                            uint16_t idx = rd_u2(bc, pc + 1);
+                            std::string idesc;
+                            if (idx < cls->cp.size() && cls->cp[idx].tag == 18) {
+                                uint16_t nt = cls->cp[idx].idx2;
+                                if (nt < cls->cp.size() && cls->cp[nt].tag == 12) idesc = cls->cp_utf8(cls->cp[nt].idx2);
+                            }
+                            auto mp = parse_method_param_descs(idesc);
+                            std::string ret = parse_method_return_desc(idesc);
+                            int slots = 0;
+                            for (const auto& pd : mp) slots += is_wide(pd) ? 2 : 1;
+                            if (sp < slots) { ok = false; break; }
+                            for (int k = 0; k < slots; ++k) escaped |= stk[size_t(sp - slots + k)];
+                            sp -= slots;
+                            if (ret != "V") ok = is_wide(ret) ? (push1(0) && push1(0)) : push1(0);
+                            break;
+                        }
+                        case 0xBB: ok = push1(0); break;
+                        case 0xBC: case 0xBD: case 0xBE: case 0xC1: ok = popn(1) && push1(0); break;
+                        case 0xBF: ok = pop1(a); escaped |= a; ft = false; break;
+                        case 0xC0: break; // checkcast preserves alias mask on TOS
+                        case 0xC2: case 0xC3: ok = pop1(a); escaped |= a; break;
+                        case 0xC4: {
+                            uint8_t sub = bc[pc + 1];
+                            uint16_t idx = rd_u2(bc, pc + 2);
+                            if (sub == 0x15 || sub == 0x17) ok = push1(0);
+                            else if (sub == 0x16 || sub == 0x18) ok = push1(0) && push1(0);
+                            else if (sub == 0x19) ok = idx < nloc && push1(loc[idx]);
+                            else if (sub == 0x36 || sub == 0x38) { ok = popn(1) && idx < nloc; if (ok) loc[idx] = 0; }
+                            else if (sub == 0x37 || sub == 0x39) { ok = popn(2) && idx + 1 < nloc; if (ok) loc[idx] = loc[idx + 1] = 0; }
+                            else if (sub == 0x3A) { ok = pop1(a) && idx < nloc; if (ok) loc[idx] = a; }
+                            else if (sub == 0x84) {}
+                            else ok = false;
+                            break;
+                        }
+                        case 0xC5: ok = popn(bc[pc + 3]) && push1(0); break;
+                        default: ok = false; break;
+                    }
+                    if (!ft) break;
+                    pc += len;
+                }
+            }
+            if (!ok) continue;
+            uint64_t init_ne = ref_param_mask & ~escaped;
+            if (init_ne == 0ULL) continue;
+            noescape_params_[&m] = init_ne;
+            // Deduplicate and drop edges that cannot clear any remaining bit.
+            std::vector<DepEdge> kept;
+            kept.reserve(deps.size());
+            for (const auto& e : deps) {
+                uint64_t cm = e.caller_mask & init_ne;
+                if (!cm) continue;
+                kept.push_back({e.callee, e.callee_param, cm});
+            }
+            summaries.push_back({cls, &m, std::move(kept)});
+        }
+    }
+
+    // Monotone greatest fixed point: shrink noescape_params_ whenever a callee param escapes.
+    bool changed = true;
+    int iter = 0;
+    constexpr int kMaxIters = 128;
+    while (changed && iter++ < kMaxIters) {
+        changed = false;
+        for (const auto& s : summaries) {
+            auto it = noescape_params_.find(s.m);
+            if (it == noescape_params_.end() || it->second == 0ULL) continue;
+            uint64_t cur = it->second;
+            for (const auto& e : s.deps) {
+                if ((cur & e.caller_mask) == 0ULL) continue;
+                uint64_t cne = noescape_params(*e.callee);
+                if (!(cne & (1ULL << e.callee_param))) {
+                    cur &= ~e.caller_mask;
+                    if (cur == 0ULL) break;
+                }
+            }
+            if (cur != it->second) {
+                it->second = cur;
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        noescape_params_.clear();
+        return;
+    }
+    for (const auto& s : summaries) {
+        auto it = noescape_params_.find(s.m);
+        if (it != noescape_params_.end() && it->second != 0ULL) {
+            noescape_params_by_sym_[aot_fn_name(s.cls->name, s.m->name, s.m->descriptor)] = it->second;
+        }
+    }
 }
 
 void AotContext::analyze_clinit_noop() {

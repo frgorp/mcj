@@ -54,8 +54,21 @@ static_assert(offsetof(McjClassInfo, hooks) == offsetof(McjClassInfo, java_class
 static_assert(offsetof(McjClassInfo, hooks) + sizeof(const McjObjHooks*) == sizeof(McjClassInfo));
 static_assert(offsetof(McjFieldInfo, offset) == 24);
 static_assert(offsetof(McjMethodInfo, invoke) == 24);
+static_assert(alignof(McjObjArray) <= 16);
+static_assert(sizeof(McjBoolArray) == sizeof(McjIntArray));
+static_assert(sizeof(McjByteArray) == sizeof(McjIntArray));
+static_assert(sizeof(McjCharArray) == sizeof(McjIntArray));
+static_assert(sizeof(McjShortArray) == sizeof(McjIntArray));
+static_assert(sizeof(McjLongArray) == sizeof(McjIntArray));
+static_assert(sizeof(McjFloatArray) == sizeof(McjIntArray));
+static_assert(sizeof(McjDoubleArray) == sizeof(McjIntArray));
+static_assert(offsetof(McjObjArray, elems) == offsetof(McjIntArray, elems));
+static_assert(offsetof(McjArrayStorage<int32_t>, ptr) == 0);
+static_assert(offsetof(McjArrayStorage<int32_t>, count) == 8);
+static_assert(offsetof(McjArrayStorage<McjObj*>, ptr) == 0);
+static_assert(offsetof(McjArrayStorage<McjObj*>, count) == 8);
 
-extern "C" const uint32_t mcj_rt_layout_info[39] = {
+extern "C" const uint32_t mcj_rt_layout_info[44] = {
     ru8(sizeof(McjObj)),                  // [0]  MCJ_BASE_OBJ
     ru8(sizeof(McjThrowable)),            // [1]  MCJ_BASE_THROWABLE
     ru8(sizeof(McjEnumBase)),             // [2]  MCJ_BASE_ENUM
@@ -99,6 +112,11 @@ extern "C" const uint32_t mcj_rt_layout_info[39] = {
     ru8(sizeof(McjAtomicRefObj)),                             // [36] MCJ_BASE_ATOMIC_REF
     ru8(sizeof(McjReentrantLockObj)),                         // [37] MCJ_BASE_REENTRANT_LOCK
     ru8(sizeof(McjExecutorObj)),                              // [38] MCJ_BASE_EXECUTOR
+    ru8(sizeof(McjObjArray)),                                 // [39] McjObjArray header size
+    ru8(sizeof(McjIntArray)),                                 // [40] McjPrimArray<T> header size
+    static_cast<uint32_t>(offsetof(McjArrayBase, length)),    // [41]
+    static_cast<uint32_t>(offsetof(McjObjArray, elems)),      // [42] elems.ptr (elems.count is +8)
+    static_cast<uint32_t>(offsetof(McjObj, monitor_bits)),    // [43]
 };
 
 #pragma GCC diagnostic pop

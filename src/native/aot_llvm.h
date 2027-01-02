@@ -60,6 +60,11 @@ struct TargetLayout {
     uint32_t sz_resource_entry = 24;
     uint32_t sz_method_meta = 40;
     uint32_t sz_line_entry = 4;
+    uint32_t sz_obj_array = 56;
+    uint32_t sz_prim_array = 56;
+    uint32_t off_arr_len = 24;
+    uint32_t off_arr_elems = 32;
+    uint32_t off_obj_monitor = 16;
 };
 
 struct ClassLayout {
@@ -271,7 +276,7 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
                                      const std::string& res_desc,
                                      const std::string& unwind_lpad);
 
-// Parse mcj_rt_layout_info[39] from clang++ -S -emit-llvm output of mcj_rt_layout_probe.cpp.
+// Parse mcj_rt_layout_info[44] from clang++ -S -emit-llvm output of mcj_rt_layout_probe.cpp.
 bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, std::string& err_out);
 
 // Top-level pure LLVM IR unit emitters

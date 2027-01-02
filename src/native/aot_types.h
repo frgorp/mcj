@@ -69,6 +69,7 @@ struct AotOptFlags {
     bool lazy_frame = false;
     bool inline_fast_ops = false;
     bool unwind_frames = false;
+    bool escape_analysis = false;
 
     constexpr uint32_t mask() const;
 };
@@ -91,6 +92,7 @@ inline constexpr AotOptPass kAotOptPasses[] = {
     {"lazy-frame", &AotOptFlags::lazy_frame, "Defer stack frame push to cold throw paths in leaf-call methods"},
     {"inline-fast-ops", &AotOptFlags::inline_fast_ops, "Inline fast paths for array, div/rem, and direct type-check ops"},
     {"unwind-frames", &AotOptFlags::unwind_frames, "Use native unwind tables and SCC stack guards instead of shadow frames"},
+    {"escape-analysis", &AotOptFlags::escape_analysis, "Stack-allocate provably non-escaping small objects and arrays"},
 };
 
 inline constexpr uint32_t AotOptFlags::mask() const {

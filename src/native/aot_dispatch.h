@@ -203,6 +203,20 @@ public:
     bool is_assertion_disabled_field(const std::string& owner, const std::string& name) const;
     static const char* callback_interface_sig(std::string_view param_desc, const char*& desc_out);
     static bool is_pure_nothrow_static_builtin(std::string_view owner, std::string_view name, std::string_view desc);
+    static uint64_t builtin_method_noescape_mask(std::string_view owner, std::string_view name,
+                                                 std::string_view desc, bool is_static, bool is_ctor);
+    uint64_t noescape_params(const ParsedMethod& method) const {
+        auto it = noescape_params_.find(&method);
+        return it != noescape_params_.end() ? it->second : 0ULL;
+    }
+    uint64_t noescape_params_by_sym(const std::string& sym) const {
+        auto it = noescape_params_by_sym_.find(sym);
+        return it != noescape_params_by_sym_.end() ? it->second : 0ULL;
+    }
+    uint64_t callee_noescape_mask(const ParsedClass& caller, uint8_t op,
+                                  const std::string& owner, const std::string& name,
+                                  const std::string& desc,
+                                  const std::string* exact_recv_cls = nullptr) const;
 
     const AotProgram& program() const { return program_; }
     const std::vector<const ParsedClass*>& topo_order() const { return topo_order_; }
@@ -356,6 +370,8 @@ private:
     std::unordered_set<std::string> open_types_; // includes ancestors of exposed types
     std::unordered_set<const ParsedMethod*> nothrow_;
     std::unordered_set<const ParsedMethod*> lazy_frame_;
+    std::unordered_map<const ParsedMethod*, uint64_t> noescape_params_;
+    std::unordered_map<std::string, uint64_t> noescape_params_by_sym_;
     std::unordered_map<const ParsedMethod*, uint32_t> recursive_scc_;
     std::unordered_set<const ParsedMethod*> stack_guard_;
     std::unordered_set<const ParsedMethod*> reflective_callers_;
@@ -376,6 +392,10 @@ private:
     void analyze_nothrow();
     void analyze_lazy_frame();
     void analyze_unwind_frames();
+    void analyze_escape_params();
+    bool collect_virtual_noescape_targets(const std::string& owner, const std::string& name,
+                                          const std::string& desc,
+                                          std::vector<const ParsedMethod*>& out) const;
 
     std::unordered_map<std::string, BuiltinClassSpec> builtin_classes_;
     std::vector<BuiltinMethodSpec> builtin_methods_;
