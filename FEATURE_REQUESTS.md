@@ -35,3 +35,26 @@
 **Acceptance criteria:**
 - Non-escaping allocations matching the priority patterns above lower to stack `alloca` / SSA registers under `--aot-opt=all` (measurable reduction in `alloc_MB` and GC cycles under `MCJ_GC_STATS=1` on allocation-heavy microbenchmarks as well as `d8` / `r8` / `javac`).
 - Full `tests/aot_spec/`, `tests/runtime/`, and `r8` `mem154` deterministic parity (`dexdump -f`) remain 100% green under ASan/UBSan and `--gc=stw` / `--gc=none`.
+
+---
+
+## FR-53 (P0): `Duration.of(long, TemporalUnit)`, CLDR Locale Adapter, & Adaptive STW Arena Sizing
+
+Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) achieved **`285/286` passing** (`2,571 ms` median; `1.84×` wall / `−77%` CPU on a small incremental target + Error Prone + DEX, and `−48%` EP CPU across 8 feature targets), uncovering 2 small runtime blockers and 1 arena-sizing trade-off:
+
+1. **P0 — Missing `java.time.Duration.of(long, TemporalUnit)`:**
+   - Hit on a 1,804-file Error Prone target (`640` BugCheckers + NullAway) inside `com.google.errorprone.bugpatterns.CanonicalDuration.lambda$matchMethodInvocation$5`.
+   - Implement `Duration.of(long amount, TemporalUnit unit)` in `mcj_rt_builtins.def` / `java.time.Duration` runtime support.
+
+2. **P0 — `java.util.ServiceConfigurationError: Locale provider adapter "CLDR" cannot be instantiated`:**
+   - Hit during Error Prone / `javac` diagnostic formatting on the 1,804-file target and on the sole failing target out of `286` (`285/286` passed).
+   - Provide or safely fall back from the `CLDR` locale provider adapter so `javac` / Error Prone diagnostic formatting never throws `ServiceConfigurationError`.
+
+3. **P1 — Adaptive STW arena sizing across small vs. giant worker targets:**
+   - Setting `--mcj-gc-arena=4G` across `W=8` concurrent `javac_worker_stw` workers sped up an isolated 1,804-file compile (`29 s -> 16.2 s`) but regressed 821-target parallel clean CPU by **`+47%` (`1,746 s -> 2,564 s`)** vs. `1G` due to multi-worker arena/page-fault overhead.
+   - Conversely, a `1G` arena on a 1,804-file Error Prone compile (`640` checkers + NullAway) GC-thrashed (`811 s`).
+   - Support adaptive arena growth (start small per worker, scale arena size dynamically on high-allocation targets, and release excess memory afterward via `MADV_DONTNEED` / arena unmap) to eliminate the manual arena trade-off.
+
+**Acceptance criteria:**
+- `286/286` targets (plus the 1,804-file Error Prone + NullAway target) pass cleanly on `javac_ep_worker_stw` without `Duration.of` or `CLDR` errors.
+- A single default arena configuration avoids both the `+47%` multi-worker clean CPU regression on small targets and GC thrashing on giant Error Prone targets.
