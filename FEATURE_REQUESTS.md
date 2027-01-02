@@ -109,7 +109,7 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 
 ## FR-57 (P2): Android `libcore` Compatibility Additions & Native Library Load Hook in `libmcj_rt.a`
 
-**Current status:** Parts 1 (`Buffer.address`), 2 (`FileDescriptor`), 3 (`mcj_jni_set_library_hooks` + builtin JDK JNI `GetMethodID`/`<init>()V`), and §4 live-boot bullets landed (`cd0b4b7`, `8eb7edc`); remaining §4 on-demand audit items are pending.
+**Current status:** Parts 1 (`Buffer.address`), 2 (`FileDescriptor`), 3 (`mcj_jni_set_library_hooks` + builtin JDK JNI `GetMethodID`/`<init>()V`), part 4 live-boot bullets (`cd0b4b7`, `8eb7edc`), and the 0-hook part 4 builtins batch (`d61c078`: `Number.<init>`, `ThreadPoolExecutor.getActiveCount`, `StringBuilder.insert`, `Locale`/`Locale$Builder`, non-scheduled `Executors`, and `Atomic*FieldUpdater`) landed; `FutureTask` and remaining on-demand part 4 items are pending.
 
 **Goal:** Add targeted Android `libcore` builtin APIs and a customizable native-library loader hook in `libmcj_rt.a` so Chromium APKs (`ContentShell.apk`, `ChromePublic.apk`) + pure-Java Android framework shims compile and run cleanly, including when a host runtime intercepts `.so` loading via a custom ELF/Bionic loader.
 
