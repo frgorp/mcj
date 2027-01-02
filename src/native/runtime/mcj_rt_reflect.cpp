@@ -502,6 +502,21 @@ McjObj* rt_Class_forName_ZCL(McjObj* name, int32_t /*init*/, McjObj* /*cl*/) {
 }
 #endif
 
+McjObj* rt_Class_forName_MS(McjObj* mod, McjObj* name) {
+    mcj_check_null(mod);
+    mcj_check_null(name);
+    std::string internal = static_cast<McjString*>(name)->to_utf8();
+    if (internal.empty() || internal[0] == '[' || internal.find('/') != std::string::npos) {
+        return nullptr;
+    }
+    for (char& c : internal) {
+        if (c == '.') c = '/';
+    }
+    const McjClassInfo* ci = mcj_find_class_info_exact(internal.c_str());
+    if (!ci) return nullptr;
+    return mcj_get_class_obj(ci);
+}
+
 McjObj* rt_Class_getName(McjObj* self) {
     return mcj_str_from_utf8(as_ci(self)->dot_name);
 }

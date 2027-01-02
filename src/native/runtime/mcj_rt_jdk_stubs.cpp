@@ -138,11 +138,18 @@ struct McjPropertyResourceBundleObj : McjObj {
     void mcj_trace(McjGcVisitor& v) override { v.visit(props); }
 };
 
+struct RbMeta {
+    McjObj* parent = nullptr;
+    McjObj* locale = nullptr;
+    McjObj* name = nullptr;
+};
+
 struct RbCache {
     std::mutex mu;
     std::unordered_map<std::string, McjObj*> by_key;
     std::unordered_set<McjObj*> cached_objs;
     std::unordered_map<const McjClassInfo*, McjObj*> list_maps;
+    std::unordered_map<McjObj*, RbMeta> meta_by_obj;
 };
 
 RbCache& rb_cache() {
@@ -433,9 +440,36 @@ McjInetAddressObj* loopback_inet() {
 MCJ_STUB_CLASS_INFO(MCJ_CLS_java_lang_Module, 607, "java/lang/Module", "java.lang.Module",
                     MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0,
                     sizeof(McjModuleObj), nullptr);
-MCJ_STUB_CLASS_INFO(MCJ_CLS_java_util_ResourceBundle, 608, "java/util/ResourceBundle", "java.util.ResourceBundle",
-                    MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0,
-                    sizeof(McjObj), nullptr);
+static McjSlot rb_clinit_tramp(McjObj*, const McjSlot*, int32_t) {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        const McjClassInfo* ci1 = mcj_find_class_info("java/util/ResourceBundle$1");
+        const McjClassInfo* cis = mcj_find_class_info("jdk/internal/access/SharedSecrets");
+        if (!ci1 || !cis || !ci1->new_instance_fn) return;
+        const McjMethodInfo* ctor = find_method_hierarchy(ci1, "<init>", "()V");
+        const McjMethodInfo* setter = find_method_hierarchy(
+            cis, "setJavaUtilResourceBundleAccess",
+            "(Ljdk/internal/access/JavaUtilResourceBundleAccess;)V");
+        if (!ctor || !setter) return;
+        McjObj* inst = ci1->new_instance_fn();
+        McjGcKeep _ki(inst);
+        ctor->invoke(inst, nullptr, 0);
+        mcj_gc_pin_object(inst);
+        McjSlot arg{};
+        arg.r = inst;
+        setter->invoke(nullptr, &arg, 1);
+    });
+    return McjSlot{};
+}
+static const McjMethodInfo kResourceBundleMethods[] = {
+    { "<clinit>", "()V", MCJ_ACC_STATIC, rb_clinit_tramp },
+};
+const McjClassInfo MCJ_CLS_java_util_ResourceBundle = {
+    608, "java/util/ResourceBundle", "java.util.ResourceBundle",
+    MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0,
+    nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr,
+    nullptr, 0, kResourceBundleMethods, 1, nullptr, nullptr
+};
 MCJ_STUB_CLASS_INFO(MCJ_CLS_java_util_ListResourceBundle, 609, "java/util/ListResourceBundle", "java.util.ListResourceBundle",
                     MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_util_ResourceBundle, nullptr, 0,
                     sizeof(McjObj), nullptr);
@@ -607,18 +641,61 @@ McjObj* rt_ResourceBundle_handleGetObject(McjObj* self, McjObj* key) {
     }
     return nullptr;
 }
+static void rb_set_meta(McjObj* self, McjObj* val, McjObj* RbMeta::* field) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self), _kv(val);
+    mcj_gc_pin_object(self);
+    if (val) mcj_gc_pin_object(val);
+    auto& rc = rb_cache();
+    std::lock_guard<std::mutex> lk(rc.mu);
+    rc.meta_by_obj[self].*field = val;
+}
+McjObj* rt_ResourceBundle_get_parent(McjObj* self) {
+    mcj_check_null(self);
+    auto& rc = rb_cache();
+    std::lock_guard<std::mutex> lk(rc.mu);
+    auto it = rc.meta_by_obj.find(self);
+    return it != rc.meta_by_obj.end() ? it->second.parent : nullptr;
+}
+void rt_ResourceBundle_set_parent(McjObj* self, McjObj* parent) {
+    rb_set_meta(self, parent, &RbMeta::parent);
+}
+McjObj* rt_ResourceBundle_get_locale(McjObj* self) {
+    mcj_check_null(self);
+    auto& rc = rb_cache();
+    std::lock_guard<std::mutex> lk(rc.mu);
+    auto it = rc.meta_by_obj.find(self);
+    return it != rc.meta_by_obj.end() ? it->second.locale : nullptr;
+}
+void rt_ResourceBundle_set_locale(McjObj* self, McjObj* locale) {
+    rb_set_meta(self, locale, &RbMeta::locale);
+}
+McjObj* rt_ResourceBundle_get_name(McjObj* self) {
+    mcj_check_null(self);
+    auto& rc = rb_cache();
+    std::lock_guard<std::mutex> lk(rc.mu);
+    auto it = rc.meta_by_obj.find(self);
+    return it != rc.meta_by_obj.end() ? it->second.name : nullptr;
+}
+void rt_ResourceBundle_set_name(McjObj* self, McjObj* name) {
+    rb_set_meta(self, name, &RbMeta::name);
+}
+void rt_ResourceBundle_uncheckedThrow(McjObj* t) {
+    mcj_throw(t ? t : mcj_new_NullPointerException());
+}
 McjObj* rt_ResourceBundle_getObject(McjObj* self, McjObj* key) {
     mcj_check_null(self);
     mcj_check_null(key);
     McjGcKeep _ks(self);
     McjGcKeep _kk(key);
-    McjObj* val = rt_ResourceBundle_handleGetObject(self, key);
-    if (!val) {
-        std::string ks = str_to_utf8(key);
-        std::string cn = self->klass && self->klass->dot_name ? self->klass->dot_name : "java.util.ResourceBundle";
-        throw_missing_resource("Can't find resource for bundle " + cn + ", key " + ks, cn, ks);
+    for (McjObj* cur = self; cur != nullptr; cur = rt_ResourceBundle_get_parent(cur)) {
+        McjGcKeep _kc(cur);
+        McjObj* val = rt_ResourceBundle_handleGetObject(cur, key);
+        if (val != nullptr) return val;
     }
-    return val;
+    std::string ks = str_to_utf8(key);
+    std::string cn = self->klass && self->klass->dot_name ? self->klass->dot_name : "java.util.ResourceBundle";
+    throw_missing_resource("Can't find resource for bundle " + cn + ", key " + ks, cn, ks);
 }
 McjObj* rt_ResourceBundle_getString(McjObj* self, McjObj* key) {
     McjObj* val = rt_ResourceBundle_getObject(self, key);
@@ -627,33 +704,75 @@ McjObj* rt_ResourceBundle_getString(McjObj* self, McjObj* key) {
     }
     return val;
 }
+McjObj* rt_ResourceBundle_getStringArray(McjObj* self, McjObj* key) {
+    McjObj* val = rt_ResourceBundle_getObject(self, key);
+    if (!mcj_instanceof(val, &MCJ_CLS_ARR_STRING)) {
+        mcj_throw_class_cast(val->klass, &MCJ_CLS_ARR_STRING);
+    }
+    return val;
+}
 int32_t rt_ResourceBundle_containsKey(McjObj* self, McjObj* key) {
     mcj_check_null(self);
     mcj_check_null(key);
     McjGcKeep _ks(self);
     McjGcKeep _kk(key);
-    if (McjObj* map = rb_get_map(self)) return rt_Map_containsKey(map, key);
-    return rt_ResourceBundle_handleGetObject(self, key) != nullptr ? 1 : 0;
+    for (McjObj* cur = self; cur != nullptr; cur = rt_ResourceBundle_get_parent(cur)) {
+        McjGcKeep _kc(cur);
+        if (McjObj* map = rb_get_map(cur)) {
+            if (rt_Map_containsKey(map, key)) return 1;
+        } else if (rt_ResourceBundle_handleGetObject(cur, key) != nullptr) {
+            return 1;
+        }
+    }
+    return 0;
 }
-McjObj* rt_ResourceBundle_keySet(McjObj* self) {
+static McjObj* rb_dispatch_handleKeySet(McjObj* self) {
     mcj_check_null(self);
+    McjGcKeep _ks(self);
+    if (const McjMethodInfo* m = find_method_hierarchy(self->klass, "handleKeySet", "()Ljava/util/Set;")) {
+        return m->invoke(self, nullptr, 0).r;
+    }
+    return rt_ResourceBundle_handleKeySet(self);
+}
+McjObj* rt_ResourceBundle_handleKeySet(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
     if (McjObj* map = rb_get_map(self)) {
         McjGcKeep _km(map);
-        McjObj* ks = rt_Map_keySet(map);
-        McjGcKeep _kks(ks);
-        return rt_Collections_unmodifiableSet(ks);
+        return rt_Map_keySet(map);
     }
     return rt_Collections_emptySet();
 }
+McjObj* rt_ResourceBundle_keySet(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    McjObj* parent = rt_ResourceBundle_get_parent(self);
+    if (!parent) {
+        if (McjObj* map = rb_get_map(self)) {
+            McjGcKeep _km(map);
+            McjObj* ks = rt_Map_keySet(map);
+            McjGcKeep _kks(ks);
+            return rt_Collections_unmodifiableSet(ks);
+        }
+        return rb_dispatch_handleKeySet(self);
+    }
+    McjObj* out = mcj_new_HashSet();
+    McjGcKeep _ko(out);
+    for (McjObj* cur = self; cur != nullptr; cur = rt_ResourceBundle_get_parent(cur)) {
+        McjGcKeep _kc(cur);
+        McjObj* ks = rb_dispatch_handleKeySet(cur);
+        if (ks) {
+            McjGcKeep _kks(ks);
+            rt_Collection_addAll(out, ks);
+        }
+    }
+    return rt_Collections_unmodifiableSet(out);
+}
 McjObj* rt_ResourceBundle_getKeys(McjObj* self) {
     mcj_check_null(self);
-    if (McjObj* map = rb_get_map(self)) {
-        McjGcKeep _km(map);
-        McjObj* ks = rt_Map_keySet(map);
-        McjGcKeep _kks(ks);
-        return rt_Collections_unmodifiableSet(ks)->j_iterator();
-    }
-    return rt_Collections_emptyEnumeration();
+    McjObj* ks = rt_ResourceBundle_keySet(self);
+    McjGcKeep _kks(ks);
+    return rt_Collections_enumeration(ks);
 }
 void rt_ResourceBundle_clearCache() {
     auto& rc = rb_cache();
@@ -779,6 +898,24 @@ int32_t rt_TimeZone_getOffset_J(McjObj* self, int64_t /*date*/) {
 }
 int32_t rt_TimeZone_getOffset_6I(McjObj* self, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {
     return as_tz(self)->raw_offset_ms;
+}
+int32_t rt_TimeZone_getOffsets(McjObj* self, int64_t /*date*/, McjObj* offsets) {
+    int32_t raw = as_tz(self)->raw_offset_ms;
+    int32_t dst = 0;
+    if (offsets) {
+        auto* ia = static_cast<McjIntArray*>(offsets);
+        if (ia->elems.size() < 2) {
+            mcj_throw_aioobe(ia->elems.empty() ? 0 : 1, static_cast<int32_t>(ia->elems.size()));
+        }
+        ia->elems[0] = raw;
+        ia->elems[1] = dst;
+    }
+    return raw + dst;
+}
+int32_t rt_TimeZone_hasSameRules(McjObj* self, McjObj* other) {
+    McjTimeZoneObj* a = as_tz(self);
+    return (other && other->klass == &MCJ_CLS_java_util_TimeZone &&
+            a->raw_offset_ms == static_cast<McjTimeZoneObj*>(other)->raw_offset_ms) ? 1 : 0;
 }
 int32_t rt_TimeZone_getDSTSavings(McjObj* self) { mcj_check_null(self); return 0; }
 int32_t rt_TimeZone_useDaylightTime(McjObj* self) { mcj_check_null(self); return 0; }
@@ -964,23 +1101,41 @@ McjObj* rt_Locale_getDefault_Cat(McjObj* cat) {
 McjObj* rt_Locale_forLanguageTag(McjObj* tag_obj) {
     std::string tag = str_to_utf8(tag_obj);
     if (tag.empty() || tag == "und") return mcj_locale_root();
-    size_t dash = tag.find_first_of("-_");
-    std::string lang = (dash == std::string::npos) ? tag : tag.substr(0, dash);
-    std::string country;
-    if (dash != std::string::npos) {
-        size_t d2 = tag.find_first_of("-_", dash + 1);
-        country = (d2 == std::string::npos) ? tag.substr(dash + 1) : tag.substr(dash + 1, d2 - dash - 1);
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos < tag.size()) {
+        size_t sep = tag.find_first_of("-_", pos);
+        if (sep == std::string::npos) {
+            parts.push_back(tag.substr(pos));
+            break;
+        }
+        parts.push_back(tag.substr(pos, sep - pos));
+        pos = sep + 1;
     }
-    McjObj* loc = mcj_new_Locale();
-    McjGcKeep _kl(loc);
+    std::string lang = parts.empty() ? std::string() : parts[0];
+    std::string script, country, variant;
+    size_t i = 1;
+    if (i < parts.size() && parts[i].size() == 4 &&
+        std::isalpha(static_cast<unsigned char>(parts[i][0]))) {
+        script = parts[i++];
+    }
+    if (i < parts.size() &&
+        ((parts[i].size() == 2 && std::isalpha(static_cast<unsigned char>(parts[i][0]))) ||
+         (parts[i].size() == 3 && std::isdigit(static_cast<unsigned char>(parts[i][0]))))) {
+        country = parts[i++];
+    }
+    if (i < parts.size() && parts[i].size() >= 4) {
+        variant = parts[i];
+    }
     McjString* ls = mcj_str_from_utf8(lang);
-    McjGcKeep _ka(ls);
-    if (country.empty()) {
-        rt_Locale_init_S(loc, ls);
-    } else {
-        rt_Locale_init_SS(loc, ls, mcj_str_from_utf8(country));
-    }
-    return loc;
+    McjGcKeep _k0(ls);
+    McjString* ss = mcj_str_from_utf8(script);
+    McjGcKeep _k1(ss);
+    McjString* cs = mcj_str_from_utf8(country);
+    McjGcKeep _k2(cs);
+    McjString* vs = mcj_str_from_utf8(variant);
+    McjGcKeep _k3(vs);
+    return rt_Locale_getInstance_5(ls, ss, cs, vs, nullptr);
 }
 int32_t rt_Locale_hasExtensions(McjObj* self) { mcj_check_null(self); return 0; }
 McjObj* rt_Locale_getUnicodeLocaleType(McjObj* self, McjObj* key) {

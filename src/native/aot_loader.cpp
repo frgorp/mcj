@@ -1323,8 +1323,12 @@ struct LoaderState {
             {"offer", "(Ljava/lang/Object;)Z"},
             {"poll", "()Ljava/lang/Object;"},
             {"peek", "()Ljava/lang/Object;"},
-            // java.util.ListResourceBundle / java.nio.file hooks
+            // java.util.ListResourceBundle / ResourceBundle / java.time / java.nio.file hooks
             {"getContents", "()[[Ljava/lang/Object;"},
+            {"handleGetObject", "(Ljava/lang/String;)Ljava/lang/Object;"},
+            {"handleKeySet", "()Ljava/util/Set;"},
+            {"isDurationEstimated", "()Z"},
+            {"getDuration", "()Ljava/time/Duration;"},
             {"accept", "(Ljava/lang/Object;)Z"},
             {"preVisitDirectory", "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;"},
             {"visitFile", "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;"},
@@ -1935,6 +1939,7 @@ struct LoaderState {
         bool any_ctor_new_instance = false;
         std::unordered_set<uint32_t> ldc_class_seeded;
         std::vector<uint32_t> pending_ldc_class_cids;
+        bool jmod_locale_bundles_seeded = false;
 
         constexpr uint64_t kRootCaller = ~uint64_t(0);
         uint64_t cur_caller_key = kRootCaller;
@@ -2124,6 +2129,86 @@ struct LoaderState {
             }
 
             mark_services(nodes[cid].name);
+
+            if (jmod_index) {
+                auto retain_jmod_ctor = [&](const std::string& cls_name, const char* desc) {
+                    uint32_t tid = resolve_or_load_node(cls_name);
+                    if (tid == kInvalidId) return;
+                    if (!nodes[tid].pc) maybe_load_jmod_node(tid);
+                    if (!nodes[tid].pc) return;
+                    mark_instantiated_id(tid);
+                    mark_method_id(tid, intern_sig("<init>", desc));
+                };
+                const std::string nm = nodes[cid].name;
+                if (nm == "java/time/temporal/TemporalUnit" ||
+                    nm == "java/time/temporal/ChronoUnit" ||
+                    nm == "java/time/temporal/UnsupportedTemporalTypeException") {
+                    retain_jmod_ctor("java/time/temporal/UnsupportedTemporalTypeException",
+                                     "(Ljava/lang/String;)V");
+                } else if (nm == "sun/util/locale/provider/LocaleProviderAdapter") {
+                    // LocaleProviderAdapter.forType() instantiates adapters via Class.forName +
+                    // getDeclaredConstructor().newInstance() from enum string constants.
+                    static constexpr const char* kAdapters[] = {
+                        "sun/util/cldr/CLDRLocaleProviderAdapter",
+                        "sun/util/locale/provider/FallbackLocaleProviderAdapter",
+                        "sun/util/locale/provider/JRELocaleProviderAdapter",
+                        "sun/util/locale/provider/SPILocaleProviderAdapter",
+                        "sun/util/locale/provider/HostLocaleProviderAdapter",
+                    };
+                    for (const char* a : kAdapters) retain_jmod_ctor(a, "()V");
+                } else if (!jmod_locale_bundles_seeded &&
+                           (nm == "sun/util/resources/Bundles" ||
+                            nm == "sun/util/resources/LocaleData")) {
+                    jmod_locale_bundles_seeded = true;
+                    // Bundles.of() uses SharedSecrets.getJavaUtilResourceBundleAccess() (registered
+                    // by ResourceBundle.<clinit> -> ResourceBundle$1) and Class.forName(Module, String)
+                    // on java.base locale resource bundle subclasses.
+                    retain_jmod_ctor("java/util/ResourceBundle$1", "()V");
+                    uint32_t ss_id = resolve_or_load_node("jdk/internal/access/SharedSecrets");
+                    if (ss_id != kInvalidId) {
+                        mark_method_id(ss_id, intern_sig(
+                            "setJavaUtilResourceBundleAccess",
+                            "(Ljdk/internal/access/JavaUtilResourceBundleAccess;)V"));
+                    }
+                    uint32_t bl_id = resolve_or_load_node("sun/util/locale/BaseLocale");
+                    if (bl_id != kInvalidId) {
+                        mark_method_id(bl_id, intern_sig(
+                            "getInstance",
+                            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lsun/util/locale/BaseLocale;"));
+                    }
+                    // Retain java.base.jmod locale resource bundles only (never jdk.localedata.jmod).
+                    static constexpr std::string_view kBundlePrefixes[] = {
+                        "sun/text/resources/cldr/FormatData",
+                        "sun/text/resources/FormatData",
+                        "sun/text/resources/CollationData",
+                        "sun/text/resources/JavaTimeSupplementary",
+                        "sun/text/resources/BreakIteratorInfo",
+                        "sun/util/resources/cldr/CalendarData",
+                        "sun/util/resources/cldr/CurrencyNames",
+                        "sun/util/resources/cldr/LocaleNames",
+                        "sun/util/resources/cldr/TimeZoneNames",
+                        "sun/util/resources/CalendarData",
+                        "sun/util/resources/CurrencyNames",
+                        "sun/util/resources/LocaleNames",
+                        "sun/util/resources/TimeZoneNames",
+                    };
+                    std::vector<std::string> base_bundles;
+                    for (const auto& [cn, ref] : jmod_index->classes) {
+                        const auto& ap = jmod_index->archive_paths[ref.archive_idx];
+                        if (fs::path(ap).filename() != "java.base.jmod") continue;
+                        if (ends_with(cn, "Provider") || ends_with(cn, "Bundle")) continue;
+                        for (std::string_view pfx : kBundlePrefixes) {
+                            if (starts_with(cn, pfx) &&
+                                (cn.size() == pfx.size() || cn[pfx.size()] == '_')) {
+                                base_bundles.push_back(cn);
+                                break;
+                            }
+                        }
+                    }
+                    std::sort(base_bundles.begin(), base_bundles.end());
+                    for (const std::string& bn : base_bundles) retain_jmod_ctor(bn, "()V");
+                }
+            }
         };
 
         auto mark_resolved = [&](uint32_t start_id, uint32_t sid, ResolveKind kind, uint32_t decl_owner_id) {

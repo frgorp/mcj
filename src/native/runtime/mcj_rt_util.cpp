@@ -4981,7 +4981,17 @@ McjObj* mcj_new_SimpleEntry() { return mcj_alloc<McjMapEntryObj>(); }
 namespace mcj_rt_internal {
 McjObj* create_properties_from_map(const std::unordered_map<std::string, std::string>& m) {
     auto* p = mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_Properties);
-    for (const auto& kv : m) p->impl->put(mcj_str_from_utf8(kv.first), mcj_str_from_utf8(kv.second));
+    McjGcKeep _kp(p);
+    auto put_kv = [&](const std::string& ks, const std::string& vs) {
+        McjString* k = mcj_str_from_utf8(ks);
+        McjGcKeep _kk(k);
+        McjString* v = mcj_str_from_utf8(vs);
+        p->impl->put(k, v);
+    };
+    for (const auto& kv : m) put_kv(kv.first, kv.second);
+    // jdk.internal.util.StaticProperty.<clinit> throws InternalError if java.home or user.dir is null.
+    if (m.find("java.home") == m.end()) put_kv("java.home", "");
+    if (m.find("user.dir") == m.end()) put_kv("user.dir", ".");
     return p;
 }
 McjObj* create_string_map_from_env(const std::unordered_map<std::string, std::string>& m) {
@@ -9383,20 +9393,180 @@ int32_t rt_Date_before(McjObj* self, McjObj* when) { return rt_Date_getTime(self
 int32_t rt_Date_after(McjObj* self, McjObj* when) { return rt_Date_getTime(self) > rt_Date_getTime(when) ? 1 : 0; }
 
 struct McjLocaleObj : McjObj {
-    std::string lang, country;
-    McjLocaleObj(std::string l = "en", std::string c = "US")
-        : McjObj(&MCJ_CLS_java_util_Locale), lang(std::move(l)), country(std::move(c)) {}
-    McjString* j_toString() override { return mcj_str_from_utf8(country.empty() ? lang : (lang + "_" + country)); }
+    std::string lang, script, country, variant;
+    McjLocaleObj(std::string l = "en", std::string c = "US", std::string v = "", std::string s = "")
+        : McjObj(&MCJ_CLS_java_util_Locale),
+          lang(std::move(l)), script(std::move(s)), country(std::move(c)), variant(std::move(v)) {}
+    static std::string norm_lang(std::string s) {
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    }
+    static std::string norm_country(std::string s) {
+        for (char& ch : s) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        return s;
+    }
+    static std::string norm_script(std::string s) {
+        if (s.empty()) return s;
+        s[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
+        for (size_t i = 1; i < s.size(); ++i) s[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+        return s;
+    }
+    bool j_equals(McjObj* o) override {
+        if (o == this) return true;
+        if (!o || o->klass != &MCJ_CLS_java_util_Locale) return false;
+        auto* other = static_cast<McjLocaleObj*>(o);
+        return lang == other->lang && script == other->script &&
+               country == other->country && variant == other->variant;
+    }
+    int32_t j_hashCode() override {
+        auto hstr = [](const std::string& s) -> uint32_t {
+            uint32_t h = 0;
+            for (unsigned char c : s) h = 31u * h + c;
+            return h;
+        };
+        uint32_t h = hstr(lang);
+        h = 31u * h + hstr(script);
+        h = 31u * h + hstr(country);
+        h = 31u * h + hstr(variant);
+        return static_cast<int32_t>(h);
+    }
+    McjString* j_toString() override {
+        if (lang.empty() && country.empty()) {
+            return mcj_str_literal("", 0);
+        }
+        std::string out = lang;
+        if (!country.empty() || !variant.empty() || !script.empty()) {
+            out.push_back('_');
+            out += country;
+        }
+        if (!variant.empty() || !script.empty()) {
+            out.push_back('_');
+            out += variant;
+        }
+        if (!script.empty()) {
+            if (!variant.empty()) out.push_back('_');
+            out += "#";
+            out += script;
+        }
+        return mcj_str_from_utf8(out);
+    }
 };
 McjObj* mcj_new_Locale() { return mcj_alloc<McjLocaleObj>(); }
 McjObj* mcj_locale_root() { static McjLocaleObj r("", ""); return &r; }
 McjObj* mcj_locale_us() { static McjLocaleObj u("en", "US"); return &u; }
 McjObj* mcj_locale_english() { static McjLocaleObj e("en", ""); return &e; }
-void rt_Locale_init_S(McjObj* self, McjObj* l) { auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(self)); loc->lang = mcj_obj_to_utf8(l); loc->country.clear(); }
-void rt_Locale_init_SS(McjObj* self, McjObj* l, McjObj* c) { auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(self)); loc->lang = mcj_obj_to_utf8(l); loc->country = mcj_obj_to_utf8(c); }
+void rt_Locale_init_S(McjObj* self, McjObj* l) {
+    auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(self));
+    loc->lang = McjLocaleObj::norm_lang(mcj_obj_to_utf8(mcj_check_null(l)));
+    loc->script.clear();
+    loc->country.clear();
+    loc->variant.clear();
+}
+void rt_Locale_init_SS(McjObj* self, McjObj* l, McjObj* c) {
+    auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(self));
+    loc->lang = McjLocaleObj::norm_lang(mcj_obj_to_utf8(mcj_check_null(l)));
+    loc->script.clear();
+    loc->country = McjLocaleObj::norm_country(mcj_obj_to_utf8(mcj_check_null(c)));
+    loc->variant.clear();
+}
+void rt_Locale_init_SSS(McjObj* self, McjObj* l, McjObj* c, McjObj* v) {
+    auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(self));
+    loc->lang = McjLocaleObj::norm_lang(mcj_obj_to_utf8(mcj_check_null(l)));
+    loc->script.clear();
+    loc->country = McjLocaleObj::norm_country(mcj_obj_to_utf8(mcj_check_null(c)));
+    loc->variant = mcj_obj_to_utf8(mcj_check_null(v));
+}
 McjObj* rt_Locale_getDefault() { return mcj_locale_us(); }
 McjObj* rt_Locale_getLanguage(McjObj* self) { return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->lang); }
 McjObj* rt_Locale_getCountry(McjObj* self) { return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->country); }
+McjObj* rt_Locale_getScript(McjObj* self) { return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->script); }
+McjObj* rt_Locale_getVariant(McjObj* self) { return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->variant); }
+McjObj* rt_Locale_stripExtensions(McjObj* self) { return mcj_check_null(self); }
+McjObj* rt_Locale_toLanguageTag(McjObj* self) {
+    auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(self));
+    std::string out = loc->lang;
+    if (out.empty()) out = "und";
+    else if (out == "iw") out = "he";
+    else if (out == "ji") out = "yi";
+    else if (out == "in") out = "id";
+    if (!loc->script.empty()) { out.push_back('-'); out += loc->script; }
+    if (!loc->country.empty()) { out.push_back('-'); out += loc->country; }
+    if (!loc->variant.empty()) {
+        if (loc->variant == "POSIX") out += "-u-va-posix";
+        else { out.push_back('-'); out += loc->variant; }
+    }
+    return mcj_str_from_utf8(out);
+}
+static McjObj* make_locale_parts(std::string lang, std::string script, std::string country, std::string variant) {
+    lang = McjLocaleObj::norm_lang(lang);
+    script = McjLocaleObj::norm_script(script);
+    country = McjLocaleObj::norm_country(country);
+    if (lang.empty() && script.empty() && country.empty() && variant.empty()) return mcj_locale_root();
+    if (lang == "en" && script.empty() && variant.empty()) {
+        if (country == "US") return mcj_locale_us();
+        if (country.empty()) return mcj_locale_english();
+    }
+    return mcj_alloc<McjLocaleObj>(std::move(lang), std::move(country), std::move(variant), std::move(script));
+}
+McjObj* rt_Locale_getInstance_5(McjObj* l, McjObj* s, McjObj* c, McjObj* v, McjObj* /*ext*/) {
+    mcj_check_null(l);
+    mcj_check_null(s);
+    mcj_check_null(c);
+    mcj_check_null(v);
+    return make_locale_parts(mcj_obj_to_utf8(l), mcj_obj_to_utf8(s), mcj_obj_to_utf8(c), mcj_obj_to_utf8(v));
+}
+McjObj* rt_Locale_getInstance_SSS(McjObj* l, McjObj* c, McjObj* v) {
+    mcj_check_null(l);
+    mcj_check_null(c);
+    mcj_check_null(v);
+    return make_locale_parts(mcj_obj_to_utf8(l), "", mcj_obj_to_utf8(c), mcj_obj_to_utf8(v));
+}
+McjObj* rt_Locale_of_S(McjObj* l) {
+    mcj_check_null(l);
+    return make_locale_parts(mcj_obj_to_utf8(l), "", "", "");
+}
+McjObj* rt_Locale_of_SS(McjObj* l, McjObj* c) {
+    mcj_check_null(l);
+    mcj_check_null(c);
+    return make_locale_parts(mcj_obj_to_utf8(l), "", mcj_obj_to_utf8(c), "");
+}
+McjObj* rt_Locale_of_SSS(McjObj* l, McjObj* c, McjObj* v) {
+    mcj_check_null(l);
+    mcj_check_null(c);
+    mcj_check_null(v);
+    return make_locale_parts(mcj_obj_to_utf8(l), "", mcj_obj_to_utf8(c), mcj_obj_to_utf8(v));
+}
+McjObj* rt_Locale_getBaseLocale(McjObj* self) {
+    auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(self));
+    McjGcKeep _kl(loc);
+    const McjClassInfo* ci = mcj_find_class_info("sun/util/locale/BaseLocale");
+    if (!ci) return nullptr;
+    McjTrampolineFn fn = nullptr;
+    for (uint32_t i = 0; i < ci->method_count; ++i) {
+        const auto& m = ci->methods[i];
+        if (m.invoke && std::strcmp(m.name, "<clinit>") == 0 && std::strcmp(m.desc, "()V") == 0) {
+            m.invoke(nullptr, nullptr, 0);
+        } else if (m.invoke && std::strcmp(m.name, "getInstance") == 0 &&
+                   std::strcmp(m.desc, "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lsun/util/locale/BaseLocale;") == 0) {
+            fn = m.invoke;
+        }
+    }
+    if (!fn) return nullptr;
+    McjString* ls = mcj_str_from_utf8(loc->lang);
+    McjGcKeep _k0(ls);
+    McjString* ss = mcj_str_from_utf8(loc->script);
+    McjGcKeep _k1(ss);
+    McjString* cs = mcj_str_from_utf8(loc->country);
+    McjGcKeep _k2(cs);
+    McjString* vs = mcj_str_from_utf8(loc->variant);
+    McjGcKeep _k3(vs);
+    McjSlot args[4];
+    args[0].r = ls;
+    args[1].r = ss;
+    args[2].r = cs;
+    args[3].r = vs;
+    return fn(nullptr, args, 4).r;
+}
 
 struct McjScannerObj : McjObj {
     std::string data;
@@ -15141,6 +15311,130 @@ McjObj* rt_Duration_ofSeconds_JJ(int64_t secs, int64_t nano_adj) {
     int64_t r = nano_adj % 1000000000LL;
     if (r < 0) { r += 1000000000LL; --q; }
     return make_duration_checked(static_cast<__int128>(secs) + static_cast<__int128>(q), static_cast<int32_t>(r));
+}
+[[noreturn]] static void throw_unsupported_temporal(const std::string& msg) {
+    if (const McjClassInfo* ci = mcj_find_class_info("java/time/temporal/UnsupportedTemporalTypeException")) {
+        if (ci->new_instance_fn) {
+            McjTrampolineFn ctor = nullptr;
+            for (uint32_t i = 0; i < ci->method_count; ++i) {
+                const auto& m = ci->methods[i];
+                if (m.invoke && std::strcmp(m.name, "<clinit>") == 0 && std::strcmp(m.desc, "()V") == 0) {
+                    m.invoke(nullptr, nullptr, 0);
+                } else if (m.invoke && std::strcmp(m.name, "<init>") == 0 &&
+                           std::strcmp(m.desc, "(Ljava/lang/String;)V") == 0) {
+                    ctor = m.invoke;
+                }
+            }
+            if (ctor) {
+                McjObj* ex = ci->new_instance_fn();
+                McjGcKeep _ke(ex);
+                McjString* ms = mcj_str_from_utf8(msg);
+                McjGcKeep _km(ms);
+                McjSlot a[1];
+                a[0].r = ms;
+                ctor(ex, a, 1);
+                mcj_throw(ex);
+            }
+        }
+    }
+    throw_date_time_ex(msg);
+}
+static McjObj* duration_add_checked(const McjDurationObj* base, __int128 add_sec, __int128 add_ns) {
+    __int128 total_ns = static_cast<__int128>(base->nanos) + add_ns;
+    __int128 q = total_ns / 1000000000;
+    __int128 r = total_ns % 1000000000;
+    if (r < 0) { r += 1000000000; --q; }
+    __int128 total_sec = static_cast<__int128>(base->seconds) + add_sec + q;
+    return make_duration_checked(total_sec, static_cast<int32_t>(r));
+}
+McjObj* rt_Duration_multipliedBy(McjObj* self, int64_t multiplicand) {
+    auto* d = static_cast<McjDurationObj*>(mcj_check_null(self));
+    if (multiplicand == 0) return mcj_duration_zero();
+    if (multiplicand == 1) return self;
+    __int128 prod_sec = static_cast<__int128>(d->seconds) * static_cast<__int128>(multiplicand);
+    __int128 prod_ns = static_cast<__int128>(d->nanos) * static_cast<__int128>(multiplicand);
+    __int128 q = prod_ns / 1000000000;
+    __int128 r = prod_ns % 1000000000;
+    if (r < 0) { r += 1000000000; --q; }
+    return make_duration_checked(prod_sec + q, static_cast<int32_t>(r));
+}
+McjObj* rt_Duration_plus_JT(McjObj* self, int64_t amount, McjObj* unit) {
+    auto* base = static_cast<McjDurationObj*>(mcj_check_null(self));
+    mcj_check_null(unit);
+    McjGcKeep _ks(self), _ku(unit);
+    if (unit->klass && unit->klass->name &&
+        std::strcmp(unit->klass->name, "java/time/temporal/ChronoUnit") == 0) {
+        McjObj* name_obj = rt_Enum_name(unit);
+        std::string uname = name_obj ? static_cast<McjString*>(name_obj)->to_utf8() : std::string();
+        if (uname == "DAYS") {
+            if (amount == 0) return self;
+            return duration_add_checked(base, static_cast<__int128>(amount) * 86400, 0);
+        }
+        if (uname == "NANOS") {
+            if (amount == 0) return self;
+            int64_t q = amount / 1000000000LL;
+            int64_t r = amount % 1000000000LL;
+            return duration_add_checked(base, q, r);
+        }
+        if (uname == "MICROS") {
+            if (amount == 0) return self;
+            int64_t q = amount / 1000000LL;
+            int64_t r = amount % 1000000LL;
+            return duration_add_checked(base, q, static_cast<__int128>(r) * 1000);
+        }
+        if (uname == "MILLIS") {
+            if (amount == 0) return self;
+            int64_t q = amount / 1000LL;
+            int64_t r = amount % 1000LL;
+            return duration_add_checked(base, q, static_cast<__int128>(r) * 1000000);
+        }
+        if (uname == "SECONDS") {
+            if (amount == 0) return self;
+            return duration_add_checked(base, amount, 0);
+        }
+        if (uname == "MINUTES") {
+            if (amount == 0) return self;
+            return duration_add_checked(base, static_cast<__int128>(amount) * 60, 0);
+        }
+        if (uname == "HOURS") {
+            if (amount == 0) return self;
+            return duration_add_checked(base, static_cast<__int128>(amount) * 3600, 0);
+        }
+        if (uname == "HALF_DAYS") {
+            if (amount == 0) return self;
+            return duration_add_checked(base, static_cast<__int128>(amount) * 43200, 0);
+        }
+        throw_unsupported_temporal("Unit must not have an estimated duration");
+    }
+    if (auto est_fn = find_user_method_rec(unit->klass, "isDurationEstimated", "()Z")) {
+        if (est_fn(unit, nullptr, 0).i != 0) {
+            throw_unsupported_temporal("Unit must not have an estimated duration");
+        }
+    }
+    if (amount == 0) return self;
+    auto dur_fn = find_user_method_rec(unit->klass, "getDuration", "()Ljava/time/Duration;");
+    if (!dur_fn) throw_unsupported_temporal("Unsupported TemporalUnit");
+    McjObj* ud_obj = dur_fn(unit, nullptr, 0).r;
+    mcj_check_null(ud_obj);
+    if (!mcj_instanceof(ud_obj, &MCJ_CLS_java_time_Duration)) {
+        mcj_throw_class_cast(ud_obj->klass, &MCJ_CLS_java_time_Duration);
+    }
+    McjGcKeep _kud(ud_obj);
+    McjObj* scaled_obj = rt_Duration_multipliedBy(ud_obj, amount);
+    auto* scaled = static_cast<McjDurationObj*>(scaled_obj);
+    return duration_add_checked(base, scaled->seconds, scaled->nanos);
+}
+McjObj* rt_Duration_minus_JT(McjObj* self, int64_t amount, McjObj* unit) {
+    mcj_check_null(self);
+    if (amount == INT64_MIN) {
+        McjGcKeep _ku(unit);
+        McjObj* mid = rt_Duration_plus_JT(self, INT64_MAX, unit);
+        return rt_Duration_plus_JT(mid, 1, unit);
+    }
+    return rt_Duration_plus_JT(self, -amount, unit);
+}
+McjObj* rt_Duration_of_JT(int64_t amount, McjObj* unit) {
+    return rt_Duration_plus_JT(mcj_duration_zero(), amount, unit);
 }
 int64_t rt_Duration_getSeconds(McjObj* self) { return static_cast<McjDurationObj*>(mcj_check_null(self))->seconds; }
 int32_t rt_Duration_getNano(McjObj* self) { return static_cast<McjDurationObj*>(mcj_check_null(self))->nanos; }
