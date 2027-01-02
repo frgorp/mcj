@@ -164,10 +164,13 @@ bool gc_is_live(McjObj* obj);
 
 namespace {
 // Parsed runtime CLI options (e.g. --mcj-gc-arena=<size>), stripped before Java main(String[]).
-constexpr size_t kDefaultGcArenaSize = 100ULL * 1024ULL * 1024ULL; // 100 MiB default (#201)
+constexpr size_t kDefaultGcArenaSize = 100ULL * 1024ULL * 1024ULL; // 100 MiB default
+constexpr size_t kDefaultMaxAdaptiveArenaSize = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB adaptive cap
 constexpr size_t kMinGcArenaSize = 64ULL * 1024ULL;
 constexpr size_t kMaxGcArenaSize = 64ULL * 1024ULL * 1024ULL * 1024ULL;
 std::atomic<size_t> g_configured_arena_size{kDefaultGcArenaSize};
+std::atomic<bool> g_configured_arena_adaptive{true};
+std::atomic<size_t> g_configured_max_arena{kDefaultMaxAdaptiveArenaSize};
 std::atomic<size_t> g_configured_max_heap{0};
 std::atomic<bool> g_configured_trim{false};
 int g_init_argc = 0;
@@ -176,6 +179,18 @@ bool g_filtered_args_valid = false;
 std::vector<const char*>& filtered_main_args() {
     static std::vector<const char*> v;
     return v;
+}
+
+bool is_auto_size_arg(const char* s) {
+    if (!s) return false;
+    while (std::isspace(static_cast<unsigned char>(*s))) ++s;
+    const char* expect = "auto";
+    for (int i = 0; i < 4; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) != expect[i]) return false;
+    }
+    s += 4;
+    while (std::isspace(static_cast<unsigned char>(*s))) ++s;
+    return *s == '\0';
 }
 
 bool parse_gc_size_arg(const char* s, size_t& out) {
@@ -228,26 +243,62 @@ void parse_mcj_rt_args(int argc, char** argv) {
                 continue;
             }
             if (std::strncmp(a, "--mcj-gc-arena=", 15) == 0) {
+                const char* val = a + 15;
+                if (is_auto_size_arg(val)) {
+                    g_configured_arena_size.store(kDefaultGcArenaSize, std::memory_order_release);
+                    g_configured_arena_adaptive.store(true, std::memory_order_release);
+                    continue;
+                }
                 size_t sz = 0;
-                if (!parse_gc_size_arg(a + 15, sz)) {
-                    std::fprintf(stderr, "mcj: invalid --mcj-gc-arena size '%s' (expected 64K..64G, e.g. 100M, 2G)\n", a + 15);
+                if (!parse_gc_size_arg(val, sz)) {
+                    std::fprintf(stderr, "mcj: invalid --mcj-gc-arena size '%s' (expected 'auto' or 64K..64G, e.g. 100M, 2G)\n", val);
                     std::exit(2);
                 }
                 g_configured_arena_size.store(sz, std::memory_order_release);
+                g_configured_arena_adaptive.store(false, std::memory_order_release);
                 continue;
             }
             if (std::strcmp(a, "--mcj-gc-arena") == 0) {
                 if (i + 1 >= argc || !argv[i + 1]) {
-                    std::fprintf(stderr, "mcj: --mcj-gc-arena requires a size argument (e.g. 100M, 2G)\n");
+                    std::fprintf(stderr, "mcj: --mcj-gc-arena requires a size argument (e.g. auto, 100M, 2G)\n");
+                    std::exit(2);
+                }
+                const char* val = argv[++i];
+                if (is_auto_size_arg(val)) {
+                    g_configured_arena_size.store(kDefaultGcArenaSize, std::memory_order_release);
+                    g_configured_arena_adaptive.store(true, std::memory_order_release);
+                    continue;
+                }
+                size_t sz = 0;
+                if (!parse_gc_size_arg(val, sz)) {
+                    std::fprintf(stderr, "mcj: invalid --mcj-gc-arena size '%s' (expected 'auto' or 64K..64G, e.g. 100M, 2G)\n", val);
+                    std::exit(2);
+                }
+                g_configured_arena_size.store(sz, std::memory_order_release);
+                g_configured_arena_adaptive.store(false, std::memory_order_release);
+                continue;
+            }
+            if (std::strncmp(a, "--mcj-gc-max-arena=", 19) == 0) {
+                size_t sz = 0;
+                if (!parse_gc_size_arg(a + 19, sz)) {
+                    std::fprintf(stderr, "mcj: invalid --mcj-gc-max-arena size '%s' (expected 64K..64G, e.g. 512M, 2G)\n", a + 19);
+                    std::exit(2);
+                }
+                g_configured_max_arena.store(sz, std::memory_order_release);
+                continue;
+            }
+            if (std::strcmp(a, "--mcj-gc-max-arena") == 0) {
+                if (i + 1 >= argc || !argv[i + 1]) {
+                    std::fprintf(stderr, "mcj: --mcj-gc-max-arena requires a size argument (e.g. 512M, 2G)\n");
                     std::exit(2);
                 }
                 const char* val = argv[++i];
                 size_t sz = 0;
                 if (!parse_gc_size_arg(val, sz)) {
-                    std::fprintf(stderr, "mcj: invalid --mcj-gc-arena size '%s' (expected 64K..64G, e.g. 100M, 2G)\n", val);
+                    std::fprintf(stderr, "mcj: invalid --mcj-gc-max-arena size '%s' (expected 64K..64G, e.g. 512M, 2G)\n", val);
                     std::exit(2);
                 }
-                g_configured_arena_size.store(sz, std::memory_order_release);
+                g_configured_max_arena.store(sz, std::memory_order_release);
                 continue;
             }
             if (std::strcmp(a, "--mcj-gc-trim") == 0) {
@@ -434,6 +485,7 @@ constexpr uint64_t kSlabMagic = 0x4D434A534C414231ULL;
 constexpr uint64_t kLargeMagic = 0x4D434A4C41524731ULL;
 constexpr size_t kMaxThreads = 1024;
 constexpr size_t kMaxArenas = 1024;
+constexpr size_t kFirstAdaptiveStepBytes = 256ULL * 1024ULL * 1024ULL; // 100M -> 256M -> 512M -> 1G -> 2G
 constexpr size_t kRadixL1Size = 65536;    // bits 47..32 (48-bit VA)
 constexpr size_t kRadixL2Words = 1024;    // 65536 bits = 4 GiB per leaf (1 bit per 64 KiB slab)
 constexpr size_t kSlabBitmapWords = 44;   // 2816 bits (max 2666 slots at 24 B)
@@ -785,10 +837,18 @@ struct GcGlobal {
     std::atomic<bool> shutting_down{false};
     bool threshold_pinned_by_env = false;
     bool trim_enabled = false;
+    bool adaptive_arena = true;
 
     size_t arena_size = kDefaultGcArenaSize;
+    size_t max_arena_size = kDefaultMaxAdaptiveArenaSize;
     size_t max_heap_bytes = 0;
     size_t base_threshold = (kDefaultGcArenaSize * 3ULL) / 4ULL;
+    std::atomic<size_t> adaptive_arena_step{kDefaultGcArenaSize};
+    std::atomic<size_t> peak_arena_bytes{kDefaultGcArenaSize};
+    uint32_t adaptive_mult_q4 = 6u; // target headroom in quarters of live_bytes (6 = 1.5x .. 16 = 4.0x)
+    uint32_t gc_pressure_streak = 0u;
+    uint32_t low_live_streak = 0u;
+    uint64_t last_gc_end_ns = 0u;
     std::atomic<size_t> gc_threshold{(kDefaultGcArenaSize * 3ULL) / 4ULL};
     std::atomic<size_t> gc_soft_threshold{(kDefaultGcArenaSize * 3ULL) / 4ULL};
     std::atomic<size_t> bytes_since_gc{0};
@@ -969,16 +1029,46 @@ struct GcThreadAutoUnreg {
     }
 };
 
+inline size_t gc_effective_arena_bytes(const GcGlobal& g) noexcept {
+    if (!g.adaptive_arena) return g.arena_size;
+    size_t step = g.adaptive_arena_step.load(std::memory_order_relaxed);
+    return step > g.arena_size ? step : g.arena_size;
+}
+
 inline size_t gc_large_cache_cap(const GcGlobal& g) noexcept {
     constexpr size_t kHardCap = 256ULL * 1024ULL * 1024ULL;
-    size_t q = g.arena_size / 4u;
+    size_t q = gc_effective_arena_bytes(g) / 4u;
     return q < kHardCap ? q : kHardCap;
 }
 
 inline size_t gc_large_cache_max_obj(const GcGlobal& g) noexcept {
     constexpr size_t kHardObj = 64ULL * 1024ULL * 1024ULL;
-    size_t q = g.arena_size / 8u;
+    size_t q = gc_effective_arena_bytes(g) / 8u;
     return q < kHardObj ? q : kHardObj;
+}
+
+inline size_t gc_align_arena_bytes(size_t sz, size_t cap) noexcept {
+    if (sz > cap) sz = cap;
+    constexpr size_t kHugePageSize = 2ULL * 1024ULL * 1024ULL;
+    if (sz >= kHugePageSize) {
+        size_t up = (sz <= kMaxGcArenaSize - (kHugePageSize - 1u))
+                        ? ((sz + kHugePageSize - 1u) & ~(kHugePageSize - 1u))
+                        : (kMaxGcArenaSize & ~(kHugePageSize - 1u));
+        sz = (up <= cap) ? up : (cap & ~(kMcjGcSlabSize - 1u));
+    } else {
+        size_t up = (sz + kMcjGcSlabSize - 1u) & ~(kMcjGcSlabSize - 1u);
+        sz = (up <= cap) ? up : (cap & ~(kMcjGcSlabSize - 1u));
+    }
+    if (sz < kMinGcArenaSize) sz = kMinGcArenaSize;
+    return sz;
+}
+
+inline size_t gc_mapped_arena_bytes_locked(const GcGlobal& g) noexcept {
+    size_t total = 0u;
+    for (uint32_t i = 0; i < g.arena_hwm; ++i) {
+        if (g.arenas[i].active) total += g.arenas[i].bytes;
+    }
+    return total;
 }
 
 size_t gc_flush_large_cache(GcGlobal& g) noexcept;
@@ -1079,6 +1169,15 @@ GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
     }
     if (idx == kMaxArenas) gc_throw_oom();
     size_t sz = g.arena_size;
+    if (g.adaptive_arena && !is_primary) {
+        size_t cap = g.max_arena_size;
+        if (g.max_heap_bytes > 0u && g.max_heap_bytes < cap) cap = g.max_heap_bytes;
+        if (cap < kMinGcArenaSize) cap = kMinGcArenaSize;
+        size_t cur_step = g.adaptive_arena_step.load(std::memory_order_relaxed);
+        size_t doubled = (cur_step <= cap / 2u) ? (cur_step * 2u) : cap;
+        size_t step_floor = std::min(kFirstAdaptiveStepBytes, cap);
+        sz = gc_align_arena_bytes(std::max(doubled, step_floor), cap);
+    }
     constexpr size_t kHugePageSize = 2ULL * 1024ULL * 1024ULL;
     const size_t align = (sz >= kHugePageSize) ? kHugePageSize : kMcjGcSlabSize;
     size_t req = sz + align;
@@ -1124,6 +1223,11 @@ GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
     a.is_primary = is_primary;
     a.active = true;
     if (idx + 1u > g.arena_hwm) g.arena_hwm = idx + 1u;
+    if (g.adaptive_arena && !is_primary) {
+        g.adaptive_arena_step.store(sz, std::memory_order_relaxed);
+        size_t prev_peak = g.peak_arena_bytes.load(std::memory_order_relaxed);
+        if (sz > prev_peak) g.peak_arena_bytes.store(sz, std::memory_order_relaxed);
+    }
     g.arena_count.fetch_add(1, std::memory_order_relaxed);
     g.total_mmap_arenas.fetch_add(1, std::memory_order_relaxed);
     return &a;
@@ -2107,11 +2211,12 @@ void gc_scan_stack_range(MarkVisitor& visitor, uintptr_t low, uintptr_t stack_hi
 
 // Release excess fully-empty secondary arenas (including arenas whose carved
 // slabs are a mix of SLAB_FREE and already-decommitted slabs).
-size_t gc_release_excess_arenas_locked(GcGlobal& g, size_t live_bytes,
-                                       bool aggressive, size_t keep_free_bytes) {
+size_t gc_release_excess_arenas_locked(GcGlobal& g,
+                                       bool aggressive, size_t keep_free_bytes,
+                                       size_t hysteresis_bytes) {
     if (g.arena_count.load(std::memory_order_relaxed) <= 1) return 0u;
-    size_t retain = aggressive ? keep_free_bytes : std::max(live_bytes * 2u, g.arena_size);
-    size_t hysteresis = aggressive ? 0u : g.arena_size;
+    size_t retain = keep_free_bytes;
+    size_t hysteresis = aggressive ? 0u : hysteresis_bytes;
     size_t free_bytes = g.free_slabs.count * kMcjGcSlabSize;
     if (!aggressive && free_bytes <= retain + hysteresis) return 0u;
 
@@ -2451,7 +2556,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
 
     // === ALL MUTATOR THREADS ARE STOPPED; ZERO MALLOC/FREE ALLOWED HERE ===
     auto t_stopped = std::chrono::steady_clock::now();
-    g.bytes_since_gc.store(0, std::memory_order_relaxed);
+    size_t alloc_before_gc = g.bytes_since_gc.exchange(0, std::memory_order_relaxed);
     g.mark_stack.clear();
     g.marked_unmanaged.clear();
     g.marked_weaks.clear();
@@ -2796,20 +2901,31 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
     g.large_ranges.clear();
     g.live_bytes.store(live_bytes, std::memory_order_release);
 
-    size_t next_thresh = live_bytes + (live_bytes / 2u);
-    if (next_thresh < g.base_threshold) next_thresh = g.base_threshold;
-    if (g.max_heap_bytes > 0u && !g.threshold_pinned_by_env) {
-        size_t floor_t = std::max<size_t>(4ULL * 1024ULL * 1024ULL, g.max_heap_bytes / 16u);
-        if (floor_t > g.max_heap_bytes) floor_t = g.max_heap_bytes;
-        if (live_bytes < g.max_heap_bytes) {
-            size_t cap_t = std::max(floor_t, g.max_heap_bytes - live_bytes);
-            if (next_thresh > cap_t) next_thresh = cap_t;
-        } else {
-            size_t cap_t = std::max<size_t>(live_bytes / 2u, g.max_heap_bytes / 4u);
-            if (cap_t < floor_t) cap_t = floor_t;
-            if (next_thresh > cap_t) next_thresh = cap_t;
+    auto compute_next_thresh = [&](size_t lb) noexcept -> size_t {
+        uint32_t mult_q4 = g.adaptive_arena ? g.adaptive_mult_q4 : 6u;
+        size_t nt = (lb / 4u) * mult_q4 + ((lb & 3u) * mult_q4) / 4u;
+        if (g.adaptive_arena && !g.threshold_pinned_by_env) {
+            size_t max_t = (g.max_arena_size <= SIZE_MAX / 2u) ? (g.max_arena_size * 2u) : SIZE_MAX;
+            if (max_t < g.base_threshold) max_t = g.base_threshold;
+            if (nt > max_t) nt = max_t;
         }
-    }
+        if (nt < g.base_threshold) nt = g.base_threshold;
+        if (g.max_heap_bytes > 0u && !g.threshold_pinned_by_env) {
+            size_t floor_t = std::max<size_t>(4ULL * 1024ULL * 1024ULL, g.max_heap_bytes / 16u);
+            if (floor_t > g.max_heap_bytes) floor_t = g.max_heap_bytes;
+            if (lb < g.max_heap_bytes) {
+                size_t cap_t = std::max(floor_t, g.max_heap_bytes - lb);
+                if (nt > cap_t) nt = cap_t;
+            } else {
+                size_t cap_t = std::max<size_t>(lb / 2u, g.max_heap_bytes / 4u);
+                if (cap_t < floor_t) cap_t = floor_t;
+                if (nt > cap_t) nt = cap_t;
+            }
+        }
+        return nt;
+    };
+
+    size_t next_thresh = compute_next_thresh(live_bytes);
     g.gc_soft_threshold.store(next_thresh, std::memory_order_release);
     g.gc_threshold.store(next_thresh, std::memory_order_release);
     g.cycle_count.fetch_add(1, std::memory_order_release);
@@ -2823,6 +2939,8 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
     }
 #endif
     auto t1 = std::chrono::steady_clock::now();
+    uint64_t cycle_pause_us =
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
     g.total_stw_us.fetch_add(
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_stopped - t0).count()),
         std::memory_order_relaxed);
@@ -2832,9 +2950,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
     g.total_sweep_us.fetch_add(
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t_marked).count()),
         std::memory_order_relaxed);
-    g.total_pause_us.fetch_add(
-        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()),
-        std::memory_order_relaxed);
+    g.total_pause_us.fetch_add(cycle_pause_us, std::memory_order_relaxed);
 
     // Unlock heap_mu first so mutators can immediately allocate while we finish intern sweep & dtors.
     g.heap_mu.unlock();
@@ -2944,9 +3060,9 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
     g.pending_dtors.clear();
     g.pending_large_dtors.clear();
     auto t_dtor1 = std::chrono::steady_clock::now();
-    g.total_dtor_us.fetch_add(
-        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_dtor1 - t_dtor0).count()),
-        std::memory_order_relaxed);
+    uint64_t cycle_dtor_us =
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t_dtor1 - t_dtor0).count());
+    g.total_dtor_us.fetch_add(cycle_dtor_us, std::memory_order_relaxed);
 
     // Enqueue cleared References into their ReferenceQueues outside STW & heap_mu (stw_mu still held
     // so both each ref and its queue remain protected from subsequent GC cycles until inserted).
@@ -2969,29 +3085,111 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
         bool over_max = (g.max_heap_bytes > 0u && committed_now > g.max_heap_bytes);
         bool aggressive_trim = trim || g.trim_enabled || over_max;
 
+        // Update adaptive arena step & threshold headroom controller.
+        if (g.adaptive_arena) {
+            uint64_t t0_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count());
+            uint64_t end_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t_dtor1.time_since_epoch()).count());
+            if (trim) {
+                // Explicit System.gc() / inter-job trim: step next-arena size back down
+                // proportionally to live_bytes so subsequent small jobs stay compact.
+                g.gc_pressure_streak = 0u;
+                g.low_live_streak = 0u;
+                g.adaptive_mult_q4 = 6u;
+                size_t cap = g.max_arena_size;
+                if (g.max_heap_bytes > 0u && g.max_heap_bytes < cap) cap = g.max_heap_bytes;
+                if (cap < kMinGcArenaSize) cap = kMinGcArenaSize;
+                size_t target_step = std::min(g.arena_size, cap);
+                if (target_step < kMinGcArenaSize) target_step = kMinGcArenaSize;
+                while (target_step < live_bytes && target_step < cap) {
+                    size_t doubled = (target_step <= cap / 2u) ? (target_step * 2u) : cap;
+                    size_t grown = std::max(doubled, std::min(kFirstAdaptiveStepBytes, cap));
+                    grown = gc_align_arena_bytes(grown, cap);
+                    if (grown <= target_step) break;
+                    target_step = grown;
+                }
+                g.adaptive_arena_step.store(target_step, std::memory_order_relaxed);
+                next_thresh = compute_next_thresh(live_bytes);
+                g.gc_soft_threshold.store(next_thresh, std::memory_order_release);
+                g.gc_threshold.store(next_thresh, std::memory_order_release);
+            } else if (!forced && !g.trim_enabled && g.max_heap_bytes == 0u && !g.threshold_pinned_by_env) {
+                uint64_t work_us = cycle_pause_us + cycle_dtor_us;
+                uint64_t mut_us = (g.last_gc_end_ns > 0u && t0_ns > g.last_gc_end_ns)
+                                      ? ((t0_ns - g.last_gc_end_ns) / 1000u)
+                                      : 0u;
+                bool high_overhead = (mut_us > 0u && work_us >= 5000u &&
+                                      work_us * 12u >= (mut_us + work_us));
+                bool high_survival = (live_bytes >= 128ULL * 1024ULL * 1024ULL &&
+                                      alloc_before_gc > 0u && live_bytes * 3u >= alloc_before_gc);
+                bool large_live = (live_bytes >= 256ULL * 1024ULL * 1024ULL);
+                if (high_overhead) {
+                    // Sustained GC thrashing (>= ~8.3% wall time): step headroom aggressively up to 4.0x.
+                    ++g.gc_pressure_streak;
+                    g.low_live_streak = 0u;
+                    g.adaptive_mult_q4 = std::min<uint32_t>(16u, g.adaptive_mult_q4 + 4u);
+                } else if (high_survival || large_live) {
+                    // Growing or large live set without GC thrashing: cap headroom at 2.5x to avoid
+                    // excessive zero-page faults when mark+sweep is already cheap.
+                    ++g.gc_pressure_streak;
+                    g.low_live_streak = 0u;
+                    if (g.adaptive_mult_q4 < 10u) {
+                        g.adaptive_mult_q4 = std::min<uint32_t>(10u, g.adaptive_mult_q4 + 2u);
+                    }
+                } else if (live_bytes < 64ULL * 1024ULL * 1024ULL) {
+                    g.gc_pressure_streak = 0u;
+                    ++g.low_live_streak;
+                    if (g.adaptive_mult_q4 > 6u) {
+                        g.adaptive_mult_q4 = std::max<uint32_t>(6u, g.adaptive_mult_q4 - 2u);
+                    }
+                    if (g.low_live_streak >= 2u) {
+                        size_t cur_step = g.adaptive_arena_step.load(std::memory_order_relaxed);
+                        if (cur_step > g.arena_size) {
+                            size_t decayed = std::max(g.arena_size, cur_step / 2u);
+                            g.adaptive_arena_step.store(decayed, std::memory_order_relaxed);
+                        }
+                    }
+                } else {
+                    g.low_live_streak = 0u;
+                }
+                next_thresh = compute_next_thresh(live_bytes);
+                g.gc_soft_threshold.store(next_thresh, std::memory_order_release);
+                g.gc_threshold.store(next_thresh, std::memory_order_release);
+            }
+            g.last_gc_end_ns = end_ns;
+        }
+
         if (!aggressive_trim) {
             size_t virgin_slabs = 0;
+            size_t mapped_va = 0;
             for (uint32_t i = 0; i < g.arena_hwm; ++i) {
                 if (g.arenas[i].active) {
+                    mapped_va += g.arenas[i].bytes;
                     virgin_slabs += (g.arenas[i].num_slabs - g.arenas[i].next_virgin) +
                                     g.arenas[i].decommitted_count;
                 }
             }
             size_t free_headroom = (g.free_slabs.count + virgin_slabs) * kMcjGcSlabSize;
             size_t want_headroom = std::max(g.arena_size / 2u, live_bytes);
+            if (g.adaptive_arena && g.gc_pressure_streak >= 2u && g.max_heap_bytes == 0u) {
+                want_headroom = std::max(want_headroom, next_thresh / 2u);
+            }
             if (g.max_heap_bytes > 0u) {
-                size_t mapped_va = g.arena_count.load(std::memory_order_relaxed) * g.arena_size;
                 want_headroom = (mapped_va < g.max_heap_bytes)
                                     ? std::min(want_headroom, g.max_heap_bytes - mapped_va)
                                     : 0u;
             }
             while (free_headroom < want_headroom && g.arena_count.load(std::memory_order_relaxed) < kMaxArenas) {
-                gc_map_arena_locked(g, /*is_primary=*/false);
-                free_headroom += g.arena_size;
+                if (g.max_heap_bytes > 0u && mapped_va >= g.max_heap_bytes) break;
+                GcArena* mapped = gc_map_arena_locked(g, /*is_primary=*/false);
+                free_headroom += mapped->bytes;
+                mapped_va += mapped->bytes;
             }
         }
 
         size_t keep_free = 0u;
+        size_t eff_arena = gc_effective_arena_bytes(g);
+        size_t hysteresis = g.adaptive_arena ? std::max(g.arena_size, eff_arena / 2u) : g.arena_size;
         if (trim) {
             keep_free = 0u;
         } else if (over_max) {
@@ -3001,11 +3199,13 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
         } else if (g.trim_enabled) {
             keep_free = std::min(g.arena_size / 4u,
                                  std::max<size_t>(live_bytes / 4u, 8ULL * 1024ULL * 1024ULL));
+        } else if (g.adaptive_arena) {
+            keep_free = std::max(std::max(live_bytes * 2u, next_thresh), g.arena_size);
         } else {
             keep_free = std::max(live_bytes * 2u, g.arena_size);
         }
 
-        size_t unmapped_bytes = gc_release_excess_arenas_locked(g, live_bytes, aggressive_trim, keep_free);
+        size_t unmapped_bytes = gc_release_excess_arenas_locked(g, aggressive_trim, keep_free, hysteresis);
         size_t trimmed_bytes = 0u;
         if (aggressive_trim) {
             trimmed_bytes = gc_trim_free_slabs_locked(g, keep_free);
@@ -3013,7 +3213,6 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
             shrink_scratch = trim || over_max;
             do_malloc_trim = trim || over_max || (unmapped_bytes + trimmed_bytes > 0u);
         } else {
-            size_t hysteresis = g.arena_size;
             if (g.free_slabs.count * kMcjGcSlabSize > keep_free + hysteresis) {
                 // Excess free slabs trapped in partially-pinned secondary arenas.
                 trimmed_bytes = gc_trim_free_slabs_locked(g, keep_free);
@@ -3110,7 +3309,18 @@ void gc_collect_internal(bool forced, size_t expected_cycle = SIZE_MAX,
 void gc_init_stack_bounds() {
     GcGlobal& g = gc_global();
     size_t asz = g_configured_arena_size.load(std::memory_order_acquire);
+    g.adaptive_arena = g_configured_arena_adaptive.load(std::memory_order_acquire);
+    g.max_arena_size = g_configured_max_arena.load(std::memory_order_acquire);
+    if (g.adaptive_arena && g.max_arena_size < asz) {
+        asz = gc_align_arena_bytes(g.max_arena_size, g.max_arena_size);
+    }
     g.arena_size = asz;
+    g.adaptive_arena_step.store(asz, std::memory_order_relaxed);
+    g.peak_arena_bytes.store(asz, std::memory_order_relaxed);
+    g.adaptive_mult_q4 = 6u;
+    g.gc_pressure_streak = 0u;
+    g.low_live_streak = 0u;
+    g.last_gc_end_ns = 0u;
     g.trim_enabled = g_configured_trim.load(std::memory_order_acquire);
     g.max_heap_bytes = g_configured_max_heap.load(std::memory_order_acquire);
     g.base_threshold = (asz * 3ULL) / 4ULL;
@@ -3160,14 +3370,58 @@ void gc_print_stats_if_enabled() {
     double sweep_ms = static_cast<double>(g.total_sweep_us.load(std::memory_order_relaxed)) / 1000.0;
     double dtor_ms = static_cast<double>(g.total_dtor_us.load(std::memory_order_relaxed)) / 1000.0;
     size_t d_slabs = g.decommit_slabs.load(std::memory_order_relaxed);
+    double peak_arena_mb = static_cast<double>(g.peak_arena_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
+    double next_arena_mb = static_cast<double>(g.adaptive_arena_step.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
     if (d_slabs > 0u) {
         double decommit_mb = static_cast<double>(d_slabs * kMcjGcSlabSize) / (1024.0 * 1024.0);
         double committed_mb = static_cast<double>(g.committed_slabs.load(std::memory_order_relaxed) * kMcjGcSlabSize +
                                                   g.large_bytes_stat.load(std::memory_order_relaxed) +
                                                   g.large_cache_bytes_stat.load(std::memory_order_relaxed)) /
                               (1024.0 * 1024.0);
+        if (g.adaptive_arena) {
+            std::fprintf(stderr,
+                         "[mcj-gc] cycles=%zu (forced=%zu) aborts=%zu pause_ms=%.2f (stw=%.1f mark=%.1f sweep=%.1f) dtor_ms=%.1f alloc_MB=%.1f live_MB=%.1f arenas=%zu (mmap=%zu munmap=%zu) arena_MB=%.0f committed_MB=%.1f decommit_MB=%.1f peak_arena_MB=%.0f next_arena_MB=%.0f\n",
+                         g.cycle_count.load(std::memory_order_relaxed),
+                         g.forced_cycles.load(std::memory_order_relaxed),
+                         g.abort_count.load(std::memory_order_relaxed),
+                         pause_ms,
+                         stw_ms,
+                         mark_ms,
+                         sweep_ms,
+                         dtor_ms,
+                         alloc_mb,
+                         live_mb,
+                         g.arena_count.load(std::memory_order_relaxed),
+                         g.total_mmap_arenas.load(std::memory_order_relaxed),
+                         g.munmap_arenas.load(std::memory_order_relaxed),
+                         static_cast<double>(g.arena_size) / (1024.0 * 1024.0),
+                         committed_mb,
+                         decommit_mb,
+                         peak_arena_mb,
+                         next_arena_mb);
+        } else {
+            std::fprintf(stderr,
+                         "[mcj-gc] cycles=%zu (forced=%zu) aborts=%zu pause_ms=%.2f (stw=%.1f mark=%.1f sweep=%.1f) dtor_ms=%.1f alloc_MB=%.1f live_MB=%.1f arenas=%zu (mmap=%zu munmap=%zu) arena_MB=%.0f committed_MB=%.1f decommit_MB=%.1f\n",
+                         g.cycle_count.load(std::memory_order_relaxed),
+                         g.forced_cycles.load(std::memory_order_relaxed),
+                         g.abort_count.load(std::memory_order_relaxed),
+                         pause_ms,
+                         stw_ms,
+                         mark_ms,
+                         sweep_ms,
+                         dtor_ms,
+                         alloc_mb,
+                         live_mb,
+                         g.arena_count.load(std::memory_order_relaxed),
+                         g.total_mmap_arenas.load(std::memory_order_relaxed),
+                         g.munmap_arenas.load(std::memory_order_relaxed),
+                         static_cast<double>(g.arena_size) / (1024.0 * 1024.0),
+                         committed_mb,
+                         decommit_mb);
+        }
+    } else if (g.adaptive_arena) {
         std::fprintf(stderr,
-                     "[mcj-gc] cycles=%zu (forced=%zu) aborts=%zu pause_ms=%.2f (stw=%.1f mark=%.1f sweep=%.1f) dtor_ms=%.1f alloc_MB=%.1f live_MB=%.1f arenas=%zu (mmap=%zu munmap=%zu) arena_MB=%.0f committed_MB=%.1f decommit_MB=%.1f\n",
+                     "[mcj-gc] cycles=%zu (forced=%zu) aborts=%zu pause_ms=%.2f (stw=%.1f mark=%.1f sweep=%.1f) dtor_ms=%.1f alloc_MB=%.1f live_MB=%.1f arenas=%zu (mmap=%zu munmap=%zu) arena_MB=%.0f peak_arena_MB=%.0f next_arena_MB=%.0f\n",
                      g.cycle_count.load(std::memory_order_relaxed),
                      g.forced_cycles.load(std::memory_order_relaxed),
                      g.abort_count.load(std::memory_order_relaxed),
@@ -3182,8 +3436,8 @@ void gc_print_stats_if_enabled() {
                      g.total_mmap_arenas.load(std::memory_order_relaxed),
                      g.munmap_arenas.load(std::memory_order_relaxed),
                      static_cast<double>(g.arena_size) / (1024.0 * 1024.0),
-                     committed_mb,
-                     decommit_mb);
+                     peak_arena_mb,
+                     next_arena_mb);
     } else {
         std::fprintf(stderr,
                      "[mcj-gc] cycles=%zu (forced=%zu) aborts=%zu pause_ms=%.2f (stw=%.1f mark=%.1f sweep=%.1f) dtor_ms=%.1f alloc_MB=%.1f live_MB=%.1f arenas=%zu (mmap=%zu munmap=%zu) arena_MB=%.0f\n",
@@ -3489,11 +3743,27 @@ void mcj_gc_unregister_current_thread() {
                     g.total_allocated.fetch_add(avail_bytes, std::memory_order_relaxed);
                 }
                 if (!s && !need_gc && !wait_drain) {
+                    bool try_forced_gc = false;
                     if (!did_gc && g.enabled &&
-                               __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u &&
-                               std::uncaught_exceptions() == 0 &&
-                               g.arena_count.load(std::memory_order_relaxed) > 0 &&
-                               g.bytes_since_gc.load(std::memory_order_relaxed) >= (g.gc_soft_threshold.load(std::memory_order_relaxed) / 4u)) {
+                        __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED) <= 1u &&
+                        std::uncaught_exceptions() == 0 &&
+                        g.arena_count.load(std::memory_order_relaxed) > 0) {
+                        size_t bsg = g.bytes_since_gc.load(std::memory_order_relaxed);
+                        size_t soft_t = g.gc_soft_threshold.load(std::memory_order_relaxed);
+                        if (!g.adaptive_arena || g.trim_enabled || g.max_heap_bytes > 0u) {
+                            try_forced_gc = (bsg >= (soft_t / 4u));
+                        } else {
+                            // In adaptive mode, allow secondary arenas to step up cleanly
+                            // below gc_soft_threshold; only force-collect early once mapped
+                            // VA already covers the live set plus target headroom budget.
+                            size_t mapped_va = gc_mapped_arena_bytes_locked(g);
+                            size_t live = g.live_bytes.load(std::memory_order_relaxed);
+                            size_t budget = std::max(soft_t, g.max_arena_size);
+                            size_t target_va = (live <= SIZE_MAX - budget) ? (live + budget) : SIZE_MAX;
+                            try_forced_gc = (mapped_va >= target_va && bsg >= (soft_t / 2u));
+                        }
+                    }
+                    if (try_forced_gc) {
                         need_gc = true;
                         forced_gc = true;
                         seen_cycle = g.cycle_count.load(std::memory_order_acquire);
