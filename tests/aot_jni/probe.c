@@ -63,6 +63,12 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved) {
 SIMPLE(jint, caf_000e9, (JNIEnv *e, jclass cls, jint x), x + 1)
 SIMPLE(jint, add, (JNIEnv *e, jclass cls, jint x, jint y), x + y)
 SIMPLE(jint, over_1load__I, (JNIEnv *e, jclass cls, jint x), x * 2)
+SIMPLE(jboolean, zero_1ov__, (JNIEnv *e, jclass cls), JNI_TRUE)
+SIMPLE(jboolean, zero_1ov__J, (JNIEnv *e, jclass cls, jlong x), x == 7 ? JNI_TRUE : JNI_FALSE)
+SIMPLE(jboolean, conflict_1ov, (JNIEnv *e, jclass cls), JNI_FALSE)
+SIMPLE(jboolean, conflict_1ov__, (JNIEnv *e, jclass cls), JNI_TRUE)
+SIMPLE(jboolean, conflict_1ov__J, (JNIEnv *e, jclass cls, jlong x), x == 7 ? JNI_TRUE : JNI_FALSE)
+SIMPLE(jint, short_1bar, (JNIEnv *e, jclass cls, jint x), x + 10)
 SIMPLE(jint, over_1load___3Ljava_lang_String_2, (JNIEnv *e, jclass cls, jobjectArray a),
        (*e)->GetArrayLength(e, a))
 SIMPLE(jbyte, narrow__B, (JNIEnv *e, jclass cls, jbyte x), x)

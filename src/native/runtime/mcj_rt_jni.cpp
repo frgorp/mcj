@@ -1254,9 +1254,12 @@ void* resolve(const char* owner, const char* name, const char* desc, Int stat, v
         }
         hook = r.resolve_hook;
     }
+    // Probe the exact mangled overload (including trailing `__` for 0-arg
+    // natives) before the short unmangled name so overloaded methods cannot
+    // bind to a conflicting short export; non-overloaded natives fall back.
     void* hook_target = nullptr;
     if (hook) {
-        for (const auto* candidate : {symbol.c_str(), overload.c_str()}) {
+        for (const auto* candidate : {overload.c_str(), symbol.c_str()}) {
             hook_target = hook(candidate, owner, name, desc, stat ? 1 : 0);
             if (hook_target) break;
         }
@@ -1267,7 +1270,7 @@ void* resolve(const char* owner, const char* name, const char* desc, Int stat, v
         binding.cache = cache;
         if (!binding.target && hook_target) binding.target = hook_target;
         if (!binding.target) {
-            for (const auto* candidate : {symbol.c_str(), overload.c_str()}) {
+            for (const auto* candidate : {overload.c_str(), symbol.c_str()}) {
                 for (auto handle : r.handles) {
                     binding.target = jni_dlsym(handle, candidate);
                     if (binding.target) break;

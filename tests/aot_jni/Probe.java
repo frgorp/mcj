@@ -29,6 +29,11 @@ public class Probe {
     native int instance(int x);
     static native int over_load(int x);
     static native int over_load(String[] x);
+    static native boolean zero_ov();
+    static native boolean zero_ov(long x);
+    static native boolean conflict_ov();
+    static native boolean conflict_ov(long x);
+    static native int short_bar(int x);
     static native byte narrow(byte b);
     static native short narrow(short s);
     static native char narrow(char c);
@@ -58,6 +63,8 @@ public class Probe {
         check(add(20, 22) == 42 && café(41) == 42, "short and Unicode names");
         check(registered(8) == 9 && new Probe(7).instance(5) == 12, "JNI_OnLoad/RegisterNatives");
         check(over_load(4) == 8 && over_load(new String[3]) == 3, "escaped overloads");
+        check(zero_ov() && zero_ov(7) && !zero_ov(8) && short_bar(5) == 15, "0-arg overload and short fallback");
+        if (aot) check(conflict_ov() && conflict_ov(7) && !conflict_ov(8), "overload before conflicting short");
         check(narrow((byte)-101) == -101 && narrow((short)-27001) == -27001 &&
               narrow('\uff12') == 0xff12 && flip(false) && !flip(true), "narrow ABI");
         check(product(1.5f, -3.25) == -4.875 && half(3.5f) == 1.75f, "FP ABI");

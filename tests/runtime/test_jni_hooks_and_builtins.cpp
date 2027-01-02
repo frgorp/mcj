@@ -123,12 +123,27 @@ static const McjMethodInfo kNativeHostMethods[] = {
     { "regFail", "()I", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC | MCJ_ACC_NATIVE, nullptr },
     { "regExc", "()I", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC | MCJ_ACC_NATIVE, nullptr },
     { "instFn", "(I)I", MCJ_ACC_PUBLIC | MCJ_ACC_NATIVE, nullptr },
+    { "nativeFoo", "()Z", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC | MCJ_ACC_NATIVE, nullptr },
+    { "nativeFoo", "(J)Z", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC | MCJ_ACC_NATIVE, nullptr },
+    { "nativeBar", "(I)I", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC | MCJ_ACC_NATIVE, nullptr },
 };
 static const McjClassInfo kNativeHostCls = {
     MCJ_CID_USER_BASE + 3, "fr57/NativeHost", "fr57.NativeHost", MCJ_ACC_PUBLIC,
     &MCJ_CLS_java_lang_Object, nullptr, 0,
     nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Object,
-    nullptr, 0, kNativeHostMethods, 8, nullptr, nullptr,
+    nullptr, 0, kNativeHostMethods, 11, nullptr, nullptr,
+};
+
+static const McjMethodInfo kDlsymHostMethods[] = {
+    { "nativeFoo", "()Z", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC | MCJ_ACC_NATIVE, nullptr },
+    { "nativeFoo", "(J)Z", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC | MCJ_ACC_NATIVE, nullptr },
+    { "nativeBar", "(I)I", MCJ_ACC_PUBLIC | MCJ_ACC_STATIC | MCJ_ACC_NATIVE, nullptr },
+};
+static const McjClassInfo kDlsymHostCls = {
+    MCJ_CID_USER_BASE + 4, "fr60/DlsymHost", "fr60.DlsymHost", MCJ_ACC_PUBLIC,
+    &MCJ_CLS_java_lang_Object, nullptr, 0,
+    nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_Object,
+    nullptr, 0, kDlsymHostMethods, 3, nullptr, nullptr,
 };
 
 int32_t JNICALL impl_ping(JNIEnv*, jclass, jint x) { return x + 100; }
@@ -137,6 +152,10 @@ int32_t JNICALL impl_reg_ok(JNIEnv*, jclass) { return 777; }
 int32_t JNICALL impl_reg_fail(JNIEnv*, jclass) { return 888; }
 int32_t JNICALL impl_reg_exc(JNIEnv*, jclass) { return 999; }
 int32_t JNICALL impl_inst_fn(JNIEnv*, jobject, jint x) { return x - 5; }
+jboolean JNICALL impl_foo_short(JNIEnv*, jclass) { return JNI_FALSE; }
+jboolean JNICALL impl_foo_0(JNIEnv*, jclass) { return JNI_TRUE; }
+jboolean JNICALL impl_foo_j(JNIEnv*, jclass, jlong x) { return x == 7 ? JNI_TRUE : JNI_FALSE; }
+jint JNICALL impl_bar(JNIEnv*, jclass, jint x) { return x + 10; }
 
 // ---------------------------------------------------------------------------
 // Library & symbol hook recording state
@@ -226,6 +245,18 @@ void* test_resolve_hook(const char* symbol, const char* owner, const char* name,
     }
     if (std::strcmp(symbol, "Java_fr57_NativeHost_instFn") == 0) {
         return reinterpret_cast<void*>(impl_inst_fn);
+    }
+    if (std::strcmp(symbol, "Java_fr57_NativeHost_nativeFoo") == 0) {
+        return reinterpret_cast<void*>(impl_foo_short);
+    }
+    if (std::strcmp(symbol, "Java_fr57_NativeHost_nativeFoo__") == 0) {
+        return reinterpret_cast<void*>(impl_foo_0);
+    }
+    if (std::strcmp(symbol, "Java_fr57_NativeHost_nativeFoo__J") == 0) {
+        return reinterpret_cast<void*>(impl_foo_j);
+    }
+    if (std::strcmp(symbol, "Java_fr57_NativeHost_nativeBar") == 0) {
+        return reinterpret_cast<void*>(impl_bar);
     }
     return nullptr;
 }
@@ -321,29 +352,53 @@ void test_library_and_resolve_hooks() {
     }
     CHECK(caught && g_loads.size() == before + 1);
 
-    // 7. Resolve hook: short symbol, overloaded symbol, instance method, missing
+    // 7. Resolve hook: exact mangled overload is probed before short symbol (FR-60)
     g_resolves.clear();
     void* cache_ping = nullptr;
     void* fn_ping = mcjc_jni_resolve("fr57/NativeHost", "ping", "(I)I", 1, &cache_ping);
     CHECK(fn_ping == reinterpret_cast<void*>(impl_ping));
     CHECK(cache_ping == fn_ping);
-    CHECK(g_resolves.size() == 1);
-    CHECK(g_resolves[0].symbol == "Java_fr57_NativeHost_ping");
+    CHECK(g_resolves.size() == 2);
+    CHECK(g_resolves[0].symbol == "Java_fr57_NativeHost_ping__I");
+    CHECK(g_resolves[1].symbol == "Java_fr57_NativeHost_ping");
     CHECK(g_resolves[0].owner == "fr57/NativeHost" && g_resolves[0].name == "ping" &&
           g_resolves[0].desc == "(I)I" && g_resolves[0].is_static == 1);
 
     // Cached second resolve does not re-invoke hook
     void* fn_ping2 = mcjc_jni_resolve("fr57/NativeHost", "ping", "(I)I", 1, &cache_ping);
-    CHECK(fn_ping2 == fn_ping && g_resolves.size() == 1);
+    CHECK(fn_ping2 == fn_ping && g_resolves.size() == 2);
 
-    // Overloaded symbol: tries short first, then overloaded
+    // Overloaded symbol: hits exact overload on first probe
     void* cache_ov = nullptr;
     void* fn_ov = mcjc_jni_resolve("fr57/NativeHost", "ov", "(I)I", 1, &cache_ov);
     CHECK(fn_ov == reinterpret_cast<void*>(impl_ov_i));
     CHECK(cache_ov == fn_ov);
     CHECK(g_resolves.size() == 3);
-    CHECK(g_resolves[1].symbol == "Java_fr57_NativeHost_ov");
     CHECK(g_resolves[2].symbol == "Java_fr57_NativeHost_ov__I");
+
+    // 0-arg overload when both short `nativeFoo` and `nativeFoo__` exist -> `__` wins
+    g_resolves.clear();
+    void* cache_foo0 = nullptr;
+    void* fn_foo0 = mcjc_jni_resolve("fr57/NativeHost", "nativeFoo", "()Z", 1, &cache_foo0);
+    CHECK(fn_foo0 == reinterpret_cast<void*>(impl_foo_0));
+    CHECK(cache_foo0 == fn_foo0);
+    CHECK(g_resolves.size() == 1 && g_resolves[0].symbol == "Java_fr57_NativeHost_nativeFoo__");
+
+    // 1-arg overload `nativeFoo(J)Z` -> `__J` wins over short
+    void* cache_fooj = nullptr;
+    void* fn_fooj = mcjc_jni_resolve("fr57/NativeHost", "nativeFoo", "(J)Z", 1, &cache_fooj);
+    CHECK(fn_fooj == reinterpret_cast<void*>(impl_foo_j));
+    CHECK(cache_fooj == fn_fooj);
+    CHECK(g_resolves.size() == 2 && g_resolves[1].symbol == "Java_fr57_NativeHost_nativeFoo__J");
+
+    // Non-overloaded `nativeBar(I)I` with only short export -> falls back to short
+    void* cache_bar = nullptr;
+    void* fn_bar = mcjc_jni_resolve("fr57/NativeHost", "nativeBar", "(I)I", 1, &cache_bar);
+    CHECK(fn_bar == reinterpret_cast<void*>(impl_bar));
+    CHECK(cache_bar == fn_bar);
+    CHECK(g_resolves.size() == 4);
+    CHECK(g_resolves[2].symbol == "Java_fr57_NativeHost_nativeBar__I");
+    CHECK(g_resolves[3].symbol == "Java_fr57_NativeHost_nativeBar");
 
     // Instance native method (is_static == 0)
     void* cache_inst = nullptr;
@@ -351,14 +406,17 @@ void test_library_and_resolve_hooks() {
     CHECK(fn_inst == reinterpret_cast<void*>(impl_inst_fn));
     CHECK(g_resolves.back().is_static == 0);
 
-    // Missing symbol falls back to OS and throws UnsatisfiedLinkError
+    // Missing 0-arg symbol probes trailing `__` then short, then throws UnsatisfiedLinkError
+    size_t before_missing = g_resolves.size();
     caught = false;
     try {
         (void)mcjc_jni_resolve("fr57/NativeHost", "missing", "()V", 1, nullptr);
     } catch (McjObj* ex) {
         caught = (ex->klass->cls_id == MCJ_CID_UNSATISFIED_LINK_ERROR);
     }
-    CHECK(caught);
+    CHECK(caught && g_resolves.size() == before_missing + 2);
+    CHECK(g_resolves[before_missing].symbol == "Java_fr57_NativeHost_missing__");
+    CHECK(g_resolves[before_missing + 1].symbol == "Java_fr57_NativeHost_missing");
 
     // 8. Clearing hooks with nullptr bypasses hooks
     size_t loads_before_clear = g_loads.size();
@@ -681,6 +739,26 @@ void test_builtin_method_ids() {
     mcjc_jni_check_exception();
 }
 
+void test_dlsym_overload_so(const char* so_path) {
+    mcjc_jni_load(mcj_str_from_utf8(so_path));
+    auto* env = static_cast<JNIEnv*>(mcjc_jni_env());
+    void* c_foo0 = nullptr;
+    auto foo0 = reinterpret_cast<jboolean (JNICALL*)(JNIEnv*, jclass)>(
+        mcjc_jni_resolve("fr60/DlsymHost", "nativeFoo", "()Z", 1, &c_foo0));
+    CHECK(foo0 != nullptr && foo0(env, nullptr) == JNI_TRUE);
+
+    void* c_fooj = nullptr;
+    auto fooj = reinterpret_cast<jboolean (JNICALL*)(JNIEnv*, jclass, jlong)>(
+        mcjc_jni_resolve("fr60/DlsymHost", "nativeFoo", "(J)Z", 1, &c_fooj));
+    CHECK(fooj != nullptr && fooj != reinterpret_cast<void*>(foo0));
+    CHECK(fooj(env, nullptr, 7) == JNI_TRUE && fooj(env, nullptr, 8) == JNI_FALSE);
+
+    void* c_bar = nullptr;
+    auto bar = reinterpret_cast<jint (JNICALL*)(JNIEnv*, jclass, jint)>(
+        mcjc_jni_resolve("fr60/DlsymHost", "nativeBar", "(I)I", 1, &c_bar));
+    CHECK(bar != nullptr && bar(env, nullptr, 5) == 15);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -688,8 +766,12 @@ int main(int argc, char** argv) {
     mcj_register_class(&kCustomCls);
     mcj_register_class(&kSubListCls);
     mcj_register_class(&kNativeHostCls);
+    mcj_register_class(&kDlsymHostCls);
 
     test_library_and_resolve_hooks();
+    if (argc >= 3 && std::strcmp(argv[1], "--dlsym-so") == 0) {
+        test_dlsym_overload_so(argv[2]);
+    }
     test_builtin_method_ids();
 
     std::printf("FR57_JNI_OK checks=%d gc=%d\n", g_checks, MCJ_GC_MODE);
