@@ -60,6 +60,8 @@ run_case Fr49MapSubclassTest FR49_MAP_SUBCLASS_OK
 run_case Fr50DoubleStreamTest FR50_DOUBLE_STREAM_OK
 run_case Fr8ExecutorTest FR8_EXECUTOR_OK
 run_case Fr8MapSetOptTest FR8_MAP_SET_OPT_OK
+run_case Fr53AdaptiveArenaTest FR53_ADAPTIVE_ARENA_OK
+run_case Fr58ThreadPoolTest FR58_THREAD_POOL_OK
 
 # Fr48Jdk15StreamTest uses JDK 15–16 APIs (String.translateEscapes, Stream.toList);
 # TurbineStdlibJdk21Test, LinkedHashMapFlatTest, ColFastPathTest, and JdkStubsTest
@@ -111,14 +113,35 @@ if [[ -n "$java_major" && "$java_major" -ge 21 ]]; then
       [[ "$out" == "JDK_STUBS_OK" ]] || { echo "FAIL (JdkStubsTest --gc=$gc): $out"; exit 1; }
       echo "JdkStubsTest AOT --gc=$gc: $out"
     done
+
+    # Fr53DurationLocaleTest exercises Duration.of/plus/minus(long, TemporalUnit)
+    # and --jdk-home CLDR/LocaleProviderAdapter formatting + ResourceBundle chains.
+    f53_cls="$t/fr53_classes"
+    f53_jar="$t/fr53.jar"
+    mkdir -p "$f53_cls"
+    "$js_javac" -d "$f53_cls" "$root/tests/runtime/Fr53DurationLocaleTest.java"
+    "$js_jar_bin" cf "$f53_jar" -C "$f53_cls" .
+    ref=$("$java_bin" -cp "$f53_jar" Fr53DurationLocaleTest)
+    [[ "$ref" == "FR53_DURATION_LOCALE_OK" ]] || { echo "FAIL (Fr53DurationLocaleTest JVM ref): $ref"; exit 1; }
+    echo "Fr53DurationLocaleTest JVM ref: $ref"
+    for gc in stw none; do
+      f53_bin="$t/Fr53DurationLocaleTest_${gc}"
+      "$mcj" aot --no-android --jdk-home "$jdk21_home" --main Fr53DurationLocaleTest \
+        --gc="$gc" -O1 "$f53_jar" -o "$f53_bin"
+      out=$("$f53_bin")
+      [[ "$out" == "FR53_DURATION_LOCALE_OK" ]] || { echo "FAIL (Fr53DurationLocaleTest --gc=$gc): $out"; exit 1; }
+      echo "Fr53DurationLocaleTest AOT --gc=$gc: $out"
+    done
   else
     echo "JdkStubsTest: SKIP (requires JDK 21+ with jmods/java.base.jmod, javac, and jar)"
+    echo "Fr53DurationLocaleTest: SKIP (requires JDK 21+ with jmods/java.base.jmod, javac, and jar)"
   fi
 else
   echo "TurbineStdlibJdk21Test: SKIP (requires JDK 21+; active java major=${java_major:-none})"
   echo "LinkedHashMapFlatTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
   echo "ColFastPathTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
   echo "JdkStubsTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
+  echo "Fr53DurationLocaleTest: SKIP (requires JDK 21+; active java major=${java_major:-none})"
 fi
 
 # ReferenceTest: MCJ_BK_REF subclass layout, ReferenceQueue, and pressure-gated SoftReference.
