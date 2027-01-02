@@ -1965,7 +1965,20 @@ struct LoaderState {
             return false;
         };
 
-        enum class ResolveKind : uint8_t { VIRTUAL, STATIC, SPECIAL };
+        auto is_strict_superclass_id = [&](uint32_t sub, uint32_t sup) -> bool {
+            if (sub == kInvalidId || sup == kInvalidId || sub == sup) return false;
+            if (jmod_index) ensure_ancestors(sub);
+            uint32_t cur = nodes[sub].super_id;
+            uint32_t st = next_stamp();
+            while (cur != kInvalidId && vis_stamp[cur] != st) {
+                vis_stamp[cur] = st;
+                if (cur == sup) return true;
+                cur = nodes[cur].super_id;
+            }
+            return false;
+        };
+
+        enum class ResolveKind : uint8_t { VIRTUAL, STATIC, SPECIAL, SPECIAL_SUPER };
         using ResolvedMethod = std::pair<uint32_t, uint32_t>; // (owner_id, sig_id)
 
         auto resolve_methods = [&](uint32_t start_id, uint32_t sid, ResolveKind kind,
@@ -2038,7 +2051,9 @@ struct LoaderState {
                     const ParsedMethod* m = find_declared_method(cur, sid);
                     if (m && !(m->access_flags & ACC_STATIC)) {
                         bool is_priv = (m->access_flags & ACC_PRIVATE) != 0;
-                        if (is_priv && (kind == ResolveKind::VIRTUAL || cur != start_id)) {
+                        if (is_priv && (kind == ResolveKind::VIRTUAL ||
+                                        kind == ResolveKind::SPECIAL_SUPER ||
+                                        cur != start_id)) {
                             cur = nodes[cur].super_id;
                             continue;
                         }
@@ -2056,6 +2071,10 @@ struct LoaderState {
                     cur = nodes[cur].super_id;
                 }
             }
+
+            // Ensure lazy jmod superinterfaces are indexed before checking sig_has_default
+            // on non-virtual fallbacks (rare path after superclass lookup misses).
+            if (jmod_index && kind != ResolveKind::VIRTUAL) ensure_ancestors(start_id);
 
             // Fast skip when no interface anywhere in the program defines a default method for `sid`
             if (!sig_has_default[sid]) return;
@@ -2428,6 +2447,49 @@ struct LoaderState {
             resolve_methods(start_id, sid, kind, decl_owner_id, local_res);
             for (const auto& rm : local_res) {
                 mark_method_id(rm.first, rm.second);
+            }
+        };
+
+        // JVMS 6.5 invokespecial resolution (matching AotContext::resolve_special_impl):
+        // handles <init>, private methods on the referenced owner, interface super-calls,
+        // and ACC_SUPER re-targeting to caller.super_id when ref_owner is a strict
+        // superclass of caller (so overrides on uninstantiated intermediate superclasses
+        // are marked reachable without marking those superclasses instantiated).
+        auto mark_special_call = [&](uint32_t caller_id, uint32_t rid,
+                                     const std::string& ref_owner,
+                                     std::string_view ref_name, uint32_t rsid) {
+            if (rsid == kInvalidId) return;
+            if (ref_name == "<init>") {
+                if (rid != kInvalidId && nodes[rid].pc) mark_method_id(rid, rsid);
+                return;
+            }
+            if (rid != kInvalidId && nodes[rid].pc) {
+                const ParsedMethod* priv = find_declared_method(rid, rsid);
+                if (priv && (priv->access_flags & ACC_PRIVATE) && !(priv->access_flags & ACC_STATIC)) {
+                    if (!(priv->access_flags & ACC_ABSTRACT)) mark_method_id(rid, rsid);
+                    return;
+                }
+                if (nodes[rid].pc->access_flags & ACC_INTERFACE) {
+                    mark_resolved(rid, rsid, ResolveKind::SPECIAL, kInvalidId);
+                    return;
+                }
+            }
+            uint32_t start_id = rid;
+            if (caller_id != kInvalidId && nodes[caller_id].pc) {
+                const ParsedClass* cpc = nodes[caller_id].pc;
+                if ((cpc->access_flags & ACC_SUPER) && !(cpc->access_flags & ACC_INTERFACE)) {
+                    uint32_t sup_id = rid;
+                    if (sup_id == kInvalidId && jmod_index) {
+                        ensure_ancestors(caller_id);
+                        sup_id = find_node(ref_owner);
+                    }
+                    if (is_strict_superclass_id(caller_id, sup_id)) {
+                        start_id = nodes[caller_id].super_id;
+                    }
+                }
+            }
+            if (start_id != kInvalidId) {
+                mark_resolved(start_id, rsid, ResolveKind::SPECIAL_SUPER, kInvalidId);
             }
         };
 
@@ -2858,9 +2920,12 @@ struct LoaderState {
                                     trigger_class_for_name();
                                 }
                             }
-                            ResolveKind rkind = (op == 0xB8) ? ResolveKind::STATIC : ResolveKind::SPECIAL;
                             uint32_t rsid = jmod_index ? intern_sig(ref.name, ref.desc) : find_sig(ref.name, ref.desc);
-                            mark_resolved(rid, rsid, rkind, kInvalidId);
+                            if (op == 0xB8) {
+                                mark_resolved(rid, rsid, ResolveKind::STATIC, kInvalidId);
+                            } else {
+                                mark_special_call(owner_id, rid, ref.owner, ref.name, rsid);
+                            }
                         }
                         break;
                     }
