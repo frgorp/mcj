@@ -96,34 +96,13 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 **Live test note (`c776119`):**
 - `realart build HelloRealArt.apk -o /tmp/win_smoke/HelloRealArt.exe --target windows-x86_64` loaded `507/4824` classes, auto-built/cached static `zlib 1.3.1` + `OpenSSL 3.5.10`, and compiled all `libmcj_rt_llvm_windows-x86_64_O2_gcstw_*.a` + app LLVM IR COFF `.obj`s cleanly via Clang SEH.
 - Sole final link error (zero other undefined symbols): `291× undefined reference to std::__once_callable` and `290× undefined reference to std::__once_call` (plus `.rdata$_ZTSSt9exception` duplicate section size warnings from `ld.bfd`).
-- Root cause: Clang TLS model vs GCC 15-posix MinGW `libstdc++.a` (`-femulated-tls` / `std::call_once` mismatch).
-
----
-
-## FR-55 (P0): Direct `.dex` / `.apk` Input Support in `mcj aot` (`dex_reader` + Typed DEX→`ParsedClass` Lowering)
-
-**Goal:** Accept `.dex` files and `.apk` archives (including multi-DEX `classes*.dex`) directly as inputs to `mcj aot`, eliminating external JVM-based `dex2jar` while reusing 100% of `mcj`'s existing AOT verifier, dispatch analyses, LLVM IR emitter, and `libmcj_rt.a` runtime.
-
-**Implementation scope:**
-1. **Native C++20 DEX v035–v041 binary reader (`src/dex/dex_reader.{h,cpp}`):**
-   - Parse DEX header (magic `dex\n035\0`–`dex\n041\0`, endianness, checksums), `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, `class_defs`, `class_data_item`, `code_item` (`insns`, `tries`, `encoded_catch_handler_list`), `static_values_off` (`encoded_array_item`), `call_site_ids`/`method_handles` (DEX v038+), `annotations_directory_item` (class/field/method/parameter annotations), and `debug_info_item` (`LineNumberTable` and `SourceFile`).
-2. **Dalvik register type inference & lowering to `mcj::ParsedClass` (inverse of `src/dex/class_to_dex.cpp`):**
-   - Implement forward dataflow type inference over untyped Dalvik virtual registers (resolving `const/4 0` ambiguity across `int`/`float`/`null`, untyped `move`/`aget`/`aput`/`if-eq`/`if-eqz`, 64-bit register pairs, and catch-block exception types).
-   - Lower Dalvik instructions to typed JVM bytecode + constant pool entries inside `mcj::ParsedClass` (LLVM SROA/mem2reg removes trivial stack traffic):
-     - Full standard opcode set, including `fill-array-data` / `fill-array-data-payload`, `packed-switch`, `sparse-switch`, `new-array`, `filled-new-array`, `check-cast`, `instance-of`, `monitor-enter`/`exit`, and `throw`.
-     - Map DEX v038+ `invoke-custom` / `invoke-custom/range` 1:1 to JVM `0xBA` `invokedynamic` + `BootstrapMethods` (`src/native/aot_indy.cpp`).
-     - Preserve class/field/method/parameter annotations (for reflection and FR-56 `--keep-annotated`) and `debug_info_item` line numbers for stack traces.
-3. **Multi-DEX & APK loading in `src/native/aot_loader.cpp`:**
-   - Recognize `.dex` inputs and `.apk` archives (extracting all `classes.dex`, `classes2.dex`, ... in order) alongside `.jar`/`.class` inputs with standard first-wins deduplication so framework shim JARs can be compiled together with an APK.
-   - Embed non-DEX APK payloads (`AndroidManifest.xml`, `resources.arsc`, `assets/**`, `res/**`) into `AotProgram::resources` unless `--no-resources` is set (so single-file packagers like `realart` that append the APK as a trailing ZIP overlay onto the output `.exe`/ELF can skip `.rodata` duplication with `--no-resources`).
-
-**Acceptance criteria:**
-- `mcj aot` compiles single-DEX, multi-DEX, and APK inputs (including `memories` and Chromium `ContentShell.apk` DEX classes) with zero external `dex2jar`, passing `verify_aot_program` (JVMS §4.10 Pass 3).
-- Round-trip fixtures compiled via `mcj dex` / `d8` (covering lambdas via `invoke-custom`, `packed`/`sparse-switch`, `fill-array-data`, annotations, exceptions, and stack-trace line numbers) produce identical output under `mcj aot <fixture.dex>` vs. JVM and `mcj aot <fixture.jar>`.
+- **Fixed in `9923d9f`:** auto-detects MinGW `libstdc++.a` emulated TLS (`__emutls_v._ZSt11__once_call`) and passes `-femulated-tls` across `libmcj_rt.a`, IR compilation, and linking (keeping native-TLS sysroots unchanged). FR-54 remains open pending `tests/aot_windows/test_win64_cross.sh` and external Wine/Windows execution.
 
 ---
 
 ## FR-56 (P1): Host Framework Linking & APK Reflection / Dynamic-Loader Ergonomics (`--link-arg`, `--native-lib`, `--keep-annotated`, Soft `defineClass`)
+
+**Current status:** Parts 1 (`--native-lib`, `--link-arg`, weak `mcj_host_post_init`, `--no-main`) and 3 (`--allow-unsupported-define-class`) landed (`9923d9f`); Part 2 (`--keep-annotated`) remains open.
 
 **Goal:** Allow native host frameworks (e.g., `realart`'s `librealart_win32.a` + Win32/ANGLE/EGL system libraries) to link directly into `mcj aot` binaries, keep JNI/manifest entrypoints alive under tree-shaking, and tolerate guarded `defineClass`/`DexClassLoader` references found in real Android APKs.
 
@@ -146,6 +125,8 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 ---
 
 ## FR-57 (P2): Android `libcore` Compatibility Additions & Native Library Load Hook in `libmcj_rt.a`
+
+**Current status:** Parts 1 (`Buffer.address`), 2 (`FileDescriptor`), 3 (`mcj_jni_set_library_hooks` + builtin JDK JNI `GetMethodID`/`<init>()V`), and §4 live-boot bullets landed (`cd0b4b7`, `8eb7edc`); remaining §4 on-demand audit items are pending.
 
 **Goal:** Add targeted Android `libcore` builtin APIs and a customizable native-library loader hook in `libmcj_rt.a` so Chromium APKs (`ContentShell.apk`, `ChromePublic.apk`) + pure-Java Android framework shims compile and run cleanly, including when a host runtime intercepts `.so` loading via a custom ELF/Bionic loader.
 
