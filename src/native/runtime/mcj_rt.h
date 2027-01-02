@@ -582,6 +582,7 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_FILENAME_FILTER = 668,
     MCJ_CID_SINGLETON_LIST = 669,
     MCJ_CID_ACCESSIBLE_OBJECT = 670,
+    MCJ_CID_THREAD_GROUP = 671,
 
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
@@ -1689,6 +1690,7 @@ extern const McjClassInfo MCJ_CLS_java_io_FileDescriptor;
 extern const McjClassInfo MCJ_CLS_java_io_SyncFailedException;
 extern const McjClassInfo MCJ_CLS_java_lang_Thread_State;
 extern const McjClassInfo MCJ_CLS_java_lang_Thread_UncaughtExceptionHandler;
+extern const McjClassInfo MCJ_CLS_java_lang_ThreadGroup;
 extern const McjClassInfo MCJ_CLS_java_security_KeyStore_LoadStoreParameter;
 extern const McjClassInfo MCJ_CLS_java_util_Locale_Builder;
 extern const McjClassInfo MCJ_CLS_java_util_concurrent_atomic_AtomicIntegerFieldUpdater;

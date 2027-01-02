@@ -47,8 +47,9 @@ typedef int32_t (*McjJniLoadHook)(const char* name_or_path, int32_t is_path,
                                   void* java_vm, char* err_buf, int32_t err_buf_len);
 
 // Optional hook invoked by mcjc_jni_resolve prior to OS dlsym / GetProcAddress
-// when a native method is not yet bound. Called with the JNI-mangled short
-// symbol first, and if that returns NULL, the overloaded symbol.
+// when a native method is not yet bound. Called with the exact mangled overload
+// symbol first (including trailing "__" for 0-arg methods), and if that returns
+// NULL, the short unmangled symbol.
 // Returns the resolved function pointer (handled), or NULL to fall back to
 // the next candidate / OS lookup. Called without holding the JNI registry
 // mutex. Must not throw C++ exceptions.

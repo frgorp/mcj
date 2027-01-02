@@ -5879,6 +5879,8 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Parameter, 606, "java/lang/refle
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_FileDescriptor, MCJ_CID_FILE_DESCRIPTOR, "java/io/FileDescriptor", "java.io.FileDescriptor", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_FileDescriptor);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Thread_State, MCJ_CID_THREAD_STATE, "java/lang/Thread$State", "java.lang.Thread$State", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Thread_UncaughtExceptionHandler, MCJ_CID_THREAD_UNCAUGHT_EXCEPTION_HANDLER, "java/lang/Thread$UncaughtExceptionHandler", "java.lang.Thread$UncaughtExceptionHandler", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kUncaughtHandlerIfaces[] = {&MCJ_CLS_java_lang_Thread_UncaughtExceptionHandler};
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_ThreadGroup, MCJ_CID_THREAD_GROUP, "java/lang/ThreadGroup", "java.lang.ThreadGroup", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kUncaughtHandlerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_ThreadGroup);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_KeyStore_LoadStoreParameter, MCJ_CID_KEY_STORE_LOAD_STORE_PARAMETER, "java/security/KeyStore$LoadStoreParameter", "java.security.KeyStore$LoadStoreParameter", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEF_EX(MCJ_CLS_java_io_SyncFailedException, MCJ_CID_SYNC_FAILED_EXCEPTION, "java/io/SyncFailedException", "java.io.SyncFailedException", MCJ_CLS_java_io_IOException, mcj_new_SyncFailedException);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Locale_Builder, MCJ_CID_LOCALE_BUILDER, "java/util/Locale$Builder", "java.util.Locale$Builder", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_LocaleBuilder);
@@ -6220,6 +6222,7 @@ struct ClassRegistry {
             &MCJ_CLS_java_util_concurrent_RunnableFuture,
             &MCJ_CLS_java_util_concurrent_FutureTask,
             &MCJ_CLS_java_io_FilenameFilter,
+            &MCJ_CLS_java_lang_ThreadGroup,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }

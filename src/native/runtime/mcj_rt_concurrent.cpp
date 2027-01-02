@@ -45,12 +45,24 @@ thread_local std::mutex tl_sleep_mu;
 thread_local std::condition_variable tl_sleep_cv;
 thread_local std::unordered_map<uint64_t, McjObj*>* tl_locals_map = nullptr;
 
+struct TgData {
+    std::mutex mu;
+    McjObj* name = nullptr;
+    McjObj* parent = nullptr;
+    int32_t max_priority = 10;
+    bool daemon = false;
+    bool destroyed = false;
+};
+
 // Keep live worker McjThread objects & ThreadLocal roots visible to GC.
 struct ThreadRegistry {
     std::mutex mu;
     std::unordered_set<McjObj*> live_threads;
     std::unordered_set<McjObj*> live_executors;
     std::unordered_set<std::unordered_map<uint64_t, McjObj*>*> local_maps;
+    std::unordered_map<McjObj*, TgData*> sub_thread_groups;
+    std::unordered_set<const std::vector<std::pair<McjObj*, McjObj*>>*> tg_snapshots;
+    McjObj* main_thread = nullptr;
     McjObj* default_uncaught_handler = nullptr;
 };
 
@@ -126,6 +138,7 @@ struct McjThreadImpl {
     std::thread worker;
     McjObj* target = nullptr;
     McjString* name = nullptr;
+    McjObj* thread_group = nullptr;
     int64_t tid = 0;
     int32_t priority = 5;
     bool daemon = false;
@@ -184,36 +197,68 @@ void McjThread::mcj_trace(McjGcVisitor& v) {
     if (!impl) return;
     v.visit(impl->target);
     v.visit(impl->name);
+    if (impl->thread_group) v.visit(impl->thread_group);
 }
 
 McjObj* mcj_new_Thread() { return mcj_alloc<McjThread>(); }
 
+namespace {
+
+McjObj* current_thread_group_fast() {
+    return tl_current_thread ? rt_Thread_getThreadGroup(tl_current_thread) : mcj_main_thread_group();
+}
+
+void thread_init_impl(McjObj* self, McjObj* group, McjObj* target, McjObj* name,
+                      bool set_target, bool check_name) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    if (check_name && !name) mcj_throw_npe("name cannot be null");
+    McjGcKeep _kt(t), _kg(group), _kr(target), _kn(name);
+    McjObj* tg = group ? group : current_thread_group_fast();
+    McjGcKeep _ktg(tg);
+    int32_t mp = rt_ThreadGroup_getMaxPriority(tg);
+    int32_t prio = tl_current_thread ? rt_Thread_getPriority(tl_current_thread) : 5;
+    if (prio > mp) prio = mp;
+    bool daemon = tl_current_thread ? (rt_Thread_isDaemon(tl_current_thread) != 0) : false;
+    std::lock_guard<std::mutex> lk(t->impl->mu);
+    t->impl->thread_group = tg;
+    if (set_target) t->impl->target = target;
+    if (name) t->impl->name = static_cast<McjString*>(name);
+    t->impl->priority = prio;
+    t->impl->daemon = daemon;
+}
+
+} // namespace
+
 void rt_Thread_init(McjObj* self) {
-    mcj_check_null(self);
+    thread_init_impl(self, nullptr, nullptr, nullptr, false, false);
 }
 
 void rt_Thread_init_R(McjObj* self, McjObj* target) {
-    auto* t = static_cast<McjThread*>(mcj_check_null(self));
-    McjGcKeep _kt(t);
-    std::lock_guard<std::mutex> lk(t->impl->mu);
-    t->impl->target = target;
+    thread_init_impl(self, nullptr, target, nullptr, true, false);
 }
 
 void rt_Thread_init_S(McjObj* self, McjObj* name) {
-    auto* t = static_cast<McjThread*>(mcj_check_null(self));
-    McjGcKeep _kt(t);
-    if (!name) mcj_throw_npe("name cannot be null");
-    std::lock_guard<std::mutex> lk(t->impl->mu);
-    t->impl->name = static_cast<McjString*>(name);
+    thread_init_impl(self, nullptr, nullptr, name, false, true);
 }
 
 void rt_Thread_init_RS(McjObj* self, McjObj* target, McjObj* name) {
-    auto* t = static_cast<McjThread*>(mcj_check_null(self));
-    McjGcKeep _kt(t);
-    if (!name) mcj_throw_npe("name cannot be null");
-    std::lock_guard<std::mutex> lk(t->impl->mu);
-    t->impl->target = target;
-    t->impl->name = static_cast<McjString*>(name);
+    thread_init_impl(self, nullptr, target, name, true, true);
+}
+
+void rt_Thread_init_GR(McjObj* self, McjObj* group, McjObj* target) {
+    thread_init_impl(self, group, target, nullptr, true, false);
+}
+
+void rt_Thread_init_GS(McjObj* self, McjObj* group, McjObj* name) {
+    thread_init_impl(self, group, nullptr, name, false, true);
+}
+
+void rt_Thread_init_GRS(McjObj* self, McjObj* group, McjObj* target, McjObj* name) {
+    thread_init_impl(self, group, target, name, true, true);
+}
+
+void rt_Thread_init_GRSJ(McjObj* self, McjObj* group, McjObj* target, McjObj* name, int64_t /*stack_size*/) {
+    thread_init_impl(self, group, target, name, true, true);
 }
 
 void rt_Thread_start(McjObj* self) {
@@ -444,6 +489,303 @@ void rt_Thread_setDefaultUncaughtExceptionHandler(McjObj* handler) {
     reg.default_uncaught_handler = handler;
 }
 
+namespace {
+
+struct McjThreadGroupObj final : McjObj {
+    TgData data;
+    explicit McjThreadGroupObj(const McjClassInfo* k = &MCJ_CLS_java_lang_ThreadGroup) : McjObj(k) {}
+    McjString* j_toString() override {
+        if (klass && klass->hooks && klass->hooks->j_toString) {
+            return static_cast<McjString*>(klass->hooks->j_toString(this));
+        }
+        return static_cast<McjString*>(rt_ThreadGroup_toString(this));
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        if (data.name) v.visit(data.name);
+        if (data.parent) v.visit(data.parent);
+    }
+};
+
+// Returns backing TgData for direct ThreadGroup instances or a side-table entry
+// for user subclasses (which are allocated as plain McjObj).
+TgData* tg_data(McjObj* self, bool create) {
+    if (!self) return nullptr;
+    if (auto* g = dynamic_cast<McjThreadGroupObj*>(self)) return &g->data;
+    auto& reg = thread_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.sub_thread_groups.find(self);
+    if (it != reg.sub_thread_groups.end()) return it->second;
+    if (!create) return nullptr;
+    auto* d = new TgData();
+    reg.sub_thread_groups.emplace(self, d);
+    return d;
+}
+
+// Snapshots live (thread, thread_group) pairs under reg.mu and keeps the
+// vector's heap buffer rooted in ThreadRegistry::tg_snapshots until exit/unwind
+// so concurrent STW GC cannot sweep a thread or its group during iteration.
+struct TgSnapshotGuard {
+    std::vector<std::pair<McjObj*, McjObj*>> entries;
+    bool registered = false;
+
+    explicit TgSnapshotGuard(McjObj* main_tg) {
+        auto add_if_alive = [&](McjObj* obj) {
+            auto* t = static_cast<McjThread*>(obj);
+            if (!t || !t->impl) return;
+            std::lock_guard<std::mutex> tlk(t->impl->mu);
+            if (!t->impl->alive) return;
+            McjObj* tg = t->impl->thread_group ? t->impl->thread_group : main_tg;
+            entries.emplace_back(obj, tg);
+        };
+        auto& reg = thread_registry();
+        std::lock_guard<std::mutex> rlk(reg.mu);
+        for (McjObj* obj : reg.live_threads) add_if_alive(obj);
+        if (reg.main_thread && !reg.live_threads.count(reg.main_thread)) {
+            add_if_alive(reg.main_thread);
+        }
+        if (tl_current_thread && tl_current_thread != reg.main_thread &&
+            !reg.live_threads.count(tl_current_thread)) {
+            add_if_alive(tl_current_thread);
+        }
+        if (!entries.empty()) {
+            reg.tg_snapshots.insert(&entries);
+            registered = true;
+        }
+    }
+    TgSnapshotGuard(const TgSnapshotGuard&) = delete;
+    TgSnapshotGuard& operator=(const TgSnapshotGuard&) = delete;
+    ~TgSnapshotGuard() {
+        if (registered) {
+            auto& reg = thread_registry();
+            std::lock_guard<std::mutex> rlk(reg.mu);
+            reg.tg_snapshots.erase(&entries);
+        }
+    }
+};
+
+} // namespace
+
+McjObj* mcj_new_ThreadGroup() {
+    return mcj_alloc<McjThreadGroupObj>(&MCJ_CLS_java_lang_ThreadGroup);
+}
+
+McjObj* mcj_main_thread_group() {
+    static std::once_flag once;
+    static McjThreadGroupObj* inst = nullptr;
+    std::call_once(once, []() {
+        auto* g = new McjThreadGroupObj(&MCJ_CLS_java_lang_ThreadGroup);
+        g->data.name = mcj_str_literal("main", 4);
+        g->data.parent = nullptr;
+        g->data.max_priority = 10;
+        mcj_gc_pin_object(g);
+        inst = g;
+    });
+    return inst;
+}
+
+McjObj* rt_Thread_getThreadGroup(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
+    McjObj* tg = nullptr;
+    if (t->impl) {
+        std::lock_guard<std::mutex> lk(t->impl->mu);
+        tg = t->impl->thread_group;
+    }
+    return tg ? tg : mcj_main_thread_group();
+}
+
+void rt_ThreadGroup_init_GSIZ(McjObj* self, McjObj* parent, McjObj* name, int32_t max_pri, int32_t daemon) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self), _kp(parent), _kn(name);
+    int32_t mp = max_pri < 1 ? 1 : (max_pri > 10 ? 10 : max_pri);
+    if (parent) {
+        int32_t p_max = rt_ThreadGroup_getMaxPriority(parent);
+        if (mp > p_max) mp = p_max;
+    }
+    TgData* d = tg_data(self, true);
+    std::lock_guard<std::mutex> lk(d->mu);
+    d->name = name;
+    d->parent = parent;
+    d->max_priority = mp;
+    d->daemon = (daemon != 0);
+    d->destroyed = false;
+}
+
+void rt_ThreadGroup_init_GS(McjObj* self, McjObj* parent, McjObj* name) {
+    mcj_check_null(self);
+    mcj_check_null(parent);
+    McjGcKeep _ks(self), _kp(parent), _kn(name);
+    int32_t p_max = rt_ThreadGroup_getMaxPriority(parent);
+    int32_t p_daemon = rt_ThreadGroup_isDaemon(parent);
+    rt_ThreadGroup_init_GSIZ(self, parent, name, p_max, p_daemon);
+}
+
+void rt_ThreadGroup_init_S(McjObj* self, McjObj* name) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self), _kn(name);
+    McjObj* parent = current_thread_group_fast();
+    rt_ThreadGroup_init_GS(self, parent, name);
+}
+
+McjObj* rt_ThreadGroup_getName(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    TgData* d = tg_data(self, false);
+    if (!d) return nullptr;
+    std::lock_guard<std::mutex> lk(d->mu);
+    return d->name;
+}
+
+McjObj* rt_ThreadGroup_getParent(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    TgData* d = tg_data(self, false);
+    if (!d) return nullptr;
+    std::lock_guard<std::mutex> lk(d->mu);
+    return d->parent;
+}
+
+int32_t rt_ThreadGroup_isDaemon(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    TgData* d = tg_data(self, false);
+    if (!d) return 0;
+    std::lock_guard<std::mutex> lk(d->mu);
+    return d->daemon ? 1 : 0;
+}
+
+void rt_ThreadGroup_setDaemon(McjObj* self, int32_t daemon) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    TgData* d = tg_data(self, true);
+    std::lock_guard<std::mutex> lk(d->mu);
+    d->daemon = (daemon != 0);
+}
+
+int32_t rt_ThreadGroup_getMaxPriority(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    TgData* d = tg_data(self, false);
+    if (!d) return 10;
+    std::lock_guard<std::mutex> lk(d->mu);
+    return d->max_priority;
+}
+
+void rt_ThreadGroup_setMaxPriority(McjObj* self, int32_t pri) {
+    mcj_check_null(self);
+    if (pri < 1 || pri > 10) return; // Match OpenJDK: ignore out-of-range priorities.
+    McjGcKeep _ks(self);
+    TgData* d = tg_data(self, true);
+    McjObj* parent = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(d->mu);
+        parent = d->parent;
+    }
+    McjGcKeep _kp(parent);
+    int32_t mp = pri;
+    if (parent) {
+        int32_t p_max = rt_ThreadGroup_getMaxPriority(parent);
+        if (mp > p_max) mp = p_max;
+    }
+    std::lock_guard<std::mutex> lk(d->mu);
+    d->max_priority = mp;
+}
+
+int32_t rt_ThreadGroup_parentOf(McjObj* self, McjObj* g) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self), _kg(g);
+    McjObj* cur = g;
+    for (int depth = 0; cur && depth < 1024; ++depth) {
+        if (cur == self) return 1;
+        cur = rt_ThreadGroup_getParent(cur);
+    }
+    return 0;
+}
+
+int32_t rt_ThreadGroup_activeCount(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    if (!tl_current_thread) (void)rt_Thread_currentThread();
+    McjObj* main_tg = mcj_main_thread_group();
+    TgSnapshotGuard snap(main_tg);
+    int32_t count = 0;
+    for (const auto& [t, tg] : snap.entries) {
+        (void)t;
+        if (rt_ThreadGroup_parentOf(self, tg)) ++count;
+    }
+    return count;
+}
+
+int32_t rt_ThreadGroup_enumerate_AZ(McjObj* self, McjObj* list_obj, int32_t recurse) {
+    mcj_check_null(self);
+    auto* arr = static_cast<McjObjArray*>(mcj_check_null(list_obj));
+    McjGcKeep _ks(self), _ka(arr);
+    int32_t cap = arr->length;
+    if (cap <= 0) return 0;
+    if (!tl_current_thread) (void)rt_Thread_currentThread();
+    McjObj* main_tg = mcj_main_thread_group();
+    TgSnapshotGuard snap(main_tg);
+    int32_t n = 0;
+    for (const auto& [t, tg] : snap.entries) {
+        if (n >= cap) break;
+        bool match = recurse ? (rt_ThreadGroup_parentOf(self, tg) != 0) : (tg == self);
+        if (match) {
+            mcjc_aastore(arr, n++, t);
+        }
+    }
+    return n;
+}
+
+int32_t rt_ThreadGroup_enumerate_A(McjObj* self, McjObj* list_obj) {
+    return rt_ThreadGroup_enumerate_AZ(self, list_obj, 1);
+}
+
+void rt_ThreadGroup_checkAccess(McjObj* self) {
+    mcj_check_null(self);
+}
+
+int32_t rt_ThreadGroup_isDestroyed(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    TgData* d = tg_data(self, false);
+    if (!d) return 0;
+    std::lock_guard<std::mutex> lk(d->mu);
+    return d->destroyed ? 1 : 0;
+}
+
+void rt_ThreadGroup_destroy(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    TgData* d = tg_data(self, true);
+    std::lock_guard<std::mutex> lk(d->mu);
+    d->destroyed = true;
+}
+
+void rt_ThreadGroup_uncaughtException(McjObj* self, McjObj* /*t*/, McjObj* e) {
+    mcj_check_null(self);
+    // Minimal FR-61 handler: print uncaught throwable directly.
+    McjGcKeep _ks(self), _ke(e);
+    if (e) mcj_print_uncaught_exception(e);
+}
+
+McjObj* rt_ThreadGroup_toString(McjObj* self) {
+    mcj_check_null(self);
+    McjGcKeep _ks(self);
+    McjObj* name_obj = nullptr;
+    int32_t max_pri = 10;
+    if (TgData* d = tg_data(self, false)) {
+        std::lock_guard<std::mutex> lk(d->mu);
+        name_obj = d->name;
+        max_pri = d->max_priority;
+    }
+    McjGcKeep _kn(name_obj);
+    const char* cls_name = (self->klass && self->klass->dot_name)
+        ? self->klass->dot_name : "java.lang.ThreadGroup";
+    std::string nm = name_obj ? static_cast<McjString*>(name_obj)->to_utf8() : "null";
+    return mcj_str_from_utf8(std::string(cls_name) + "[name=" + nm +
+                             ",maxpri=" + std::to_string(max_pri) + "]");
+}
+
 McjObj* rt_Thread_getName(McjObj* self) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
     McjGcKeep _kt(t);
@@ -483,6 +825,8 @@ void rt_Thread_setPriority(McjObj* self, int32_t p) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
     McjGcKeep _kt(t);
     if (p < 1 || p > 10) mcj_throw_iae("priority out of range");
+    int32_t mp = rt_ThreadGroup_getMaxPriority(rt_Thread_getThreadGroup(t));
+    if (p > mp) p = mp;
     std::lock_guard<std::mutex> lk(t->impl->mu);
     t->impl->priority = p;
 }
@@ -496,6 +840,7 @@ int32_t rt_Thread_getPriority(McjObj* self) {
 
 McjObj* rt_Thread_currentThread() {
     if (!tl_current_thread) {
+        McjObj* main_tg = mcj_main_thread_group();
         auto* main_t = mcj_alloc<McjThread>();
         static std::atomic<bool> main_claimed{false};
         bool is_main = !main_claimed.exchange(true, std::memory_order_acq_rel);
@@ -505,12 +850,18 @@ McjObj* rt_Thread_currentThread() {
                 main_t->impl->tid = 1;
                 main_t->impl->name = mcj_str_from_utf8("main");
             }
+            main_t->impl->thread_group = main_tg;
             main_t->impl->started = true;
             main_t->impl->alive = true;
             main_t->impl->interrupt_flag_ptr = mcj_rt_internal::current_thread_interrupt_flag_ptr();
             main_t->impl->waiting_cv_ptr = mcj_rt_internal::current_thread_waiting_cv_ptr();
         }
         mcj_gc_pin_object(main_t);
+        if (is_main) {
+            auto& reg = thread_registry();
+            std::lock_guard<std::mutex> rlk(reg.mu);
+            reg.main_thread = main_t;
+        }
         tl_current_thread = main_t;
     }
     return tl_current_thread;
@@ -2735,6 +3086,21 @@ void visit_thread_roots_locked(McjGcVisitor& v) {
     for (McjObj* ex : reg.live_executors) v.visit(ex);
     for (auto* m : reg.local_maps) {
         for (const auto& kv : *m) v.visit(kv.second);
+    }
+    if (reg.main_thread) v.visit(reg.main_thread);
+    for (const auto& kv : reg.sub_thread_groups) {
+        if (kv.first) v.visit(kv.first);
+        if (kv.second) {
+            if (kv.second->name) v.visit(kv.second->name);
+            if (kv.second->parent) v.visit(kv.second->parent);
+        }
+    }
+    for (const auto* snap : reg.tg_snapshots) {
+        if (!snap) continue;
+        for (const auto& p : *snap) {
+            if (p.first) v.visit(p.first);
+            if (p.second) v.visit(p.second);
+        }
     }
     if (reg.default_uncaught_handler) v.visit(reg.default_uncaught_handler);
 }
