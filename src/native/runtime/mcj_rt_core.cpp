@@ -2268,13 +2268,24 @@ inline void gc_cpu_relax() noexcept {
 struct GcLockDeferSafe {
     std::mutex& mu;
     explicit GcLockDeferSafe(std::mutex& m) : mu(m) {
-        if (!mu.try_lock()) {
+        if (!mu.try_lock()) [[unlikely]] {
             uint32_t d = __atomic_load_n(&g_mcj_gc_tls.defer_depth, __ATOMIC_RELAXED);
             if (d == 1u) {
                 std::atomic_signal_fence(std::memory_order_seq_cst);
                 __atomic_store_n(&g_mcj_gc_tls.defer_depth, 0u, __ATOMIC_RELAXED);
             }
-            mu.lock();
+            bool locked = false;
+#if defined(__linux__) || defined(__ANDROID__)
+            for (int spin = 0; spin < 32; ++spin) {
+                if ((gc_global().epoch.load(std::memory_order_relaxed) & 1u) != 0u) break;
+                gc_cpu_relax();
+                if (mu.try_lock()) {
+                    locked = true;
+                    break;
+                }
+            }
+#endif
+            if (!locked) mu.lock();
             if (d == 1u) {
                 __atomic_store_n(&g_mcj_gc_tls.defer_depth, 1u, __ATOMIC_RELAXED);
                 std::atomic_signal_fence(std::memory_order_seq_cst);

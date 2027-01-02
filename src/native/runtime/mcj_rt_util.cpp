@@ -1112,29 +1112,9 @@ struct McjMapImpl {
     bool synchronized_ops = false;
     bool is_concurrent = false;
 
-    static constexpr size_t kChmShards = 16u;
-    // Pack lock-free reader metadata into cache line 0 and isolate mu on cache line 1
-    // so concurrent get() probes touch one line instead of two without false sharing
-    // (sizeof(ChmShard) stays 128 B on 40-byte std::recursive_mutex).
-    struct alignas(64) ChmShard {
-        uint64_t seq = 0; // seqlock (even = stable, odd = writing)
-        McjByteArray* table = nullptr; // GC-managed backing (published with atomic release)
-        FlatSlot* slots = nullptr;
-        uint32_t cap = 0;
-        std::atomic<uint32_t> len{0}; // updated under mu; read relaxed by size()/empty()
-        uint32_t used = 0;
-        uint32_t mod_count = 0;
-        alignas(64) mutable std::recursive_mutex mu;
-    };
-
-    union {
-        const McjClassInfo* enum_elem_type;           // MapMode::TREE (EnumSet) only
-        uint64_t flat_seq;                            // MapMode::IDENTITY seqlock (even = stable, odd = writing)
-        struct { int32_t head; int32_t tail; } linked; // MapMode::LINKED only (-1 = empty)
-        ChmShard* chm_shards;                         // MapMode::HASH (is_sharded()) only; owned by compute_state
-    };
     // Compact 8-byte recursive futex lock (used as MapMutex on Linux/Android, shrinking
-    // McjMapImpl to 80 B / McjMapBase to 112 B and removing pthread_mutex PLT calls on uncontended writes).
+    // McjMapImpl to 80 B / McjMapBase to 112 B and removing pthread_mutex PLT calls and
+    // zero-spin futex waits on uncontended/briefly-contended map and CHM shard writes).
     struct IdentLock {
         static constexpr uint32_t kWaiterBit = 0x80000000u;
         static constexpr uint32_t kTidMask = 0x7fffffffu;
@@ -1216,10 +1196,6 @@ struct McjMapImpl {
 #endif
     };
     static_assert(sizeof(IdentLock) == sizeof(McjObj*), "IdentLock must match pointer size");
-    union {
-        McjObj* comparator; // MapMode::TREE only
-        McjObj* defaults;   // Properties (MapMode::HASH) only
-    };
 #if defined(__linux__) || defined(__ANDROID__)
     using MapMutex = IdentLock;
     static_assert(std::is_trivially_destructible_v<IdentLock> &&
@@ -1228,6 +1204,32 @@ struct McjMapImpl {
 #else
     using MapMutex = std::recursive_mutex;
 #endif
+
+    static constexpr size_t kChmShards = 16u;
+    // Pack lock-free reader metadata into cache line 0 and isolate mu on cache line 1
+    // so concurrent get() probes touch one line instead of two without false sharing.
+    struct alignas(64) ChmShard {
+        uint64_t seq = 0; // seqlock (even = stable, odd = writing)
+        McjByteArray* table = nullptr; // GC-managed backing (published with atomic release)
+        FlatSlot* slots = nullptr;
+        uint32_t cap = 0;
+        std::atomic<uint32_t> len{0}; // updated under mu; read relaxed by size()/empty()
+        uint32_t used = 0;
+        uint32_t mod_count = 0;
+        alignas(64) mutable MapMutex mu;
+    };
+    static_assert(sizeof(ChmShard) == 128u, "ChmShard must stay 128 B (2 cache lines)");
+
+    union {
+        const McjClassInfo* enum_elem_type;           // MapMode::TREE (EnumSet) only
+        uint64_t flat_seq;                            // MapMode::IDENTITY seqlock (even = stable, odd = writing)
+        struct { int32_t head; int32_t tail; } linked; // MapMode::LINKED only (-1 = empty)
+        ChmShard* chm_shards;                         // MapMode::HASH (is_sharded()) only; owned by compute_state
+    };
+    union {
+        McjObj* comparator; // MapMode::TREE only
+        McjObj* defaults;   // Properties (MapMode::HASH) only
+    };
     mutable MapMutex mu;
     [[gnu::always_inline]] void lock_ident() const noexcept(noexcept(mu.lock())) { mu.lock(); }
     [[gnu::always_inline]] void unlock_ident() const noexcept(noexcept(mu.unlock())) { mu.unlock(); }
@@ -1639,7 +1641,7 @@ struct McjMapImpl {
     }
     // Sharded maps (ConcurrentHashMap) reject null keys and values, so return value != nullptr iff found.
     [[gnu::noinline]] static McjObj* sharded_get_val_slow(const ChmShard& sh, McjObj* k, uint32_t h) {
-        std::lock_guard<std::recursive_mutex> lk(sh.mu);
+        std::lock_guard<MapMutex> lk(sh.mu);
         uint32_t idx = shard_find_idx_locked(sh, k, h);
         return (idx < sh.cap) ? sh.slots[idx].val : nullptr;
     }
@@ -1724,7 +1726,7 @@ struct McjMapImpl {
         h ^= h >> 16;
         return sharded_get_val_h(shs[shard_idx(h)], k, h);
     }
-    [[gnu::noinline]] McjObj* sharded_get_val(McjObj* k) const {
+    inline McjObj* sharded_get_val(McjObj* k) const {
         if (!k) [[unlikely]] mcj_throw_npe();
         const ChmShard* shs = load_shards();
         if (!shs) [[unlikely]] return nullptr;
@@ -1803,7 +1805,7 @@ struct McjMapImpl {
     }
     [[gnu::noinline]] McjObj* sharded_put_locked(ChmShard& sh, McjObj* k, McjObj* v, uint32_t h,
                                                  bool only_if_absent) {
-        std::lock_guard<std::recursive_mutex> lk(sh.mu);
+        std::lock_guard<MapMutex> lk(sh.mu);
         return sharded_put_reprobe_locked(sh, k, v, h, only_if_absent);
     }
     // Packed into 6 integer ABI args (this, sh, k, v, h|(ins_off<<32), probe_seq) for zero stack spills.
@@ -1811,7 +1813,7 @@ struct McjMapImpl {
                                                            uint64_t h_off, uint64_t probe_seq) {
         const uint32_t h = static_cast<uint32_t>(h_off);
         const uint32_t ins_off = static_cast<uint32_t>(h_off >> 32);
-        std::lock_guard<std::recursive_mutex> lk(sh.mu);
+        std::lock_guard<MapMutex> lk(sh.mu);
         const uint32_t cap = sh.cap;
         if ((probe_seq & 1u) == 0u &&
             ins_off < cap * static_cast<uint32_t>(sizeof(FlatSlot)) &&
@@ -1854,6 +1856,7 @@ struct McjMapImpl {
     }
     [[gnu::noinline]] McjObj* sharded_put_if_absent_h(ChmShard& sh, McjObj* k, McjObj* v, uint32_t h) {
         const uint64_t s1 = __atomic_load_n(&sh.seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0u) [[unlikely]] return sharded_put_locked(sh, k, v, h, true);
         if (!(s1 & 1u)) [[likely]] {
             McjByteArray* tb = __atomic_load_n(&sh.table, __ATOMIC_RELAXED);
             if (!tb) [[unlikely]] {
@@ -1938,7 +1941,7 @@ struct McjMapImpl {
         ChmShard* shs = load_shards();
         if (!shs) return false;
         ChmShard& sh = shs[shard_idx(h)];
-        std::lock_guard<std::recursive_mutex> lk(sh.mu);
+        std::lock_guard<MapMutex> lk(sh.mu);
         uint32_t idx = shard_find_idx_locked(sh, k, h);
         if (idx >= sh.cap) return false;
         if (old_out) *old_out = sh.slots[idx].val;
@@ -1955,7 +1958,7 @@ struct McjMapImpl {
         ChmShard* shs = load_shards();
         if (!shs) return false;
         ChmShard& sh = shs[shard_idx(h)];
-        std::lock_guard<std::recursive_mutex> lk(sh.mu);
+        std::lock_guard<MapMutex> lk(sh.mu);
         uint32_t idx = shard_find_idx_locked(sh, k, h);
         if (idx >= sh.cap || !java_eq(sh.slots[idx].val, old_v)) return false;
         idx = shard_find_idx_locked(sh, k, h);
@@ -1975,7 +1978,7 @@ struct McjMapImpl {
             return nullptr;
         }
         ChmShard& sh = shs[shard_idx(h)];
-        std::lock_guard<std::recursive_mutex> lk(sh.mu);
+        std::lock_guard<MapMutex> lk(sh.mu);
         uint32_t idx = shard_find_idx_locked(sh, k, h);
         if (idx >= sh.cap) {
             if (existed) *existed = false;
@@ -1998,7 +2001,7 @@ struct McjMapImpl {
         ChmShard* shs = load_shards();
         if (!shs) return false;
         ChmShard& sh = shs[shard_idx(h)];
-        std::lock_guard<std::recursive_mutex> lk(sh.mu);
+        std::lock_guard<MapMutex> lk(sh.mu);
         uint32_t idx = shard_find_idx_locked(sh, k, h);
         if (idx >= sh.cap || !java_eq(sh.slots[idx].val, v)) return false;
         idx = shard_find_idx_locked(sh, k, h);
@@ -2148,6 +2151,9 @@ struct McjMapImpl {
                 FlatSlot* const nend = nt + new_cap;
                 const FlatSlot* const oend = old + old_cap;
                 for (const FlatSlot* sl = old; sl != oend; ++sl) {
+                    if (old_cap >= 64u && sl + 4 < oend && sl[4].state == 1u) {
+                        __builtin_prefetch(nt + (sl[4].hash & mask), 1, 1);
+                    }
                     if (sl->state == 1u) {
                         FlatSlot* dst = nt + (sl->hash & mask);
                         while (dst->state != 0u) {
@@ -2893,7 +2899,7 @@ struct McjMapImpl {
     [[gnu::always_inline]] inline int32_t add_identity_set_locked(McjObj* e) {
         const uint32_t h = compute_identity_flat_hash(e);
         const uint64_t s1 = __atomic_load_n(&flat_seq, __ATOMIC_ACQUIRE);
-        if (s1 == 0u) [[unlikely]] return add_identity_set_empty(e, h);
+        if (s1 == 0u) return add_identity_set_empty(e, h);
         if (!(s1 & 1u)) [[likely]] {
             McjByteArray* tb = __atomic_load_n(&flat_table, __ATOMIC_RELAXED);
             if (!tb) [[unlikely]] {
@@ -3269,7 +3275,7 @@ struct McjMapImpl {
             if (!shs) return;
             for (size_t si = 0; si < kChmShards; ++si) {
                 ChmShard& sh = shs[si];
-                std::lock_guard<std::recursive_mutex> lk(sh.mu);
+                std::lock_guard<MapMutex> lk(sh.mu);
                 if ((sh.len.load(std::memory_order_relaxed) > 0u || sh.used > 0u) && sh.slots && sh.cap > 0u) {
                     McjGcDeferGuard _gd;
                     SeqWriteGuard _sw(&sh.seq);
@@ -3324,7 +3330,7 @@ struct McjMapImpl {
             ChmShard* shs = load_shards();
             if (!shs) return;
             for (size_t si = 0; si < kChmShards; ++si) {
-                std::lock_guard<std::recursive_mutex> lk(shs[si].mu);
+                std::lock_guard<MapMutex> lk(shs[si].mu);
                 McjGcDeferGuard _gd;
                 const FlatSlot* tbl = shs[si].slots;
                 uint32_t cap = shs[si].cap;
@@ -5684,9 +5690,29 @@ int32_t rt_Collection_isEmpty(McjObj* self) {
     }
     return rt_Collection_size(self) == 0 ? 1 : 0;
 }
-int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
+[[gnu::noinline]] static int32_t rt_Collection_contains_identity_retry(McjMapBase* backing, McjMapImpl* imp, McjObj* o) {
+    McjGcKeep _kb(backing), _ko(o);
+    if (auto r = imp->try_get_identity_lockfree(o); r.ok) [[likely]] return r.found ? 1 : 0;
+    MapSyncLock lk(imp);
+    return imp->contains_key(o) ? 1 : 0;
+}
+[[gnu::noinline]] static int32_t rt_Collection_contains_identity(McjMapBase* backing, McjMapImpl* imp, McjObj* o) {
+    McjGcKeep _kb(backing);
+    McjObj* v = nullptr;
+    const uint8_t st = imp->try_identity_lookup_once(o, v);
+    if (st <= 1u) [[likely]] return static_cast<int32_t>(st);
+    return rt_Collection_contains_identity_retry(backing, imp, o);
+}
+[[gnu::noinline]] static int32_t rt_Collection_contains_set_unsync(McjMapBase* backing, McjMapImpl* imp, McjObj* o) {
+    McjGcKeep _kb(backing);
+    return imp->contains_key(o) ? 1 : 0;
+}
+[[gnu::noinline]] static int32_t rt_Collection_contains_chm(McjMapBase* backing, const McjMapImpl* imp, McjObj* o) {
+    McjGcKeep _kb(backing);
+    return imp->sharded_get_val(o) != nullptr ? 1 : 0;
+}
+[[gnu::noinline]] static int32_t rt_Collection_contains_slow(McjObj* self, McjObj* o) {
     McjGcKeep _mcj_kself(self);
-    mcj_check_null(self);
     int32_t scid = self->klass->cls_id;
     if (scid == MCJ_CID_HASHSET || scid == MCJ_CID_LINKEDHASHSET || scid == MCJ_CID_ENUM_SET ||
         scid == MCJ_CID_CHM_KEY_SET_VIEW) {
@@ -5773,6 +5799,58 @@ int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
     while (it->j_hasNext()) if (java_eq(it->j_next(), o)) return 1;
     return 0;
 }
+int32_t rt_Collection_contains(McjObj* self, McjObj* o) {
+    if (!self) [[unlikely]] mcj_throw_npe();
+    const int32_t scid = self->klass->cls_id;
+    if (scid == MCJ_CID_SET) {
+        const void* vp = obj_vptr(self);
+        if (vp == kVptrSetBase) [[likely]] {
+            auto* s = static_cast<McjSetBase*>(self);
+            McjMapBase* backing = s->backing;
+            McjMapImpl* imp = backing->impl;
+            if (imp->mode == MapMode::IDENTITY) [[likely]] {
+                if (__atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE) == 0u) return 0;
+                return rt_Collection_contains_identity(backing, imp, o);
+            }
+            if (!s->synchronized_ops && !imp->synchronized_ops) {
+                if (imp->is_flat() && !imp->is_concurrent) {
+                    if (imp->flat_len == 0u) return 0;
+                    return rt_Collection_contains_set_unsync(backing, imp, o);
+                }
+                if (imp->is_sharded()) {
+                    if (!o) [[unlikely]] mcj_throw_npe();
+                    if (!imp->load_shards()) return 0;
+                    return rt_Collection_contains_chm(backing, imp, o);
+                }
+            }
+        } else if (vp == kVptrMapKeySet) {
+            return rt_Map_containsKey(static_cast<McjMapKeySetObj*>(self)->backing, o);
+        }
+    } else if (scid == MCJ_CID_HASHSET || scid == MCJ_CID_LINKEDHASHSET || scid == MCJ_CID_ENUM_SET) {
+        auto* s = static_cast<McjSetBase*>(self);
+        McjMapImpl* imp = s->backing->impl;
+        if (!s->synchronized_ops && !imp->synchronized_ops) [[likely]] {
+            if (imp->is_flat() && !imp->is_concurrent && imp->flat_len == 0u) return 0;
+            return rt_Collection_contains_set_unsync(s->backing, imp, o);
+        }
+    } else if (scid == MCJ_CID_CHM_KEY_SET_VIEW) {
+        auto* s = static_cast<McjSetBase*>(self);
+        McjMapImpl* imp = s->backing->impl;
+        if (!s->synchronized_ops && !imp->synchronized_ops) [[likely]] {
+            if (!o) [[unlikely]] mcj_throw_npe();
+            if (!imp->load_shards()) return 0;
+            return rt_Collection_contains_chm(s->backing, imp, o);
+        }
+    } else if (scid == MCJ_CID_ARRAYLIST) {
+        auto* l = static_cast<McjListBase*>(self);
+        if (!l->is_subview && !l->synchronized_ops && l->items.empty()) return 0;
+    } else if (scid == MCJ_CID_SINGLETON_LIST) {
+        McjObj* e = static_cast<McjSingletonListObj*>(self)->elem;
+        if (e == o) return 1;
+        if (!e || !o) return 0;
+    }
+    return rt_Collection_contains_slow(self, o);
+}
 int32_t rt_Collection_containsAll(McjObj* self, McjObj* col) {
     McjGcKeep _mcj_kself(self);
     mcj_check_null(self);
@@ -5808,10 +5886,8 @@ int32_t rt_Collection_containsAll(McjObj* self, McjObj* col) {
     MapSyncLock lk(imp);
     return (imp->put(e, cached_bool_true()) != nullptr) ? 0 : 1;
 }
-[[gnu::noinline]] static int32_t rt_Collection_add_set_sync(McjSetBase* s, McjObj* e) {
-    McjMapBase* backing = s->backing;
+[[gnu::noinline]] static int32_t rt_Collection_add_set_sync(McjMapBase* backing, McjMapImpl* imp, McjObj* e) {
     McjGcKeep _kb(backing), _ke(e);
-    McjMapImpl* imp = backing->impl;
     if (imp->mode == MapMode::IDENTITY && !imp->unmodifiable) [[likely]] {
         return imp->add_identity_set_locked(e);
     }
@@ -5844,7 +5920,7 @@ int32_t rt_Collection_containsAll(McjObj* self, McjObj* col) {
     if (s->unmodifiable) [[unlikely]] mcj_throw_uoe();
     McjMapImpl* imp = s->backing->impl;
     if (s->synchronized_ops || imp->synchronized_ops) {
-        return rt_Collection_add_set_sync(s, e);
+        return rt_Collection_add_set_sync(s->backing, imp, e);
     }
     return rt_Collection_add_set_unsync(s, imp, e);
 }
@@ -7314,16 +7390,16 @@ int32_t rt_Map_isEmpty(McjObj* self) {
     if (auto r = m->impl->try_get_identity_lockfree(k); r.ok) [[likely]] return r.found ? 1 : 0;
     return rt_Map_containsKey_slow(m, m, k);
 }
-[[gnu::noinline]] static int32_t rt_Map_containsKey_identity(McjMapBase* m, McjObj* k) {
+[[gnu::noinline]] static int32_t rt_Map_containsKey_identity(McjMapBase* m, const McjMapImpl* imp, McjObj* k) {
     McjGcKeep _km(m);
     McjObj* v = nullptr;
-    const uint8_t st = m->impl->try_identity_lookup_once(k, v);
+    const uint8_t st = imp->try_identity_lookup_once(k, v);
     if (st <= 1u) [[likely]] return static_cast<int32_t>(st);
     return rt_Map_containsKey_identity_retry(m, k);
 }
-[[gnu::noinline]] static int32_t rt_Map_containsKey_chm(McjMapBase* m, McjObj* k) {
+[[gnu::noinline]] static int32_t rt_Map_containsKey_chm(McjMapBase* m, const McjMapImpl* imp, McjObj* k) {
     McjGcKeep _km(m);
-    return m->impl->sharded_get_val(k) != nullptr ? 1 : 0;
+    return imp->sharded_get_val(k) != nullptr ? 1 : 0;
 }
 int32_t rt_Map_containsKey(McjObj* self, McjObj* k) {
     if (!self) [[unlikely]] mcj_throw_npe();
@@ -7345,9 +7421,12 @@ int32_t rt_Map_containsKey(McjObj* self, McjObj* k) {
                 return rt_Map_containsKey_flat_obj(m, k);
             }
         } else if (imp->mode == MapMode::IDENTITY) {
-            return rt_Map_containsKey_identity(m, k);
+            if (__atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE) == 0u) return 0;
+            return rt_Map_containsKey_identity(m, imp, k);
         } else if (mode == 0u && imp->is_concurrent && !imp->synchronized_ops) {
-            return rt_Map_containsKey_chm(m, k);
+            if (!k) [[unlikely]] mcj_throw_npe();
+            if (!imp->load_shards()) return 0;
+            return rt_Map_containsKey_chm(m, imp, k);
         }
     }
     return rt_Map_containsKey_other(self, k);
@@ -7420,17 +7499,17 @@ int32_t rt_Map_containsValue(McjObj* self, McjObj* v) {
     if (auto r = m->impl->try_get_identity_lockfree(k); r.ok) [[likely]] return r.val;
     return rt_Map_get_slow(m, m, k);
 }
-[[gnu::noinline]] static McjObj* rt_Map_get_identity(McjMapBase* m, McjObj* k) {
+[[gnu::noinline]] static McjObj* rt_Map_get_identity(McjMapBase* m, const McjMapImpl* imp, McjObj* k) {
     McjGcKeep _km(m);
     McjObj* v = nullptr;
-    const uint8_t st = m->impl->try_identity_lookup_once(k, v);
+    const uint8_t st = imp->try_identity_lookup_once(k, v);
     if (st == 1u) return v;
     if (st == 0u) [[likely]] return nullptr;
     return rt_Map_get_identity_retry(m, k);
 }
-[[gnu::noinline]] static McjObj* rt_Map_get_chm(McjMapBase* m, McjObj* k) {
+[[gnu::noinline]] static McjObj* rt_Map_get_chm(McjMapBase* m, const McjMapImpl* imp, McjObj* k) {
     McjGcKeep _km(m);
-    return m->impl->sharded_get_val(k);
+    return imp->sharded_get_val(k);
 }
 McjObj* rt_Map_get(McjObj* self, McjObj* k) {
     if (!self) [[unlikely]] mcj_throw_npe();
@@ -7452,9 +7531,12 @@ McjObj* rt_Map_get(McjObj* self, McjObj* k) {
                 return rt_Map_get_flat_obj(m, k);
             }
         } else if (imp->mode == MapMode::IDENTITY) {
-            return rt_Map_get_identity(m, k);
+            if (__atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE) == 0u) return nullptr;
+            return rt_Map_get_identity(m, imp, k);
         } else if (mode == 0u && imp->is_concurrent && !imp->synchronized_ops) {
-            return rt_Map_get_chm(m, k);
+            if (!k) [[unlikely]] mcj_throw_npe();
+            if (!imp->load_shards()) return nullptr;
+            return rt_Map_get_chm(m, imp, k);
         }
     }
     return rt_Map_get_other(self, k);
@@ -7567,17 +7649,17 @@ McjObj* rt_Map_get(McjObj* self, McjObj* k) {
     if (auto r = m->impl->try_get_identity_lockfree(k); r.ok) [[likely]] return r.found ? r.val : def;
     return rt_Map_getOrDefault_slow(m, m, k, def);
 }
-[[gnu::noinline]] static McjObj* rt_Map_getOrDefault_identity(McjMapBase* m, McjObj* k, McjObj* def) {
+[[gnu::noinline]] static McjObj* rt_Map_getOrDefault_identity(McjMapBase* m, const McjMapImpl* imp, McjObj* k, McjObj* def) {
     McjGcKeep _km(m);
     McjObj* v = nullptr;
-    const uint8_t st = m->impl->try_identity_lookup_once(k, v);
+    const uint8_t st = imp->try_identity_lookup_once(k, v);
     if (st == 1u) return v;
     if (st == 0u) [[likely]] return def;
     return rt_Map_getOrDefault_identity_retry(m, k, def);
 }
-[[gnu::noinline]] static McjObj* rt_Map_getOrDefault_chm(McjMapBase* m, McjObj* k, McjObj* def) {
+[[gnu::noinline]] static McjObj* rt_Map_getOrDefault_chm(McjMapBase* m, const McjMapImpl* imp, McjObj* k, McjObj* def) {
     McjGcKeep _km(m), _kd(def);
-    McjObj* v = m->impl->sharded_get_val(k);
+    McjObj* v = imp->sharded_get_val(k);
     return v ? v : def;
 }
 McjObj* rt_Map_getOrDefault(McjObj* self, McjObj* k, McjObj* def) {
@@ -7600,9 +7682,12 @@ McjObj* rt_Map_getOrDefault(McjObj* self, McjObj* k, McjObj* def) {
                 return rt_Map_getOrDefault_flat_obj(m, k, def);
             }
         } else if (imp->mode == MapMode::IDENTITY) {
-            return rt_Map_getOrDefault_identity(m, k, def);
+            if (__atomic_load_n(&imp->flat_seq, __ATOMIC_ACQUIRE) == 0u) return def;
+            return rt_Map_getOrDefault_identity(m, imp, k, def);
         } else if (mode == 0u && imp->is_concurrent && !imp->synchronized_ops) {
-            return rt_Map_getOrDefault_chm(m, k, def);
+            if (!k) [[unlikely]] mcj_throw_npe();
+            if (!imp->load_shards()) return def;
+            return rt_Map_getOrDefault_chm(m, imp, k, def);
         }
     }
     return rt_Map_getOrDefault_other(self, k, def);
