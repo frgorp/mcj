@@ -76,11 +76,22 @@ EOF
 cat > "$work/jni.c" <<'EOF'
 extern int extra_mul_impl(int a, int b);
 extern int g_post_init_argc;
+int internal_non_jni_helper(void) {
+    return 7;
+}
+int JNI_OnLoad(void* vm, void* reserved) {
+    (void)vm;
+    (void)reserved;
+    return 0x00010006;
+}
 int Java_hostlink_HostLinkTest_add(void* env, void* cls, int a, int b) {
     (void)env;
     (void)cls;
     return a + b;
 }
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 int Java_hostlink_HostLinkTest_extraMul(void* env, void* cls, int a, int b) {
     (void)env;
     (void)cls;
@@ -294,9 +305,11 @@ grep -q 'define weak dso_local void @mcj_host_post_init(i32 %argc, ptr %argv)' "
 check_win_pe() {
     local exe=$1
     local expect_export=$2
+    local max_exports=${3:-31}
     file -b "$exe" | grep -q 'PE32+ executable.*x86-64'
+    "$objdump_bin" -p "$exe" > "$work/pe_headers.txt"
     local dlls
-    dlls=$("$objdump_bin" -p "$exe" | awk '/DLL Name:/{print tolower($3)}')
+    dlls=$(awk '/DLL Name:/{print tolower($3)}' "$work/pe_headers.txt")
     while IFS= read -r d; do
         [[ -z $d ]] && continue
         case "$d" in
@@ -304,21 +317,50 @@ check_win_pe() {
             *) echo "FAIL: unexpected DLL dependency $d in $exe" >&2; exit 1 ;;
         esac
     done <<< "$dlls"
+    awk '/Export Table:/{flag=1; next} flag && /^$/{flag=0} flag && /^[[:space:]]*[0-9]+[[:space:]]+0x/{print $3}' \
+        "$work/pe_headers.txt" > "$work/pe_exports.txt"
+    local exp_cnt
+    exp_cnt=$(wc -l < "$work/pe_exports.txt")
+    echo "  $(basename "$exe"): exports=$exp_cnt"
+    if [[ $exp_cnt -gt $max_exports ]]; then
+        echo "FAIL: $exe exported $exp_cnt symbols (max $max_exports)" >&2
+        exit 1
+    fi
+    if grep -qE '^(_ZN|rt_|internal_non_jni_helper)' "$work/pe_exports.txt"; then
+        echo "FAIL: $exe leaked non-JNI/runtime export:" >&2
+        grep -E '^(_ZN|rt_|internal_non_jni_helper)' "$work/pe_exports.txt" | head -n 5 >&2
+        exit 1
+    fi
     if [[ -n $expect_export ]]; then
-        "$objdump_bin" -p "$exe" > "$work/pe_headers.txt"
-        grep -q "$expect_export" "$work/pe_headers.txt"
+        local sym
+        for sym in $expect_export; do
+            if ! grep -qx "$sym" "$work/pe_exports.txt"; then
+                echo "FAIL: $exe missing expected export $sym" >&2
+                cat "$work/pe_exports.txt" >&2
+                exit 1
+            fi
+        done
     fi
 }
 
-# Windows default (no override)
+# Windows default (no override) + selective JNI exports (including dllexport + JNI_OnLoad)
 "$mcj" aot --target windows-x86_64 --gc=none -j4 \
     --native-lib "$work/libjni_w.a" \
     --native-lib "$work/libstate_default_w.a" \
     --link-arg="-L$work" --link-arg=-lextra_w \
     "$work/cls_host" --main hostlink.HostLinkTest -o "$work/win_def.exe"
-check_win_pe "$work/win_def.exe" "Java_hostlink_HostLinkTest_add"
+check_win_pe "$work/win_def.exe" "Java_hostlink_HostLinkTest_add Java_hostlink_HostLinkTest_extraMul JNI_OnLoad mcj_jni_set_library_hooks" 31
 "$objdump_bin" -d --disassemble-symbols=main "$work/win_def.exe" > "$work/win_def_main.asm"
 grep -q 'weak\.mcj_host_post_init\.default' "$work/win_def_main.asm"
+
+# Second cached link (100% .o cache hits, no work_dir) must still emit .def and clean it up
+"$mcj" aot --target windows-x86_64 --gc=none -j4 \
+    --native-lib "$work/libjni_w.a" \
+    --native-lib "$work/libstate_default_w.a" \
+    --link-arg="-L$work" --link-arg=-lextra_w \
+    "$work/cls_host" --main hostlink.HostLinkTest -o "$work/win_def_cached.exe"
+check_win_pe "$work/win_def_cached.exe" "Java_hostlink_HostLinkTest_add JNI_OnLoad" 31
+test -z "$(find "$MCJ_CACHE_DIR" -maxdepth 1 -name 'aot-exports-*.def')"
 
 # Windows override + --gc=stw
 "$mcj" aot --target windows-x86_64 --gc=stw -j4 \
@@ -326,7 +368,7 @@ grep -q 'weak\.mcj_host_post_init\.default' "$work/win_def_main.asm"
     --native-lib "$work/libhost_hook_w.a" \
     --link-arg="-L$work" --link-arg=-lextra_w \
     "$work/cls_host" --main hostlink.HostLinkTest -o "$work/win_ovr.exe"
-check_win_pe "$work/win_ovr.exe" "Java_hostlink_HostLinkTest_add"
+check_win_pe "$work/win_ovr.exe" "Java_hostlink_HostLinkTest_add JNI_OnLoad" 31
 "$objdump_bin" -d --disassemble-symbols=main "$work/win_ovr.exe" > "$work/win_ovr_main.asm"
 grep -q '<mcj_host_post_init>' "$work/win_ovr_main.asm"
 
@@ -337,11 +379,25 @@ grep -q '<mcj_host_post_init>' "$work/win_ovr_main.asm"
     --native-lib "$work/host_main_w.o" \
     --link-arg="-L$work" --link-arg=-lextra_w \
     "$work/cls_host" --main hostlink.HostLinkTest -o "$work/win_nm.exe"
-check_win_pe "$work/win_nm.exe" "mcj_aot_main"
+check_win_pe "$work/win_nm.exe" "mcj_aot_main Java_hostlink_HostLinkTest_add JNI_OnLoad" 31
 "$objdump_bin" -d --disassemble-symbols=main "$work/win_nm.exe" > "$work/win_nm_main.asm"
 grep -q '<mcj_aot_main>' "$work/win_nm_main.asm"
 
-# Windows --allow-unsupported-define-class
+# Windows --shared .dll with JNI + --native-lib
+"$mcj" aot --target windows-x86_64 --gc=none --shared -j4 \
+    --native-lib "$work/libjni_w.a" \
+    --native-lib "$work/libstate_default_w.a" \
+    --link-arg="-L$work" --link-arg=-lextra_w \
+    "$work/cls_host" --main hostlink.HostLinkTest -o "$work/win_host.dll"
+check_win_pe "$work/win_host.dll" "mcj_aot_main mcj_jni_set_library_hooks Java_hostlink_HostLinkTest_add JNI_OnLoad" 31
+
+# Windows pure .exe (0 exports) and pure --shared .dll (1 export: mcj_aot_main)
+"$mcj" aot --target windows-x86_64 --gc=none -j4 "$root/tests/fixtures/CoreTest.java" -o "$work/win_core.exe"
+check_win_pe "$work/win_core.exe" "" 0
+"$mcj" aot --target windows-x86_64 --gc=stw --shared -j4 "$root/tests/fixtures/CoreTest.java" -o "$work/win_core.dll"
+check_win_pe "$work/win_core.dll" "mcj_aot_main" 1
+
+# Windows --allow-unsupported-define-class (pure .exe -> 0 exports)
 set +e
 "$mcj" aot --target windows-x86_64 "$work/cls_def" --main hostlink.DefineClassTest -o "$work/win_def_fail.exe" >/dev/null 2>&1
 wrc=$?
@@ -349,7 +405,7 @@ set -e
 test "$wrc" -ne 0
 "$mcj" aot --target windows-x86_64 --gc=none -j4 --allow-unsupported-define-class \
     "$work/cls_def" --main hostlink.DefineClassTest -o "$work/win_def_ok.exe" 2>&1 | grep -q 'warning: allowing'
-check_win_pe "$work/win_def_ok.exe" ""
+check_win_pe "$work/win_def_ok.exe" "" 0
 
 echo "Windows x86_64 cross-compile checks OK"
 echo "ALL_HOST_LINK_TESTS_PASSED"

@@ -199,6 +199,63 @@ bool probe_mingw_candidate(fs::path cand, MingwSysroot& out) {
     return false;
 }
 
+bool is_exported_jni_symbol(std::string_view sym) {
+    if (sym.find_first_of("\";= \t\r\n") != std::string_view::npos) return false;
+    return starts_with(sym, "Java_") ||
+           sym == "JNI_OnLoad" || starts_with(sym, "JNI_OnLoad_") ||
+           sym == "JNI_OnUnload" || starts_with(sym, "JNI_OnUnload_");
+}
+
+std::string find_nm_tool(const fs::path& clang_dir, const std::string& mingw_bin_dir) {
+    if (is_exec_file(clang_dir / "llvm-nm")) return (clang_dir / "llvm-nm").string();
+    if (!mingw_bin_dir.empty() && is_exec_file(fs::path(mingw_bin_dir) / "nm")) {
+        return (fs::path(mingw_bin_dir) / "nm").string();
+    }
+    if (std::string p = find_in_path("llvm-nm"); !p.empty()) return p;
+    if (std::string p = find_in_path("x86_64-w64-mingw32-nm"); !p.empty()) return p;
+    if (std::string p = find_in_path("nm"); !p.empty()) return p;
+    return "";
+}
+
+bool collect_windows_native_exports(const std::vector<std::string>& native_libs,
+                                    const std::string& nm_tool,
+                                    std::vector<std::string>& exports_out,
+                                    std::string& err_out) {
+    bool any_static_or_obj = false;
+    for (const auto& lib : native_libs) {
+        if (!is_shared_native_lib(lib)) {
+            any_static_or_obj = true;
+            break;
+        }
+    }
+    if (!any_static_or_obj) return true;
+    if (nm_tool.empty()) {
+        err_out = "llvm-nm (or x86_64-w64-mingw32-nm / nm) not found to scan --native-lib exports for windows-x86_64";
+        return false;
+    }
+    for (const auto& lib : native_libs) {
+        if (is_shared_native_lib(lib)) continue;
+        std::string out;
+        std::string base_cmd = shell_arg(nm_tool) + " --defined-only -g --format=posix " + shell_arg(lib);
+        if (!run_shell_cmd(base_cmd + " 2>/dev/null", out)) {
+            std::string err_log;
+            run_shell_cmd(base_cmd, err_log);
+            err_out = "failed inspecting exports of " + lib + " with " + nm_tool + ":\n" + err_log;
+            return false;
+        }
+        std::istringstream iss(out);
+        std::string line;
+        while (std::getline(iss, line)) {
+            std::istringstream ls(line);
+            std::string sym, type;
+            if (!(ls >> sym >> type)) continue;
+            if (type.size() != 1 || (type[0] != 'T' && type[0] != 'W' && type[0] != 'i')) continue;
+            if (is_exported_jni_symbol(sym)) exports_out.push_back(std::move(sym));
+        }
+    }
+    return true;
+}
+
 bool mingw_libstdcxx_uses_emutls(const std::string& clangxx_bin,
                                  const std::string& target_triple,
                                  const std::string& sysroot) {
@@ -1125,7 +1182,7 @@ bool compile_program_to_native(
     size_t eff_jobs = opts.jobs > 0 ? size_t(opts.jobs) : hw_threads;
 
     // Resolve Clang toolchain (host, Android NDK ARM64, or Windows MinGW-w64) & on-demand deps
-    std::string clang_bin, clangxx_bin, ar_tool, gcc_dir_flag, target_triple, ir_target_flag, cc_extra, ld_extra, ld_name;
+    std::string clang_bin, clangxx_bin, ar_tool, win_nm_tool, gcc_dir_flag, target_triple, ir_target_flag, cc_extra, ld_extra, ld_name;
     std::string zlib_inc_flag, ossl_inc_flag;
     bool has_openssl = false;
     if (opts.target == "android-arm64") {
@@ -1178,6 +1235,7 @@ bool compile_program_to_native(
         } else {
             ar_tool = tc.ar;
         }
+        win_nm_tool = find_nm_tool(clang_dir, mingw.bin_dir);
 
         target_triple = "x86_64-w64-windows-gnu";
         ir_target_flag = " --target=" + target_triple + " --sysroot=" + shell_arg(mingw.sysroot);
@@ -1196,8 +1254,10 @@ bool compile_program_to_native(
 
         bool has_lld = is_exec_file(clang_dir / "ld.lld") || !find_in_path("ld.lld").empty();
         ld_name = has_lld ? "lld" : "ld.bfd";
+        // Avoid -Wl,--export-all-symbols on PE32+ (hard 65,535 export ordinal cap);
+        // selective exports are emitted via a module-definition .def file below.
         ld_extra = opts.shared_lib
-            ? " -shared -Wl,--export-all-symbols"
+            ? " -shared"
             : (" -Wl,--subsystem," + opts.subsystem);
         if (has_lld && !opts.opt_flags.thinlto) ld_extra += " -fuse-ld=lld";
         ld_extra += " -static -pthread";
@@ -1688,15 +1748,63 @@ bool compile_program_to_native(
     double ms_cc = t_cc.elapsed_ms();
 
     // mcj_rt_jni.cpp is a separate archive member. Only TUs with JNI calls or
-    // explicit --native-lib inputs pull it in; export executable symbols so
-    // mcjc_jni_resolve finds them via RTLD_DEFAULT / GetModuleHandleA(nullptr).
-    const bool need_jni_exports = !opts.native_libs.empty() ||
-        std::any_of(tus.begin(), tus.end(), [](const GeneratedTu& tu) { return tu.has_jni; });
-    if (need_jni_exports) {
-        if (opts.target == "windows-x86_64") {
-            if (!opts.shared_lib) ld_extra += " -Wl,--export-all-symbols";
-        } else {
-            ld_extra += opts.shared_lib ? " -ldl" : " -ldl -rdynamic";
+    // explicit --native-lib inputs pull it in; export symbols so mcjc_jni_resolve
+    // finds them via RTLD_DEFAULT (ELF) or GetModuleHandleA(nullptr) (Windows .def).
+    const bool has_jni = std::any_of(tus.begin(), tus.end(), [](const GeneratedTu& tu) { return tu.has_jni; });
+    if (opts.target != "windows-x86_64" && (has_jni || !opts.native_libs.empty())) {
+        ld_extra += opts.shared_lib ? " -ldl" : " -ldl -rdynamic";
+    }
+
+    fs::path win_def_path;
+    bool remove_win_def = false;
+    auto cleanup_build_temps = [&]() {
+        for (const auto& tu : tus) {
+            if (!tu.tmp_obj_path.empty()) fs::remove(tu.tmp_obj_path, ec);
+        }
+        if (remove_win_def && !win_def_path.empty()) fs::remove(win_def_path, ec);
+        if (created_work_dir && !keep_ir) fs::remove_all(work_dir, ec);
+    };
+
+    if (opts.target == "windows-x86_64" && !plugin) {
+        std::vector<std::string> exports;
+        if (!collect_windows_native_exports(opts.native_libs, win_nm_tool, exports, err_out)) {
+            cleanup_build_temps();
+            return false;
+        }
+        if (!main_cls.empty() && (opts.shared_lib || opts.no_main)) {
+            exports.push_back("mcj_aot_main");
+        }
+        if (has_jni && (opts.shared_lib || !opts.native_libs.empty())) {
+            exports.push_back("mcj_jni_set_library_hooks");
+        }
+        std::sort(exports.begin(), exports.end());
+        exports.erase(std::unique(exports.begin(), exports.end()), exports.end());
+        constexpr size_t kMaxPeExports = 65535;
+        if (exports.size() > kMaxPeExports) {
+            err_out = "PE32+ export table limit exceeded: " + std::to_string(exports.size()) +
+                      " exported symbols (max " + std::to_string(kMaxPeExports) + ")";
+            cleanup_build_temps();
+            return false;
+        }
+        if (!exports.empty()) {
+            std::ostringstream def_ss;
+            def_ss << "EXPORTS\n";
+            for (const auto& sym : exports) {
+                def_ss << "  " << sym << "\n";
+            }
+            fs::path def_dir = created_work_dir ? work_dir : fs::path(get_cache_dir());
+            fs::create_directories(def_dir, ec);
+            win_def_path = def_dir / ("aot-exports-" + hex64(fnv1a_64(opts.output_path)) +
+                                      "-" + std::to_string(::getpid()) + ".def");
+            remove_win_def = !created_work_dir || !keep_ir;
+            std::string def_str = def_ss.str();
+            if (!write_file_bytes(win_def_path.string(),
+                                  reinterpret_cast<const uint8_t*>(def_str.data()), def_str.size())) {
+                err_out = "failed to write Windows module-definition file: " + win_def_path.string();
+                cleanup_build_temps();
+                return false;
+            }
+            ld_extra += " " + shell_arg(win_def_path.string());
         }
     }
 
@@ -1758,10 +1866,7 @@ bool compile_program_to_native(
     bool ok = run_shell_cmd(ld_cmd.str(), ld_out);
     double ms_link = t_link.elapsed_ms();
 
-    for (const auto& tu : tus) {
-        if (!tu.tmp_obj_path.empty()) fs::remove(tu.tmp_obj_path, ec);
-    }
-    if (created_work_dir && !keep_ir) fs::remove_all(work_dir, ec);
+    cleanup_build_temps();
     if (!ok) {
         err_out = opts.opt_flags.thinlto
             ? "ThinLTO linking failed with " + ld_name + "; install ld.lld matching " + clangxx_bin +
