@@ -1769,6 +1769,23 @@ uint64_t AotContext::builtin_method_noescape_mask(std::string_view owner, std::s
         }
         return 0ULL;
     }
+    if (owner == "java/util/Iterator" || owner == "java/util/ListIterator") {
+        if ((name == "hasNext" && desc == "()Z") ||
+            (name == "next" && desc == "()Ljava/lang/Object;") ||
+            (name == "remove" && desc == "()V")) {
+            return 0x1ULL;
+        }
+        if (owner == "java/util/ListIterator" &&
+            ((name == "hasPrevious" && desc == "()Z") ||
+             (name == "previous" && desc == "()Ljava/lang/Object;") ||
+             (name == "nextIndex" && desc == "()I") ||
+             (name == "previousIndex" && desc == "()I") ||
+             (name == "set" && desc == "(Ljava/lang/Object;)V") ||
+             (name == "add" && desc == "(Ljava/lang/Object;)V"))) {
+            return 0x1ULL;
+        }
+        return 0ULL;
+    }
     return 0ULL;
 }
 

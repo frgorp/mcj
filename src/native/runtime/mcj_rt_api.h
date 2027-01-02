@@ -890,6 +890,7 @@ int32_t rt_Objects_checkFromIndexSize(int32_t from, int32_t size, int32_t len);
 // ===========================================================================
 // Iterable / Iterator / ListIterator
 McjObj* rt_Iterable_iterator(McjObj* self);
+McjObj* rt_Iterable_iterator_stack(McjObj* self, void* buf);
 void rt_Iterable_forEach(McjObj* self, McjObj* consumer);
 int32_t rt_Iterator_hasNext(McjObj* self);
 McjObj* rt_Iterator_next(McjObj* self);
@@ -929,7 +930,9 @@ int32_t rt_List_indexOf(McjObj* self, McjObj* o);
 int32_t rt_List_lastIndexOf(McjObj* self, McjObj* o);
 McjObj* rt_List_subList(McjObj* self, int32_t from, int32_t to);
 McjObj* rt_List_listIterator(McjObj* self);
+McjObj* rt_List_listIterator_stack(McjObj* self, void* buf);
 McjObj* rt_List_listIterator_I(McjObj* self, int32_t idx);
+McjObj* rt_List_listIterator_I_stack(McjObj* self, int32_t idx, void* buf);
 void rt_List_sort(McjObj* self, McjObj* cmp);
 void rt_List_ensureCapacity(McjObj* self, int32_t cap);
 void rt_List_trimToSize(McjObj* self);
@@ -1001,6 +1004,9 @@ void rt_Map_clear(McjObj* self);
 McjObj* rt_Map_keySet(McjObj* self);
 McjObj* rt_Map_values(McjObj* self);
 McjObj* rt_Map_entrySet(McjObj* self);
+McjObj* rt_Map_key_iterator_stack(McjObj* self, void* buf);
+McjObj* rt_Map_value_iterator_stack(McjObj* self, void* buf);
+McjObj* rt_Map_entry_iterator_stack(McjObj* self, void* buf);
 McjObj* rt_Map_firstKey(McjObj* self);
 McjObj* rt_Map_lastKey(McjObj* self);
 McjObj* rt_Map_floorKey(McjObj* self, McjObj* k);

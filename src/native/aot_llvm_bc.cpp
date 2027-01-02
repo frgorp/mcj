@@ -3208,7 +3208,14 @@ std::vector<PrimArrKind> analyze_prim_array_kinds(const ParsedClass& cls,
     return arr_kind;
 }
 
-enum class EaKind : uint8_t { Obj, PrimArray, ObjArray, Lambda };
+enum class EaKind : uint8_t { Obj, PrimArray, ObjArray, Lambda, Iter };
+
+enum class EaIterKind : uint8_t { None, Iterable, ListIter0, ListIterIdx, MapKeys, MapEntries, MapValues };
+
+struct EaFusedMapIter {
+    EaIterKind kind = EaIterKind::None;
+    uint8_t skip_len = 0; // byte length of the fused trailing iterator() instruction
+};
 
 struct EaSlot {
     uint32_t slot_id = 0;
@@ -3218,10 +3225,12 @@ struct EaSlot {
     int32_t arr_len = 0;
     uint32_t hdr_sz = 0;
     int32_t lam_id = -1;
+    EaIterKind iter_kind = EaIterKind::None;
 };
 
 struct MethodEscapePlan {
     std::unordered_map<size_t, EaSlot> by_pc;
+    std::unordered_map<size_t, EaFusedMapIter> fused_map_iter;
     std::vector<EaSlot> slots;
     std::unordered_set<size_t> stack_array_access_pcs;
 };
@@ -3275,10 +3284,87 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
         int32_t lam_id = -1;
         bool is_std_lambda = false;
         std::string type_name;
+        EaIterKind iter_kind = EaIterKind::None;
+    };
+
+    constexpr uint32_t kEaStackIterBytes = 48u;
+    const bool allow_iter_ea = !ctx.is_plugin();
+    auto is_iter_owner = [](std::string_view o) -> bool {
+        return o == "java/lang/Iterable" || o == "java/util/Collection" || o == "java/util/Set" ||
+               o == "java/util/List" || o == "java/util/Queue" || o == "java/util/Deque" ||
+               o == "java/util/SortedSet" || o == "java/util/NavigableSet" ||
+               o == "java/util/SequencedCollection" || o == "java/util/SequencedSet" ||
+               o == "java/util/AbstractCollection" || o == "java/util/AbstractList" ||
+               o == "java/util/AbstractSequentialList" || o == "java/util/AbstractSet" ||
+               o == "java/util/AbstractQueue" || o == "java/util/ArrayList" ||
+               o == "java/util/LinkedList" || o == "java/util/ArrayDeque" ||
+               o == "java/util/HashSet" || o == "java/util/LinkedHashSet" ||
+               o == "java/util/TreeSet" || o == "java/util/EnumSet" ||
+               o == "java/util/Vector" || o == "java/util/Stack" ||
+               o == "java/util/PriorityQueue" || o == "java/util/ServiceLoader" ||
+               o == "java/util/concurrent/CopyOnWriteArrayList" ||
+               o == "java/util/concurrent/CopyOnWriteArraySet" ||
+               o == "java/util/concurrent/ConcurrentLinkedQueue" ||
+               o == "java/util/concurrent/ConcurrentLinkedDeque" ||
+               o == "java/util/concurrent/ConcurrentSkipListSet" ||
+               o == "java/util/concurrent/LinkedBlockingQueue" ||
+               o == "java/util/concurrent/PriorityBlockingQueue" ||
+               o == "java/util/concurrent/ConcurrentHashMap$KeySetView";
+    };
+    auto is_list_iter_owner = [](std::string_view o) -> bool {
+        return o == "java/util/List" || o == "java/util/AbstractList" ||
+               o == "java/util/AbstractSequentialList" || o == "java/util/ArrayList" ||
+               o == "java/util/LinkedList" || o == "java/util/Vector" ||
+               o == "java/util/Stack" || o == "java/util/concurrent/CopyOnWriteArrayList";
+    };
+    auto is_map_view_owner = [](std::string_view o) -> bool {
+        return o == "java/util/Map" || o == "java/util/SortedMap" || o == "java/util/NavigableMap" ||
+               o == "java/util/SequencedMap" || o == "java/util/AbstractMap" ||
+               o == "java/util/HashMap" || o == "java/util/LinkedHashMap" ||
+               o == "java/util/IdentityHashMap" || o == "java/util/TreeMap" ||
+               o == "java/util/WeakHashMap" || o == "java/util/EnumMap" ||
+               o == "java/util/Hashtable" || o == "java/util/Properties" ||
+               o == "java/util/concurrent/ConcurrentMap" ||
+               o == "java/util/concurrent/ConcurrentHashMap" ||
+               o == "java/util/concurrent/ConcurrentSkipListMap" ||
+               o == "java/util/jar/Attributes";
+    };
+    auto is_view_iter_owner = [](std::string_view o) -> bool {
+        return o == "java/lang/Iterable" || o == "java/util/Collection" || o == "java/util/Set" ||
+               o == "java/util/SortedSet" || o == "java/util/NavigableSet" ||
+               o == "java/util/SequencedCollection" || o == "java/util/SequencedSet";
+    };
+    auto is_safe_iter_op = [](std::string_view o, std::string_view n, std::string_view dc) -> bool {
+        if (n == "getClass" && dc == "()Ljava/lang/Class;") return true;
+        if (o == "java/util/Iterator" || o == "java/util/ListIterator") {
+            if ((n == "hasNext" && dc == "()Z") ||
+                (n == "next" && dc == "()Ljava/lang/Object;") ||
+                (n == "remove" && dc == "()V")) {
+                return true;
+            }
+        }
+        if (o == "java/util/ListIterator") {
+            return (n == "hasPrevious" && dc == "()Z") ||
+                   (n == "previous" && dc == "()Ljava/lang/Object;") ||
+                   (n == "nextIndex" && dc == "()I") ||
+                   (n == "previousIndex" && dc == "()I") ||
+                   (n == "set" && dc == "(Ljava/lang/Object;)V") ||
+                   (n == "add" && dc == "(Ljava/lang/Object;)V");
+        }
+        return false;
+    };
+    auto same_ex_handlers = [&](size_t a, size_t b) -> bool {
+        for (const auto& ex : m.code.exceptions) {
+            if ((a >= ex.start_pc && a < ex.end_pc) != (b >= ex.start_pc && b < ex.end_pc)) {
+                return false;
+            }
+        }
+        return true;
     };
 
     std::vector<EaCand> cands;
     std::unordered_map<size_t, size_t> cand_idx;
+    std::unordered_map<size_t, EaFusedMapIter> fused_map_iter;
     std::vector<size_t> insn_pcs;
     insn_pcs.reserve(bc.size() / 2 + 1);
 
@@ -3350,6 +3436,50 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                                          lam.iface_internal});
                     }
                 }
+            } else if (allow_iter_ea && (op == 0xB6 || op == 0xB9)) {
+                std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
+                EaIterKind map_ik = EaIterKind::None;
+                if (is_map_view_owner(o)) {
+                    if (n == "keySet" && dc == "()Ljava/util/Set;") map_ik = EaIterKind::MapKeys;
+                    else if (n == "entrySet" && dc == "()Ljava/util/Set;") map_ik = EaIterKind::MapEntries;
+                    else if (n == "values" && dc == "()Ljava/util/Collection;") map_ik = EaIterKind::MapValues;
+                }
+                bool fused = false;
+                if (map_ik != EaIterKind::None) {
+                    size_t pc2 = pc + len;
+                    if (pc2 < bc.size() && pc2 < depth.size() && depth[pc2] >= 0 &&
+                        !label_pcs.contains(pc2) && same_ex_handlers(pc, pc2)) {
+                        uint8_t op2 = bc[pc2];
+                        size_t len2 = aot_jvm_insn_len(bc, pc2);
+                        if ((op2 == 0xB6 || op2 == 0xB9) && len2 > 0 && pc2 + len2 <= bc.size()) {
+                            std::string o2, n2, dc2; cls.cp_member(rd_u2(bc, pc2 + 1), o2, n2, dc2);
+                            if (n2 == "iterator" && dc2 == "()Ljava/util/Iterator;" && is_view_iter_owner(o2)) {
+                                fused_map_iter[pc] = {map_ik, static_cast<uint8_t>(len2)};
+                                if (cands.size() < kEaMaxCandidates) {
+                                    cand_idx[pc] = cands.size();
+                                    cands.push_back({pc, EaKind::Iter, 0, 0, 0, kEaStackIterBytes,
+                                                     -1, false, "", map_ik});
+                                }
+                                len += len2;
+                                fused = true;
+                            }
+                        }
+                    }
+                }
+                if (!fused && cands.size() < kEaMaxCandidates) {
+                    EaIterKind ik = EaIterKind::None;
+                    if (n == "iterator" && dc == "()Ljava/util/Iterator;" && is_iter_owner(o)) {
+                        ik = EaIterKind::Iterable;
+                    } else if (is_list_iter_owner(o)) {
+                        if (n == "listIterator" && dc == "()Ljava/util/ListIterator;") ik = EaIterKind::ListIter0;
+                        else if (n == "listIterator" && dc == "(I)Ljava/util/ListIterator;") ik = EaIterKind::ListIterIdx;
+                    }
+                    if (ik != EaIterKind::None) {
+                        cand_idx[pc] = cands.size();
+                        cands.push_back({pc, EaKind::Iter, 0, 0, 0, kEaStackIterBytes,
+                                         -1, false, "", ik});
+                    }
+                }
             }
             if (op >= 0x02 && op <= 0x08) {
                 prev_int = int32_t(op) - 0x03;
@@ -3366,7 +3496,12 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
         }
         pc += len;
     }
-    if (cands.empty()) return {};
+    if (cands.empty()) {
+        if (fused_map_iter.empty()) return {};
+        MethodEscapePlan plan;
+        plan.fused_map_iter = std::move(fused_map_iter);
+        return plan;
+    }
 
     // Backward local-variable liveness (prevents dead loop locals from poisoning backedges).
     std::vector<EaLocBits> live_in(bc.size());
@@ -3389,6 +3524,9 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
         for (auto it = insn_pcs.rbegin(); it != insn_pcs.rend(); ++it) {
             size_t pc = *it;
             size_t len = aot_jvm_insn_len(bc, pc);
+            if (auto fit = fused_map_iter.find(pc); fit != fused_map_iter.end()) {
+                len += fit->second.skip_len;
+            }
             uint8_t op = bc[pc];
             EaLocBits use, def;
             if (op == 0x15 || op == 0x17 || op == 0x19) {
@@ -3934,6 +4072,11 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                         arg_masks.push_back(is_wide_desc(pd) ? 0ULL : stk[size_t(cur)]);
                         cur += is_wide_desc(pd) ? 2 : 1;
                     }
+                    auto cit = cand_idx.find(pc);
+                    const bool is_iter_cand = (cit != cand_idx.end() && cands[cit->second].kind == EaKind::Iter);
+                    if (is_iter_cand) {
+                        check_self_live(pc, 1ULL << cit->second);
+                    }
                     sp = base;
                     const bool passthrough0 = AotContext::is_passthrough_arg0_builtin(op, o, n, dc) &&
                                               !arg_masks.empty();
@@ -3943,6 +4086,7 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                         static const std::string kArrCls = "[";
                         const std::string* exact_recv = nullptr;
                         bool direct_lam_sam = false;
+                        bool direct_iter_op = false;
                         if (!st_call && !arg_masks.empty() && is_single_cand(arg_masks[0])) {
                             size_t cid = ctz64(arg_masks[0]);
                             if (cands[cid].kind == EaKind::Obj) {
@@ -3959,6 +4103,10 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                                         }
                                     }
                                 }
+                            } else if (cands[cid].kind == EaKind::Iter) {
+                                // Stack-allocated iterators are strictly McjFastIter/McjSingletonIterObj;
+                                // custom user Iterators fall back to the heap, so these ops never capture buf.
+                                direct_iter_op = (op == 0xB6 || op == 0xB9) && is_safe_iter_op(o, n, dc);
                             } else {
                                 exact_recv = &kArrCls;
                             }
@@ -3973,7 +4121,8 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                             bool is_lam_arg = is_single_cand(arg_masks[k]) &&
                                               cands[ctz64(arg_masks[k])].kind == EaKind::Lambda;
                             bool is_std_lam = is_lam_arg && cands[ctz64(arg_masks[k])].is_std_lambda;
-                            bool safe = (direct_lam_sam && k == 0) || (k < 64u && (cm & (1ULL << k)) != 0ULL);
+                            bool safe = ((direct_lam_sam || direct_iter_op) && k == 0) ||
+                                        (k < 64u && (cm & (1ULL << k)) != 0ULL);
                             if (!safe && is_std_lam && k < 64u) {
                                 if (!have_lcm) {
                                     lcm = ctx.callee_noescape_mask(cls, op, o, n, dc, exact_recv, true);
@@ -4002,10 +4151,16 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                             }
                         }
                     }
-                    if (rt != "V") {
+                    if (is_iter_cand) {
+                        celems[cit->second] = 0ULL;
+                        if (!push1(1ULL << cit->second)) return {};
+                    } else if (rt != "V") {
                         if (is_wide_desc(rt)) { if (!push1(0ULL) || !push1(0ULL)) return {}; }
                         else if (passthrough0) { if (!push1(arg_masks[0])) return {}; }
                         else if (!push1(is_ref(rt) ? kOtherRef : 0ULL)) return {};
+                    }
+                    if (auto fit = fused_map_iter.find(pc); fit != fused_map_iter.end()) {
+                        len += fit->second.skip_len;
                     }
                     break;
                 }
@@ -4129,7 +4284,11 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                 default:
                     return {};
             }
-            if ((escaped & all_cands_mask) == all_cands_mask) return {};
+            if ((escaped & all_cands_mask) == all_cands_mask) {
+                if (fused_map_iter.empty()) return {};
+                qh = work.size();
+                break;
+            }
             if (can_throw && celems_poisoned && !merge_ex_edges()) return {};
             if (!ft) break;
             pc += len;
@@ -4169,15 +4328,17 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
         }
     }
     MethodEscapePlan plan;
+    plan.fused_map_iter = std::move(fused_map_iter);
     uint32_t next_id = 0u;
     for (size_t i = 0; i < ncands; ++i) {
         if (!(accepted_mask & (1ULL << i))) continue;
         EaSlot slot{next_id++, cands[i].alloc_bytes, cands[i].kind,
-                    cands[i].atype, cands[i].arr_len, cands[i].hdr_sz, cands[i].lam_id};
+                    cands[i].atype, cands[i].arr_len, cands[i].hdr_sz, cands[i].lam_id,
+                    cands[i].iter_kind};
         plan.by_pc[cands[i].pc] = slot;
         plan.slots.push_back(slot);
     }
-    if (plan.slots.empty()) return {};
+    if (plan.slots.empty() && plan.fused_map_iter.empty()) return {};
     for (size_t pc : insn_pcs) {
         uint64_t am = arr_access_cand[pc];
         if (am != 0ULL && (am & (am - 1ULL)) == 0ULL && (am & accepted_mask) != 0ULL) {
@@ -4852,6 +5013,15 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
             em.body() << "  call void @llvm.lifetime.end.p0(i64 " << s.alloc_bytes
                       << ", ptr %__ea_" << s.slot_id << ")\n";
         }
+    };
+
+    auto emit_ea_init_iter = [&](const EaSlot& s) -> std::string {
+        std::string slot_ptr = "%__ea_" + std::to_string(s.slot_id);
+        em.body() << "  call void @llvm.lifetime.end.p0(i64 " << s.alloc_bytes << ", ptr " << slot_ptr << ")\n"
+                  << "  call void @llvm.lifetime.start.p0(i64 " << s.alloc_bytes << ", ptr " << slot_ptr << ")\n"
+                  << "  call void @llvm.memset.p0.i64(ptr align 16 " << slot_ptr << ", i8 0, i64 "
+                  << s.alloc_bytes << ", i1 false)\n";
+        return slot_ptr;
     };
 
     auto emit_ea_init_header = [&](const EaSlot& s, const char* vtv_sym, const std::string& ci) -> std::string {
@@ -5570,6 +5740,40 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
 
             // Invocations
             case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
+                if (op == 0xB6 || op == 0xB9) {
+                    auto fit = ea_plan.fused_map_iter.find(pc);
+                    auto eit = ea_plan.by_pc.find(pc);
+                    const bool has_stack_iter = (eit != ea_plan.by_pc.end() && eit->second.kind == EaKind::Iter);
+                    if (fit != ea_plan.fused_map_iter.end() || has_stack_iter) {
+                        EaIterKind ik = (fit != ea_plan.fused_map_iter.end()) ? fit->second.kind : eit->second.iter_kind;
+                        std::string buf_ir = has_stack_iter ? emit_ea_init_iter(eit->second) : "null";
+                        NotailCallScope nt_scope(has_stack_iter || stack_sensitive || is_reflective);
+                        if (ik == EaIterKind::ListIterIdx) {
+                            std::string recv = load_slot(em, S(sp - 2), "Ljava/lang/Object;");
+                            std::string idx_r = load_slot(em, S(sp - 1), "I");
+                            em.decl_fn("rt_List_listIterator_I_stack", "ptr", "ptr, i32, ptr");
+                            std::string res = llvm_emit_call(
+                                em, "ptr", "rt_List_listIterator_I_stack",
+                                "ptr " + recv + ", i32 " + idx_r + ", ptr " + buf_ir, lp);
+                            store_slot(em, S(sp - 2), "Ljava/lang/Object;", res);
+                        } else {
+                            const char* fn = "rt_Iterable_iterator_stack";
+                            if (ik == EaIterKind::ListIter0) fn = "rt_List_listIterator_stack";
+                            else if (ik == EaIterKind::MapKeys) fn = "rt_Map_key_iterator_stack";
+                            else if (ik == EaIterKind::MapEntries) fn = "rt_Map_entry_iterator_stack";
+                            else if (ik == EaIterKind::MapValues) fn = "rt_Map_value_iterator_stack";
+                            std::string recv = load_slot(em, S(sp - 1), "Ljava/lang/Object;");
+                            em.decl_fn(fn, "ptr", "ptr, ptr");
+                            std::string res = llvm_emit_call(
+                                em, "ptr", fn, "ptr " + recv + ", ptr " + buf_ir, lp);
+                            store_slot(em, S(sp - 1), "Ljava/lang/Object;", res);
+                        }
+                        if (fit != ea_plan.fused_map_iter.end()) {
+                            len += fit->second.skip_len;
+                        }
+                        break;
+                    }
+                }
                 std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
                 if (inline_ops && op == 0xB6 && len == 3 && sp >= 1 &&
                     n == "getClass" && dc == "()Ljava/lang/Class;" && !o.empty() &&

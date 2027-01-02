@@ -810,7 +810,12 @@ inline McjSingletonListObj::McjSingletonListObj(McjObj* e) noexcept
 
 static_assert(sizeof(McjSingletonListObj) <= 32u, "McjSingletonListObj must fit in 32 B");
 static_assert(sizeof(McjSingletonIterObj) <= 40u, "McjSingletonIterObj must fit in 40 B");
+static_assert(sizeof(McjFastIter) <= 48u && alignof(McjFastIter) <= 16u,
+              "McjFastIter must fit in 48 B with <= 16 B alignment for stack iterators");
+static_assert(sizeof(McjSingletonIterObj) <= 48u && alignof(McjSingletonIterObj) <= 16u,
+              "McjSingletonIterObj must fit in 48 B stack iterator buffer");
 #if MCJ_GC_MODE != 0
+static_assert(sizeof(McjFastIter) == 48u, "McjFastIter must stay 48 B in GC=1");
 static_assert(sizeof(McjSingletonListObj) == 32u, "McjSingletonListObj must stay 32 B in GC=1");
 static_assert(sizeof(McjSingletonIterObj) == 40u, "McjSingletonIterObj must stay 40 B in GC=1");
 #endif
@@ -4492,13 +4497,13 @@ int32_t McjListBase::j_hashCode() {
         return it;
     }
     McjListBase* r = list_root(self);
-    return mcj_alloc<McjFastIter>(self, McjFastIter::Kind::LIST, r->mod_count);
+    return mcj_alloc_fast_iter(self, McjFastIter::Kind::LIST, r->mod_count);
 }
 McjObj* McjListBase::j_iterator() {
     if (!is_subview && !synchronized_ops &&
         (klass == &MCJ_CLS_java_util_ArrayList || klass == &MCJ_CLS_java_util_ArrayDeque ||
          klass == &MCJ_CLS_java_util_LinkedList)) [[likely]] {
-        return mcj_alloc<McjFastIter>(this, McjFastIter::Kind::LIST, mod_count);
+        return mcj_alloc_fast_iter(this, McjFastIter::Kind::LIST, mod_count);
     }
     return list_iterator_slow(this);
 }
@@ -5138,15 +5143,114 @@ McjObj* create_string_map_from_env(const std::unordered_map<std::string, std::st
 // ===========================================================================
 // 2. Iterators, Collections, Lists, Deques, Queues, Sets
 // ===========================================================================
+static McjObj* map_iter_stack_impl(McjMapBase* m, McjFastIter::Kind flat_k,
+                                   McjFastIter::Kind tree_k, bool unmod,
+                                   bool reversed, void* buf) {
+    if (m == mcj_collections_empty_map() ||
+        (m->klass->cls_id == MCJ_CID_HASHTABLE && m->impl->empty())) {
+        return make_empty_iterator();
+    }
+    McjMapImpl* imp = m->impl;
+    if (!imp->synchronized_ops && !imp->is_sharded()) {
+        if (imp->is_flat() && (!reversed || imp->is_linked())) {
+            McjFastIter* it = buf
+                ? ::new (buf) McjFastIter(m, flat_k, imp->mod_count, unmod,
+                                          &MCJ_CLS_java_util_Iterator, reversed)
+                : mcj_alloc_fast_iter(m, flat_k, imp->mod_count, unmod,
+                                      &MCJ_CLS_java_util_Iterator, reversed);
+            it->cursor = reversed ? imp->flat_rbegin() : imp->flat_begin();
+            return it;
+        }
+        if (imp->is_tree_small()) {
+            McjFastIter* it = buf
+                ? ::new (buf) McjFastIter(m, tree_k, imp->mod_count, unmod,
+                                          &MCJ_CLS_java_util_Iterator, reversed)
+                : mcj_alloc_fast_iter(m, tree_k, imp->mod_count, unmod,
+                                      &MCJ_CLS_java_util_Iterator, reversed);
+            uint32_t len = imp->flat_len;
+            it->cursor = len > 0u ? (reversed ? len - 1u : 0u) : McjMapImpl::kFlatEnd;
+            return it;
+        }
+    }
+    return nullptr;
+}
 McjObj* rt_Iterable_iterator(McjObj* self) { return mcj_check_null(self)->j_iterator(); }
+McjObj* rt_Iterable_iterator_stack(McjObj* self, void* buf) {
+    mcj_check_null(self);
+    int32_t id = self->klass->cls_id;
+    if (id < MCJ_CID_USER_BASE && buf) {
+        if (id == MCJ_CID_ARRAYLIST || id == MCJ_CID_LINKEDLIST || id == MCJ_CID_ARRAYDEQUE) [[likely]] {
+            auto* l = static_cast<McjListBase*>(self);
+            if (!l->is_subview && !l->synchronized_ops) [[likely]] {
+                return ::new (buf) McjFastIter(l, McjFastIter::Kind::LIST, l->mod_count);
+            }
+        }
+        if (id == MCJ_CID_SINGLETON_LIST) {
+            return ::new (buf) McjSingletonIterObj(static_cast<McjSingletonListObj*>(self)->elem, 0);
+        }
+        if (is_builtin_list_cid(id)) {
+            auto* l = static_cast<McjListBase*>(self);
+            if (l == mcj_collections_empty_list()) return make_empty_iterator();
+            if (id != MCJ_CID_COPY_ON_WRITE_ARRAYLIST && !l->synchronized_ops) {
+                McjListBase* r = list_root(l);
+                if (!r->synchronized_ops) {
+                    return ::new (buf) McjFastIter(l, McjFastIter::Kind::LIST, r->mod_count);
+                }
+            }
+        } else if (auto* mks = as_map_key_set(self)) {
+            if (!mks->synchronized_ops) {
+                if (McjObj* it = map_iter_stack_impl(mks->backing, McjFastIter::Kind::FLAT_KEYS,
+                                                     McjFastIter::Kind::TREE_KEYS,
+                                                     mks->unmodifiable, mks->reversed_view, buf)) {
+                    return it;
+                }
+            }
+        } else if (auto* mes = as_map_entry_set(self)) {
+            if (!mes->synchronized_ops) {
+                if (McjObj* it = map_iter_stack_impl(mes->backing, McjFastIter::Kind::FLAT_ENTRIES,
+                                                     McjFastIter::Kind::TREE_ENTRIES,
+                                                     mes->unmodifiable, false, buf)) {
+                    return it;
+                }
+            }
+        } else if (auto* mv = as_map_values(self)) {
+            if (McjObj* it = map_iter_stack_impl(mv->backing, McjFastIter::Kind::FLAT_VALS,
+                                                 McjFastIter::Kind::TREE_VALS, false, false, buf)) {
+                return it;
+            }
+        } else if (is_builtin_set_cid(id) &&
+                   id != MCJ_CLS_java_util_concurrent_CopyOnWriteArraySet.cls_id) {
+            auto* s = static_cast<McjSetBase*>(self);
+            if (s == mcj_collections_empty_set()) return make_empty_iterator();
+            if (!s->synchronized_ops && s->backing) {
+                if (McjObj* it = map_iter_stack_impl(s->backing, McjFastIter::Kind::FLAT_KEYS,
+                                                     McjFastIter::Kind::TREE_KEYS,
+                                                     s->unmodifiable, false, buf)) {
+                    return it;
+                }
+            }
+        }
+    }
+    return self->j_iterator();
+}
 void rt_Iterable_forEach(McjObj* self, McjObj* consumer) {
     mcj_check_null(self);
     mcj_check_null(consumer);
     McjObj* it = self->j_iterator();
     while (it->j_hasNext()) consumer->j_accept(it->j_next());
 }
-int32_t rt_Iterator_hasNext(McjObj* self) { return mcj_check_null(self)->j_hasNext() ? 1 : 0; }
-McjObj* rt_Iterator_next(McjObj* self) { return mcj_check_null(self)->j_next(); }
+int32_t rt_Iterator_hasNext(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* fi = as_fast_iter(self)) [[likely]] return fi->McjFastIter::j_hasNext() ? 1 : 0;
+    if (auto* si = as_singleton_iter(self)) return si->cursor == 0 ? 1 : 0;
+    return self->j_hasNext() ? 1 : 0;
+}
+McjObj* rt_Iterator_next(McjObj* self) {
+    mcj_check_null(self);
+    if (auto* fi = as_fast_iter(self)) [[likely]] return fi->McjFastIter::j_next();
+    if (auto* si = as_singleton_iter(self)) return si->McjSingletonIterObj::j_next();
+    return self->j_next();
+}
 void rt_Iterator_remove(McjObj* self) {
     mcj_check_null(self);
     if (as_singleton_iter(self)) mcj_throw_uoe();
@@ -6547,7 +6651,7 @@ McjObj* rt_List_listIterator_I(McjObj* self, int32_t idx) {
     ListLockGuard lg(l);
     if (idx < 0 || idx > list_len(l)) mcj_throw_ioobe("Index out of bounds");
     if (l->is_subview || !l->synchronized_ops) {
-        auto* fi = mcj_alloc<McjFastIter>(l, McjFastIter::Kind::LIST, list_root(l)->mod_count, false, &MCJ_CLS_java_util_ListIterator);
+        auto* fi = mcj_alloc_fast_iter(l, McjFastIter::Kind::LIST, list_root(l)->mod_count, false, &MCJ_CLS_java_util_ListIterator);
         fi->cursor = static_cast<uint32_t>(idx);
         return fi;
     }
@@ -6558,6 +6662,51 @@ McjObj* rt_List_listIterator_I(McjObj* self, int32_t idx) {
     it->snapshot.assign_list(l->items, 0u, l->items.size());
     it->cursor = static_cast<size_t>(idx);
     return it;
+}
+static McjObj* list_iter_stack_impl(McjObj* self, int32_t idx, bool zero_arg, void* buf) {
+    mcj_check_null(self);
+    int32_t id = self->klass->cls_id;
+    if (id >= MCJ_CID_USER_BASE) {
+        if (zero_arg) {
+            if (auto fn = find_user_method_rec(self->klass, "listIterator", "()Ljava/util/ListIterator;")) {
+                return fn(self, nullptr, 0).r;
+            }
+        }
+        if (auto fn = find_user_method_rec(self->klass, "listIterator", "(I)Ljava/util/ListIterator;")) {
+            McjSlot a[1]{};
+            a[0].i = idx;
+            return fn(self, a, 1).r;
+        }
+        return rt_List_listIterator_I(self, idx);
+    }
+    if (buf) {
+        if (id == MCJ_CID_SINGLETON_LIST) {
+            if (idx < 0 || idx > 1) mcj_throw_ioobe("Index out of bounds");
+            return ::new (buf) McjSingletonIterObj(static_cast<McjSingletonListObj*>(self)->elem, idx);
+        }
+        if (is_builtin_list_cid(id)) {
+            if (self == mcj_collections_empty_list() && idx == 0) return make_empty_iterator();
+            auto* l = static_cast<McjListBase*>(self);
+            if (!l->synchronized_ops) {
+                McjListBase* r = list_root(l);
+                if (!r->synchronized_ops) {
+                    int32_t n = list_len(l);
+                    if (idx < 0 || idx > n) mcj_throw_ioobe("Index out of bounds");
+                    auto* fi = ::new (buf) McjFastIter(l, McjFastIter::Kind::LIST, r->mod_count, false,
+                                                       &MCJ_CLS_java_util_ListIterator);
+                    fi->cursor = static_cast<uint32_t>(idx);
+                    return fi;
+                }
+            }
+        }
+    }
+    return rt_List_listIterator_I(self, idx);
+}
+McjObj* rt_List_listIterator_stack(McjObj* self, void* buf) {
+    return list_iter_stack_impl(self, 0, true, buf);
+}
+McjObj* rt_List_listIterator_I_stack(McjObj* self, int32_t idx, void* buf) {
+    return list_iter_stack_impl(self, idx, false, buf);
 }
 void rt_List_sort(McjObj* self, McjObj* cmp) {
     McjGcKeep _mcj_kself(self);
@@ -7913,6 +8062,7 @@ McjObj* rt_Map_keySet(McjObj* self) {
         }
         return out;
     }
+    if (m == mcj_collections_empty_map()) return mcj_collections_empty_set();
     return mcj_alloc_map_view_fast<McjMapKeySetObj>(m);
 }
 McjObj* rt_Map_values(McjObj* self) {
@@ -7941,7 +8091,45 @@ McjObj* rt_Map_entrySet(McjObj* self) {
     mcj_check_null(self);
     auto* m = as_map_base(self);
     if (!m) return dyn_map_call0(self, "entrySet", "()Ljava/util/Set;").r;
+    if (m == mcj_collections_empty_map()) return mcj_collections_empty_set();
     return mcj_alloc_map_view_fast<McjMapEntrySetObj>(m);
+}
+static McjObj* map_view_iter_stack(McjObj* self, const char* mname, const char* mdesc,
+                                   McjObj* (*view_fn)(McjObj*), McjFastIter::Kind flat_k,
+                                   McjFastIter::Kind tree_k, void* buf) {
+    mcj_check_null(self);
+    if (self->klass->cls_id >= MCJ_CID_USER_BASE) {
+        McjGcKeep _ks(self);
+        McjObj* view = nullptr;
+        if (auto fn = find_user_method_rec(self->klass, mname, mdesc)) {
+            view = fn(self, nullptr, 0).r;
+        } else {
+            view = view_fn(self);
+        }
+        McjGcKeep _kv(view);
+        return mcj_check_null(view)->j_iterator();
+    }
+    if (auto* m = as_map_base(self)) {
+        if (McjObj* it = map_iter_stack_impl(m, flat_k, tree_k, false, false, buf)) {
+            return it;
+        }
+    }
+    McjGcKeep _ks(self);
+    McjObj* view = view_fn(self);
+    McjGcKeep _kv(view);
+    return mcj_check_null(view)->j_iterator();
+}
+McjObj* rt_Map_key_iterator_stack(McjObj* self, void* buf) {
+    return map_view_iter_stack(self, "keySet", "()Ljava/util/Set;", rt_Map_keySet,
+                               McjFastIter::Kind::FLAT_KEYS, McjFastIter::Kind::TREE_KEYS, buf);
+}
+McjObj* rt_Map_value_iterator_stack(McjObj* self, void* buf) {
+    return map_view_iter_stack(self, "values", "()Ljava/util/Collection;", rt_Map_values,
+                               McjFastIter::Kind::FLAT_VALS, McjFastIter::Kind::TREE_VALS, buf);
+}
+McjObj* rt_Map_entry_iterator_stack(McjObj* self, void* buf) {
+    return map_view_iter_stack(self, "entrySet", "()Ljava/util/Set;", rt_Map_entrySet,
+                               McjFastIter::Kind::FLAT_ENTRIES, McjFastIter::Kind::TREE_ENTRIES, buf);
 }
 McjObj* rt_Map_firstKey(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
@@ -8436,9 +8624,9 @@ McjObj* rt_Collection_descendingIterator(McjObj* self) {
         auto* s = static_cast<McjSetBase*>(self);
         if (!s->synchronized_ops && !s->backing->impl->synchronized_ops && !s->backing->impl->is_sharded() &&
             s->backing->impl->is_tree_small()) {
-            auto* fi = mcj_alloc<McjFastIter>(s->backing, McjFastIter::Kind::TREE_KEYS,
-                                              s->backing->impl->mod_count, s->unmodifiable,
-                                              &MCJ_CLS_java_util_Iterator, true);
+            auto* fi = mcj_alloc_fast_iter(s->backing, McjFastIter::Kind::TREE_KEYS,
+                                           s->backing->impl->mod_count, s->unmodifiable,
+                                           &MCJ_CLS_java_util_Iterator, true);
             uint32_t len = s->backing->impl->flat_len;
             fi->cursor = len > 0u ? len - 1u : McjMapImpl::kFlatEnd;
             return fi;
