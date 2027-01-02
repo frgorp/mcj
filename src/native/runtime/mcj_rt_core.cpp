@@ -5848,6 +5848,11 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Thread_State, MCJ_CID_THREAD_STATE, "jav
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Thread_UncaughtExceptionHandler, MCJ_CID_THREAD_UNCAUGHT_EXCEPTION_HANDLER, "java/lang/Thread$UncaughtExceptionHandler", "java.lang.Thread$UncaughtExceptionHandler", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_KeyStore_LoadStoreParameter, MCJ_CID_KEY_STORE_LOAD_STORE_PARAMETER, "java/security/KeyStore$LoadStoreParameter", "java.security.KeyStore$LoadStoreParameter", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEF_EX(MCJ_CLS_java_io_SyncFailedException, MCJ_CID_SYNC_FAILED_EXCEPTION, "java/io/SyncFailedException", "java.io.SyncFailedException", MCJ_CLS_java_io_IOException, mcj_new_SyncFailedException);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_Locale_Builder, MCJ_CID_LOCALE_BUILDER, "java/util/Locale$Builder", "java.util.Locale$Builder", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_LocaleBuilder);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicIntegerFieldUpdater, MCJ_CID_ATOMIC_INTEGER_FIELD_UPDATER, "java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "java.util.concurrent.atomic.AtomicIntegerFieldUpdater", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicLongFieldUpdater, MCJ_CID_ATOMIC_LONG_FIELD_UPDATER, "java/util/concurrent/atomic/AtomicLongFieldUpdater", "java.util.concurrent.atomic.AtomicLongFieldUpdater", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicReferenceFieldUpdater, MCJ_CID_ATOMIC_REFERENCE_FIELD_UPDATER, "java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "java.util.concurrent.atomic.AtomicReferenceFieldUpdater", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ThreadFactory, MCJ_CID_THREAD_FACTORY, "java/util/concurrent/ThreadFactory", "java.util.concurrent.ThreadFactory", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 #undef MCJ_DEF_EX
 
 #undef MCJ_DEFINE_CLASS_INFO
@@ -6154,6 +6159,12 @@ struct ClassRegistry {
             &MCJ_CLS_java_lang_Thread_UncaughtExceptionHandler,
             &MCJ_CLS_java_security_KeyStore_LoadStoreParameter,
             &MCJ_CLS_java_io_SyncFailedException,
+            // cls_ids 655..659
+            &MCJ_CLS_java_util_Locale_Builder,
+            &MCJ_CLS_java_util_concurrent_atomic_AtomicIntegerFieldUpdater,
+            &MCJ_CLS_java_util_concurrent_atomic_AtomicLongFieldUpdater,
+            &MCJ_CLS_java_util_concurrent_atomic_AtomicReferenceFieldUpdater,
+            &MCJ_CLS_java_util_concurrent_ThreadFactory,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }

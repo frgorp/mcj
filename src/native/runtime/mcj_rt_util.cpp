@@ -9535,6 +9535,24 @@ void rt_Locale_init_SSS(McjObj* self, McjObj* l, McjObj* c, McjObj* v) {
 McjObj* rt_Locale_getDefault() { return mcj_locale_us(); }
 McjObj* rt_Locale_getLanguage(McjObj* self) { return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->lang); }
 McjObj* rt_Locale_getCountry(McjObj* self) { return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->country); }
+McjObj* rt_Locale_getAvailableLocales() {
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_util_Locale, 3);
+    arr->elems[0] = mcj_locale_root();
+    arr->elems[1] = mcj_locale_english();
+    arr->elems[2] = mcj_locale_us();
+    return arr;
+}
+McjObj* rt_Locale_getDisplayLanguage(McjObj* self) {
+    return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->lang);
+}
+McjObj* rt_Locale_getDisplayCountry(McjObj* self) {
+    return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->country);
+}
+McjObj* rt_Locale_getDisplayName_L(McjObj* self, McjObj* in_locale) {
+    mcj_check_null(self);
+    mcj_check_null(in_locale);
+    return rt_Locale_getDisplayName(self);
+}
 McjObj* rt_Locale_getScript(McjObj* self) { return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->script); }
 McjObj* rt_Locale_getVariant(McjObj* self) { return mcj_str_from_utf8(static_cast<McjLocaleObj*>(mcj_check_null(self))->variant); }
 McjObj* rt_Locale_stripExtensions(McjObj* self) { return mcj_check_null(self); }
@@ -9591,6 +9609,55 @@ McjObj* rt_Locale_of_SSS(McjObj* l, McjObj* c, McjObj* v) {
     mcj_check_null(c);
     mcj_check_null(v);
     return make_locale_parts(mcj_obj_to_utf8(l), "", mcj_obj_to_utf8(c), mcj_obj_to_utf8(v));
+}
+
+struct McjLocaleBuilderObj : McjObj {
+    std::string lang, script, country, variant;
+    McjLocaleBuilderObj() : McjObj(&MCJ_CLS_java_util_Locale_Builder) {}
+};
+McjObj* mcj_new_LocaleBuilder() { return mcj_alloc<McjLocaleBuilderObj>(); }
+void rt_LocaleBuilder_init(McjObj* self) { mcj_check_null(self); }
+McjObj* rt_LocaleBuilder_setLocale(McjObj* self, McjObj* locale) {
+    auto* b = static_cast<McjLocaleBuilderObj*>(mcj_check_null(self));
+    auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(locale));
+    b->lang = loc->lang;
+    b->script = loc->script;
+    b->country = loc->country;
+    b->variant = loc->variant;
+    return b;
+}
+McjObj* rt_LocaleBuilder_setLanguage(McjObj* self, McjObj* lang) {
+    auto* b = static_cast<McjLocaleBuilderObj*>(mcj_check_null(self));
+    b->lang = lang ? McjLocaleObj::norm_lang(mcj_obj_to_utf8(lang)) : std::string();
+    return b;
+}
+McjObj* rt_LocaleBuilder_setRegion(McjObj* self, McjObj* region) {
+    auto* b = static_cast<McjLocaleBuilderObj*>(mcj_check_null(self));
+    b->country = region ? McjLocaleObj::norm_country(mcj_obj_to_utf8(region)) : std::string();
+    return b;
+}
+McjObj* rt_LocaleBuilder_setScript(McjObj* self, McjObj* script) {
+    auto* b = static_cast<McjLocaleBuilderObj*>(mcj_check_null(self));
+    b->script = script ? McjLocaleObj::norm_script(mcj_obj_to_utf8(script)) : std::string();
+    return b;
+}
+McjObj* rt_LocaleBuilder_setVariant(McjObj* self, McjObj* variant) {
+    auto* b = static_cast<McjLocaleBuilderObj*>(mcj_check_null(self));
+    b->variant = variant ? mcj_obj_to_utf8(variant) : std::string();
+    return b;
+}
+McjObj* rt_LocaleBuilder_clear(McjObj* self) {
+    auto* b = static_cast<McjLocaleBuilderObj*>(mcj_check_null(self));
+    b->lang.clear();
+    b->script.clear();
+    b->country.clear();
+    b->variant.clear();
+    return b;
+}
+McjObj* rt_LocaleBuilder_clearExtensions(McjObj* self) { return mcj_check_null(self); }
+McjObj* rt_LocaleBuilder_build(McjObj* self) {
+    auto* b = static_cast<McjLocaleBuilderObj*>(mcj_check_null(self));
+    return make_locale_parts(b->lang, b->script, b->country, b->variant);
 }
 McjObj* rt_Locale_getBaseLocale(McjObj* self) {
     auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(self));

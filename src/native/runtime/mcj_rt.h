@@ -566,6 +566,12 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_THREAD_UNCAUGHT_EXCEPTION_HANDLER = 652,
     MCJ_CID_KEY_STORE_LOAD_STORE_PARAMETER = 653,
     MCJ_CID_SYNC_FAILED_EXCEPTION = 654,
+    MCJ_CID_LOCALE_BUILDER = 655,
+    MCJ_CID_ATOMIC_INTEGER_FIELD_UPDATER = 656,
+    MCJ_CID_ATOMIC_LONG_FIELD_UPDATER = 657,
+    MCJ_CID_ATOMIC_REFERENCE_FIELD_UPDATER = 658,
+    MCJ_CID_THREAD_FACTORY = 659,
+    MCJ_CID_DEFAULT_THREAD_FACTORY = 660,
 
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
@@ -1673,6 +1679,11 @@ extern const McjClassInfo MCJ_CLS_java_io_SyncFailedException;
 extern const McjClassInfo MCJ_CLS_java_lang_Thread_State;
 extern const McjClassInfo MCJ_CLS_java_lang_Thread_UncaughtExceptionHandler;
 extern const McjClassInfo MCJ_CLS_java_security_KeyStore_LoadStoreParameter;
+extern const McjClassInfo MCJ_CLS_java_util_Locale_Builder;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_atomic_AtomicIntegerFieldUpdater;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_atomic_AtomicLongFieldUpdater;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_atomic_AtomicReferenceFieldUpdater;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_ThreadFactory;
 extern const McjClassInfo MCJ_CLS_java_nio_charset_Charset;
 extern const McjClassInfo MCJ_CLS_java_nio_charset_StandardCharsets;
 extern const McjClassInfo MCJ_CLS_java_nio_ByteOrder;
@@ -3580,6 +3591,7 @@ struct McjExecutorObj : McjObj {
     McjExecutorImpl* impl = nullptr;
     explicit McjExecutorObj(const McjClassInfo* k = &MCJ_CLS_java_util_concurrent_ExecutorService);
     McjExecutorObj(const McjClassInfo* k, int32_t max_workers);
+    McjExecutorObj(const McjClassInfo* k, McjExecutorImpl* shared_impl) noexcept : McjObj(k), impl(shared_impl) {}
     ~McjExecutorObj() override;
     void mcj_trace(McjGcVisitor& v) override;
 };

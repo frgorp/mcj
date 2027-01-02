@@ -748,6 +748,8 @@ MCJ_BUILTIN_METHOD("java/lang/String", "valueOf", "(D)Ljava/lang/String;", "rt_S
     MCJ_BUILTIN_METHOD(cls, "insert", "(IF)" ret_desc, "rt_SB_insert_I_F", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(cls, "insert", "(ID)" ret_desc, "rt_SB_insert_I_D", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(cls, "insert", "(I[C)" ret_desc, "rt_SB_insert_I_C_arr", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "insert", "(I[CII)" ret_desc, "rt_SB_insert_I_C_arr_II", MCJ_BM_VIRTUAL) \
+    MCJ_BUILTIN_METHOD(cls, "insert", "(ILjava/lang/CharSequence;II)" ret_desc, "rt_SB_insert_I_CS_II", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(cls, "indexOf", "(Ljava/lang/String;)I", "rt_SB_indexOf_S", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(cls, "indexOf", "(Ljava/lang/String;I)I", "rt_SB_indexOf_SI", MCJ_BM_VIRTUAL) \
     MCJ_BUILTIN_METHOD(cls, "lastIndexOf", "(Ljava/lang/String;)I", "rt_SB_lastIndexOf_S", MCJ_BM_VIRTUAL) \
@@ -771,6 +773,7 @@ MCJ_BUILTIN_METHOD("java/lang/CharSequence", "subSequence", "(II)Ljava/lang/Char
 MCJ_BUILTIN_METHOD("java/lang/CharSequence", "toString", "()Ljava/lang/String;", "rt_CharSequence_toString", MCJ_BM_VIRTUAL)
 
 // Number & Boxed Primitives
+MCJ_BUILTIN_METHOD("java/lang/Number", "<init>", "()V", "rt_Number_init", MCJ_BM_CTOR)
 MCJ_BUILTIN_METHOD("java/lang/Number", "intValue", "()I", "rt_Number_intValue", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/Number", "longValue", "()J", "rt_Number_longValue", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/lang/Number", "floatValue", "()F", "rt_Number_floatValue", MCJ_BM_VIRTUAL)
@@ -2238,6 +2241,13 @@ MCJ_BUILTIN_METHOD("java/util/concurrent/LinkedBlockingQueue", "isEmpty", "()Z",
 MCJ_BUILTIN_METHOD("java/util/concurrent/Executors", "newFixedThreadPool", "(I)Ljava/util/concurrent/ExecutorService;", "rt_Executors_newFixedThreadPool", MCJ_BM_STATIC)
 MCJ_BUILTIN_METHOD("java/util/concurrent/Executors", "newSingleThreadExecutor", "()Ljava/util/concurrent/ExecutorService;", "rt_Executors_newSingleThreadExecutor", MCJ_BM_STATIC)
 MCJ_BUILTIN_METHOD("java/util/concurrent/Executors", "newCachedThreadPool", "()Ljava/util/concurrent/ExecutorService;", "rt_Executors_newCachedThreadPool", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/Executors", "newFixedThreadPool", "(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;", "rt_Executors_newFixedThreadPool_ITF", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/Executors", "newSingleThreadExecutor", "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;", "rt_Executors_newSingleThreadExecutor_TF", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/Executors", "newCachedThreadPool", "(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;", "rt_Executors_newCachedThreadPool_TF", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/Executors", "defaultThreadFactory", "()Ljava/util/concurrent/ThreadFactory;", "rt_Executors_defaultThreadFactory", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/Executors", "callable", "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Callable;", "rt_Executors_callable_RO", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/Executors", "unconfigurableExecutorService", "(Ljava/util/concurrent/ExecutorService;)Ljava/util/concurrent/ExecutorService;", "rt_Executors_unconfigurableExecutorService", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/Callable", "call", "()Ljava/lang/Object;", "rt_Callable_call", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/concurrent/ExecutorService", "execute", "(Ljava/lang/Runnable;)V", "rt_ExecutorService_execute", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/concurrent/ExecutorService", "submit", "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;", "rt_ExecutorService_submit_R", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/concurrent/ExecutorService", "submit", "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;", "rt_ExecutorService_submit_C", MCJ_BM_VIRTUAL)
@@ -3591,6 +3601,7 @@ MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadPoolExecutor", "setMaximumPoolSiz
 MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadPoolExecutor", "getKeepAliveTime", "(Ljava/util/concurrent/TimeUnit;)J", "rt_TPE_getKeepAliveTime", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadPoolExecutor", "setKeepAliveTime", "(JLjava/util/concurrent/TimeUnit;)V", "rt_TPE_setKeepAliveTime", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadPoolExecutor", "getPoolSize", "()I", "rt_TPE_getPoolSize", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadPoolExecutor", "getActiveCount", "()I", "rt_TPE_getActiveCount", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadPoolExecutor", "beforeExecute", "(Ljava/lang/Thread;Ljava/lang/Runnable;)V", "rt_TPE_beforeExecute", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadPoolExecutor", "afterExecute", "(Ljava/lang/Runnable;Ljava/lang/Throwable;)V", "rt_TPE_afterExecute", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadPoolExecutor", "terminated", "()V", "rt_TPE_terminated", MCJ_BM_VIRTUAL)
@@ -4718,6 +4729,10 @@ MCJ_BUILTIN_METHOD("java/nio/file/Path", "compareTo", "(Ljava/lang/Object;)I", "
 MCJ_BUILTIN_METHOD("java/util/Locale", "forLanguageTag", "(Ljava/lang/String;)Ljava/util/Locale;", "rt_Locale_forLanguageTag", MCJ_BM_STATIC)
 MCJ_BUILTIN_METHOD("java/util/Locale", "hasExtensions", "()Z", "rt_Locale_hasExtensions", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/Locale", "getDisplayName", "()Ljava/lang/String;", "rt_Locale_getDisplayName", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale", "getDisplayName", "(Ljava/util/Locale;)Ljava/lang/String;", "rt_Locale_getDisplayName_L", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale", "getDisplayLanguage", "()Ljava/lang/String;", "rt_Locale_getDisplayLanguage", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale", "getDisplayCountry", "()Ljava/lang/String;", "rt_Locale_getDisplayCountry", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale", "getAvailableLocales", "()[Ljava/util/Locale;", "rt_Locale_getAvailableLocales", MCJ_BM_STATIC)
 MCJ_BUILTIN_METHOD("java/util/TimeZone", "getDisplayName", "(ZILjava/util/Locale;)Ljava/lang/String;", "rt_TimeZone_getDisplayName_ZIL", MCJ_BM_VIRTUAL)
 MCJ_BUILTIN_METHOD("java/util/Set", "of", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;", "rt_Set_of_8", MCJ_BM_STATIC)
 MCJ_BUILTIN_METHOD("java/util/Set", "of", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;", "rt_Set_of_9", MCJ_BM_STATIC)
@@ -5481,6 +5496,59 @@ MCJ_BUILTIN_METHOD("java/lang/Thread", "getDefaultUncaughtExceptionHandler", "()
 MCJ_BUILTIN_METHOD("java/lang/Thread", "setDefaultUncaughtExceptionHandler", "(Ljava/lang/Thread$UncaughtExceptionHandler;)V", "rt_Thread_setDefaultUncaughtExceptionHandler", MCJ_BM_STATIC)
 
 MCJ_BUILTIN_CLASS("java/security/KeyStore$LoadStoreParameter", "McjObj", "MCJ_CLS_java_security_KeyStore_LoadStoreParameter", "java/lang/Object", "")
+
+MCJ_BUILTIN_CLASS("java/util/Locale$Builder", "McjObj", "MCJ_CLS_java_util_Locale_Builder", "java/lang/Object", "mcj_new_LocaleBuilder")
+MCJ_BUILTIN_METHOD("java/util/Locale$Builder", "<init>", "()V", "rt_LocaleBuilder_init", MCJ_BM_CTOR)
+MCJ_BUILTIN_METHOD("java/util/Locale$Builder", "setLocale", "(Ljava/util/Locale;)Ljava/util/Locale$Builder;", "rt_LocaleBuilder_setLocale", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale$Builder", "setLanguage", "(Ljava/lang/String;)Ljava/util/Locale$Builder;", "rt_LocaleBuilder_setLanguage", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale$Builder", "setRegion", "(Ljava/lang/String;)Ljava/util/Locale$Builder;", "rt_LocaleBuilder_setRegion", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale$Builder", "setScript", "(Ljava/lang/String;)Ljava/util/Locale$Builder;", "rt_LocaleBuilder_setScript", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale$Builder", "setVariant", "(Ljava/lang/String;)Ljava/util/Locale$Builder;", "rt_LocaleBuilder_setVariant", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale$Builder", "clear", "()Ljava/util/Locale$Builder;", "rt_LocaleBuilder_clear", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale$Builder", "clearExtensions", "()Ljava/util/Locale$Builder;", "rt_LocaleBuilder_clearExtensions", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/Locale$Builder", "build", "()Ljava/util/Locale;", "rt_LocaleBuilder_build", MCJ_BM_VIRTUAL)
+
+MCJ_BUILTIN_CLASS("java/util/concurrent/ThreadFactory", "McjObj", "MCJ_CLS_java_util_concurrent_ThreadFactory", "java/lang/Object", "")
+MCJ_BUILTIN_METHOD("java/util/concurrent/ThreadFactory", "newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;", "rt_ThreadFactory_newThread", MCJ_BM_VIRTUAL)
+
+MCJ_BUILTIN_CLASS("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "McjObj", "MCJ_CLS_java_util_concurrent_atomic_AtomicIntegerFieldUpdater", "java/lang/Object", "")
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "newUpdater", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;", "rt_AIFU_newUpdater", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "get", "(Ljava/lang/Object;)I", "rt_AIFU_get", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "set", "(Ljava/lang/Object;I)V", "rt_AIFU_set", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "lazySet", "(Ljava/lang/Object;I)V", "rt_AIFU_lazySet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "getAndSet", "(Ljava/lang/Object;I)I", "rt_AIFU_getAndSet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "compareAndSet", "(Ljava/lang/Object;II)Z", "rt_AIFU_compareAndSet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "weakCompareAndSet", "(Ljava/lang/Object;II)Z", "rt_AIFU_compareAndSet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "getAndAdd", "(Ljava/lang/Object;I)I", "rt_AIFU_getAndAdd", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "addAndGet", "(Ljava/lang/Object;I)I", "rt_AIFU_addAndGet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "getAndIncrement", "(Ljava/lang/Object;)I", "rt_AIFU_getAndIncrement", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "getAndDecrement", "(Ljava/lang/Object;)I", "rt_AIFU_getAndDecrement", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "incrementAndGet", "(Ljava/lang/Object;)I", "rt_AIFU_incrementAndGet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicIntegerFieldUpdater", "decrementAndGet", "(Ljava/lang/Object;)I", "rt_AIFU_decrementAndGet", MCJ_BM_VIRTUAL)
+
+MCJ_BUILTIN_CLASS("java/util/concurrent/atomic/AtomicLongFieldUpdater", "McjObj", "MCJ_CLS_java_util_concurrent_atomic_AtomicLongFieldUpdater", "java/lang/Object", "")
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "newUpdater", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;", "rt_ALFU_newUpdater", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "get", "(Ljava/lang/Object;)J", "rt_ALFU_get", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "set", "(Ljava/lang/Object;J)V", "rt_ALFU_set", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "lazySet", "(Ljava/lang/Object;J)V", "rt_ALFU_lazySet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "getAndSet", "(Ljava/lang/Object;J)J", "rt_ALFU_getAndSet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "compareAndSet", "(Ljava/lang/Object;JJ)Z", "rt_ALFU_compareAndSet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "weakCompareAndSet", "(Ljava/lang/Object;JJ)Z", "rt_ALFU_compareAndSet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "getAndAdd", "(Ljava/lang/Object;J)J", "rt_ALFU_getAndAdd", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "addAndGet", "(Ljava/lang/Object;J)J", "rt_ALFU_addAndGet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "getAndIncrement", "(Ljava/lang/Object;)J", "rt_ALFU_getAndIncrement", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "getAndDecrement", "(Ljava/lang/Object;)J", "rt_ALFU_getAndDecrement", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "incrementAndGet", "(Ljava/lang/Object;)J", "rt_ALFU_incrementAndGet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicLongFieldUpdater", "decrementAndGet", "(Ljava/lang/Object;)J", "rt_ALFU_decrementAndGet", MCJ_BM_VIRTUAL)
+
+MCJ_BUILTIN_CLASS("java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "McjObj", "MCJ_CLS_java_util_concurrent_atomic_AtomicReferenceFieldUpdater", "java/lang/Object", "")
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "newUpdater", "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;", "rt_ARFU_newUpdater", MCJ_BM_STATIC)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", "rt_ARFU_get", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "set", "(Ljava/lang/Object;Ljava/lang/Object;)V", "rt_ARFU_set", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "lazySet", "(Ljava/lang/Object;Ljava/lang/Object;)V", "rt_ARFU_lazySet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "getAndSet", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "rt_ARFU_getAndSet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", "rt_ARFU_compareAndSet", MCJ_BM_VIRTUAL)
+MCJ_BUILTIN_METHOD("java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "weakCompareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", "rt_ARFU_compareAndSet", MCJ_BM_VIRTUAL)
 
 #ifdef MCJ_UNDEF_BUILTIN_FIELD
 #undef MCJ_BUILTIN_FIELD

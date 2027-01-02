@@ -420,14 +420,15 @@ McjObj* rt_Thread_getState(McjObj* self) {
     auto* t = static_cast<McjThread*>(mcj_check_null(self));
     McjGcKeep _kt(t);
     McjThreadImpl* imp = t->impl;
-    if (!imp) return mcj_thread_state(0);
-    std::lock_guard<std::mutex> lk(imp->mu);
-    if (!imp->started) return mcj_thread_state(0);
-    if (imp->finished) return mcj_thread_state(5);
-    if (imp->waiting_cv_ptr && imp->waiting_cv_ptr->load(std::memory_order_acquire) != nullptr) {
-        return mcj_thread_state(3);
+    int32_t ord = 0;
+    if (imp) {
+        std::lock_guard<std::mutex> lk(imp->mu);
+        if (!imp->started) ord = 0;
+        else if (imp->finished) ord = 5;
+        else if (imp->waiting_cv_ptr && imp->waiting_cv_ptr->load(std::memory_order_acquire) != nullptr) ord = 3;
+        else ord = 1;
     }
-    return mcj_thread_state(1);
+    return mcj_thread_state(ord);
 }
 
 McjObj* rt_Thread_getDefaultUncaughtExceptionHandler() {
@@ -1514,6 +1515,7 @@ struct McjExecutorImpl {
     int32_t spawning_workers = 0;
     int32_t idle_workers = 0;
     int32_t pending_wakes = 0;
+    std::atomic<int32_t> running_tasks{0};
     int64_t keep_alive_nanos = 0;
     bool allow_core_timeout = false;
     bool shutdown_flag = false;
@@ -1521,6 +1523,7 @@ struct McjExecutorImpl {
     std::atomic<int32_t> spinning_workers{0};
     std::atomic<size_t> pending_tasks{0};
     std::atomic<bool> shutdown_atomic{false};
+    McjExecutorObj* owner = nullptr; // owning McjExecutorObj (never a non-owning wrapper)
     McjObj* work_queue = nullptr;
     McjObj* thread_factory = nullptr;
     McjObj* rejected_handler = nullptr;
@@ -1553,11 +1556,13 @@ struct McjExecutorImpl {
 
 McjExecutorObj::McjExecutorObj(const McjClassInfo* k)
     : McjObj(k), impl(new McjExecutorImpl(1)) {
+    impl->owner = this;
     ensure_thread_gc_hook();
 }
 
 McjExecutorObj::McjExecutorObj(const McjClassInfo* k, int32_t max_workers)
     : McjObj(k), impl(new McjExecutorImpl(max_workers)) {
+    impl->owner = this;
     ensure_thread_gc_hook();
 }
 
@@ -1756,15 +1761,23 @@ static void run_executor_worker_loop(McjExecutorObj* ex) {
             task = imp->tasks.front();
             { McjGcDeferGuard _gd; imp->tasks.pop_front(); }
             imp->pending_tasks.store(imp->tasks.size(), std::memory_order_release);
+            imp->running_tasks.fetch_add(1, std::memory_order_relaxed);
             have_task = true;
         }
-        if (have_task) run_executor_task(task);
+        if (have_task) {
+            struct ActiveGuard {
+                McjExecutorImpl* imp;
+                ~ActiveGuard() { imp->running_tasks.fetch_sub(1, std::memory_order_release); }
+            } ag{imp};
+            run_executor_task(task);
+        }
     }
     tl_cur_executor = nullptr;
     if (erase_from_registry) {
+        McjExecutorObj* owner = imp->owner ? imp->owner : ex;
         auto& reg = thread_registry();
         std::lock_guard<std::mutex> rlk(reg.mu);
-        reg.live_executors.erase(ex);
+        reg.live_executors.erase(owner);
     }
 }
 
@@ -1832,9 +1845,10 @@ static void finish_factory_spawn(McjExecutorObj* ex, bool started, McjObj* faile
         }
         // Erase under imp->mu (matching imp->mu -> reg.mu order in enqueue_task) so a
         // concurrent enqueue_task on a non-shutdown pool cannot insert before our erase.
+        McjExecutorObj* owner = imp->owner ? imp->owner : ex;
         auto& reg = thread_registry();
         std::lock_guard<std::mutex> rlk(reg.mu);
-        reg.live_executors.erase(ex);
+        reg.live_executors.erase(owner);
     }
 }
 
@@ -1880,18 +1894,19 @@ static void spawn_factory_executor_worker(McjExecutorObj* ex, McjObj* tf) {
 
 static void spawn_executor_worker_locked(McjExecutorObj* ex) {
     McjExecutorImpl* imp = ex->impl;
+    McjExecutorObj* owner = imp->owner ? imp->owner : ex;
     mcj_rt_internal::active_threads().fetch_add(1, std::memory_order_acq_rel);
     if (imp->active_workers == 0 && imp->spawning_workers == 0) {
         auto& reg = thread_registry();
         std::lock_guard<std::mutex> rlk(reg.mu);
-        reg.live_executors.insert(ex);
+        reg.live_executors.insert(owner);
     }
     ++imp->active_workers;
-    imp->workers.emplace_back([ex]() {
+    imp->workers.emplace_back([owner]() {
 #if MCJ_GC_MODE != 0
         mcj_gc_register_current_thread();
 #endif
-        run_executor_worker_loop(ex);
+        run_executor_worker_loop(owner);
         mcj_rt_internal::active_threads().fetch_sub(1, std::memory_order_acq_rel);
 #if MCJ_GC_MODE != 0
         mcj_gc_unregister_current_thread();
@@ -1906,6 +1921,8 @@ static McjObj* enqueue_task(McjObj* self, McjObj* runnable, McjObj* callable, bo
     McjGcKeep _kr(runnable);
     McjGcKeep _kc(callable);
     McjExecutorImpl* imp = ex->impl;
+    McjExecutorObj* owner = (imp && imp->owner) ? imp->owner : ex;
+    McjGcKeep _kown(owner);
     McjFutureObj* fut = make_future ? mcj_alloc<McjFutureObj>() : nullptr;
     McjGcKeep _kf(fut);
     bool wake = false;
@@ -1929,13 +1946,13 @@ static McjObj* enqueue_task(McjObj* self, McjObj* runnable, McjObj* callable, bo
                     if (imp->active_workers == 0 && imp->spawning_workers == 0) {
                         auto& reg = thread_registry();
                         std::lock_guard<std::mutex> rlk(reg.mu);
-                        reg.live_executors.insert(ex);
+                        reg.live_executors.insert(owner);
                     }
                     ++imp->active_workers;
                     ++imp->spawning_workers;
                     spawn_tf = imp->thread_factory;
                 } else {
-                    spawn_executor_worker_locked(ex);
+                    spawn_executor_worker_locked(owner);
                 }
             }
             if (imp->idle_workers > imp->pending_wakes &&
@@ -1953,12 +1970,12 @@ static McjObj* enqueue_task(McjObj* self, McjObj* runnable, McjObj* callable, bo
             rej_runnable = mcj_alloc<McjRejectedCallableRunnable>(callable, fut);
         }
         McjGcKeep _krr(rej_runnable);
-        invoke_rejected_handler(handler, rej_runnable, self);
+        invoke_rejected_handler(handler, rej_runnable, owner);
         return fut;
     }
     if (wake) imp->notify_one_unlocked();
     if (spawn_tf) {
-        spawn_factory_executor_worker(ex, spawn_tf);
+        spawn_factory_executor_worker(owner, spawn_tf);
     }
     return fut;
 }
@@ -1972,6 +1989,116 @@ McjObj* rt_Executors_newSingleThreadExecutor() {
 }
 McjObj* rt_Executors_newCachedThreadPool() {
     return mcj_alloc<McjExecutorObj>(&MCJ_CLS_java_util_concurrent_ExecutorService, 32);
+}
+McjObj* rt_Executors_newFixedThreadPool_ITF(int32_t n, McjObj* tf) {
+    if (n <= 0) mcj_throw_iae("nThreads <= 0");
+    mcj_check_null(tf);
+    McjGcKeep _ktf(tf);
+    auto* ex = mcj_alloc<McjExecutorObj>(&MCJ_CLS_java_util_concurrent_ExecutorService, n);
+    ex->impl->thread_factory = tf;
+    return ex;
+}
+McjObj* rt_Executors_newSingleThreadExecutor_TF(McjObj* tf) {
+    return rt_Executors_newFixedThreadPool_ITF(1, tf);
+}
+McjObj* rt_Executors_newCachedThreadPool_TF(McjObj* tf) {
+    return rt_Executors_newFixedThreadPool_ITF(32, tf);
+}
+
+namespace {
+struct McjDefaultThreadFactoryObj;
+static McjSlot default_tf_new_thread_tramp(McjObj* self, const McjSlot* args, int32_t nargs);
+static const McjClassInfo* const kDefaultTfIfaces[] = { &MCJ_CLS_java_util_concurrent_ThreadFactory };
+static const McjMethodInfo kDefaultTfMethods[1] = {
+    {"newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;", MCJ_ACC_PUBLIC, default_tf_new_thread_tramp},
+};
+static const McjClassInfo kDefaultThreadFactoryCls = {
+    MCJ_CID_DEFAULT_THREAD_FACTORY,
+    "java/util/concurrent/Executors$DefaultThreadFactory",
+    "java.util.concurrent.Executors$DefaultThreadFactory",
+    MCJ_ACC_FINAL,
+    &MCJ_CLS_java_lang_Object,
+    kDefaultTfIfaces, 1,
+    nullptr, nullptr, 0, MCJ_PRIM_REF,
+    sizeof(McjObj),
+    nullptr, nullptr,
+    nullptr, 0,
+    kDefaultTfMethods, 1,
+    nullptr, nullptr,
+};
+struct McjDefaultThreadFactoryObj : McjObj {
+    int32_t pool_num = 1;
+    std::atomic<int32_t> thread_num{1};
+    explicit McjDefaultThreadFactoryObj(int32_t pn) : McjObj(&kDefaultThreadFactoryCls), pool_num(pn) {}
+};
+static McjSlot default_tf_new_thread_tramp(McjObj* self, const McjSlot* args, int32_t nargs) {
+    auto* tf = static_cast<McjDefaultThreadFactoryObj*>(mcj_check_null(self));
+    McjObj* runnable = (nargs >= 1 && args) ? args[0].r : nullptr;
+    McjGcKeep _ktf(tf);
+    McjGcKeep _kr(runnable);
+    int32_t tid = tf->thread_num.fetch_add(1, std::memory_order_relaxed);
+    std::string nm = "pool-" + std::to_string(tf->pool_num) + "-thread-" + std::to_string(tid);
+    McjObj* name_obj = mcj_str_from_utf8(nm);
+    McjGcKeep _kn(name_obj);
+    McjObj* th = mcj_new_Thread();
+    McjGcKeep _kth(th);
+    rt_Thread_init_RS(th, runnable, name_obj);
+    McjSlot out{};
+    out.r = th;
+    return out;
+}
+struct McjRunnableCallableObj : McjObj {
+    McjObj* task = nullptr;
+    McjObj* result = nullptr;
+    McjRunnableCallableObj(McjObj* t, McjObj* r)
+        : McjObj(&MCJ_CLS_java_util_concurrent_Callable), task(t), result(r) {}
+    McjObj* j_get() override {
+        McjGcKeep _kt(task);
+        McjGcKeep _kr(result);
+        if (task) task->j_run();
+        return result;
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        if (task) v.visit(task);
+        if (result) v.visit(result);
+    }
+};
+struct McjUnconfigurableExecutorObj : McjExecutorObj {
+    McjExecutorObj* delegate = nullptr;
+    explicit McjUnconfigurableExecutorObj(McjExecutorObj* d)
+        : McjExecutorObj(&MCJ_CLS_java_util_concurrent_ExecutorService, d ? d->impl : nullptr),
+          delegate(d) {}
+    ~McjUnconfigurableExecutorObj() override { impl = nullptr; } // delegate owns impl
+    void mcj_trace(McjGcVisitor& v) override {
+        if (delegate) v.visit(delegate);
+    }
+};
+} // namespace
+
+McjObj* rt_Executors_defaultThreadFactory() {
+    static std::atomic<int32_t> g_pool_num{1};
+    return mcj_alloc<McjDefaultThreadFactoryObj>(g_pool_num.fetch_add(1, std::memory_order_relaxed));
+}
+McjObj* rt_Executors_callable_RO(McjObj* task, McjObj* result) {
+    mcj_check_null(task);
+    McjGcKeep _kt(task);
+    McjGcKeep _kr(result);
+    return mcj_alloc<McjRunnableCallableObj>(task, result);
+}
+McjObj* rt_Executors_unconfigurableExecutorService(McjObj* exec) {
+    mcj_check_null(exec);
+    auto* ex = dynamic_cast<McjExecutorObj*>(exec);
+    if (!ex || !ex->impl) {
+        mcj_throw_uoe("Executors.unconfigurableExecutorService requires a built-in ExecutorService");
+    }
+    McjGcKeep _ke(ex);
+    return mcj_alloc<McjUnconfigurableExecutorObj>(ex);
+}
+McjObj* rt_Callable_call(McjObj* self) {
+    return invoke_callable(self);
+}
+McjObj* rt_ThreadFactory_newThread(McjObj* self, McjObj* runnable) {
+    return invoke_thread_factory(self, runnable);
 }
 
 void rt_ExecutorService_execute(McjObj* self, McjObj* runnable) {
@@ -2454,6 +2581,221 @@ int32_t rt_TPE_getPoolSize(McjObj* self) {
     auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
     std::lock_guard<std::mutex> lk(ex->impl->mu);
     return ex->impl->active_workers;
+}
+int32_t rt_TPE_getActiveCount(McjObj* self) {
+    auto* ex = static_cast<McjExecutorObj*>(mcj_check_null(self));
+    return ex->impl ? ex->impl->running_tasks.load(std::memory_order_acquire) : 0;
+}
+
+namespace {
+struct McjFieldUpdaterObj : McjObj {
+    const McjClassInfo* tclass = nullptr;
+    const McjClassInfo* vclass = nullptr;
+    size_t offset = 0;
+    McjFieldUpdaterObj(const McjClassInfo* k, const McjClassInfo* tc, const McjClassInfo* vc, size_t off)
+        : McjObj(k), tclass(tc), vclass(vc), offset(off) {}
+};
+
+[[noreturn]] void throw_updater_cce(const McjClassInfo* from, const McjClassInfo* to) {
+    if (!from || !to) {
+        mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_lang_ClassCastException, nullptr, nullptr));
+    }
+    mcj_throw_class_cast(from, to);
+}
+
+const McjFieldInfo* resolve_updater_field(McjObj* tclass_obj, McjObj* fname_obj, const McjClassInfo*& tci_out) {
+    mcj_check_null(tclass_obj);
+    mcj_check_null(fname_obj);
+    const McjClassInfo* tci = static_cast<McjClass*>(tclass_obj)->target;
+    if (!tci || (tci->flags & MCJ_CLS_PRIMITIVE)) {
+        mcj_throw_iae("Must be a reference class");
+    }
+    std::string fn = static_cast<McjString*>(fname_obj)->to_utf8();
+    const McjFieldInfo* found = nullptr;
+    for (uint32_t i = 0; i < tci->field_count; ++i) {
+        if (tci->fields[i].name && fn == tci->fields[i].name) {
+            found = &tci->fields[i];
+            break;
+        }
+    }
+    if (!found) {
+        mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_lang_RuntimeException,
+                                          mcj_str_from_utf8("No such field: " + fn), nullptr));
+    }
+    if (found->flags & MCJ_ACC_STATIC) mcj_throw_iae("Must not be static");
+    if (!(found->flags & MCJ_ACC_VOLATILE)) mcj_throw_iae("Must be volatile type");
+    if (found->offset == 0) mcj_throw_iae("Field offset unavailable");
+    tci_out = tci;
+    return found;
+}
+
+inline uint8_t* updater_ptr(McjObj* self, McjObj* obj, McjFieldUpdaterObj*& u_out) {
+    auto* u = static_cast<McjFieldUpdaterObj*>(mcj_check_null(self));
+    if (!obj || !u->tclass || !mcj_is_assignable_from(u->tclass, obj->klass)) {
+        throw_updater_cce(obj ? obj->klass : nullptr, u->tclass);
+    }
+    u_out = u;
+    return reinterpret_cast<uint8_t*>(obj) + u->offset;
+}
+} // namespace
+
+McjObj* rt_AIFU_newUpdater(McjObj* tclass, McjObj* field_name) {
+    const McjClassInfo* tci = nullptr;
+    const McjFieldInfo* f = resolve_updater_field(tclass, field_name, tci);
+    if (!f->desc || std::strcmp(f->desc, "I") != 0) mcj_throw_iae("Must be integer type");
+    return mcj_alloc<McjFieldUpdaterObj>(&MCJ_CLS_java_util_concurrent_atomic_AtomicIntegerFieldUpdater,
+                                         tci, nullptr, f->offset);
+}
+int32_t rt_AIFU_get(McjObj* self, McjObj* obj) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint32_t*>(updater_ptr(self, obj, u));
+    return static_cast<int32_t>(__atomic_load_n(p, __ATOMIC_SEQ_CST));
+}
+void rt_AIFU_set(McjObj* self, McjObj* obj, int32_t new_val) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint32_t*>(updater_ptr(self, obj, u));
+    __atomic_store_n(p, static_cast<uint32_t>(new_val), __ATOMIC_SEQ_CST);
+}
+void rt_AIFU_lazySet(McjObj* self, McjObj* obj, int32_t new_val) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint32_t*>(updater_ptr(self, obj, u));
+    __atomic_store_n(p, static_cast<uint32_t>(new_val), __ATOMIC_RELEASE);
+}
+int32_t rt_AIFU_getAndSet(McjObj* self, McjObj* obj, int32_t new_val) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint32_t*>(updater_ptr(self, obj, u));
+    return static_cast<int32_t>(__atomic_exchange_n(p, static_cast<uint32_t>(new_val), __ATOMIC_SEQ_CST));
+}
+int32_t rt_AIFU_compareAndSet(McjObj* self, McjObj* obj, int32_t expect, int32_t update) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint32_t*>(updater_ptr(self, obj, u));
+    uint32_t exp = static_cast<uint32_t>(expect);
+    return __atomic_compare_exchange_n(p, &exp, static_cast<uint32_t>(update), false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+}
+int32_t rt_AIFU_getAndAdd(McjObj* self, McjObj* obj, int32_t delta) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint32_t*>(updater_ptr(self, obj, u));
+    return static_cast<int32_t>(__atomic_fetch_add(p, static_cast<uint32_t>(delta), __ATOMIC_SEQ_CST));
+}
+int32_t rt_AIFU_addAndGet(McjObj* self, McjObj* obj, int32_t delta) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint32_t*>(updater_ptr(self, obj, u));
+    return static_cast<int32_t>(__atomic_add_fetch(p, static_cast<uint32_t>(delta), __ATOMIC_SEQ_CST));
+}
+int32_t rt_AIFU_getAndIncrement(McjObj* self, McjObj* obj) { return rt_AIFU_getAndAdd(self, obj, 1); }
+int32_t rt_AIFU_getAndDecrement(McjObj* self, McjObj* obj) { return rt_AIFU_getAndAdd(self, obj, -1); }
+int32_t rt_AIFU_incrementAndGet(McjObj* self, McjObj* obj) { return rt_AIFU_addAndGet(self, obj, 1); }
+int32_t rt_AIFU_decrementAndGet(McjObj* self, McjObj* obj) { return rt_AIFU_addAndGet(self, obj, -1); }
+
+McjObj* rt_ALFU_newUpdater(McjObj* tclass, McjObj* field_name) {
+    const McjClassInfo* tci = nullptr;
+    const McjFieldInfo* f = resolve_updater_field(tclass, field_name, tci);
+    if (!f->desc || std::strcmp(f->desc, "J") != 0) mcj_throw_iae("Must be long type");
+    return mcj_alloc<McjFieldUpdaterObj>(&MCJ_CLS_java_util_concurrent_atomic_AtomicLongFieldUpdater,
+                                         tci, nullptr, f->offset);
+}
+int64_t rt_ALFU_get(McjObj* self, McjObj* obj) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint64_t*>(updater_ptr(self, obj, u));
+    return static_cast<int64_t>(__atomic_load_n(p, __ATOMIC_SEQ_CST));
+}
+void rt_ALFU_set(McjObj* self, McjObj* obj, int64_t new_val) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint64_t*>(updater_ptr(self, obj, u));
+    __atomic_store_n(p, static_cast<uint64_t>(new_val), __ATOMIC_SEQ_CST);
+}
+void rt_ALFU_lazySet(McjObj* self, McjObj* obj, int64_t new_val) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint64_t*>(updater_ptr(self, obj, u));
+    __atomic_store_n(p, static_cast<uint64_t>(new_val), __ATOMIC_RELEASE);
+}
+int64_t rt_ALFU_getAndSet(McjObj* self, McjObj* obj, int64_t new_val) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint64_t*>(updater_ptr(self, obj, u));
+    return static_cast<int64_t>(__atomic_exchange_n(p, static_cast<uint64_t>(new_val), __ATOMIC_SEQ_CST));
+}
+int32_t rt_ALFU_compareAndSet(McjObj* self, McjObj* obj, int64_t expect, int64_t update) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint64_t*>(updater_ptr(self, obj, u));
+    uint64_t exp = static_cast<uint64_t>(expect);
+    return __atomic_compare_exchange_n(p, &exp, static_cast<uint64_t>(update), false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+}
+int64_t rt_ALFU_getAndAdd(McjObj* self, McjObj* obj, int64_t delta) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint64_t*>(updater_ptr(self, obj, u));
+    return static_cast<int64_t>(__atomic_fetch_add(p, static_cast<uint64_t>(delta), __ATOMIC_SEQ_CST));
+}
+int64_t rt_ALFU_addAndGet(McjObj* self, McjObj* obj, int64_t delta) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<uint64_t*>(updater_ptr(self, obj, u));
+    return static_cast<int64_t>(__atomic_add_fetch(p, static_cast<uint64_t>(delta), __ATOMIC_SEQ_CST));
+}
+int64_t rt_ALFU_getAndIncrement(McjObj* self, McjObj* obj) { return rt_ALFU_getAndAdd(self, obj, 1); }
+int64_t rt_ALFU_getAndDecrement(McjObj* self, McjObj* obj) { return rt_ALFU_getAndAdd(self, obj, -1); }
+int64_t rt_ALFU_incrementAndGet(McjObj* self, McjObj* obj) { return rt_ALFU_addAndGet(self, obj, 1); }
+int64_t rt_ALFU_decrementAndGet(McjObj* self, McjObj* obj) { return rt_ALFU_addAndGet(self, obj, -1); }
+
+McjObj* rt_ARFU_newUpdater(McjObj* tclass, McjObj* vclass, McjObj* field_name) {
+    mcj_check_null(vclass);
+    const McjClassInfo* vci = static_cast<McjClass*>(vclass)->target;
+    if (!vci || (vci->flags & MCJ_CLS_PRIMITIVE)) {
+        throw_updater_cce(vci, &MCJ_CLS_java_lang_Object);
+    }
+    const McjClassInfo* tci = nullptr;
+    const McjFieldInfo* f = resolve_updater_field(tclass, field_name, tci);
+    if (!f->desc || (f->desc[0] != 'L' && f->desc[0] != '[')) {
+        mcj_throw_iae("Must be reference type");
+    }
+    std::string_view dv(f->desc);
+    if (dv.front() == 'L' && dv.size() >= 2 && dv.back() == ';') {
+        dv = dv.substr(1, dv.size() - 2);
+    }
+    if (!vci->name || dv != vci->name) {
+        throw_updater_cce(vci, nullptr);
+    }
+    return mcj_alloc<McjFieldUpdaterObj>(&MCJ_CLS_java_util_concurrent_atomic_AtomicReferenceFieldUpdater,
+                                         tci, vci, f->offset);
+}
+McjObj* rt_ARFU_get(McjObj* self, McjObj* obj) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<McjObj**>(updater_ptr(self, obj, u));
+    return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+}
+void rt_ARFU_set(McjObj* self, McjObj* obj, McjObj* new_val) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<McjObj**>(updater_ptr(self, obj, u));
+    if (new_val && u->vclass && !mcj_is_assignable_from(u->vclass, new_val->klass)) {
+        throw_updater_cce(new_val->klass, u->vclass);
+    }
+    __atomic_store_n(p, new_val, __ATOMIC_SEQ_CST);
+}
+void rt_ARFU_lazySet(McjObj* self, McjObj* obj, McjObj* new_val) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<McjObj**>(updater_ptr(self, obj, u));
+    if (new_val && u->vclass && !mcj_is_assignable_from(u->vclass, new_val->klass)) {
+        throw_updater_cce(new_val->klass, u->vclass);
+    }
+    __atomic_store_n(p, new_val, __ATOMIC_RELEASE);
+}
+McjObj* rt_ARFU_getAndSet(McjObj* self, McjObj* obj, McjObj* new_val) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<McjObj**>(updater_ptr(self, obj, u));
+    if (new_val && u->vclass && !mcj_is_assignable_from(u->vclass, new_val->klass)) {
+        throw_updater_cce(new_val->klass, u->vclass);
+    }
+    return __atomic_exchange_n(p, new_val, __ATOMIC_SEQ_CST);
+}
+int32_t rt_ARFU_compareAndSet(McjObj* self, McjObj* obj, McjObj* expect, McjObj* update) {
+    McjFieldUpdaterObj* u = nullptr;
+    auto* p = reinterpret_cast<McjObj**>(updater_ptr(self, obj, u));
+    if (update && u->vclass && !mcj_is_assignable_from(u->vclass, update->klass)) {
+        throw_updater_cce(update->klass, u->vclass);
+    }
+    McjObj* exp = expect;
+    return __atomic_compare_exchange_n(p, &exp, update, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
 }
 void rt_TPE_beforeExecute(McjObj* self, McjObj* /*thread*/, McjObj* /*runnable*/) {
     mcj_check_null(self);

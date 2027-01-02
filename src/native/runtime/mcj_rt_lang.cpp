@@ -2509,6 +2509,41 @@ McjObj* rt_SB_insert_I_C_arr(McjObj* self, int32_t off, McjObj* arr) {
     for (int32_t i = 0; i < a->length; ++i) u[static_cast<size_t>(i)] = static_cast<char16_t>(a->elems[static_cast<size_t>(i)]);
     return sb_insert_u16(self, off, u);
 }
+McjObj* rt_SB_insert_I_C_arr_II(McjObj* self, int32_t index, McjObj* arr, int32_t off, int32_t len) {
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    auto* a = static_cast<McjCharArray*>(mcj_check_null(arr));
+    if (index < 0 || static_cast<size_t>(index) > sb->buf.size()) {
+        mcj_throw_sioobe(index, static_cast<int32_t>(sb->buf.size()));
+    }
+    if (off < 0 || len < 0 || off > a->length - len) {
+        mcj_throw_sioobe(off < 0 ? off : len, a->length);
+    }
+    std::u16string u(static_cast<size_t>(len), u'\0');
+    for (int32_t i = 0; i < len; ++i) {
+        u[static_cast<size_t>(i)] = static_cast<char16_t>(a->elems[static_cast<size_t>(off + i)]);
+    }
+    sb->buf.insert(static_cast<size_t>(index), u);
+    sync_sb_dtor(sb);
+    return sb;
+}
+McjObj* rt_SB_insert_I_CS_II(McjObj* self, int32_t dst_off, McjObj* cs, int32_t start, int32_t end) {
+    auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    if (dst_off < 0 || static_cast<size_t>(dst_off) > sb->buf.size()) {
+        mcj_throw_ioobe();
+    }
+    McjGcKeep _ksb(sb);
+    std::u16string u = !cs ? std::u16string(u"null") : ((cs == self) ? sb->buf : obj_to_u16(cs));
+    int32_t n = static_cast<int32_t>(u.size());
+    if (start < 0 || end < 0 || start > end || end > n) {
+        mcj_throw_ioobe();
+    }
+    if (static_cast<size_t>(dst_off) > sb->buf.size()) {
+        mcj_throw_ioobe();
+    }
+    sb->buf.insert(static_cast<size_t>(dst_off), u, static_cast<size_t>(start), static_cast<size_t>(end - start));
+    sync_sb_dtor(sb);
+    return sb;
+}
 int32_t rt_SB_indexOf_S(McjObj* self, McjObj* s) { return rt_SB_indexOf_SI(self, s, 0); }
 int32_t rt_SB_indexOf_SI(McjObj* self, McjObj* s, int32_t from) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
@@ -2571,6 +2606,7 @@ McjObj* rt_CharSequence_toString(McjObj* self) { return mcj_check_null(self)->j_
 // ===========================================================================
 // 4. Primitives, Boxing, Number & Character
 // ===========================================================================
+void rt_Number_init(McjObj* self) { mcj_check_null(self); }
 int32_t rt_Number_intValue(McjObj* self) { return static_cast<McjNumber*>(mcj_check_null(self))->num_int_value(); }
 int64_t rt_Number_longValue(McjObj* self) { return static_cast<McjNumber*>(mcj_check_null(self))->num_long_value(); }
 float rt_Number_floatValue(McjObj* self) { return static_cast<McjNumber*>(mcj_check_null(self))->num_float_value(); }
