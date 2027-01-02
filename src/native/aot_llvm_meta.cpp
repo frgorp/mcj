@@ -784,7 +784,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             bool guard_sam = ctx.opts.unwind_frames && !ctx.open_world &&
                              ctx.is_split_vdisp_lambda(li, bridge_idx);
 
-            em.body() << "define " << (!ctx.open_world ? "hidden " : "")
+            em.body() << "define " << (!ctx.open_world && !em.is_windows() ? "hidden " : "")
                       << llvm_type_for_desc(call_ret) << " @" << fn
                       << (ctx.opts.ir_meta ? "(ptr nonnull %self" : "(ptr %self");
             for (size_t i = 0; i < call_params.size(); ++i) {
@@ -1289,7 +1289,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         const bool split_vd = ctx.is_split_vdisp(vi);
         if (split_vd) ctx.stats.unwind_split_vdisps.fetch_add(1, std::memory_order_relaxed);
         // Dispatchers are implementation-local wrappers and never exported.
-        em.body() << "define hidden " << rty << " @" << vd_sym << "(ptr %self";
+        em.body() << "define " << (!em.is_windows() ? "hidden " : "") << rty << " @" << vd_sym << "(ptr %self";
         for (size_t i = 0; i < params.size(); ++i) {
             em.body() << ", " << llvm_type_for_desc(params[i]) << " %a" << i;
         }
@@ -1622,7 +1622,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     const auto& bits = ctx.subtype_bits();
     if (!bits.empty()) {
         em.mark_defined_global("mcj_subtypes");
-        em.body() << "@mcj_subtypes = hidden constant [" << bits.size() << " x i8] "
+        em.body() << "@mcj_subtypes = " << (!em.is_windows() ? "hidden " : "") << "constant [" << bits.size() << " x i8] "
                   << llvm_escape_bytes(bits.data(), bits.size()) << ", align 64\n";
     }
     if (emit_per_class_meta) {
@@ -1994,7 +1994,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         em.decl_fn("mcjc_rt_shutdown", "void", "");
         em.decl_fn("mcjc_print_uncaught_exception", "void", "ptr");
         em.decl_fn("mcjc_mcjobj_ptr_typeinfo", "ptr", ""); // anchor @_ZTIP6McjObj in libmcj_rt.a
-        em.decl_fn("__gxx_personality_v0", "i32", "", true);
+        em.decl_fn(em.personality_sym(), "i32", "", true);
         em.decl_global("_ZTIP6McjObj", "ptr", true);
         em.decl_fn("llvm.eh.typeid.for", "i32", "ptr", false, false, true);
         em.decl_fn("__cxa_begin_catch", "ptr", "ptr", false, false, true);
@@ -2008,7 +2008,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         if (emit_exe_main) {
             em.mark_defined_fn("main");
             em.decl_fn("mcjc_make_main_args", "ptr", "i32, ptr");
-            em.body() << "define i32 @main(i32 %argc, ptr %argv) uwtable personality ptr @__gxx_personality_v0 {\nentry:\n"
+            em.body() << "define i32 @main(i32 %argc, ptr %argv) uwtable personality ptr @" << em.personality_sym() << " {\nentry:\n"
                       << "  %ti = call ptr @mcjc_mcjobj_ptr_typeinfo()\n"
                       << "  call void @mcjc_rt_init(i32 %argc, ptr %argv)\n"
                       << "  call void @mcj_program_init()\n"
@@ -2043,7 +2043,8 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
             em.decl_fn("mcjc_new_obj_array", "ptr", "ptr, i32");
             std::string arg0 = em.intern_cstr("mcj_aot");
             em.add_module_global("@.empty_argv = private unnamed_addr constant [1 x ptr] [ptr " + arg0 + "], align 8");
-            em.body() << "define dso_local i32 @mcj_aot_main() uwtable personality ptr @__gxx_personality_v0 {\nentry:\n"
+            em.body() << "define dso_local " << (em.is_windows() ? "dllexport " : "")
+                      << "i32 @mcj_aot_main() uwtable personality ptr @" << em.personality_sym() << " {\nentry:\n"
                       << "  %ti = call ptr @mcjc_mcjobj_ptr_typeinfo()\n"
                       << "  call void @mcjc_rt_init(i32 1, ptr @.empty_argv)\n"
                       << "  call void @mcj_program_init()\n"

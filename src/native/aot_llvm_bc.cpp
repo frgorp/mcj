@@ -873,6 +873,9 @@ void LlvmTuEmitter::emit_stack_check() {
 std::string LlvmTuEmitter::finish() const {
     std::ostringstream out;
     out << "; mcj AOT LLVM IR (opaque pointers)\n";
+    if (is_windows()) {
+        out << "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n";
+    }
     if (!triple_.empty()) {
         out << "target triple = \"" << triple_ << "\"\n";
     }
@@ -2540,7 +2543,7 @@ bool emit_llvm_condy_ldc(LlvmTuEmitter& em, const AotContext& ctx, const ParsedC
 }
 
 // Java uses i32 for all narrow primitives. JNI uses the C ABI, including
-// narrow integer extension attributes on x86-64 (but not AAPCS64).
+// narrow integer extension attributes on SysV x86-64 (not AAPCS64 or Win64).
 struct JniType {
     std::string ty;
     const char* ext = "";
@@ -2551,7 +2554,7 @@ JniType jni_type(const LlvmTuEmitter& em, const std::string& desc) {
     if (desc == "Z" || desc == "C" || desc == "B" || desc == "S") {
         bool sign = desc == "B" || desc == "S";
         return {desc == "Z" || desc == "B" ? "i8" : "i16", sign ? "sext" : "zext",
-                em.is_x86_64() ? (sign ? "signext " : "zeroext ") : ""};
+                (em.is_x86_64() && !em.is_windows()) ? (sign ? "signext " : "zeroext ") : ""};
     }
     return {llvm_type_for_desc(desc)};
 }
@@ -3583,7 +3586,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     // Even cleaner: write function header + entry allocas placeholder? No: buffer body into a local stringstream by swapping?
     // Since LlvmTuEmitter::body() returns std::ostringstream&, let's capture the body instructions cleanly via a swap!
     std::ostringstream fn_hdr;
-    fn_hdr << "define " << (unwind ? "hidden " : "") << ret_ty << " @" << fn_sym << "(";
+    fn_hdr << "define " << (unwind && !em.is_windows() ? "hidden " : "") << ret_ty << " @" << fn_sym << "(";
     {
         bool first = true;
         if (!is_static) {
@@ -3605,8 +3608,8 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         fn_hdr << " nounwind";
     }
     if (need_personality) {
-        em.decl_fn("__gxx_personality_v0", "i32", "", /*is_vararg=*/true);
-        fn_hdr << " personality ptr @__gxx_personality_v0";
+        em.decl_fn(em.personality_sym(), "i32", "", /*is_vararg=*/true);
+        fn_hdr << " personality ptr @" << em.personality_sym();
     }
     fn_hdr << " {\nentry:\n";
 

@@ -50,8 +50,9 @@ void print_usage() {
         "  --dex <out.dex>            Emit Android classes.dex directly (skips d8!)\n"
         "  --dex-only <out.dex>       Emit only classes.dex (do not write .class files)\n"
         "  --native <out>             AOT-compile to native ELF binary (or .so with --shared)\n"
-        "  --target <arch>            AOT target: host (default) or android-arm64 (NDK)\n"
-        "  --shared                   AOT-compile as shared library (.so) instead of executable\n"
+        "  --target <arch>            AOT target: host (default), android-arm64 (NDK), or windows-x86_64\n"
+        "  --subsystem <kind>         Windows AOT subsystem: console (default) or windows\n"
+        "  --shared                   AOT-compile as shared library (.so, or .dll on windows-x86_64)\n"
         "  --open-world, --allow-plugins  mcj aot: trusted Linux plugin host (retains all classes)\n"
         "  --seal-plugins <jar>       Seal declared service providers, not the whole JAR (repeatable)\n"
         "  --bake-plugins             Force-retain secondary positional JARs for URLClassLoader lookups\n"
@@ -291,6 +292,57 @@ bool validate_gc_mode(const std::string& mode, const char* prefix) {
     return false;
 }
 
+bool validate_aot_target(const std::string& target, const char* prefix) {
+    if (target == "host" || target == "android-arm64" || target == "windows-x86_64") return true;
+    std::cerr << prefix << ": invalid --target '" << target
+              << "' (expected 'host', 'android-arm64', or 'windows-x86_64')\n";
+    return false;
+}
+
+bool validate_aot_subsystem(const std::string& subsystem, const char* prefix) {
+    if (subsystem == "console" || subsystem == "windows") return true;
+    std::cerr << prefix << ": invalid --subsystem '" << subsystem
+              << "' (expected 'console' or 'windows')\n";
+    return false;
+}
+
+bool try_parse_aot_target_flag(const std::vector<std::string>& args, size_t& i,
+                               const char* prefix, mcj::AotOptions& opts, bool& ok_out) {
+    const std::string& a = args[i];
+    ok_out = true;
+    if (a == "--target") {
+        if (i + 1 >= args.size()) {
+            std::cerr << prefix << ": --target requires a value ('host', 'android-arm64', or 'windows-x86_64')\n";
+            ok_out = false;
+            return true;
+        }
+        opts.target = args[++i];
+        ok_out = validate_aot_target(opts.target, prefix);
+        return true;
+    }
+    if (mcj::starts_with(a, "--target=")) {
+        opts.target = a.substr(9);
+        ok_out = validate_aot_target(opts.target, prefix);
+        return true;
+    }
+    if (a == "--subsystem") {
+        if (i + 1 >= args.size()) {
+            std::cerr << prefix << ": --subsystem requires a value ('console' or 'windows')\n";
+            ok_out = false;
+            return true;
+        }
+        opts.subsystem = args[++i];
+        ok_out = validate_aot_subsystem(opts.subsystem, prefix);
+        return true;
+    }
+    if (mcj::starts_with(a, "--subsystem=")) {
+        opts.subsystem = a.substr(12);
+        ok_out = validate_aot_subsystem(opts.subsystem, prefix);
+        return true;
+    }
+    return false;
+}
+
 // Resolve after the entire command line: --target may come after --aot-opt=all.
 // A return value means exit before loading or compiling any inputs.
 std::optional<int> resolve_aot_opts(const char* prefix, const std::vector<std::string_view>& specs,
@@ -512,9 +564,12 @@ int run_aot_subcommand(int argc, char** argv) {
             if (!flag_ok) return 1;
             continue;
         }
+        if (try_parse_aot_target_flag(args, i, "mcj aot", opts, flag_ok)) {
+            if (!flag_ok) return 2;
+            continue;
+        }
         if ((a == "-o" || a == "--output") && i + 1 < args.size()) opts.output_path = args[++i];
         else if (a == "--main" && i + 1 < args.size()) opts.main_class = args[++i];
-        else if (a == "--target" && i + 1 < args.size()) opts.target = args[++i];
         else if (a == "--shared") opts.shared_lib = true;
         else if (a == "--seal-plugins") {
             std::error_code ec;
@@ -582,7 +637,13 @@ int run_aot_subcommand(int argc, char** argv) {
         return 1;
     }
     if (opts.output_path.empty()) {
-        opts.output_path = opts.emit_llvm_only ? "a.out.ll" : (opts.shared_lib ? "libmcj_app.so" : "a.out");
+        if (opts.emit_llvm_only) {
+            opts.output_path = "a.out.ll";
+        } else if (opts.target == "windows-x86_64") {
+            opts.output_path = opts.shared_lib ? "mcj_app.dll" : "a.exe";
+        } else {
+            opts.output_path = opts.shared_lib ? "libmcj_app.so" : "a.out";
+        }
     }
 
     const bool plugin = !opts.plugin_hosts.empty();
@@ -1126,7 +1187,9 @@ int main(int argc, char** argv) {
         else if (a == "--dex" && i + 1 < args.size()) { dex_out = args[++i]; }
         else if (a == "--dex-only" && i + 1 < args.size()) { dex_out = args[++i]; write_classes = false; }
         else if (a == "--native" && i + 1 < args.size()) { native_out = args[++i]; }
-        else if (a == "--target" && i + 1 < args.size()) { aot_opts.target = args[++i]; }
+        else if (bool tgt_ok = true; try_parse_aot_target_flag(args, i, "mcj", aot_opts, tgt_ok)) {
+            if (!tgt_ok) return 2;
+        }
         else if (a == "--shared") { aot_opts.shared_lib = true; }
         else if (a == "--main" && i + 1 < args.size()) { aot_opts.main_class = args[++i]; }
         else if (a == "--keep" && i + 1 < args.size()) { aot_keep_patterns.push_back(args[++i]); }

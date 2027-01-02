@@ -172,7 +172,8 @@ inline bool parse_aot_opt_spec(std::string_view spec, bool host, AotOptFlags& fl
 struct AotOptions {
     std::string output_path;         // output binary or .so path
     std::string main_class;          // optional explicit main class (internal or dot name); overrides MANIFEST.MF
-    std::string target = "host";     // "host" (native Linux x86_64) or "android-arm64" (Android NDK aarch64)
+    std::string target = "host";     // "host" (native Linux x86_64), "android-arm64" (NDK), or "windows-x86_64"
+    std::string subsystem = "console"; // Windows PE subsystem: "console" or "windows"
     std::string gc_mode = "stw";     // "stw" (-DMCJ_GC_MODE=1) or "none" (-DMCJ_GC_MODE=0)
     bool allow_plugins = false;       // trusted, open-world host executable
     std::string host_manifest;        // host ABI output

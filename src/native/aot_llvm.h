@@ -149,9 +149,13 @@ public:
                fn_decls_.count("mcjc_jni_load_library");
     }
     bool is_x86_64() const { return triple_.starts_with("x86_64"); }
+    bool is_windows() const { return triple_.find("windows") != std::string::npos; }
+    const char* personality_sym() const {
+        return is_windows() ? "__gxx_personality_seh0" : "__gxx_personality_v0";
+    }
     bool supports_inline_stack_check() const {
         return (triple_.starts_with("x86_64") || triple_.starts_with("aarch64")) &&
-               triple_.find("android") == std::string::npos;
+               triple_.find("android") == std::string::npos && !is_windows();
     }
 
     // Emit an entry stack-overflow guard (inline TLS compare + preserve_mostcc slow

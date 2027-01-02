@@ -35,6 +35,14 @@ std::string shell_arg(std::string_view value) {
     return result + "'";
 }
 
+std::string shell_arg_if_needed(std::string_view value) {
+    if (!value.empty() && value.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-+:=@,") == std::string_view::npos) {
+        return std::string(value);
+    }
+    return shell_arg(value);
+}
+
 bool run_shell_cmd(const std::string& cmd, std::string& out_log) {
     FILE* p = popen(("( " + cmd + " ) 2>&1").c_str(), "r");
     if (!p) {
@@ -98,9 +106,270 @@ bool verify_file_sha256(const fs::path& file_path, const std::string& expected_h
     return true;
 }
 
+bool is_exec_file(const fs::path& p) {
+    return ::access(p.c_str(), X_OK) == 0;
+}
+
+std::string find_in_path(const char* name) {
+    if (const char* path_env = std::getenv("PATH")) {
+        std::string p(path_env);
+        size_t start = 0;
+        while (start <= p.size()) {
+            size_t colon = p.find(':', start);
+            std::string dir = (colon == std::string::npos) ? p.substr(start) : p.substr(start, colon - start);
+            if (!dir.empty()) {
+                fs::path cand = fs::path(dir) / name;
+                if (is_exec_file(cand)) return cand.string();
+            }
+            if (colon == std::string::npos) break;
+            start = colon + 1;
+        }
+    }
+    return "";
+}
+
+std::string find_ranlib_tool(const std::string& clang_bin, const std::string& mingw_bin_dir) {
+    fs::path clang_dir = fs::path(clang_bin).parent_path();
+    if (is_exec_file(clang_dir / "llvm-ranlib")) return (clang_dir / "llvm-ranlib").string();
+    if (!mingw_bin_dir.empty() && is_exec_file(fs::path(mingw_bin_dir) / "ranlib")) {
+        return (fs::path(mingw_bin_dir) / "ranlib").string();
+    }
+    if (std::string p = find_in_path("llvm-ranlib"); !p.empty()) return p;
+    if (std::string p = find_in_path("ranlib"); !p.empty()) return p;
+    return "ranlib";
+}
+
+struct MingwSysroot {
+    std::string sysroot;     // directory passed to --sysroot=
+    std::string bin_dir;     // optional bin dir passed to -B (for cross ld)
+    std::string prefix_dir;  // directory containing include/ and lib/ (for checking sysroot zlib)
+};
+
+bool probe_mingw_candidate(fs::path cand, MingwSysroot& out) {
+    std::error_code ec;
+    cand = cand.lexically_normal();
+    if (!cand.empty() && cand.filename().empty() && cand.has_parent_path()) {
+        cand = cand.parent_path();
+    }
+    fs::path triple_dir = cand / "x86_64-w64-mingw32";
+    if (fs::is_regular_file(triple_dir / "include/windows.h", ec)) {
+        out.sysroot = cand.string();
+        out.prefix_dir = triple_dir.string();
+        if (fs::is_directory(triple_dir / "bin", ec)) {
+            out.bin_dir = (triple_dir / "bin").string();
+        } else if (is_exec_file(cand / "bin/x86_64-w64-mingw32-ld")) {
+            out.bin_dir = (cand / "bin").string();
+        }
+        return true;
+    }
+    if (fs::is_regular_file(cand / "include/windows.h", ec)) {
+        out.prefix_dir = cand.string();
+        if (cand.filename() == "x86_64-w64-mingw32" && cand.has_parent_path()) {
+            out.sysroot = cand.parent_path().string();
+            if (fs::is_directory(cand / "bin", ec)) out.bin_dir = (cand / "bin").string();
+        } else {
+            out.sysroot = cand.string();
+            if (fs::is_directory(triple_dir / "bin", ec)) {
+                out.bin_dir = (triple_dir / "bin").string();
+            } else if (fs::is_directory(cand / "bin", ec)) {
+                out.bin_dir = (cand / "bin").string();
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool detect_mingw_sysroot(MingwSysroot& out, std::string& err_out) {
+    if (const char* env = std::getenv("MCJ_MINGW_SYSROOT"); env && *env) {
+        if (probe_mingw_candidate(env, out)) return true;
+        err_out = std::string("MCJ_MINGW_SYSROOT='") + env +
+                  "' is missing x86_64-w64-mingw32/include/windows.h (or include/windows.h)";
+        return false;
+    }
+    std::vector<fs::path> candidates;
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        candidates.push_back(fs::path(home) / ".local/cross/usr");
+    }
+    candidates.emplace_back("/usr/x86_64-w64-mingw32");
+    for (const auto& cand : candidates) {
+        if (probe_mingw_candidate(cand, out)) return true;
+    }
+    std::ostringstream oss;
+    oss << "MinGW-w64 sysroot not found for --target windows-x86_64 "
+        << "(expected x86_64-w64-mingw32/include/windows.h or include/windows.h). "
+        << "Set MCJ_MINGW_SYSROOT or install under:";
+    for (const auto& cand : candidates) oss << " " << cand.string();
+    err_out = oss.str();
+    return false;
+}
+
+bool fetch_verified_tarball(const std::string& label,
+                            const std::string& target,
+                            const fs::path& tarball,
+                            const char* const* urls,
+                            size_t url_count,
+                            const char* expected_sha256,
+                            std::string& err_out) {
+    std::error_code ec;
+    fs::create_directories(tarball.parent_path(), ec);
+    if (fs::is_regular_file(tarball, ec) && verify_file_sha256(tarball, expected_sha256)) {
+        return true;
+    }
+
+    std::cerr << "[mcj aot] Fetching " << label << " on demand for " << target << "...\n";
+    fs::path tmp_tb = tarball.string() + ".tmp." + std::to_string(::getpid());
+    bool downloaded = false;
+    std::string last_log;
+    for (size_t i = 0; i < url_count; ++i) {
+        const char* url = urls[i];
+        fs::remove(tmp_tb, ec);
+        std::string log;
+        std::string cmd = "curl -fsSL --retry 2 --connect-timeout 20 -o " + shell_arg(tmp_tb.string()) +
+                          " " + shell_arg(url);
+        if (!run_shell_cmd(cmd, log)) {
+            std::string wlog;
+            std::string wcmd = "wget -q -O " + shell_arg(tmp_tb.string()) + " " + shell_arg(url);
+            if (!run_shell_cmd(wcmd, wlog)) {
+                last_log = log + "\n" + wlog;
+                continue;
+            }
+        }
+        if (verify_file_sha256(tmp_tb, expected_sha256)) {
+            downloaded = true;
+            break;
+        }
+        last_log = std::string("SHA-256 verification failed for ") + url;
+        fs::remove(tmp_tb, ec);
+    }
+    if (!downloaded) {
+        err_out = "Failed to fetch official " + label + " tarball:\n" + last_log;
+        return false;
+    }
+    fs::rename(tmp_tb, tarball, ec);
+    if (ec) {
+        if (!fs::is_regular_file(tarball, ec)) {
+            fs::remove(tmp_tb, ec);
+            err_out = "Failed caching " + label + " tarball to " + tarball.string();
+            return false;
+        }
+        fs::remove(tmp_tb, ec);
+    }
+    return true;
+}
+
+// On-demand fetch & cross-build of official zlib 1.3.1 static libz.a for Windows MinGW-w64
+// when the sysroot does not provide zlib.h and libz.a.
+bool ensure_zlib_static_lib(const std::string& clang_bin,
+                            const std::string& ar_tool,
+                            const std::string& mingw_sysroot,
+                            const std::string& mingw_bin_dir,
+                            size_t eff_jobs,
+                            std::string& inc_dir_out,
+                            std::string& lib_path_out,
+                            std::string& err_out) {
+    constexpr const char* kVer = "1.3.1";
+    constexpr const char* kSha256 = "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23";
+    constexpr const char* kUrls[2] = {
+        "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+        "https://zlib.net/fossils/zlib-1.3.1.tar.gz"
+    };
+
+    std::error_code ec;
+    fs::path tp_root = fs::path(get_cache_dir()) / "third_party";
+    fs::path install_dir = tp_root / (std::string("zlib-") + kVer) / "windows-x86_64";
+    fs::path inc_dir = install_dir / "include";
+    fs::path lib_file = install_dir / "lib" / "libz.a";
+    if (fs::is_regular_file(inc_dir / "zlib.h", ec) &&
+        fs::is_regular_file(inc_dir / "zconf.h", ec) &&
+        fs::is_regular_file(lib_file, ec) && fs::file_size(lib_file, ec) > 0) {
+        inc_dir_out = inc_dir.string();
+        lib_path_out = lib_file.string();
+        return true;
+    }
+
+    fs::path tarball = tp_root / "src" / (std::string("zlib-") + kVer + ".tar.gz");
+    if (!fetch_verified_tarball(std::string("zlib ") + kVer, "windows-x86_64", tarball,
+                                kUrls, 2, kSha256, err_out)) {
+        return false;
+    }
+
+    std::cerr << "[mcj aot] Building static zlib " << kVer << " libz.a for windows-x86_64"
+              << " (cached in " << install_dir.string() << ")...\n";
+
+    std::string pid_s = std::to_string(::getpid());
+    fs::path build_root = tp_root / ("build-zlib-windows-x86_64-" + pid_s);
+    fs::path stage_dir = install_dir.string() + ".tmp." + pid_s;
+    fs::remove_all(build_root, ec);
+    fs::remove_all(stage_dir, ec);
+    fs::create_directories(build_root, ec);
+
+    std::string log;
+    if (!run_shell_cmd("tar -xzf " + shell_arg(tarball.string()) + " -C " + shell_arg(build_root.string()), log)) {
+        fs::remove_all(build_root, ec);
+        err_out = "Failed extracting zlib tarball:\n" + log;
+        return false;
+    }
+
+    fs::path unpacked = build_root / (std::string("zlib-") + kVer);
+    std::string cc_val = shell_arg_if_needed(clang_bin) +
+                         " --target=x86_64-w64-windows-gnu --sysroot=" + shell_arg_if_needed(mingw_sysroot) +
+                         " -Wno-deprecated-non-prototype";
+    std::string ranlib_tool = find_ranlib_tool(clang_bin, mingw_bin_dir);
+    std::string build_cmd = "cd " + shell_arg(unpacked.string()) +
+                            " && make -f win32/Makefile.gcc -j" + std::to_string(eff_jobs) + " libz.a" +
+                            " " + shell_arg("CC=" + cc_val) +
+                            " " + shell_arg("AR=" + shell_arg_if_needed(ar_tool)) +
+                            " " + shell_arg("RANLIB=" + shell_arg_if_needed(ranlib_tool)) +
+                            " RC=true STRIP=true";
+    log.clear();
+    if (!run_shell_cmd(build_cmd, log)) {
+        fs::remove_all(build_root, ec);
+        fs::remove_all(stage_dir, ec);
+        if (log.size() > 4096) log = "...\n" + log.substr(log.size() - 4096);
+        err_out = "Failed building zlib " + std::string(kVer) + " for windows-x86_64:\n" + log;
+        return false;
+    }
+
+    fs::create_directories(stage_dir / "include", ec);
+    fs::create_directories(stage_dir / "lib", ec);
+    fs::copy_file(unpacked / "zlib.h", stage_dir / "include/zlib.h",
+                  fs::copy_options::overwrite_existing, ec);
+    if (!ec) {
+        fs::copy_file(unpacked / "zconf.h", stage_dir / "include/zconf.h",
+                      fs::copy_options::overwrite_existing, ec);
+    }
+    if (!ec) {
+        fs::copy_file(unpacked / "libz.a", stage_dir / "lib/libz.a",
+                      fs::copy_options::overwrite_existing, ec);
+    }
+    fs::remove_all(build_root, ec);
+    if (ec || !fs::is_regular_file(stage_dir / "lib/libz.a", ec) ||
+        fs::file_size(stage_dir / "lib/libz.a", ec) == 0) {
+        fs::remove_all(stage_dir, ec);
+        err_out = "Failed staging zlib headers/libz.a for windows-x86_64";
+        return false;
+    }
+
+    fs::create_directories(install_dir.parent_path(), ec);
+    fs::rename(stage_dir, install_dir, ec);
+    if (ec) {
+        fs::remove_all(stage_dir, ec);
+        if (!fs::is_regular_file(lib_file, ec)) {
+            err_out = "Failed installing cached zlib to " + install_dir.string();
+            return false;
+        }
+    }
+
+    inc_dir_out = inc_dir.string();
+    lib_path_out = lib_file.string();
+    return true;
+}
+
 // On-demand fetch & build of official OpenSSL 3.5.10 static libcrypto.a (cached under ~/.cache/mcj/third_party/).
 // Used automatically when reachable code references OpenSSL-backed JCA/crypto APIs and either:
-//  - target == "android-arm64" (cross-compiled with Android NDK), or
+//  - target == "android-arm64" (cross-compiled with Android NDK),
+//  - target == "windows-x86_64" (cross-compiled with Clang + MinGW-w64), or
 //  - target == "host" without system /usr/include/openssl/evp.h.
 bool ensure_openssl_static_lib(const std::string& target,
                                const std::string& clang_bin,
@@ -110,7 +379,9 @@ bool ensure_openssl_static_lib(const std::string& target,
                                size_t eff_jobs,
                                std::string& inc_dir_out,
                                std::string& lib_path_out,
-                               std::string& err_out) {
+                               std::string& err_out,
+                               const std::string& mingw_sysroot = "",
+                               const std::string& mingw_bin_dir = "") {
     constexpr const char* kVer = "3.5.10";
     constexpr const char* kSha256 = "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03";
     constexpr const char* kUrls[2] = {
@@ -120,15 +391,18 @@ bool ensure_openssl_static_lib(const std::string& target,
 
     std::error_code ec;
     fs::path tp_root = fs::path(get_cache_dir()) / "third_party";
-    std::string target_key = (target == "android-arm64")
-        ? ("android-arm64-api" + std::to_string(android_api))
-        : (
+    std::string target_key;
+    if (target == "android-arm64") {
+        target_key = "android-arm64-api" + std::to_string(android_api);
+    } else if (target == "windows-x86_64") {
+        target_key = "windows-x86_64";
+    } else {
 #if defined(__aarch64__) || defined(_M_ARM64)
-            "host-aarch64"
+        target_key = "host-aarch64";
 #else
-            "host-x86_64"
+        target_key = "host-x86_64";
 #endif
-        );
+    }
 
     fs::path install_dir = tp_root / (std::string("openssl-") + kVer) / target_key;
     fs::path inc_dir = install_dir / "include";
@@ -140,47 +414,10 @@ bool ensure_openssl_static_lib(const std::string& target,
         return true;
     }
 
-    fs::path src_dir = tp_root / "src";
-    fs::create_directories(src_dir, ec);
-    fs::path tarball = src_dir / (std::string("openssl-") + kVer + ".tar.gz");
-
-    if (!fs::is_regular_file(tarball, ec) || !verify_file_sha256(tarball, kSha256)) {
-        std::cerr << "[mcj aot] Fetching OpenSSL " << kVer << " on demand for " << target << "...\n";
-        fs::path tmp_tb = tarball.string() + ".tmp." + std::to_string(::getpid());
-        bool downloaded = false;
-        std::string last_log;
-        for (const char* url : kUrls) {
-            fs::remove(tmp_tb, ec);
-            std::string log;
-            std::string cmd = "curl -fsSL --retry 2 --connect-timeout 20 -o \"" + tmp_tb.string() + "\" \"" + url + "\"";
-            if (!run_shell_cmd(cmd, log)) {
-                std::string wlog;
-                std::string wcmd = "wget -q -O \"" + tmp_tb.string() + "\" \"" + url + "\"";
-                if (!run_shell_cmd(wcmd, wlog)) {
-                    last_log = log + "\n" + wlog;
-                    continue;
-                }
-            }
-            if (verify_file_sha256(tmp_tb, kSha256)) {
-                downloaded = true;
-                break;
-            }
-            last_log = std::string("SHA-256 verification failed for ") + url;
-            fs::remove(tmp_tb, ec);
-        }
-        if (!downloaded) {
-            err_out = std::string("Failed to fetch official OpenSSL ") + kVer + " tarball:\n" + last_log;
-            return false;
-        }
-        fs::rename(tmp_tb, tarball, ec);
-        if (ec) {
-            if (!fs::is_regular_file(tarball, ec)) {
-                fs::remove(tmp_tb, ec);
-                err_out = "Failed caching OpenSSL tarball to " + tarball.string();
-                return false;
-            }
-            fs::remove(tmp_tb, ec);
-        }
+    fs::path tarball = tp_root / "src" / (std::string("openssl-") + kVer + ".tar.gz");
+    if (!fetch_verified_tarball(std::string("OpenSSL ") + kVer, target, tarball,
+                                kUrls, 2, kSha256, err_out)) {
+        return false;
     }
 
     std::cerr << "[mcj aot] Building static OpenSSL " << kVer << " libcrypto.a for " << target
@@ -194,7 +431,7 @@ bool ensure_openssl_static_lib(const std::string& target,
     fs::create_directories(build_root, ec);
 
     std::string log;
-    if (!run_shell_cmd("tar -xzf \"" + tarball.string() + "\" -C \"" + build_root.string() + "\"", log)) {
+    if (!run_shell_cmd("tar -xzf " + shell_arg(tarball.string()) + " -C " + shell_arg(build_root.string()), log)) {
         fs::remove_all(build_root, ec);
         err_out = "Failed extracting OpenSSL tarball:\n" + log;
         return false;
@@ -209,6 +446,22 @@ bool ensure_openssl_static_lib(const std::string& target,
                         " ./Configure android-arm64 -D__ANDROID_API__=" + std::to_string(android_api) +
                         " -fPIC no-shared no-tests no-apps no-docs no-dso no-module" +
                         " --prefix=\"" + install_dir.string() + "\" --libdir=lib && " + env +
+                        " make -j" + std::to_string(eff_jobs) + " build_generated && " + env +
+                        " make -j" + std::to_string(eff_jobs) + " libcrypto.a";
+    } else if (target == "windows-x86_64") {
+        std::string ranlib_tool = find_ranlib_tool(clang_bin, mingw_bin_dir);
+        std::string cc_val = shell_arg_if_needed(clang_bin) +
+                             " --target=x86_64-w64-windows-gnu --sysroot=" + shell_arg_if_needed(mingw_sysroot);
+        std::string env;
+        if (!mingw_bin_dir.empty()) {
+            env += "PATH=" + shell_arg(mingw_bin_dir) + ":\"$PATH\" ";
+        }
+        env += "CC=" + shell_arg(cc_val) + " AR=" + shell_arg(shell_arg_if_needed(ar_tool)) +
+               " RANLIB=" + shell_arg(shell_arg_if_needed(ranlib_tool));
+        cfg_and_build = "cd " + shell_arg(unpacked.string()) + " && " + env +
+                        " ./Configure mingw64 --cross-compile-prefix=" +
+                        " no-shared no-tests no-apps no-docs no-dso no-module" +
+                        " --prefix=" + shell_arg(install_dir.string()) + " --libdir=lib && " + env +
                         " make -j" + std::to_string(eff_jobs) + " build_generated && " + env +
                         " make -j" + std::to_string(eff_jobs) + " libcrypto.a";
     } else {
@@ -265,28 +518,6 @@ bool ensure_openssl_static_lib(const std::string& target,
     inc_dir_out = inc_dir.string();
     lib_path_out = lib_file.string();
     return true;
-}
-
-bool is_exec_file(const fs::path& p) {
-    return ::access(p.c_str(), X_OK) == 0;
-}
-
-std::string find_in_path(const char* name) {
-    if (const char* path_env = std::getenv("PATH")) {
-        std::string p(path_env);
-        size_t start = 0;
-        while (start <= p.size()) {
-            size_t colon = p.find(':', start);
-            std::string dir = (colon == std::string::npos) ? p.substr(start) : p.substr(start, colon - start);
-            if (!dir.empty()) {
-                fs::path cand = fs::path(dir) / name;
-                if (is_exec_file(cand)) return cand.string();
-            }
-            if (colon == std::string::npos) break;
-            start = colon + 1;
-        }
-    }
-    return "";
 }
 
 // Discover host Clang/Clang++ (MCJ_CLANG > newest /usr/lib/llvm-*/bin/clang > PATH).
@@ -687,6 +918,15 @@ bool compile_program_to_native(
         return false;
     }
 
+    if (opts.target != "host" && opts.target != "android-arm64" && opts.target != "windows-x86_64") {
+        err_out = "invalid --target '" + opts.target +
+                  "' (expected 'host', 'android-arm64', or 'windows-x86_64')";
+        return false;
+    }
+    if (opts.subsystem != "console" && opts.subsystem != "windows") {
+        err_out = "invalid --subsystem '" + opts.subsystem + "' (expected 'console' or 'windows')";
+        return false;
+    }
     if (opts.opt_flags.native_cpu && opts.target != "host") {
         err_out = "--aot-opt=+native-cpu is only supported for --target host";
         return false;
@@ -711,6 +951,10 @@ bool compile_program_to_native(
 
     const bool plugin = !opts.plugin_hosts.empty();
     const bool open_world = opts.allow_plugins || plugin;
+    if (open_world && opts.target != "host") {
+        err_out = "--open-world and --plugin-host are only supported for --target host";
+        return false;
+    }
     AotPluginAbi abi;
     AotProgram combined;
     uint64_t rt_hdr_hash = hash_runtime_headers(rt_dir, open_world);
@@ -825,9 +1069,9 @@ bool compile_program_to_native(
     if (hw_threads == 0) hw_threads = 4;
     size_t eff_jobs = opts.jobs > 0 ? size_t(opts.jobs) : hw_threads;
 
-    // Resolve Clang toolchain (host or Android NDK ARM64) & on-demand OpenSSL dependency
-    std::string clang_bin, clangxx_bin, ar_tool, gcc_dir_flag, target_triple, cc_extra, ld_extra, ld_name;
-    std::string ossl_inc_flag;
+    // Resolve Clang toolchain (host, Android NDK ARM64, or Windows MinGW-w64) & on-demand deps
+    std::string clang_bin, clangxx_bin, ar_tool, gcc_dir_flag, target_triple, ir_target_flag, cc_extra, ld_extra, ld_name;
+    std::string zlib_inc_flag, ossl_inc_flag;
     bool has_openssl = false;
     if (opts.target == "android-arm64") {
         std::string sdk = detect_android_sdk();
@@ -856,6 +1100,72 @@ bool compile_program_to_native(
             ossl_inc_flag = " -I\"" + ossl_inc + "\"";
             ld_extra += " \"" + ossl_lib + "\"";
         }
+    } else if (opts.target == "windows-x86_64") {
+        auto tc = detect_host_clang();
+        if (tc.clang.empty() || tc.clangxx.empty()) {
+            err_out = "clang/clang++ not found (install clang or set MCJ_CLANG=/path/to/clang)";
+            return false;
+        }
+        MingwSysroot mingw;
+        if (!detect_mingw_sysroot(mingw, err_out)) return false;
+
+        clang_bin = tc.clang;
+        clangxx_bin = tc.clangxx;
+        fs::path clang_dir = fs::path(tc.clang).parent_path();
+        if (is_exec_file(clang_dir / "llvm-ar")) {
+            ar_tool = (clang_dir / "llvm-ar").string();
+        } else if (!mingw.bin_dir.empty() && is_exec_file(fs::path(mingw.bin_dir) / "ar")) {
+            ar_tool = (fs::path(mingw.bin_dir) / "ar").string();
+        } else if (std::string p = find_in_path("llvm-ar"); !p.empty()) {
+            ar_tool = p;
+        } else {
+            ar_tool = tc.ar;
+        }
+
+        target_triple = "x86_64-w64-windows-gnu";
+        ir_target_flag = " --target=" + target_triple + " --sysroot=" + shell_arg(mingw.sysroot);
+        // Do not reuse host tc.gcc_dir_flag; Clang resolves MinGW GCC/libstdc++ headers from --sysroot.
+        gcc_dir_flag = ir_target_flag;
+        if (!mingw.bin_dir.empty()) {
+            gcc_dir_flag += " -B" + shell_arg(mingw.bin_dir);
+        }
+
+        bool has_lld = is_exec_file(clang_dir / "ld.lld") || !find_in_path("ld.lld").empty();
+        ld_name = has_lld ? "lld" : "ld.bfd";
+        ld_extra = opts.shared_lib
+            ? " -shared -Wl,--export-all-symbols"
+            : (" -Wl,--subsystem," + opts.subsystem);
+        if (has_lld && !opts.opt_flags.thinlto) ld_extra += " -fuse-ld=lld";
+        ld_extra += " -static -pthread";
+
+        if (!opts.emit_llvm_only) {
+            std::error_code dep_ec;
+            fs::path pfx(mingw.prefix_dir);
+            if (fs::is_regular_file(pfx / "include/zlib.h", dep_ec) &&
+                fs::is_regular_file(pfx / "lib/libz.a", dep_ec)) {
+                ld_extra += " -lz";
+            } else {
+                std::string z_inc, z_lib;
+                if (!ensure_zlib_static_lib(clang_bin, ar_tool, mingw.sysroot, mingw.bin_dir, eff_jobs,
+                                            z_inc, z_lib, err_out)) {
+                    return false;
+                }
+                zlib_inc_flag = " -I" + shell_arg(z_inc);
+                ld_extra += " " + shell_arg(z_lib);
+            }
+
+            if (needs_openssl) {
+                std::string ossl_inc, ossl_lib;
+                if (!ensure_openssl_static_lib(opts.target, clang_bin, ar_tool, "", 0, eff_jobs,
+                                               ossl_inc, ossl_lib, err_out, mingw.sysroot, mingw.bin_dir)) {
+                    return false;
+                }
+                has_openssl = true;
+                ossl_inc_flag = " -I" + shell_arg(ossl_inc);
+                ld_extra += " " + shell_arg(ossl_lib) + " -lws2_32 -lcrypt32 -lbcrypt";
+            }
+        }
+        ld_extra += " -lpsapi";
     } else {
         auto tc = detect_host_clang();
         if (tc.clang.empty() || tc.clangxx.empty()) {
@@ -924,7 +1234,7 @@ bool compile_program_to_native(
         if (abi.linker_path.empty()) { err_out = "plugin linking requires a native ld on PATH"; return false; }
         abi.linker_path = fs::absolute(abi.linker_path).string();
     }
-    std::string rt_def_flags = layout_def_flags + ossl_inc_flag + cc_extra;
+    std::string rt_def_flags = layout_def_flags + zlib_inc_flag + ossl_inc_flag + cc_extra;
     if (!program.baked_plugins.empty()) rt_def_flags += " -DMCJ_BAKED_PLUGINS=1";
     if (ctx.uses_proxy() || opts.allow_plugins) rt_def_flags += " -DMCJ_PROXY=1";
     if (opts.allow_plugins) {
@@ -1187,7 +1497,7 @@ bool compile_program_to_native(
     fs::path obj_cache_root = fs::path(get_cache_dir()) / "aot-obj-llvm" /
         (opts.target + "_O" + std::to_string(opts.opt_level) + "_gc" + opts.gc_mode);
     std::string key_prefix = "llvm|" + backend_key + "|" + clang_bin + "|" + opts.target + "|O" + std::to_string(opts.opt_level) +
-                             "|gc=" + opts.gc_mode + (opts.shared_lib ? "|pic|" : "|nopic|") + cc_extra + "|";
+                             "|gc=" + opts.gc_mode + (opts.shared_lib ? "|pic|" : "|nopic|") + ir_target_flag + cc_extra + "|";
 
     std::vector<size_t> misses;
     size_t cache_hits = 0;
@@ -1273,7 +1583,7 @@ bool compile_program_to_native(
             }
 
             std::string cmd = "\"" + clang_bin + "\" -O" + std::to_string(opts.opt_level) +
-                              " -Wno-override-module" + cc_extra + " -c -x ir \"" + ll_path + "\" -o \"" + out_obj + "\"";
+                              " -Wno-override-module" + ir_target_flag + cc_extra + " -c -x ir \"" + ll_path + "\" -o \"" + out_obj + "\"";
             std::string log;
             if (!run_shell_cmd(cmd, log)) {
                 std::error_code rm_ec;
@@ -1315,7 +1625,11 @@ bool compile_program_to_native(
     // mcj_rt_jni.cpp is a separate archive member. Only TUs with JNI calls pull
     // it in; export executable symbols for native resolution via RTLD_DEFAULT.
     if (std::any_of(tus.begin(), tus.end(), [](const GeneratedTu& tu) { return tu.has_jni; })) {
-        ld_extra += opts.shared_lib ? " -ldl" : " -ldl -rdynamic";
+        if (opts.target == "windows-x86_64") {
+            if (!opts.shared_lib) ld_extra += " -Wl,--export-all-symbols";
+        } else {
+            ld_extra += opts.shared_lib ? " -ldl" : " -ldl -rdynamic";
+        }
     }
 
     // Link all .o files + libmcj_rt.a via clang++
@@ -1372,6 +1686,9 @@ bool compile_program_to_native(
         return false;
     }
     if (opts.stats) {
+        const char* out_kind = (opts.target == "windows-x86_64")
+            ? (opts.shared_lib ? " .dll" : " .exe")
+            : (opts.shared_lib ? " .so" : " elf");
         std::cerr << "[mcj aot] " << nclasses << " class(es)";
         if (extra.jmod_classes && !extra.jmod_classes->empty()) {
             std::cerr << " (incl. " << extra.jmod_classes->size() << " from --jdk-home)";
@@ -1380,7 +1697,7 @@ bool compile_program_to_native(
                   << ", cache=" << cache_hits << "/" << tus.size()
                   << ", jobs=" << eff_jobs << "]"
                   << " -> " << opts.output_path << " (" << opts.target
-                  << (opts.shared_lib ? " .so" : " elf") << ", gc=" << opts.gc_mode << ")"
+                  << out_kind << ", gc=" << opts.gc_mode << ")"
                   << " in " << t_total.elapsed_ms() << " ms"
                   << " (verify=" << ms_verify << "ms, ir-gen=" << ms_gen << "ms, rt-lib=" << ms_rt << "ms, tu-cc=" << ms_cc << "ms";
         if (!straggler_name.empty()) {
