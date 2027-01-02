@@ -34,6 +34,7 @@ static_assert(alignof(McjThread) <= 16);
 static_assert(alignof(McjRefObj) <= 16);
 static_assert(alignof(McjByteArrayIS) <= 16);
 static_assert(alignof(McjByteArrayOS) <= 16);
+static_assert(alignof(McjExecutorObj) <= 16);
 static_assert(offsetof(McjByteArrayIS, buf) == sizeof(McjInputStream));
 static_assert(offsetof(McjByteArrayIS, pos) == offsetof(McjByteArrayIS, buf) + sizeof(McjByteArray*));
 static_assert(offsetof(McjByteArrayIS, mark_pos) == offsetof(McjByteArrayIS, pos) + sizeof(int32_t));
@@ -54,7 +55,7 @@ static_assert(offsetof(McjClassInfo, hooks) + sizeof(const McjObjHooks*) == size
 static_assert(offsetof(McjFieldInfo, offset) == 24);
 static_assert(offsetof(McjMethodInfo, invoke) == 24);
 
-extern "C" const uint32_t mcj_rt_layout_info[38] = {
+extern "C" const uint32_t mcj_rt_layout_info[39] = {
     ru8(sizeof(McjObj)),                  // [0]  MCJ_BASE_OBJ
     ru8(sizeof(McjThrowable)),            // [1]  MCJ_BASE_THROWABLE
     ru8(sizeof(McjEnumBase)),             // [2]  MCJ_BASE_ENUM
@@ -97,6 +98,7 @@ extern "C" const uint32_t mcj_rt_layout_info[38] = {
     ru8(sizeof(McjThreadLocalObj)),                           // [35] MCJ_BASE_THREAD_LOCAL
     ru8(sizeof(McjAtomicRefObj)),                             // [36] MCJ_BASE_ATOMIC_REF
     ru8(sizeof(McjReentrantLockObj)),                         // [37] MCJ_BASE_REENTRANT_LOCK
+    ru8(sizeof(McjExecutorObj)),                              // [38] MCJ_BASE_EXECUTOR
 };
 
 #pragma GCC diagnostic pop

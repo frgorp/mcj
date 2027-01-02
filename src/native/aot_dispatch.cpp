@@ -1760,6 +1760,14 @@ const char* AotContext::callback_interface_sig(std::string_view pd, const char*&
         desc_out = "(Ljava/lang/Object;Ljava/nio/file/attribute/BasicFileAttributes;)Ljava/nio/file/FileVisitResult;";
         return "visitFile";
     }
+    if (iname == "java/util/concurrent/ThreadFactory") {
+        desc_out = "(Ljava/lang/Runnable;)Ljava/lang/Thread;";
+        return "newThread";
+    }
+    if (iname == "java/util/concurrent/RejectedExecutionHandler") {
+        desc_out = "(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V";
+        return "rejectedExecution";
+    }
     return nullptr;
 }
 

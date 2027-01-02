@@ -251,6 +251,7 @@ McjObj* mcjc_new_obj_128(const McjClassInfo* ci) { return alloc_plain_obj_sz<128
         case MCJ_BASE_THREAD_LOCAL:            return alloc_subobj_impl<McjThreadLocalObj>(ci, total_size);
         case MCJ_BASE_ATOMIC_REF:              return alloc_subobj_impl<McjAtomicRefObj>(ci, total_size);
         case MCJ_BASE_REENTRANT_LOCK:          return alloc_subobj_impl<McjReentrantLockObj>(ci, total_size);
+        case MCJ_BASE_EXECUTOR:                return alloc_subobj_impl<McjExecutorObj>(ci, total_size);
         default:                               return alloc_subobj_impl<McjObj>(ci, total_size);
     }
 }
@@ -302,6 +303,7 @@ McjObj* mcjc_clone_subobj(const McjObj* src) {
         case MCJ_BASE_THREAD_LOCAL:
         case MCJ_BASE_ATOMIC_REF:
         case MCJ_BASE_REENTRANT_LOCK:
+        case MCJ_BASE_EXECUTOR:
         default:
             mcj_throw_clone_not_supported(ci ? ci->dot_name : nullptr);
     }

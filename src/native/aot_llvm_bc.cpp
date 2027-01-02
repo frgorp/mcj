@@ -441,6 +441,7 @@ int32_t LlvmLayoutTable::base_kind_from_cpp_struct(std::string_view s) {
     if (s == "McjThreadLocalObj") return MCJ_BK_THREAD_LOCAL;
     if (s == "McjAtomicRefObj") return MCJ_BK_ATOMIC_REF;
     if (s == "McjReentrantLockObj") return MCJ_BK_REENTRANT_LOCK;
+    if (s == "McjExecutorObj") return MCJ_BK_EXECUTOR;
     return MCJ_BK_OBJ;
 }
 
@@ -529,15 +530,15 @@ uint32_t LlvmLayoutTable::field_offset(const std::string& owner_internal,
 // ============================================================================
 
 bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, std::string& err_out) {
-    // Locate `@mcj_rt_layout_info = ... [38 x i32] [ ... ]`
+    // Locate `@mcj_rt_layout_info = ... [39 x i32] [ ... ]`
     size_t pos = ll_text.find("@mcj_rt_layout_info");
     if (pos == std::string::npos) {
         err_out = "mcj_rt_layout_info symbol not found in layout probe LLVM IR";
         return false;
     }
-    size_t arr_pos = ll_text.find("[38 x i32]", pos);
+    size_t arr_pos = ll_text.find("[39 x i32]", pos);
     if (arr_pos == std::string::npos) {
-        err_out = "[38 x i32] initializer not found in layout probe LLVM IR";
+        err_out = "[39 x i32] initializer not found in layout probe LLVM IR";
         return false;
     }
     size_t lb = ll_text.find('[', arr_pos + 10);
@@ -560,8 +561,8 @@ bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, 
         vals.push_back(static_cast<uint32_t>(v));
         p = static_cast<size_t>(endp - inner.c_str());
     }
-    if (vals.size() != 38) {
-        err_out = "expected 38 values in mcj_rt_layout_info, parsed " + std::to_string(vals.size());
+    if (vals.size() != 39) {
+        err_out = "expected 39 values in mcj_rt_layout_info, parsed " + std::to_string(vals.size());
         return false;
     }
     for (int i = 0; i < MCJ_BK_URL_LOADER; ++i) out.base_user_offset[i] = vals[i];
@@ -573,6 +574,7 @@ bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, 
     out.base_user_offset[MCJ_BK_THREAD_LOCAL] = vals[35];
     out.base_user_offset[MCJ_BK_ATOMIC_REF] = vals[36];
     out.base_user_offset[MCJ_BK_REENTRANT_LOCK] = vals[37];
+    out.base_user_offset[MCJ_BK_EXECUTOR] = vals[38];
     out.off_obj_klass     = vals[17];
     out.off_ci_cls_id     = vals[18];
     out.off_ci_array_dims = vals[19];

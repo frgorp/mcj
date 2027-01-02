@@ -1334,6 +1334,8 @@ struct LoaderState {
             {"call", "()Ljava/lang/Object;"},
             {"run", "()Ljava/lang/Object;"},
             {"initialValue", "()Ljava/lang/Object;"},
+            {"newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;"},
+            {"rejectedExecution", "(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V"},
             // java.lang.Number hooks
             {"intValue", "()I"},
             {"longValue", "()J"},

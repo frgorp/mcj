@@ -5471,7 +5471,7 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_org_conscrypt_NativeCrypto, MCJ_CID_CONSCRYPT_NATI
 static const McjClassInfo* const kIfExecSvcPA[] = { &MCJ_CLS_java_util_concurrent_ExecutorService };
 static const McjClassInfo* const kIfRejHandlerPA[] = { &MCJ_CLS_java_util_concurrent_RejectedExecutionHandler };
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_RejectedExecutionHandler, MCJ_CID_REJECTED_EXECUTION_HANDLER, "java/util/concurrent/RejectedExecutionHandler", "java.util.concurrent.RejectedExecutionHandler", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ThreadPoolExecutor, MCJ_CID_THREAD_POOL_EXECUTOR, "java/util/concurrent/ThreadPoolExecutor", "java.util.concurrent.ThreadPoolExecutor", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfExecSvcPA, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_ThreadPoolExecutor);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ThreadPoolExecutor, MCJ_CID_THREAD_POOL_EXECUTOR, "java/util/concurrent/ThreadPoolExecutor", "java.util.concurrent.ThreadPoolExecutor", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfExecSvcPA, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjExecutorObj), nullptr, mcj_new_ThreadPoolExecutor);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ThreadPoolExecutor_CallerRunsPolicy, MCJ_CID_CALLER_RUNS_POLICY, "java/util/concurrent/ThreadPoolExecutor$CallerRunsPolicy", "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kIfRejHandlerPA, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_CallerRunsPolicy);
 
 // SDK-tool Phase B (d8/r8)

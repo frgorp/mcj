@@ -481,6 +481,33 @@ void llvm_emit_class_metadata(LlvmTuEmitter& em, const AotContext& ctx, const Ll
             hook_slots[HK_GET] = "@" + fn;
         }
     }
+    if (hook_slots[HK_APPLY].empty() && ctx.class_has_superiface(c->name, "java/util/concurrent/ThreadFactory") &&
+        ctx.has_defining_class_for_sig("newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;")) {
+        const ParsedClass* impl =
+            ctx.resolve_virtual_impl(c->name, c->name, "newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;");
+        if (impl && ctx.is_sig_compiled(impl, "newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;")) {
+            std::string fn = aot_fn_name(impl->name, "newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;");
+            em.decl_fn(fn, "ptr", "ptr, ptr");
+            hook_slots[HK_APPLY] = "@" + fn;
+        }
+    }
+    if (hook_slots[HK_BI_ACCEPT].empty() &&
+        ctx.class_has_superiface(c->name, "java/util/concurrent/RejectedExecutionHandler") &&
+        ctx.has_defining_class_for_sig("rejectedExecution",
+                                       "(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V")) {
+        const ParsedClass* impl = ctx.resolve_virtual_impl(
+            c->name, c->name, "rejectedExecution",
+            "(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V");
+        if (impl && ctx.is_sig_compiled(
+                        impl, "rejectedExecution",
+                        "(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V")) {
+            std::string fn = aot_fn_name(
+                impl->name, "rejectedExecution",
+                "(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V");
+            em.decl_fn(fn, "void", "ptr, ptr, ptr");
+            hook_slots[HK_BI_ACCEPT] = "@" + fn;
+        }
+    }
     for (const auto& pa : kPrimAdapters) {
         if (!hook_slots[pa.slot].empty()) continue; // boxed override wins
         if (!ctx.has_defining_class_for_sig(pa.jname, pa.jdesc)) continue;
@@ -870,6 +897,18 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             (lam_has_superiface("java/security/PrivilegedAction") ||
              lam_has_superiface("java/security/PrivilegedExceptionAction"))) {
             if (auto f = lam_hook_fn("run", "()Ljava/lang/Object;"); !f.empty()) lslots[HK_GET] = "@" + f;
+        }
+        if (lslots[HK_APPLY].empty() && lam_has_superiface("java/util/concurrent/ThreadFactory")) {
+            if (auto f = lam_hook_fn("newThread", "(Ljava/lang/Runnable;)Ljava/lang/Thread;"); !f.empty()) {
+                lslots[HK_APPLY] = "@" + f;
+            }
+        }
+        if (lslots[HK_BI_ACCEPT].empty() && lam_has_superiface("java/util/concurrent/RejectedExecutionHandler")) {
+            if (auto f = lam_hook_fn("rejectedExecution",
+                                     "(Ljava/lang/Runnable;Ljava/util/concurrent/ThreadPoolExecutor;)V");
+                !f.empty()) {
+                lslots[HK_BI_ACCEPT] = "@" + f;
+            }
         }
         for (const auto& pa : kPrimAdapters) {
             if (!lslots[pa.slot].empty()) continue;
