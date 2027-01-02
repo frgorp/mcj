@@ -18,7 +18,9 @@
 #include <deque>
 #include <iostream>
 #include <mutex>
+#ifndef _WIN32
 #include <pthread.h>
+#endif
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -42,7 +44,29 @@
 #endif
 #define MCJ_RT_SANITIZER (MCJ_RT_ASAN || MCJ_RT_TSAN)
 
-#if defined(__linux__) || defined(__ANDROID__)
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <direct.h>
+#include <malloc.h>
+#include <windows.h>
+#ifdef interface
+#undef interface
+#endif
+#ifdef ERROR
+#undef ERROR
+#endif
+#ifdef DELETE
+#undef DELETE
+#endif
+#ifdef yield
+#undef yield
+#endif
+#elif defined(__linux__) || defined(__ANDROID__)
 #include <linux/futex.h>
 #include <semaphore.h>
 #include <sys/mman.h>
@@ -53,7 +77,9 @@
 #include <malloc.h>
 #endif
 
+#ifndef _WIN32
 extern char** environ;
+#endif
 
 // ===========================================================================
 // Internal Helpers & Global State
@@ -344,6 +370,24 @@ constinit thread_local McjTlab g_mcj_tlab{nullptr, nullptr, nullptr, 0};
 
 namespace {
 
+inline void* mcj_aligned_alloc_bytes(size_t align, size_t size) noexcept {
+#ifdef _WIN32
+    return ::_aligned_malloc(size, align);
+#else
+    void* p = nullptr;
+    if (::posix_memalign(&p, align, size) != 0) return nullptr;
+    return p;
+#endif
+}
+
+inline void mcj_aligned_free_bytes(void* p) noexcept {
+#ifdef _WIN32
+    ::_aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
 struct ArenaBlock {
     void* ptr;
     size_t size;
@@ -397,8 +441,8 @@ void* mcj_tlab_alloc_slow(size_t size, size_t align) {
 
     // Oversized allocation: direct aligned block so the active TLAB stays intact.
     if (size > t.next_block_size / 2 || size > kMaxBlock / 2) {
-        void* p = nullptr;
-        if (::posix_memalign(&p, align, size) != 0 || !p) mcj_throw_oom_safe();
+        void* p = mcj_aligned_alloc_bytes(align, size);
+        if (!p) mcj_throw_oom_safe();
         {
             std::lock_guard<std::mutex> lk(st.mu);
             st.blocks.push_back(ArenaBlock{p, size});
@@ -417,8 +461,8 @@ void* mcj_tlab_alloc_slow(size_t size, size_t align) {
     size_t block_sz = t.next_block_size;
     if (block_sz < size) block_sz = (size + 4095u) & ~size_t(4095u);
 
-    void* p = nullptr;
-    if (::posix_memalign(&p, slab_align, block_sz) != 0 || !p) mcj_throw_oom_safe();
+    void* p = mcj_aligned_alloc_bytes(slab_align, block_sz);
+    if (!p) mcj_throw_oom_safe();
     {
         std::lock_guard<std::mutex> lk(st.mu);
         st.blocks.push_back(ArenaBlock{p, block_sz});
@@ -516,11 +560,45 @@ static_assert(kMcjGcClassSizes[mcj_gc_size_class(24)] == 24 &&
 #define MCJ_GC_ASAN 0
 #endif
 
+#if defined(__linux__) || defined(__ANDROID__)
 #if defined(SIGXCPU)
 constexpr int kGcSuspendSig = SIGXCPU;
 #else
 constexpr int kGcSuspendSig = SIGUSR1;
 #endif
+#endif
+
+inline void* gc_os_alloc_rw(size_t bytes) noexcept {
+#ifdef _WIN32
+    return ::VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (p == MAP_FAILED) ? nullptr : p;
+#endif
+}
+
+inline void gc_os_free(void* p, size_t bytes) noexcept {
+#ifdef _WIN32
+    (void)bytes;
+    if (p) ::VirtualFree(p, 0, MEM_RELEASE);
+#else
+    if (p) ::munmap(p, bytes);
+#endif
+}
+
+[[maybe_unused]] inline size_t gc_os_page_size() noexcept {
+    static const size_t kPage = []() noexcept -> size_t {
+#ifdef _WIN32
+        SYSTEM_INFO si{};
+        ::GetSystemInfo(&si);
+        return (si.dwPageSize > 0) ? static_cast<size_t>(si.dwPageSize) : 4096u;
+#else
+        long p = ::sysconf(_SC_PAGESIZE);
+        return (p > 0) ? static_cast<size_t>(p) : 4096u;
+#endif
+    }();
+    return kPage;
+}
 
 [[noreturn]] void gc_throw_oom() {
     static McjThrowable oom(&MCJ_CLS_java_lang_OutOfMemoryError, nullptr, nullptr);
@@ -543,7 +621,7 @@ struct MmapVec {
         if (!data) return;
         size_t bytes = (cap * sizeof(T) + 4095u) & ~size_t(4095u);
         if (bytes > max_keep_bytes) {
-            ::munmap(data, bytes);
+            gc_os_free(data, bytes);
             data = nullptr;
             cap = 0;
         }
@@ -553,12 +631,12 @@ struct MmapVec {
         size_t new_cap = (cap == 0) ? (65536u / sizeof(T) > 64u ? 65536u / sizeof(T) : 64u) : cap * 2u;
         if (new_cap < cap || new_cap > SIZE_MAX / sizeof(T)) gc_throw_oom();
         size_t new_bytes = (new_cap * sizeof(T) + 4095u) & ~size_t(4095u);
-        void* p = ::mmap(nullptr, new_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) gc_throw_oom();
+        void* p = gc_os_alloc_rw(new_bytes);
+        if (!p) gc_throw_oom();
         if (data && len > 0) std::memcpy(p, data, len * sizeof(T));
         if (data) {
             size_t old_bytes = (cap * sizeof(T) + 4095u) & ~size_t(4095u);
-            ::munmap(data, old_bytes);
+            gc_os_free(data, old_bytes);
         }
         data = static_cast<T*>(p);
         cap = new_bytes / sizeof(T);
@@ -579,6 +657,12 @@ struct MmapVec {
 };
 
 struct GcArena {
+#ifdef _WIN32
+    // VirtualFree(..., MEM_RELEASE) requires the exact original base address;
+    // keep the unaligned reservation separately from aligned `base`.
+    void* raw_base = nullptr;
+    size_t raw_bytes = 0;
+#endif
     uint8_t* base = nullptr;
     size_t bytes = 0;
     // Lazily allocated 1-bit-per-slab map for slabs returned via MADV_DONTNEED.
@@ -712,9 +796,8 @@ struct GcRadixMap {
         if (i1 >= kRadixL1Size) gc_throw_oom();
         uint64_t* leaf = l1[i1];
         if (!leaf) {
-            void* p = ::mmap(nullptr, kRadixL2Words * sizeof(uint64_t),
-                             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) gc_throw_oom();
+            void* p = gc_os_alloc_rw(kRadixL2Words * sizeof(uint64_t));
+            if (!p) gc_throw_oom();
             leaf = static_cast<uint64_t*>(p);
             __atomic_store_n(&l1[i1], leaf, __ATOMIC_RELEASE);
         }
@@ -740,11 +823,18 @@ struct alignas(64) GcThreadSlot {
     std::atomic<uint32_t> state{0};      // 0=FREE, 1=RUNNING, 2=STOPPED
     std::atomic<uint64_t> stop_epoch{0};
     std::atomic<uint64_t> deferred_epoch{0};
+#ifdef _WIN32
+    HANDLE win_thread = nullptr;
+#else
     pthread_t pt{};
+#endif
     McjGcTlsFast* tls_ptr = nullptr;
     uintptr_t stack_low = 0;
     uintptr_t stack_high = 0;
     uintptr_t saved_sp = 0;
+#ifdef _WIN32
+    uintptr_t saved_regs[16]{};
+#endif
     GcSlab* cur_slab[kMcjGcNumClasses]{};
 #if defined(__linux__) || defined(__ANDROID__)
     sem_t resume_sem{};
@@ -930,9 +1020,8 @@ void gc_enqueue_pending_refs(McjObj* const* refs, size_t count);
 // Immortal storage so static destructors at process exit never race with daemon threads.
 GcGlobal& gc_global() {
     static GcGlobal* g = []() {
-        void* p = ::mmap(nullptr, (sizeof(GcGlobal) + 4095u) & ~size_t(4095u),
-                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) std::abort();
+        void* p = gc_os_alloc_rw((sizeof(GcGlobal) + 4095u) & ~size_t(4095u));
+        if (!p) std::abort();
         return ::new (p) GcGlobal();
     }();
     return *g;
@@ -1020,6 +1109,14 @@ void gc_query_stack_bounds(uintptr_t& low_out, uintptr_t& high_out) {
         }
         pthread_attr_destroy(&attr);
     }
+#elif defined(_WIN32)
+    ULONG_PTR low = 0;
+    ULONG_PTR high = 0;
+    ::GetCurrentThreadStackLimits(&low, &high);
+    if (low != 0 && high > low) {
+        low_out = static_cast<uintptr_t>(low);
+        high_out = static_cast<uintptr_t>(high);
+    }
 #endif
 }
 
@@ -1079,10 +1176,7 @@ size_t gc_flush_large_cache(GcGlobal& g) noexcept;
 // drops any swapped-out dirty pages so subsequent reads are guaranteed zero).
 bool gc_scrub_large_for_cache(GcLargeObj* lo, size_t msz) noexcept {
 #if defined(__linux__) && !defined(__ANDROID__)
-    static const size_t kPage = []() noexcept -> size_t {
-        long p = ::sysconf(_SC_PAGESIZE);
-        return (p > 0) ? static_cast<size_t>(p) : 4096u;
-    }();
+    const size_t kPage = gc_os_page_size();
     if (kPage < sizeof(GcLargeObj) || (msz % kPage) != 0u) return false;
     const size_t npages = msz / kPage;
     if (npages == 0u) return false;
@@ -1181,8 +1275,17 @@ GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
     constexpr size_t kHugePageSize = 2ULL * 1024ULL * 1024ULL;
     const size_t align = (sz >= kHugePageSize) ? kHugePageSize : kMcjGcSlabSize;
     size_t req = sz + align;
-    void* raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED && g.large_cache_mask != 0) {
+    auto reserve_arena = [&](size_t bytes) noexcept -> void* {
+#ifdef _WIN32
+        // Reserve VA without committing so unused tail/alignment padding does not
+        // consume commit charge; slabs are committed on demand in gc_carve_virgin_slab_locked.
+        return ::VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
+#else
+        return gc_os_alloc_rw(bytes);
+#endif
+    };
+    void* raw = reserve_arena(req);
+    if (!raw && g.large_cache_mask != 0) {
         uint64_t m = g.large_cache_mask;
         g.large_cache_mask = 0;
         g.large_cache_bytes = 0;
@@ -1194,24 +1297,30 @@ GcArena* gc_map_arena_locked(GcGlobal& g, bool is_primary) {
             g.large_cache_bins[b] = nullptr;
             while (list) {
                 GcLargeObj* nxt = list->next;
-                ::munmap(list, list->map_size);
+                gc_os_free(list, list->map_size);
                 list = nxt;
             }
         }
-        raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        raw = reserve_arena(req);
     }
-    if (raw == MAP_FAILED) gc_throw_oom();
+    if (!raw) gc_throw_oom();
     uintptr_t r = reinterpret_cast<uintptr_t>(raw);
     uintptr_t aligned = (r + align - 1u) & ~uintptr_t(align - 1u);
+#ifndef _WIN32
     size_t head_trim = static_cast<size_t>(aligned - r);
     size_t tail_trim = align - head_trim;
     if (head_trim > 0) ::munmap(raw, head_trim);
     if (tail_trim > 0) ::munmap(reinterpret_cast<void*>(aligned + sz), tail_trim);
+#endif
     // Keep 2 MiB alignment so kernels with transparent hugepages enabled can back
     // arenas opportunistically, without issuing MADV_HUGEPAGE (which triggers
     // synchronous direct compaction stalls under defrag=madvise).
 
     GcArena& a = g.arenas[idx];
+#ifdef _WIN32
+    a.raw_base = raw;
+    a.raw_bytes = req;
+#endif
     a.base = reinterpret_cast<uint8_t*>(aligned);
     a.bytes = sz;
     a.decommitted_bits = nullptr;
@@ -1254,6 +1363,11 @@ GcSlab* gc_carve_virgin_slab_locked(GcGlobal& g) {
         GcArena& a = g.arenas[i];
         if (!a.active) continue;
         uint32_t sidx = UINT32_MAX;
+#ifdef _WIN32
+        bool from_decommitted = false;
+        uint32_t dec_wi = 0u;
+        uint32_t dec_b = 0u;
+#endif
         if (a.decommitted_count != 0u) [[unlikely]] {
             uint32_t nwords = (a.num_slabs + 63u) >> 6;
             uint32_t start = (a.decommit_hint_word < nwords) ? a.decommit_hint_word : 0u;
@@ -1267,6 +1381,11 @@ GcSlab* gc_carve_virgin_slab_locked(GcGlobal& g) {
                     a.decommitted_bits[wi] = w & (w - 1ULL);
                     --a.decommitted_count;
                     a.decommit_hint_word = wi;
+#ifdef _WIN32
+                    from_decommitted = true;
+                    dec_wi = wi;
+                    dec_b = b;
+#endif
                     break;
                 }
             }
@@ -1276,6 +1395,17 @@ GcSlab* gc_carve_virgin_slab_locked(GcGlobal& g) {
             sidx = a.next_virgin++;
         }
         auto* s = reinterpret_cast<GcSlab*>(a.base + static_cast<size_t>(sidx) * kMcjGcSlabSize);
+#ifdef _WIN32
+        if (!::VirtualAlloc(s, kMcjGcSlabSize, MEM_COMMIT, PAGE_READWRITE)) {
+            if (from_decommitted) {
+                a.decommitted_bits[dec_wi] |= (1ULL << dec_b);
+                ++a.decommitted_count;
+            } else {
+                --a.next_virgin;
+            }
+            return nullptr;
+        }
+#endif
         s->magic = kSlabMagic;
         s->arena = &a;
         s->list_prev = nullptr;
@@ -2120,6 +2250,7 @@ void gc_ensure_mark_pool_locked(GcGlobal& g) {
 #endif
 }
 
+#if defined(__linux__) || defined(__ANDROID__)
 inline void gc_cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
     __builtin_ia32_pause();
@@ -2129,6 +2260,7 @@ inline void gc_cpu_relax() noexcept {
     std::this_thread::yield();
 #endif
 }
+#endif
 
 struct GcLockDeferSafe {
     std::mutex& mu;
@@ -2175,7 +2307,7 @@ size_t gc_flush_large_cache(GcGlobal& g) noexcept {
         while (list) {
             GcLargeObj* nxt = list->next;
             freed += list->map_size;
-            ::munmap(list, list->map_size);
+            gc_os_free(list, list->map_size);
             list = nxt;
         }
     }
@@ -2242,7 +2374,13 @@ size_t gc_release_excess_arenas_locked(GcGlobal& g,
                 pp = &(*pp)->all_next;
             }
         }
+#ifdef _WIN32
+        if (a.raw_base) ::VirtualFree(a.raw_base, 0, MEM_RELEASE);
+        a.raw_base = nullptr;
+        a.raw_bytes = 0;
+#else
         ::munmap(a.base, a.bytes);
+#endif
         if (a.decommitted_bits) {
             std::free(a.decommitted_bits);
             a.decommitted_bits = nullptr;
@@ -2272,11 +2410,8 @@ size_t gc_release_excess_arenas_locked(GcGlobal& g,
 // any retained warm free slabs stay packed in the lowest-index/primary arenas.
 // Caller holds stw_mu and heap_mu (outside STW).
 size_t gc_trim_free_slabs_locked(GcGlobal& g, size_t keep_free_bytes) {
-#if (defined(__linux__) || defined(__ANDROID__)) && !MCJ_GC_ASAN
-    static const size_t kPage = []() noexcept -> size_t {
-        long p = ::sysconf(_SC_PAGESIZE);
-        return p > 0 ? static_cast<size_t>(p) : 4096u;
-    }();
+#if (defined(__linux__) || defined(__ANDROID__) || defined(_WIN32)) && !MCJ_GC_ASAN
+    const size_t kPage = gc_os_page_size();
     if (kMcjGcSlabSize < kPage || (kMcjGcSlabSize % kPage) != 0u) return 0u;
     size_t keep_slabs = keep_free_bytes / kMcjGcSlabSize;
     if (g.free_slabs.count <= keep_slabs) return 0u;
@@ -2360,9 +2495,15 @@ size_t gc_trim_free_slabs_locked(GcGlobal& g, size_t keep_free_bytes) {
     }
 
     for (const auto& r : runs) {
+#ifdef _WIN32
+        if (!::VirtualFree(r.addr, r.len, MEM_DECOMMIT)) {
+            std::memset(r.addr, 0, r.len);
+        }
+#else
         if (::madvise(r.addr, r.len, MADV_DONTNEED) != 0) {
             std::memset(r.addr, 0, r.len);
         }
+#endif
     }
 
     g.committed_slabs.fetch_sub(trimmed_slabs, std::memory_order_relaxed);
@@ -2520,6 +2661,62 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
                 }
             }
         }
+#elif defined(_WIN32)
+        size_t suspended = 0;
+        bool ok = true;
+        for (size_t i = 0; i < n_targets; ++i) {
+            GcThreadSlot* t = targets[i];
+            HANDLE h = t->win_thread;
+            if (!h || !t->tls_ptr) {
+                ok = false;
+                break;
+            }
+            if (::SuspendThread(h) == static_cast<DWORD>(-1)) {
+                ok = false;
+                break;
+            }
+            alignas(16) CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
+            if (!::GetThreadContext(h, &ctx)) {
+                ::ResumeThread(h);
+                ok = false;
+                break;
+            }
+            // GetThreadContext synchronizes with the halted target thread so prior
+            // stores to defer_depth are visible before inspecting it.
+            if (__atomic_load_n(&t->tls_ptr->defer_depth, __ATOMIC_ACQUIRE) != 0u) {
+                ::ResumeThread(h);
+                ok = false;
+                break;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            t->saved_sp = static_cast<uintptr_t>(ctx.Rsp);
+            t->saved_regs[0] = static_cast<uintptr_t>(ctx.Rax);
+            t->saved_regs[1] = static_cast<uintptr_t>(ctx.Rcx);
+            t->saved_regs[2] = static_cast<uintptr_t>(ctx.Rdx);
+            t->saved_regs[3] = static_cast<uintptr_t>(ctx.Rbx);
+            t->saved_regs[4] = static_cast<uintptr_t>(ctx.Rsp);
+            t->saved_regs[5] = static_cast<uintptr_t>(ctx.Rbp);
+            t->saved_regs[6] = static_cast<uintptr_t>(ctx.Rsi);
+            t->saved_regs[7] = static_cast<uintptr_t>(ctx.Rdi);
+            t->saved_regs[8] = static_cast<uintptr_t>(ctx.R8);
+            t->saved_regs[9] = static_cast<uintptr_t>(ctx.R9);
+            t->saved_regs[10] = static_cast<uintptr_t>(ctx.R10);
+            t->saved_regs[11] = static_cast<uintptr_t>(ctx.R11);
+            t->saved_regs[12] = static_cast<uintptr_t>(ctx.R12);
+            t->saved_regs[13] = static_cast<uintptr_t>(ctx.R13);
+            t->saved_regs[14] = static_cast<uintptr_t>(ctx.R14);
+            t->saved_regs[15] = static_cast<uintptr_t>(ctx.R15);
+#else
+            t->saved_sp = 0;
+#endif
+            t->stop_epoch.store(ep, std::memory_order_relaxed);
+            t->state.store(2, std::memory_order_release);
+            ++suspended;
+        }
+        if (ok && suspended == n_targets) {
+            stopped_all = true;
+        }
 #endif
         if (stopped_all) break;
 
@@ -2529,6 +2726,14 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
 #if defined(__linux__) || defined(__ANDROID__)
         for (size_t i = 0; i < n_targets; ++i) {
             sem_post(&targets[i]->resume_sem);
+        }
+#elif defined(_WIN32)
+        for (size_t i = 0; i < n_targets; ++i) {
+            if (targets[i]->state.load(std::memory_order_acquire) == 2 &&
+                targets[i]->stop_epoch.load(std::memory_order_relaxed) == ep) {
+                targets[i]->state.store(1, std::memory_order_release);
+                if (targets[i]->win_thread) ::ResumeThread(targets[i]->win_thread);
+            }
         }
 #endif
         g.heap_mu.unlock();
@@ -2542,10 +2747,13 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
             }
         }
         if (attempt < 2) {
+#ifdef _WIN32
+            ::Sleep(0);
+#else
             std::this_thread::yield();
+#endif
         } else {
-            struct timespec ts{0, 50000L}; // 50 us so any malloc-holding thread completes
-            nanosleep(&ts, nullptr);
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
 
@@ -2606,7 +2814,17 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
     // 4. Conservative stack scan of collector thread + all stopped mutator threads
     gc_scan_stack_range(visitor, scan_low, self_slot->stack_high);
     for (size_t i = 0; i < n_targets; ++i) {
+#ifdef _WIN32
+        for (size_t r = 0; r < 16u; ++r) {
+            visitor.visit_conservative(targets[i]->saved_regs[r]);
+        }
+        if (targets[i]->stack_low != 0 && targets[i]->saved_sp >= targets[i]->stack_low &&
+            targets[i]->saved_sp < targets[i]->stack_high) {
+            gc_scan_stack_range(visitor, targets[i]->saved_sp, targets[i]->stack_high);
+        }
+#else
         gc_scan_stack_range(visitor, targets[i]->saved_sp, targets[i]->stack_high);
+#endif
     }
 
     // 5. Mark closure (parallel across collector + helper pool for non-trivial heaps)
@@ -2937,6 +3155,14 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
     for (size_t i = 0; i < n_targets; ++i) {
         sem_post(&targets[i]->resume_sem);
     }
+#elif defined(_WIN32)
+    for (size_t i = 0; i < n_targets; ++i) {
+        if (targets[i]->state.load(std::memory_order_acquire) == 2 &&
+            targets[i]->stop_epoch.load(std::memory_order_relaxed) == ep) {
+            targets[i]->state.store(1, std::memory_order_release);
+            if (targets[i]->win_thread) ::ResumeThread(targets[i]->win_thread);
+        }
+    }
 #endif
     auto t1 = std::chrono::steady_clock::now();
     uint64_t cycle_pause_us =
@@ -3054,7 +3280,7 @@ void gc_collect_impl(uintptr_t scan_low, bool forced, size_t expected_cycle,
                 }
             }
         }
-        if (!cached) ::munmap(dead_lo, msz);
+        if (!cached) gc_os_free(dead_lo, msz);
     }
     if (forced) gc_flush_large_cache(g);
     g.pending_dtors.clear();
@@ -3505,7 +3731,23 @@ void mcj_gc_register_current_thread() {
     }
     if (idx == kMaxThreads) return;
     GcThreadSlot* slot = &g.slots[idx];
+#ifdef _WIN32
+    if (slot->win_thread) {
+        ::CloseHandle(slot->win_thread);
+        slot->win_thread = nullptr;
+    }
+    HANDLE dup = nullptr;
+    if (!::DuplicateHandle(::GetCurrentProcess(), ::GetCurrentThread(),
+                           ::GetCurrentProcess(), &dup,
+                           THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
+                           FALSE, 0)) {
+        return;
+    }
+    slot->win_thread = dup;
+    std::memset(slot->saved_regs, 0, sizeof(slot->saved_regs));
+#else
     slot->pt = pthread_self();
+#endif
     slot->tls_ptr = &g_mcj_gc_tls;
     slot->stack_low = slo;
     slot->stack_high = shi;
@@ -3540,6 +3782,13 @@ void mcj_gc_unregister_current_thread() {
     std::lock_guard<std::mutex> slk(g.stw_mu);
     std::lock_guard<std::mutex> hlk(g.heap_mu);
     gc_flush_slot_locked(g, slot, true);
+#ifdef _WIN32
+    if (slot->win_thread) {
+        ::CloseHandle(slot->win_thread);
+        slot->win_thread = nullptr;
+    }
+    std::memset(slot->saved_regs, 0, sizeof(slot->saved_regs));
+#endif
     slot->tls_ptr = nullptr;
     slot->state.store(0, std::memory_order_release);
     g_mcj_gc_slot = nullptr;
@@ -3571,7 +3820,7 @@ void mcj_gc_unregister_current_thread() {
         }
         if (size > SIZE_MAX - sizeof(GcLargeObj) - 4096u) gc_throw_oom();
         size_t map_sz = (sizeof(GcLargeObj) + size + 4095u) & ~size_t(4095u);
-        void* p = MAP_FAILED;
+        void* p = nullptr;
         const size_t large_cache_max_obj = gc_large_cache_max_obj(g);
         if (map_sz <= large_cache_max_obj) {
             size_t max_ok = map_sz + (map_sz >> 2);
@@ -3614,13 +3863,13 @@ void mcj_gc_unregister_current_thread() {
                 map_sz = best_sz;
             }
         }
-        if (p == MAP_FAILED) {
-            p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (!p) {
+            p = gc_os_alloc_rw(map_sz);
         }
-        if (p == MAP_FAILED && gc_flush_large_cache(g) > 0u) {
-            p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (!p && gc_flush_large_cache(g) > 0u) {
+            p = gc_os_alloc_rw(map_sz);
         }
-        if (p == MAP_FAILED && cur_d <= 1u && g.enabled && std::uncaught_exceptions() == 0) {
+        if (!p && cur_d <= 1u && g.enabled && std::uncaught_exceptions() == 0) {
             if (cur_d == 1u) {
                 std::atomic_signal_fence(std::memory_order_seq_cst);
                 __atomic_store_n(&g_mcj_gc_tls.defer_depth, 0u, __ATOMIC_RELAXED);
@@ -3631,9 +3880,9 @@ void mcj_gc_unregister_current_thread() {
                 std::atomic_signal_fence(std::memory_order_seq_cst);
             }
             gc_flush_large_cache(g);
-            p = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            p = gc_os_alloc_rw(map_sz);
         }
-        if (p == MAP_FAILED) gc_throw_oom();
+        if (!p) gc_throw_oom();
         auto* lo = static_cast<GcLargeObj*>(p);
         lo->magic = kLargeMagic;
         lo->obj_size = size;
@@ -3892,7 +4141,7 @@ void mcj_gc_abort_raw(void* mem, size_t size) {
             g.large_bytes = (g.large_bytes > lo->obj_size) ? (g.large_bytes - lo->obj_size) : 0;
             g.large_bytes_stat.store(g.large_bytes, std::memory_order_relaxed);
         }
-        ::munmap(lo, lo->map_size);
+        gc_os_free(lo, lo->map_size);
         return;
     }
     uint32_t sc = mcj_gc_size_class(size);
@@ -4606,6 +4855,25 @@ bool query_stack_limit(const void* sp, uintptr_t& limit_out) {
     }
     pthread_attr_destroy(&attr);
     return ok;
+#elif defined(_WIN32) && !MCJ_RT_SANITIZER
+    constexpr size_t kHeadroom = 128u * 1024u;
+    constexpr size_t kMaxBoundedStack = 64u * 1024u * 1024u;
+    ULONG_PTR low = 0;
+    ULONG_PTR high = 0;
+    ::GetCurrentThreadStackLimits(&low, &high);
+    if (low != 0 && high > low) {
+        size_t sz = static_cast<size_t>(high - low);
+        if (sz <= kMaxBoundedStack && sz > kHeadroom) {
+            uintptr_t lim = static_cast<uintptr_t>(low) + kHeadroom;
+            uintptr_t cur = reinterpret_cast<uintptr_t>(sp);
+            if (lim < UINTPTR_MAX - 1 && cur >= static_cast<uintptr_t>(low) &&
+                cur <= static_cast<uintptr_t>(high)) {
+                limit_out = lim;
+                return true;
+            }
+        }
+    }
+    return false;
 #else
     (void)sp;
     (void)limit_out;
@@ -4708,7 +4976,7 @@ void mcj_stack_check_slow(const void* sp) {
     }
 }
 
-#if defined(__clang__) && (defined(__x86_64__) || (defined(__aarch64__) && !defined(__ANDROID__)))
+#if defined(__clang__) && !defined(_WIN32) && (defined(__x86_64__) || (defined(__aarch64__) && !defined(__ANDROID__)))
 extern "C" [[gnu::noinline, gnu::cold, clang::preserve_most]] void mcj_stack_check_slow_pm() {
     mcj_stack_check_slow(__builtin_frame_address(0));
 }
@@ -7190,6 +7458,21 @@ int32_t rt_System_identityHashCode(McjObj* x) {
 static void init_default_sys_props_locked() {
     auto& props = mcj_rt_internal::sys_props();
     if (!props.empty()) return;
+#ifdef _WIN32
+    props["file.separator"] = "\\";
+    props["path.separator"] = ";";
+    props["line.separator"] = "\r\n";
+    props["file.encoding"] = "UTF-8";
+    props["native.encoding"] = "UTF-8";
+    props["sun.jnu.encoding"] = "UTF-8";
+    props["os.name"] = "Windows";
+#if defined(__aarch64__) || defined(_M_ARM64)
+    props["os.arch"] = "aarch64";
+#else
+    props["os.arch"] = "amd64";
+#endif
+    props["os.version"] = "10.0";
+#else
     props["file.separator"] = "/";
     props["path.separator"] = ":";
     props["line.separator"] = "\n";
@@ -7203,15 +7486,35 @@ static void init_default_sys_props_locked() {
     props["os.arch"] = "amd64";
 #endif
     props["os.version"] = "6.0";
+#endif
     props["java.version"] = "21";
     props["java.specification.version"] = "21";
     props["java.vm.name"] = "mcj-aot";
     props["java.vendor"] = "mcj";
+#ifdef _WIN32
+    {
+        const char* tmp = std::getenv("TEMP");
+        if (!tmp || !*tmp) tmp = std::getenv("TMP");
+        if (tmp && *tmp) {
+            props["java.io.tmpdir"] = tmp;
+        } else {
+            char tbuf[MAX_PATH + 2];
+            DWORD tn = ::GetTempPathA(sizeof(tbuf), tbuf);
+            if (tn > 0 && tn < sizeof(tbuf)) props["java.io.tmpdir"] = std::string(tbuf, tn);
+            else props["java.io.tmpdir"] = ".";
+        }
+        if (const char* h = std::getenv("USERPROFILE"); h && *h) props["user.home"] = h;
+        else props["user.home"] = props["java.io.tmpdir"];
+        if (const char* u = std::getenv("USERNAME"); u && *u) props["user.name"] = u;
+        else props["user.name"] = "user";
+    }
+#else
     props["java.io.tmpdir"] = "/tmp";
     if (const char* h = std::getenv("HOME")) props["user.home"] = h;
     else props["user.home"] = "/tmp";
     if (const char* u = std::getenv("USER")) props["user.name"] = u;
     else props["user.name"] = "user";
+#endif
     if (const char* jh = std::getenv("JAVA_HOME"); jh && *jh) {
         props["java.home"] = jh;
         std::string rel = std::string(jh) + "/release";
@@ -7243,7 +7546,10 @@ static void init_default_sys_props_locked() {
             std::fclose(fp);
         }
     }
-#if defined(__linux__)
+#if defined(_WIN32)
+    char cwd[4096];
+    if (::_getcwd(cwd, static_cast<int>(sizeof(cwd)))) props["user.dir"] = cwd;
+#elif defined(__linux__)
     char cwd[4096];
     if (getcwd(cwd, sizeof(cwd))) props["user.dir"] = cwd;
 #endif
@@ -7298,8 +7604,13 @@ McjObj* rt_System_getProperties() {
 }
 McjObj* rt_System_getenv() {
     std::unordered_map<std::string, std::string> env_map;
-    if (environ) {
-        for (char** ep = environ; *ep; ++ep) {
+#ifdef _WIN32
+    char** envp = _environ;
+#else
+    char** envp = environ;
+#endif
+    if (envp) {
+        for (char** ep = envp; *ep; ++ep) {
             std::string_view entry(*ep);
             size_t eq = entry.find('=');
             if (eq != std::string_view::npos) {
@@ -7317,8 +7628,29 @@ McjObj* rt_System_getenv_key(McjObj* key) {
 }
 McjObj* rt_System_lineSeparator() {
     static McjString* sep = nullptr;
-    if (!sep) { sep = mcj_str_from_utf8("\n"); mcj_gc_pin_object(sep); }
+    if (!sep) {
+#ifdef _WIN32
+        sep = mcj_str_from_utf8("\r\n");
+#else
+        sep = mcj_str_from_utf8("\n");
+#endif
+        mcj_gc_pin_object(sep);
+    }
     return sep;
+}
+int32_t rt_File_separatorChar() {
+#ifdef _WIN32
+    return static_cast<int32_t>('\\');
+#else
+    return static_cast<int32_t>('/');
+#endif
+}
+int32_t rt_File_pathSeparatorChar() {
+#ifdef _WIN32
+    return static_cast<int32_t>(';');
+#else
+    return static_cast<int32_t>(':');
+#endif
 }
 void rt_System_gc() { mcj_gc_collect(); }
 static void run_shutdown_hooks_only() {
@@ -7937,7 +8269,7 @@ void mcj_rt_shutdown() {
             delete m;
         }
         for (const ArenaBlock& b : blks) {
-            std::free(b.ptr);
+            mcj_aligned_free_bytes(b.ptr);
         }
     }
 #else

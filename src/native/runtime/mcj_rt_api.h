@@ -1451,6 +1451,8 @@ int32_t rt_File_canExecute(McjObj* self);
 McjObj* rt_File_toPath(McjObj* self);
 McjObj* rt_File_createTempFile_SS(McjObj* prefix, McjObj* suffix);
 McjObj* rt_File_createTempFile_SSF(McjObj* prefix, McjObj* suffix, McjObj* dir);
+int32_t rt_File_separatorChar();
+int32_t rt_File_pathSeparatorChar();
 
 // Charset, ByteOrder, Buffers, Path/Paths/Files
 McjObj* rt_Charset_forName(McjObj* name);

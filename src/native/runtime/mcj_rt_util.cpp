@@ -15321,7 +15321,11 @@ McjObj* rt_LocalDateTime_now() {
     if (ns < 0) { ns += 1000000000LL; secs -= std::chrono::seconds(1); }
     std::time_t tt = static_cast<std::time_t>(secs.count());
     struct tm lt{};
+#ifdef _WIN32
+    localtime_s(&lt, &tt);
+#else
     localtime_r(&tt, &lt);
+#endif
     int32_t sec = lt.tm_sec > 59 ? 59 : lt.tm_sec;
     return mcj_alloc<McjLocalDateTimeObj>(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
                                           lt.tm_hour, lt.tm_min, sec, static_cast<int32_t>(ns));
