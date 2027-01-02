@@ -118,3 +118,39 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
   - `FileDescriptor.getInt$` / `setInt$` round-trip cleanly and interoperate with `FileInputStream` / `FileOutputStream`.
   - A registered custom `System.loadLibrary` + symbol hook intercepts library loads and JNI symbol resolution without invoking OS `dlopen` / `LoadLibraryA`.
 - Zero missing `java.*` builtin method/field errors when AOT-compiling `ContentShell.apk` + `realart` Android framework shims.
+
+---
+
+## FR-62 (P1): `mcj aot --no-link` (Unlinked `-fPIC -femulated-tls` `.o`s + Shared `libmcj_rt.so`)
+
+**Goal:** Enable running `mcj`-compiled Java/Android apps (e.g., `realart` + `ChromePublic.apk`, `ContentShell.apk`, `HelloRealArt.apk`) under `llvmvm` with zero per-app link step and no 584 MB linked binary.
+
+**Implementation scope:**
+1. **`--no-link` driver option (`src/native/aot_compiler.cpp`, `src/native/aot_types.h`, `src/main.cpp`):**
+   - Emit per-module relocatable `.o` files compiled with `-fPIC -femulated-tls`, and skip the final executable link.
+   - Include `-fPIC -femulated-tls` in the object cache key so cached linked-mode `.o` files are not reused incompatibly.
+2. **Matching shared runtime `libmcj_rt.so` (`ensure_runtime_static_lib` in `src/native/aot_compiler.cpp`):**
+   - Build and cache a matching `-fPIC -shared` `libmcj_rt.so` with the exact same GC, OpenSSL, and proxy compile defines as the emitted app objects.
+   - Note: `mcj`'s existing runtime `.a` and `--aot-opt=all` IR cannot currently be used directly under `llvmvm` (libstdc++ `std::call_once` TLS and `mcj_tl_stack_limit`/`g_mcj_gc_tls` direct TLS reads).
+3. **Manifest metadata output:**
+   - Emit a small JSON manifest listing the emitted object files, `libmcj_rt.so` path, and required system libraries (e.g., `-lz -lcrypto`).
+
+**Acceptance criteria:**
+- `mcj aot --no-link` produces `-fPIC -femulated-tls` `.o` files, a matching `libmcj_rt.so`, and the JSON manifest without running the per-app link.
+- The emitted `.o`s + `libmcj_rt.so` index and run cleanly under `llvmvm` (verified on `HelloRealArt` / `ChromePublic`).
+
+---
+
+## FR-63 (P2): Lazy or Table-Driven Class Registration (`mcj_program_init`)
+
+**Goal:** Eliminate the `~6 s` pre-`main` startup overhead observed when running large `mcj`-compiled apps (e.g., `ChromePublic.apk`: 18,345 classes across 292 modules) under `llvmvm`.
+
+**Problem:**
+- `mcj_program_init` eagerly invokes all 18,345 `mcj_init_cls_*` functions before `RealArtLauncher.main`, touching 258 of 292 modules and defeating `llvmvm`'s lazy module loading (`5.8–6.0 s` before APK mount vs. `0.13–0.31 s` native; `8.7–9.2 s` total launch vs. `2.7 s` native).
+
+**Implementation scope:**
+1. Profile `mcj_program_init` under `llvmvm` to confirm the exact module-loading breakdown.
+2. Replace eager `mcj_init_cls_*` calls with lazy or table-driven class registration so startup only materializes classes actually needed before `main()`.
+
+**Acceptance criteria:**
+- Significant reduction in pre-`main` module materializations and time-to-APK-mount for `ChromePublic.apk` under `llvmvm` (targeting near-native cold startup), with zero regressions in native linked builds.
