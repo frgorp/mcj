@@ -102,6 +102,7 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 - `realart build HelloRealArt.apk -o /tmp/win_smoke/HelloRealArt.exe --target windows-x86_64` **PASSED** (`PE32+ x86-64`, `17,644,911` B, OS-only DLLs: `ADVAPI32`, `CRYPT32`, `KERNEL32`, `msvcrt`, `USER32`, `WS2_32`, valid trailing APK ZIP overlay).
 - `ContentShell.exe` compiled 100% of `43,023` classes to COFF with zero undefined symbols; sole link error: `x86_64-w64-mingw32-ld.bfd: error: export ordinal too large: 151916` (PE32+ export table hard cap is `65,535`, triggered by `-Wl,--export-all-symbols`).
 - Suggested fix: omit `--export-all-symbols` for Windows executables or emit a selective `.def` / `__declspec(dllexport)` exporting only `Java_*` / `JNI_*` / `mcj_*`.
+- **Regression test (`135bdee`):** `tests/aot_windows/test_win64_cross.sh` landed and passed bare (`12/12` PE32+ binaries; SEH, IR, Win64 JNI narrow ABI, static `zlib`, OS-only DLL imports, and trailing ZIP overlay verified); both the PE32+ `65,535` export-ordinal cap (fix in flight) and external Wine/Windows runtime execution remain open to close FR-54.
 
 ---
 
