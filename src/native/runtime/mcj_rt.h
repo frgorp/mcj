@@ -580,6 +580,7 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_RUNNABLE_FUTURE = 666,
     MCJ_CID_FUTURE_TASK = 667,
     MCJ_CID_FILENAME_FILTER = 668,
+    MCJ_CID_SINGLETON_LIST = 669,
 
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
@@ -2086,19 +2087,161 @@ McjString* mcj_val_str_b(int32_t v);
 McjString* mcj_val_str_s(int32_t v);
 McjString* mcj_val_str_r(McjObj* o);
 
+// GC-managed, trivially destructible UTF-16 buffer for StringBuilder/StringBuffer (32 B,
+// 12 UTF-16 chars inline, GC-leaf McjCharArray backing on growth -> zero GC dtors).
+// Must only be embedded at McjStringBuilder::buf (offset sizeof(McjObj)).
+struct McjSbBuf {
+    static constexpr uint32_t kInlineCap = 12u;
+    struct Heap {
+        McjObj* backing;
+        char16_t* ptr;
+        uint32_t cap;
+    };
+    union {
+        Heap heap_;
+        char16_t inl_[kInlineCap];
+    };
+    uint32_t len_ = 0u;
+    bool is_heap_ = false;
+
+    McjSbBuf() noexcept { inl_[0] = u'\0'; }
+
+    char16_t* data() noexcept { return is_heap_ ? heap_.ptr : inl_; }
+    const char16_t* data() const noexcept { return is_heap_ ? heap_.ptr : inl_; }
+    size_t size() const noexcept { return len_; }
+    size_t length() const noexcept { return len_; }
+    bool empty() const noexcept { return len_ == 0u; }
+    size_t capacity() const noexcept { return is_heap_ ? heap_.cap : kInlineCap; }
+    char16_t& operator[](size_t i) noexcept { return data()[i]; }
+    const char16_t& operator[](size_t i) const noexcept { return data()[i]; }
+    char16_t* begin() noexcept { return data(); }
+    char16_t* end() noexcept { return data() + len_; }
+    const char16_t* begin() const noexcept { return data(); }
+    const char16_t* end() const noexcept { return data() + len_; }
+    void clear() noexcept { len_ = 0u; }
+
+    void reserve_slow(size_t min_cap);
+    void shrink_to_fit();
+
+    void reserve(size_t min_cap) {
+        if (min_cap > capacity()) [[unlikely]] reserve_slow(min_cap);
+    }
+    void resize(size_t new_len, char16_t fill = u'\0') {
+        if (new_len > len_) {
+            reserve(new_len);
+            char16_t* p = data();
+            for (size_t i = len_; i < new_len; ++i) p[i] = fill;
+        }
+        len_ = static_cast<uint32_t>(new_len);
+    }
+    void push_back(char16_t ch) {
+        uint32_t n = len_;
+        if (n >= capacity()) [[unlikely]] reserve_slow(static_cast<size_t>(n) + 1u);
+        data()[n] = ch;
+        len_ = n + 1u;
+    }
+    void append(const char16_t* src, size_t n) {
+        if (n == 0u) return;
+        const char16_t* cur = data();
+        if (src >= cur && src < cur + len_) {
+            std::u16string tmp(src, n);
+            append(tmp.data(), tmp.size());
+            return;
+        }
+        if (n > static_cast<size_t>(INT32_MAX) - len_) mcj_throw_oom("Required length exceeds implementation limit");
+        reserve(static_cast<size_t>(len_) + n);
+        std::memcpy(data() + len_, src, n * sizeof(char16_t));
+        len_ += static_cast<uint32_t>(n);
+    }
+    void append(size_t count, char16_t ch) {
+        if (count == 0u) return;
+        if (count > static_cast<size_t>(INT32_MAX) - len_) mcj_throw_oom("Required length exceeds implementation limit");
+        reserve(static_cast<size_t>(len_) + count);
+        char16_t* dst = data() + len_;
+        for (size_t i = 0; i < count; ++i) dst[i] = ch;
+        len_ += static_cast<uint32_t>(count);
+    }
+    void append(std::u16string_view sv) { append(sv.data(), sv.size()); }
+    void append(const std::u16string& s, size_t subpos, size_t sublen) {
+        append(s.data() + subpos, sublen);
+    }
+    void assign(const char16_t* src, size_t n) {
+        const char16_t* cur = data();
+        if (n > 0u && src >= cur && src < cur + len_) {
+            std::memmove(data(), src, n * sizeof(char16_t));
+            len_ = static_cast<uint32_t>(n);
+            return;
+        }
+        len_ = 0u;
+        if (n > 0u) {
+            reserve(n);
+            std::memcpy(data(), src, n * sizeof(char16_t));
+            len_ = static_cast<uint32_t>(n);
+        }
+    }
+    void insert(size_t pos, const char16_t* src, size_t n) {
+        if (n == 0u) return;
+        const char16_t* cur = data();
+        if (src >= cur && src < cur + len_) {
+            std::u16string tmp(src, n);
+            insert(pos, tmp.data(), tmp.size());
+            return;
+        }
+        if (n > static_cast<size_t>(INT32_MAX) - len_) mcj_throw_oom("Required length exceeds implementation limit");
+        reserve(static_cast<size_t>(len_) + n);
+        char16_t* p = data();
+        if (pos < len_) std::memmove(p + pos + n, p + pos, (len_ - pos) * sizeof(char16_t));
+        std::memcpy(p + pos, src, n * sizeof(char16_t));
+        len_ += static_cast<uint32_t>(n);
+    }
+    void insert(size_t pos, std::u16string_view sv) { insert(pos, sv.data(), sv.size()); }
+    void insert(size_t pos, const std::u16string& s, size_t subpos, size_t sublen) {
+        insert(pos, s.data() + subpos, sublen);
+    }
+    void erase(size_t pos, size_t count) noexcept {
+        if (pos >= len_ || count == 0u) return;
+        if (count > len_ - pos) count = len_ - pos;
+        char16_t* p = data();
+        size_t tail = len_ - pos - count;
+        if (tail > 0u) std::memmove(p + pos, p + pos + count, tail * sizeof(char16_t));
+        len_ -= static_cast<uint32_t>(count);
+    }
+    void replace(size_t pos, size_t count, const char16_t* src, size_t n) {
+        if (count > len_ - pos) count = len_ - pos;
+        const char16_t* cur = data();
+        if (n > 0u && src >= cur && src < cur + len_) {
+            std::u16string tmp(src, n);
+            replace(pos, count, tmp.data(), tmp.size());
+            return;
+        }
+        if (n > count) {
+            size_t add = n - count;
+            if (add > static_cast<size_t>(INT32_MAX) - len_) mcj_throw_oom("Required length exceeds implementation limit");
+            reserve(static_cast<size_t>(len_) + add);
+        }
+        char16_t* p = data();
+        size_t tail = len_ - pos - count;
+        if (tail > 0u && n != count) std::memmove(p + pos + n, p + pos + count, tail * sizeof(char16_t));
+        if (n > 0u) std::memcpy(p + pos, src, n * sizeof(char16_t));
+        len_ = static_cast<uint32_t>(len_ - count + n);
+    }
+    std::u16string_view view() const noexcept { return {data(), len_}; }
+    size_t find(std::u16string_view needle, size_t pos = 0u) const noexcept { return view().find(needle, pos); }
+    size_t rfind(std::u16string_view needle, size_t pos = std::u16string_view::npos) const noexcept { return view().rfind(needle, pos); }
+    operator std::u16string_view() const noexcept { return view(); }
+    operator std::u16string() const { return std::u16string(data(), len_); }
+};
+
 // StringBuilder & StringBuffer (true UTF-16)
 struct McjStringBuilder : McjObj {
-    std::u16string buf;
-    explicit McjStringBuilder(const McjClassInfo* k = &MCJ_CLS_java_lang_StringBuilder)
+    McjSbBuf buf;
+    explicit McjStringBuilder(const McjClassInfo* k = &MCJ_CLS_java_lang_StringBuilder) noexcept
         : McjObj(k) {}
-    bool gc_needs_dtor() const noexcept {
-        const auto* p = reinterpret_cast<const unsigned char*>(buf.data());
-        const auto* lo = reinterpret_cast<const unsigned char*>(this);
-        return p < lo || p >= lo + sizeof(McjStringBuilder);
-    }
+    bool gc_needs_dtor() const noexcept { return false; }
     McjString* j_toString() override;
     int32_t j_charSequenceLength() override { return static_cast<int32_t>(buf.size()); }
     uint16_t j_charSequenceCharAt(int32_t idx) override;
+    void mcj_trace(McjGcVisitor& v) override;
 };
 
 struct McjStringBuffer : McjStringBuilder {
@@ -3133,18 +3276,40 @@ struct McjListVec {
 };
 
 // Inheritable Collections base structs (pimpl-free or lightweight)
+struct McjListBase;
+struct McjListSubView {
+    McjListBase* root;
+    McjListBase* parent;
+    int32_t offset;
+    int32_t size;
+    uint32_t expected_mod;
+};
+
 struct McjListBase : McjObj {
-    McjListVec items;
+    // Live subList / unmodifiableList view overlays `items` when `is_subview` is true
+    // (keeping sizeof(McjListBase) <= 96 B while preserving McjListVec::kInlineCap == 4).
+    union {
+        McjListVec items;
+        McjListSubView sub;
+    };
     uint32_t mod_count = 0;
     bool unmodifiable = false;
     bool synchronized_ops = false;
-    // Live subList view tracking (when sub_root != nullptr, items is unused)
-    McjListBase* sub_root = nullptr;
-    McjListBase* sub_parent = nullptr;
-    int32_t sub_offset = 0;
-    int32_t sub_size = 0;
-    uint32_t sub_expected_mod = 0;
-    explicit McjListBase(const McjClassInfo* k = &MCJ_CLS_java_util_ArrayList) noexcept : McjObj(k) {}
+    bool is_subview = false;
+    explicit McjListBase(const McjClassInfo* k = &MCJ_CLS_java_util_ArrayList) noexcept : McjObj(k), items() {}
+    McjListBase(const McjListBase& o)
+        : McjObj(o), mod_count(o.mod_count), unmodifiable(o.unmodifiable),
+          synchronized_ops(o.synchronized_ops), is_subview(o.is_subview) {
+        if (is_subview) sub = o.sub;
+        else ::new (&items) McjListVec(o.items);
+    }
+    void init_subview(McjListBase* root, McjListBase* parent, int32_t offset, int32_t size, uint32_t expected_mod) noexcept {
+#if MCJ_GC_MODE != 0
+        McjGcDeferGuard _gd;
+#endif
+        sub = McjListSubView{root, parent, offset, size, expected_mod};
+        is_subview = true;
+    }
     bool gc_needs_dtor() const noexcept { return false; }
     McjString* j_toString() override;
     bool j_equals(McjObj* other) override;
@@ -3156,7 +3321,11 @@ struct McjListBase : McjObj {
 
 struct McjMapImpl;
 struct McjMapBase : McjObj {
+#if defined(__linux__) || defined(__ANDROID__)
+    static constexpr size_t kInlineImplSize = 80u;
+#else
     static constexpr size_t kInlineImplSize = 120u;
+#endif
     McjMapImpl* impl = nullptr;
     alignas(8) unsigned char impl_storage[kInlineImplSize];
     explicit McjMapBase(const McjClassInfo* k = &MCJ_CLS_java_util_HashMap);
@@ -3176,16 +3345,27 @@ struct McjMapBase : McjObj {
 
 #if MCJ_GC_MODE != 0
 template <> struct McjGcDynamicDtor<McjString> : std::true_type {};
-template <> struct McjGcDynamicDtor<McjStringBuilder> : std::true_type {};
-template <> struct McjGcDynamicDtor<McjStringBuffer> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjStringBuilder> : std::true_type {};
+template <> struct McjGcTrivialPayload<McjStringBuffer> : std::true_type {};
 template <> struct McjGcTrivialPayload<McjListBase> : std::true_type {};
 template <> struct McjGcDynamicDtor<McjMapBase> : std::true_type {};
-static_assert(std::is_trivially_destructible_v<McjListVec>,
-              "McjListVec must be trivially destructible for McjGcTrivialPayload<McjListBase>");
-static_assert(sizeof(McjListBase) <= 128u,
-              "McjListBase must remain within the 128-byte GC size class");
+static_assert(std::is_trivially_destructible_v<McjSbBuf>,
+              "McjSbBuf must be trivially destructible for McjGcTrivialPayload<McjStringBuilder>");
+static_assert(sizeof(McjStringBuilder) == 56u,
+              "McjStringBuilder must stay 56 B");
+static_assert(std::is_trivially_destructible_v<McjListVec> &&
+              std::is_trivially_destructible_v<McjListSubView>,
+              "McjListVec/McjListSubView must be trivially destructible for McjGcTrivialPayload<McjListBase>");
+static_assert(sizeof(McjListBase) <= 96u,
+              "McjListBase must remain within the 96-byte GC size class");
+#if defined(__linux__) || defined(__ANDROID__)
+static_assert(sizeof(McjMapBase) <= 112u,
+              "McjMapBase must remain within the 112-byte GC size class");
+#endif
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert(offsetof(McjStringBuilder, buf) == sizeof(McjObj),
+              "McjStringBuilder::buf must immediately follow McjObj");
 static_assert(offsetof(McjListBase, items) == sizeof(McjObj),
               "McjListBase::items must immediately follow McjObj");
 #pragma GCC diagnostic pop

@@ -1767,7 +1767,7 @@ struct MarkVisitor : McjGcVisitor {
 inline bool gc_is_leaf_class(const McjClassInfo* k) noexcept {
     if (!k) return true;
     int32_t cid = k->cls_id;
-    if (cid == MCJ_CID_STRING || cid == MCJ_CID_STRINGBUILDER || cid == MCJ_CID_STRINGBUFFER ||
+    if (cid == MCJ_CID_STRING ||
         (cid >= MCJ_CID_BOOLEAN && cid <= MCJ_CID_DOUBLE)) return true;
     if (k->array_dims == 1 && k->component_type && k->component_type->prim_kind != MCJ_PRIM_REF) return true;
     if (const McjObjHooks* h = k->hooks) {
@@ -1780,6 +1780,9 @@ inline bool gc_is_leaf_class(const McjClassInfo* k) noexcept {
 
 inline bool gc_has_exact_trace(int32_t cid) noexcept {
     switch (cid) {
+        case MCJ_CID_STRINGBUILDER:
+        case MCJ_CID_STRINGBUFFER:
+        case MCJ_CID_SINGLETON_LIST:
         case MCJ_CID_ARRAYLIST:
         case MCJ_CID_LINKEDLIST:
         case MCJ_CID_ARRAYDEQUE:

@@ -2651,19 +2651,23 @@ void test_phase_b5() {
         CHECK(!lhm->gc_needs_dtor());
         CHECK_EQ_STR(rt_Map_get(lhm, S("x")), "9");
 
-        // StringBuilder / StringBuffer SSO vs heap spill
+        // StringBuilder / StringBuffer: inline (<= 12) -> GC-managed McjCharArray (always zero dtor)
         auto* sb = static_cast<McjStringBuilder*>(mcj_new_StringBuilder());
         auto* sbuf = static_cast<McjStringBuffer*>(mcj_new_StringBuffer());
         McjGcKeep _ksb(sb), _ksbuf(sbuf);
         rt_SB_init(sb);
         rt_SB_append_S(sb, S("hi"));
+        CHECK(!sb->buf.is_heap_);
         CHECK(!sb->gc_needs_dtor());
         rt_SB_append_S(sb, S("0123456789012345678901234567890123456789"));
-        CHECK(sb->gc_needs_dtor());
+        CHECK(sb->buf.is_heap_);
+        CHECK(!sb->gc_needs_dtor());
         rt_SB_init(sbuf);
+        CHECK(!sbuf->buf.is_heap_);
         CHECK(!sbuf->gc_needs_dtor());
         rt_SB_init_I(sbuf, 64);
-        CHECK(sbuf->gc_needs_dtor());
+        CHECK(sbuf->buf.is_heap_);
+        CHECK(!sbuf->gc_needs_dtor());
 
         // BitSet inline (<= 256 bits) -> heap (> 256 bits)
         McjObj* bs1 = mcj_new_BitSet();

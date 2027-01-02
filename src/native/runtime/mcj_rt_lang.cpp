@@ -2216,6 +2216,74 @@ McjObj* rt_String_valueOf_D(double v) { return mcj_val_str_d(v); }
 // ===========================================================================
 // 3. StringBuilder / StringBuffer / CharSequence
 // ===========================================================================
+void McjSbBuf::reserve_slow(size_t min_cap) {
+    if (min_cap > static_cast<size_t>(INT32_MAX)) {
+        mcj_throw_oom("Required length exceeds implementation limit");
+    }
+    const size_t cur_cap = capacity();
+    size_t target = (cur_cap < 32u) ? 64u : (cur_cap * 2u);
+    if (target < min_cap) target = min_cap;
+    if (target > static_cast<size_t>(INT32_MAX)) target = static_cast<size_t>(INT32_MAX);
+#if MCJ_GC_MODE == 0
+    auto* np = static_cast<char16_t*>(mcj_tlab_alloc(target * sizeof(char16_t), 8u));
+    if (len_ > 0u) std::memcpy(np, data(), static_cast<size_t>(len_) * sizeof(char16_t));
+    heap_.backing = nullptr;
+    heap_.ptr = np;
+    heap_.cap = static_cast<uint32_t>(target);
+    is_heap_ = true;
+#else
+    McjObj* owner = reinterpret_cast<McjObj*>(reinterpret_cast<uint8_t*>(this) - sizeof(McjObj));
+    McjObj* old_backing = is_heap_ ? heap_.backing : nullptr;
+    McjGcKeep _ko(owner), _kb(old_backing);
+    auto* arr = mcj_alloc<McjCharArray>(&MCJ_CLS_ARR_C, static_cast<int32_t>(target));
+    auto* np = reinterpret_cast<char16_t*>(arr->elems.data());
+    if (len_ > 0u) std::memcpy(np, data(), static_cast<size_t>(len_) * sizeof(char16_t));
+    {
+        McjGcDeferGuard _gd;
+        heap_.backing = arr;
+        heap_.ptr = np;
+        heap_.cap = static_cast<uint32_t>(target);
+        is_heap_ = true;
+    }
+#endif
+}
+
+void McjSbBuf::shrink_to_fit() {
+    if (!is_heap_) return;
+    if (len_ <= kInlineCap) {
+        char16_t tmp[kInlineCap];
+        if (len_ > 0u) std::memcpy(tmp, heap_.ptr, static_cast<size_t>(len_) * sizeof(char16_t));
+#if MCJ_GC_MODE != 0
+        McjGcDeferGuard _gd;
+#endif
+        is_heap_ = false;
+        if (len_ > 0u) std::memcpy(inl_, tmp, static_cast<size_t>(len_) * sizeof(char16_t));
+        else inl_[0] = u'\0';
+        return;
+    }
+    if (len_ == heap_.cap) return;
+#if MCJ_GC_MODE == 0
+    auto* np = static_cast<char16_t*>(mcj_tlab_alloc(static_cast<size_t>(len_) * sizeof(char16_t), 8u));
+    std::memcpy(np, heap_.ptr, static_cast<size_t>(len_) * sizeof(char16_t));
+    heap_.backing = nullptr;
+    heap_.ptr = np;
+    heap_.cap = len_;
+#else
+    McjObj* owner = reinterpret_cast<McjObj*>(reinterpret_cast<uint8_t*>(this) - sizeof(McjObj));
+    McjObj* old_backing = heap_.backing;
+    McjGcKeep _ko(owner), _kb(old_backing);
+    auto* arr = mcj_alloc<McjCharArray>(&MCJ_CLS_ARR_C, static_cast<int32_t>(len_));
+    auto* np = reinterpret_cast<char16_t*>(arr->elems.data());
+    std::memcpy(np, heap_.ptr, static_cast<size_t>(len_) * sizeof(char16_t));
+    {
+        McjGcDeferGuard _gd;
+        heap_.backing = arr;
+        heap_.ptr = np;
+        heap_.cap = len_;
+    }
+#endif
+}
+
 McjString* McjStringBuilder::j_toString() {
     if (buf.empty()) return empty_str_singleton();
     McjGcKeep _kself(this);
@@ -2227,37 +2295,21 @@ uint16_t McjStringBuilder::j_charSequenceCharAt(int32_t idx) {
     }
     return static_cast<uint16_t>(buf[static_cast<size_t>(idx)]);
 }
-
-static inline void sync_sb_dtor(McjStringBuilder* sb) noexcept {
-#if MCJ_GC_MODE != 0
-    if (sb->gc_needs_dtor()) [[unlikely]] mcj_gc_mark_needs_dtor(sb);
-#else
-    (void)sb;
-#endif
+void McjStringBuilder::mcj_trace(McjGcVisitor& v) {
+    if (buf.is_heap_ && buf.heap_.backing) v.visit(buf.heap_.backing);
 }
+
+static inline void sync_sb_dtor(McjStringBuilder*) noexcept {}
 
 static inline void sb_reserve_grow(McjStringBuilder* sb, size_t extra) {
     const size_t cur = sb->buf.size();
     if (cur > static_cast<size_t>(INT32_MAX) || extra > static_cast<size_t>(INT32_MAX) - cur) {
         mcj_throw_oom("Required length exceeds implementation limit");
     }
-    const size_t need = cur + extra;
-    const size_t cap = sb->buf.capacity();
-    if (need > cap) {
-        size_t target = (cap < 32u) ? 64u : (cap * 2u);
-        if (target < need) target = need;
-        if (target > static_cast<size_t>(INT32_MAX)) target = static_cast<size_t>(INT32_MAX);
-        sb->buf.reserve(target);
-    }
+    sb->buf.reserve(cur + extra);
 }
 
-static inline void sb_sync_dtor_if_grown(McjStringBuilder* sb, [[maybe_unused]] bool was_heap) noexcept {
-#if MCJ_GC_MODE != 0
-    if (!was_heap && sb->gc_needs_dtor()) [[unlikely]] mcj_gc_mark_needs_dtor(sb);
-#else
-    (void)sb;
-#endif
-}
+static inline void sb_sync_dtor_if_grown(McjStringBuilder*, bool) noexcept {}
 
 void rt_SB_init(McjObj* self) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
@@ -2273,14 +2325,15 @@ void rt_SB_init_I(McjObj* self, int32_t cap) {
 void rt_SB_init_S(McjObj* self, McjObj* str) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     auto* s = static_cast<McjString*>(mcj_check_null(str));
-    sb->buf = s->data;
-    sync_sb_dtor(sb);
+    McjGcKeep _ks(s);
+    sb->buf.assign(s->data.data(), s->data.size());
 }
 void rt_SB_init_CS(McjObj* self, McjObj* cs) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     mcj_check_null(cs);
-    sb->buf = obj_to_u16(cs);
-    sync_sb_dtor(sb);
+    McjGcKeep _ksb(sb);
+    std::u16string u = obj_to_u16(cs);
+    sb->buf.assign(u.data(), u.size());
 }
 int32_t rt_SB_length(McjObj* self) { return static_cast<int32_t>(static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.size()); }
 int32_t rt_SB_isEmpty(McjObj* self) { return static_cast<McjStringBuilder*>(mcj_check_null(self))->buf.empty() ? 1 : 0; }
@@ -2317,18 +2370,19 @@ void rt_SB_getChars(McjObj* self, int32_t sb_begin, int32_t sb_end, McjObj* dst,
 }
 McjObj* rt_SB_append_Obj(McjObj* self, McjObj* o) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
-    sb->buf += mcj_val_str_r(o)->data;
-    sync_sb_dtor(sb);
+    McjGcKeep _ksb(sb);
+    McjString* ms = mcj_val_str_r(o);
+    McjGcKeep _kms(ms);
+    sb->buf.append(ms->data.data(), ms->data.size());
     return sb;
 }
 McjObj* rt_SB_append_S(McjObj* self, McjObj* s) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
+    McjGcKeep _ks(s);
     const char16_t* ptr = s ? static_cast<McjString*>(s)->data.data() : u"null";
     const size_t extra = s ? static_cast<McjString*>(s)->data.size() : 4u;
-    const bool was_heap = sb->gc_needs_dtor();
     sb_reserve_grow(sb, extra);
     sb->buf.append(ptr, extra);
-    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_append_CS(McjObj* self, McjObj* cs) {
@@ -2336,25 +2390,23 @@ McjObj* rt_SB_append_CS(McjObj* self, McjObj* cs) {
     if (!cs) return rt_SB_append_S(self, nullptr);
     if (cs->klass->cls_id == MCJ_CID_STRING) return rt_SB_append_S(self, cs);
     McjGcKeep _ksb(sb);
-    std::u16string u = (cs == self) ? sb->buf : obj_to_u16(cs);
-    const bool was_heap = sb->gc_needs_dtor();
+    std::u16string u = (cs == self) ? std::u16string(sb->buf.data(), sb->buf.size()) : obj_to_u16(cs);
     sb_reserve_grow(sb, u.size());
     sb->buf.append(u);
-    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_repeat_CS_I(McjObj* self, McjObj* cs, int32_t count) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
     if (count < 0) mcj_throw_iae("count is negative");
     if (count == 0) return sb;
+    McjGcKeep _ksb(sb);
     std::u16string u = cs ? obj_to_u16(cs) : std::u16string(u"null");
     if (u.empty()) return sb;
     if (static_cast<uint64_t>(u.size()) * static_cast<uint64_t>(count) > static_cast<uint64_t>(INT32_MAX - sb->buf.size())) {
         mcj_throw_oom("Required length exceeds implementation limit");
     }
     sb->buf.reserve(sb->buf.size() + u.size() * static_cast<size_t>(count));
-    for (int32_t i = 0; i < count; ++i) sb->buf += u;
-    sync_sb_dtor(sb);
+    for (int32_t i = 0; i < count; ++i) sb->buf.append(u.data(), u.size());
     return sb;
 }
 McjObj* rt_SB_repeat_II(McjObj* self, int32_t cp, int32_t count) {
@@ -2392,13 +2444,12 @@ McjObj* rt_SB_append_C_arr_II(McjObj* self, McjObj* arr, int32_t off, int32_t le
     auto* a = static_cast<McjCharArray*>(mcj_check_null(arr));
     if (off < 0 || len < 0 || static_cast<int64_t>(off) + len > a->length) mcj_throw_ioobe();
     if (len == 0) return sb;
-    const bool was_heap = sb->gc_needs_dtor();
+    McjGcKeep _ka(a);
     const size_t n = static_cast<size_t>(len);
     const size_t cur = sb->buf.size();
     sb_reserve_grow(sb, n);
     sb->buf.resize(cur + n);
     std::memcpy(sb->buf.data() + cur, a->elems.data() + static_cast<size_t>(off), n * sizeof(char16_t));
-    sb_sync_dtor_if_grown(sb, was_heap);
     return sb;
 }
 McjObj* rt_SB_append_Z(McjObj* self, int32_t v) {
@@ -2449,14 +2500,18 @@ McjObj* rt_SB_append_J(McjObj* self, int64_t v) {
 }
 McjObj* rt_SB_append_F(McjObj* self, float v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
-    sb->buf += mcj_val_str_f(v)->data;
-    sync_sb_dtor(sb);
+    McjGcKeep _ksb(sb);
+    McjString* ms = mcj_val_str_f(v);
+    McjGcKeep _kms(ms);
+    sb->buf.append(ms->data.data(), ms->data.size());
     return sb;
 }
 McjObj* rt_SB_append_D(McjObj* self, double v) {
     auto* sb = static_cast<McjStringBuilder*>(mcj_check_null(self));
-    sb->buf += mcj_val_str_d(v)->data;
-    sync_sb_dtor(sb);
+    McjGcKeep _ksb(sb);
+    McjString* ms = mcj_val_str_d(v);
+    McjGcKeep _kms(ms);
+    sb->buf.append(ms->data.data(), ms->data.size());
     return sb;
 }
 McjObj* rt_SB_appendCodePoint(McjObj* self, int32_t cp) {
@@ -2495,8 +2550,8 @@ McjObj* rt_SB_replace(McjObj* self, int32_t start, int32_t end, McjObj* s) {
     int32_t n = static_cast<int32_t>(sb->buf.size());
     if (end > n) end = n;
     if (start < 0 || start > end) mcj_throw_sioobe_range(start, end, n);
-    sb->buf.replace(static_cast<size_t>(start), static_cast<size_t>(end - start), str->data);
-    sync_sb_dtor(sb);
+    McjGcKeep _ks(str);
+    sb->buf.replace(static_cast<size_t>(start), static_cast<size_t>(end - start), str->data.data(), str->data.size());
     return sb;
 }
 static McjObj* sb_insert_u16(McjObj* self, int32_t off, const std::u16string& u) {
@@ -2506,14 +2561,14 @@ static McjObj* sb_insert_u16(McjObj* self, int32_t off, const std::u16string& u)
     sync_sb_dtor(sb);
     return sb;
 }
-McjObj* rt_SB_insert_I_Obj(McjObj* self, int32_t off, McjObj* o) { return sb_insert_u16(self, off, mcj_val_str_r(o)->data); }
-McjObj* rt_SB_insert_I_S(McjObj* self, int32_t off, McjObj* s) { return sb_insert_u16(self, off, s ? static_cast<McjString*>(s)->data : u"null"); }
+McjObj* rt_SB_insert_I_Obj(McjObj* self, int32_t off, McjObj* o) { McjGcKeep _ks(self); return sb_insert_u16(self, off, mcj_val_str_r(o)->data); }
+McjObj* rt_SB_insert_I_S(McjObj* self, int32_t off, McjObj* s) { McjGcKeep _ks(self); return sb_insert_u16(self, off, s ? std::u16string(static_cast<McjString*>(s)->data) : std::u16string(u"null")); }
 McjObj* rt_SB_insert_I_C(McjObj* self, int32_t off, int32_t c) { return sb_insert_u16(self, off, std::u16string(1, static_cast<char16_t>(c & 0xFFFF))); }
-McjObj* rt_SB_insert_I_I(McjObj* self, int32_t off, int32_t v) { return sb_insert_u16(self, off, mcj_val_str_i(v)->data); }
-McjObj* rt_SB_insert_I_J(McjObj* self, int32_t off, int64_t v) { return sb_insert_u16(self, off, mcj_val_str_j(v)->data); }
+McjObj* rt_SB_insert_I_I(McjObj* self, int32_t off, int32_t v) { McjGcKeep _ks(self); return sb_insert_u16(self, off, mcj_val_str_i(v)->data); }
+McjObj* rt_SB_insert_I_J(McjObj* self, int32_t off, int64_t v) { McjGcKeep _ks(self); return sb_insert_u16(self, off, mcj_val_str_j(v)->data); }
 McjObj* rt_SB_insert_I_Z(McjObj* self, int32_t off, int32_t v) { return sb_insert_u16(self, off, v ? u"true" : u"false"); }
-McjObj* rt_SB_insert_I_F(McjObj* self, int32_t off, float v) { return sb_insert_u16(self, off, mcj_val_str_f(v)->data); }
-McjObj* rt_SB_insert_I_D(McjObj* self, int32_t off, double v) { return sb_insert_u16(self, off, mcj_val_str_d(v)->data); }
+McjObj* rt_SB_insert_I_F(McjObj* self, int32_t off, float v) { McjGcKeep _ks(self); return sb_insert_u16(self, off, mcj_val_str_f(v)->data); }
+McjObj* rt_SB_insert_I_D(McjObj* self, int32_t off, double v) { McjGcKeep _ks(self); return sb_insert_u16(self, off, mcj_val_str_d(v)->data); }
 McjObj* rt_SB_insert_I_C_arr(McjObj* self, int32_t off, McjObj* arr) {
     auto* a = static_cast<McjCharArray*>(mcj_check_null(arr));
     std::u16string u(static_cast<size_t>(a->length), u'\0');
@@ -2543,7 +2598,7 @@ McjObj* rt_SB_insert_I_CS_II(McjObj* self, int32_t dst_off, McjObj* cs, int32_t 
         mcj_throw_ioobe();
     }
     McjGcKeep _ksb(sb);
-    std::u16string u = !cs ? std::u16string(u"null") : ((cs == self) ? sb->buf : obj_to_u16(cs));
+    std::u16string u = !cs ? std::u16string(u"null") : ((cs == self) ? std::u16string(sb->buf.data(), sb->buf.size()) : obj_to_u16(cs));
     int32_t n = static_cast<int32_t>(u.size());
     if (start < 0 || end < 0 || start > end || end > n) {
         mcj_throw_ioobe();
