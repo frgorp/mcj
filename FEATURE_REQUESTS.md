@@ -93,6 +93,11 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 - PE import table inspection (`llvm-objdump -p`) confirms the produced `.exe` imports only standard Windows OS DLLs (zero dependencies on `libstdc++-6.dll`, `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`, or `zlib`/`openssl` DLLs), and remains runnable when trailing data (e.g., an appended ZIP/APK overlay) is concatenated onto the `.exe`.
 - Generated `.exe` binaries execute cleanly under Wine/Windows with output and exit codes matching `--target host`, with zero regressions on Linux `--target host` and `--target android-arm64`.
 
+**Live test note (`c776119`):**
+- `realart build HelloRealArt.apk -o /tmp/win_smoke/HelloRealArt.exe --target windows-x86_64` loaded `507/4824` classes, auto-built/cached static `zlib 1.3.1` + `OpenSSL 3.5.10`, and compiled all `libmcj_rt_llvm_windows-x86_64_O2_gcstw_*.a` + app LLVM IR COFF `.obj`s cleanly via Clang SEH.
+- Sole final link error (zero other undefined symbols): `291× undefined reference to std::__once_callable` and `290× undefined reference to std::__once_call` (plus `.rdata$_ZTSSt9exception` duplicate section size warnings from `ld.bfd`).
+- Root cause: Clang TLS model vs GCC 15-posix MinGW `libstdc++.a` (`-femulated-tls` / `std::call_once` mismatch).
+
 ---
 
 ## FR-55 (P0): Direct `.dex` / `.apk` Input Support in `mcj aot` (`dex_reader` + Typed DEX→`ParsedClass` Lowering)
