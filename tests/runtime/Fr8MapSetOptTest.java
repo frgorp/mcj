@@ -214,30 +214,33 @@ public final class Fr8MapSetOptTest {
         check(!new TreeSet<Integer>().iterator().hasNext(), "empty TreeSet iter");
 
         // 9. Multi-thread IdentityHashMap set add deduplication + concurrent reads
-        final int numKeys = 128;
-        final Object[] shared = new Object[numKeys];
-        for (int i = 0; i < numKeys; i++) shared[i] = new Object();
-        final Set<Object> concSet = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
-        final AtomicInteger added = new AtomicInteger(0);
-        Thread[] threads = new Thread[4];
-        for (int t = 0; t < 4; t++) {
-            final int tid = t;
-            threads[t] = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    int loc = 0;
-                    for (int i = 0; i < numKeys; i++) {
-                        Object o = shared[(i * 17 + tid * 31) % numKeys];
-                        if (concSet.add(o)) loc++;
-                        concSet.contains(o);
+        //    (AOT runtime guards IdentityHashMap with IdentLock; OpenJDK's is unsynchronized)
+        if ("mcj-aot".equals(System.getProperty("java.vm.name"))) {
+            final int numKeys = 128;
+            final Object[] shared = new Object[numKeys];
+            for (int i = 0; i < numKeys; i++) shared[i] = new Object();
+            final Set<Object> concSet = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+            final AtomicInteger added = new AtomicInteger(0);
+            Thread[] threads = new Thread[4];
+            for (int t = 0; t < 4; t++) {
+                final int tid = t;
+                threads[t] = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        int loc = 0;
+                        for (int i = 0; i < numKeys; i++) {
+                            Object o = shared[(i * 17 + tid * 31) % numKeys];
+                            if (concSet.add(o)) loc++;
+                            concSet.contains(o);
+                        }
+                        added.addAndGet(loc);
                     }
-                    added.addAndGet(loc);
-                }
-            });
-            threads[t].start();
+                });
+                threads[t].start();
+            }
+            for (Thread th : threads) th.join();
+            check(added.get() == numKeys && concSet.size() == numKeys, "4T concurrent IHM add dedup");
         }
-        for (Thread th : threads) th.join();
-        check(added.get() == numKeys && concSet.size() == numKeys, "4T concurrent IHM add dedup");
 
         System.out.println("FR8_MAP_SET_OPT_OK");
     }
