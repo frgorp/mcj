@@ -98,6 +98,11 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 - Sole final link error (zero other undefined symbols): `291× undefined reference to std::__once_callable` and `290× undefined reference to std::__once_call` (plus `.rdata$_ZTSSt9exception` duplicate section size warnings from `ld.bfd`).
 - **Fixed in `9923d9f`:** auto-detects MinGW `libstdc++.a` emulated TLS (`__emutls_v._ZSt11__once_call`) and passes `-femulated-tls` across `libmcj_rt.a`, IR compilation, and linking (keeping native-TLS sysroots unchanged). FR-54 remains open pending `tests/aot_windows/test_win64_cross.sh` and external Wine/Windows execution.
 
+**Live test note (`d7e6ade`):**
+- `realart build HelloRealArt.apk -o /tmp/win_smoke/HelloRealArt.exe --target windows-x86_64` **PASSED** (`PE32+ x86-64`, `17,644,911` B, OS-only DLLs: `ADVAPI32`, `CRYPT32`, `KERNEL32`, `msvcrt`, `USER32`, `WS2_32`, valid trailing APK ZIP overlay).
+- `ContentShell.exe` compiled 100% of `43,023` classes to COFF with zero undefined symbols; sole link error: `x86_64-w64-mingw32-ld.bfd: error: export ordinal too large: 151916` (PE32+ export table hard cap is `65,535`, triggered by `-Wl,--export-all-symbols`).
+- Suggested fix: omit `--export-all-symbols` for Windows executables or emit a selective `.def` / `__declspec(dllexport)` exporting only `Java_*` / `JNI_*` / `mcj_*`.
+
 ---
 
 ## FR-56 (P1): Host Framework Linking & APK Reflection / Dynamic-Loader Ergonomics (`--link-arg`, `--native-lib`, `--keep-annotated`, Soft `defineClass`)
