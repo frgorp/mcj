@@ -140,7 +140,7 @@ mcj repack base.apk -o out.apk \
 ### `mcj aot <input.java|.kt|.class|.jar|dir ...>`
 - `-o`, `--output <path>` — output path (default: `a.out`, `libmcj_app.so` with `--shared`, or `a.out.ll` with `--emit-llvm`)
 - `-O0` | `-O1` | `-O2` | `-O3` — LLVM optimization level (**default: `-O3`**; use `-O1` or `-O0` for faster one-off compiles of huge JARs)
-- `--gc <stw|none>` / `--gc=<stw|none>` — **default: `stw`** (arena-backed multi-threaded stop-the-world conservative mark-sweep, 100 MiB default primary arena; AOT binaries accept runtime flag `--mcj-gc-arena=<size>` / `--mcj-gc-arena <size>` in `64K..64G`, stripped before Java `main`, stopping at `--`; `mcj build --release` passes `--mcj-gc-arena=4G` to native `r8` while keeping `100M` for `d8`/`apksigner`); `none` selects lock-free TLAB bump-pointer block allocator (reclaims at process exit)
+- `--gc <stw|none>` / `--gc=<stw|none>` — **default: `stw`** (arena-backed multi-threaded stop-the-world conservative mark-sweep, 100 MiB default primary arena; AOT binaries accept runtime flags `--mcj-gc-arena=<size>` / `--mcj-gc-arena <size>` in `64K..64G`, `--mcj-gc-trim`, and `--mcj-gc-max-heap=<size>`, stripped before Java `main`, stopping at `--`; `mcj build --release` passes `--mcj-gc-arena=4G` to native `r8` while keeping `100M` for `d8`/`apksigner`); `none` selects lock-free TLAB bump-pointer block allocator (reclaims at process exit)
 - `--target <host|android-arm64>` — **default: `host`** (native Linux `x86_64`); `android-arm64` cross-compiles via Android NDK
 - `--shared` — emit `.so` shared library exporting `mcj_aot_main` (implies `--all-classes`)
 - `--main <class>` — explicit entry point (`com.foo.Main` or `com/foo/Main`; overrides `MANIFEST.MF` `Main-Class`)
@@ -208,6 +208,13 @@ mcj repack base.apk -o out.apk \
 ---
 
 ## 7. Agent Guardrails & Troubleshooting
+
+### Choosing Pure AOT vs. `mcj-nos` (Recommended Defaults)
+1. **Default — Pure AOT (`mcj aot`, zero daemons, zero checkpoints):** For most OSS projects, personal machines, and CI/containers, ship stateless `--oneshot` native binaries (`javac`, `turbine`, `d8`, `apksigner`, `manifest-merger`, and `--seal-plugins` for `ErrorProne`/`NullAway` or fixed annotation processors). This captures ~80–93% of peak speedup with `3–10×` less CPU/RAM, no background processes, and no checkpoint fragility.
+2. **Optional local turbo — `mcj-nos pool --exec` (still zero checkpoints):** Host the same AOT binaries behind `mcj-nos pool --exec` for sub-100 ms in-RAM JAR/AST caching on developer boxes. Pass `--mcj-gc-trim` and `--mcj-gc-max-heap=<size>` on long-lived workers (like `turbine`) to return empty STW slabs to the OS between jobs.
+3. **Crash recovery:** Retry unexpected stateless AOT crashes/signals (not ordinary non-zero compile errors) transparently on stock JDK. Under `--exec` pools, rely on ~20–50 ms worker respawn and fall back to stock JDK if the same input crashes repeatedly.
+4. **Reserve `mcj-nos` checkpoint/restore for unsealed JVM tools:** Use Linux `x86_64` `checkpoint`/`restore` only as an escape hatch for tools that cannot easily be AOT-sealed — `kotlinc` (KSP/KAPT/Compose), dynamic Maven/Gradle annotation processors (Lombok, MapStruct, Hilt), or arbitrary off-the-shelf JVM CLIs/test runners.
+5. **Keep build targets fine-grained:** Avoid horizontally bundling many unrelated packages into giant single-threaded mega-targets (hurts clean parallelism and triggers non-incremental `turbine` cliffs). Fine-grained targets + fast AOT + low wrapper/ZIP overhead win.
 
 ### Core `mcj aot` Design Boundaries
 1. **Short-lived CLI / build-tool target:** `mcj aot` optimizes for millisecond startup and high short-lived throughput — not long-running servers. Pick `--gc=none` for short-lived CLI batch tools (2–5× faster allocation, zero GC pauses, OS reclaims memory on exit) and keep default `--gc=stw` when heap churn exceeds available RAM.

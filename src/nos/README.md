@@ -3,6 +3,20 @@
 Experimental local process images for stock OpenJDK 17 on Linux x86-64. This
 is a launcher: no JVM plugin, required daemon, or attachment to unrelated processes.
 
+> **When to use `mcj-nos` vs. `mcj aot`:** For most projects and CI, prefer
+> stateless **`mcj aot`** native binaries (`javac`, `turbine`, `d8`, `apksigner`,
+> `manifest-merger`, `--seal-plugins` for fixed plugins/processors): they capture
+> ~80–93% of peak speedup with `3–10×` less CPU/RAM, zero daemons, and zero
+> checkpoint fragility (retry unexpected crashes/signals on stock JDK). For local
+> sub-100 ms JAR/AST caching without checkpoints, run the same AOT binaries via
+> `mcj-nos pool --exec` (adding `--mcj-gc-trim` / `--mcj-gc-max-heap=<size>` on
+> long-lived workers like `turbine`, relying on ~20–50 ms respawn + JDK fallback
+> on repeated crashes). Reserve `checkpoint`/`restore` for unsealed Linux JVM
+> tools — e.g., `kotlinc` (KSP/KAPT/Compose), dynamic Maven/Gradle annotation
+> processors (Lombok, MapStruct, Hilt), or arbitrary JVM CLIs/test runners.
+> Also keep build targets fine-grained rather than horizontally bundling into
+> mega-targets (which hurts clean parallelism and non-incremental `turbine`).
+
 ```sh
 cmake -S . -B build
 cmake --build build --target mcj-nos
