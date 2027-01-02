@@ -343,30 +343,77 @@ struct McjDataIS : McjFilterInputStream {
     McjDataIS() : McjFilterInputStream(&MCJ_CLS_java_io_DataInputStream) {}
 };
 
+struct McjSharedFd {
+    int fd = -1;
+    bool writable = false;
+    std::mutex mu;
+    ~McjSharedFd() {
+        if (fd >= 0) { mcj_io_close(fd); fd = -1; }
+    }
+};
+
 // Concrete OutputStreams
 struct McjFileOS : McjOutputStream {
-    FILE* fp = nullptr;
+    std::shared_ptr<McjSharedFd> sfd;
     McjFileDescriptorObj* fd_obj = nullptr;
+    McjObj* channel = nullptr;
     McjFileOS() : McjOutputStream(&MCJ_CLS_java_io_FileOutputStream) {}
-    ~McjFileOS() override { if (fp) std::fclose(fp); }
+    void write_all(const void* data, size_t len) {
+        if (!sfd) mcj_throw_ioe("Stream closed");
+        const char* err = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(sfd->mu);
+            if (sfd->fd < 0) {
+                err = "Stream closed";
+            } else {
+                const auto* p = static_cast<const uint8_t*>(data);
+                size_t off = 0;
+                while (off < len) {
+                    int64_t w = mcj_io_write(sfd->fd, p + off, len - off);
+                    if (w < 0) {
+                        if (errno == EINTR) continue;
+                        err = "Write failed";
+                        break;
+                    }
+                    if (w == 0) {
+                        err = "Write failed";
+                        break;
+                    }
+                    off += static_cast<size_t>(w);
+                }
+            }
+        }
+        if (err) mcj_throw_ioe(err);
+    }
     void os_write(int32_t b) override {
-        if (!fp) mcj_throw_ioe("Stream closed");
-        if (std::fputc(b & 0xFF, fp) == EOF) mcj_throw_ioe("Write failed");
+        uint8_t byte = static_cast<uint8_t>(b & 0xFF);
+        write_all(&byte, 1);
     }
     void os_write_buf(McjByteArray* b, int32_t off, int32_t len) override {
-        if (!fp) mcj_throw_ioe("Stream closed");
-        if (len > 0 && std::fwrite(b->elems.data() + off, 1, static_cast<size_t>(len), fp) != static_cast<size_t>(len)) {
-            mcj_throw_ioe("Write failed");
+        if (!sfd) mcj_throw_ioe("Stream closed");
+        if (len <= 0) {
+            bool closed = false;
+            {
+                std::lock_guard<std::mutex> lk(sfd->mu);
+                closed = (sfd->fd < 0);
+            }
+            if (closed) mcj_throw_ioe("Stream closed");
+            return;
         }
+        write_all(b->elems.data() + off, static_cast<size_t>(len));
     }
-    void os_flush() override { if (fp) std::fflush(fp); }
+    void os_flush() override {}
     void os_close() override {
-        if (fp) { std::fclose(fp); fp = nullptr; }
+        if (sfd) {
+            std::lock_guard<std::mutex> lk(sfd->mu);
+            if (sfd->fd >= 0) { mcj_io_close(sfd->fd); sfd->fd = -1; }
+        }
         if (fd_obj) fd_obj->fd = -1;
     }
     void mcj_trace(McjGcVisitor& v) override {
         McjOutputStream::mcj_trace(v);
         if (fd_obj) v.visit(fd_obj);
+        if (channel) v.visit(channel);
     }
 };
 
@@ -1425,19 +1472,29 @@ void rt_FOS_init_S(McjObj* self, McjObj* path) { rt_FOS_init_SZ(self, path, 0); 
 void rt_FOS_init_SZ(McjObj* self, McjObj* path, int32_t append) {
     auto* os = static_cast<McjFileOS*>(mcj_check_null(self));
     std::string p = static_cast<McjString*>(mcj_check_null(path))->to_utf8();
-    os->fp = std::fopen(p.c_str(), append ? "ab" : "wb");
-    if (!os->fp) mcj_throw_fnfe(p.c_str());
+    int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+    int fd = mcj_io_open(p.c_str(), flags, 0644);
+    if (fd < 0) mcj_throw_fnfe(p.c_str());
+    if (append) (void)mcj_io_lseek(fd, 0, SEEK_END);
+    auto sfd = std::make_shared<McjSharedFd>();
+    sfd->fd = fd;
+    sfd->writable = true;
+    os->sfd = std::move(sfd);
 }
 void rt_FOS_init_File(McjObj* self, McjObj* file) { rt_FOS_init_SZ(self, rt_File_getPath(file), 0); }
 void rt_FOS_init_FileZ(McjObj* self, McjObj* file, int32_t append) { rt_FOS_init_SZ(self, rt_File_getPath(file), append); }
 McjObj* rt_FOS_getFD(McjObj* self) {
     auto* os = static_cast<McjFileOS*>(mcj_check_null(self));
-    if (os->fp) std::fflush(os->fp);
+    int32_t cur_fd = -1;
+    if (os->sfd) {
+        std::lock_guard<std::mutex> lk(os->sfd->mu);
+        cur_fd = os->sfd->fd;
+    }
     if (!os->fd_obj) {
         McjGcKeep _ko(os);
-        os->fd_obj = mcj_alloc<McjFileDescriptorObj>(os->fp ? mcj_io_fileno(os->fp) : -1);
-    } else if (!os->fp) {
-        os->fd_obj->fd = -1;
+        os->fd_obj = mcj_alloc<McjFileDescriptorObj>(cur_fd);
+    } else {
+        os->fd_obj->fd = cur_fd;
     }
     return os->fd_obj;
 }
@@ -3533,15 +3590,6 @@ struct McjPushbackIS : McjFilterInputStream {
     }
 };
 
-struct McjSharedFd {
-    int fd = -1;
-    bool writable = false;
-    std::mutex mu;
-    ~McjSharedFd() {
-        if (fd >= 0) { mcj_io_close(fd); fd = -1; }
-    }
-};
-
 struct McjFileChannelObj : McjObj {
     std::shared_ptr<McjSharedFd> sfd;
     std::vector<uint8_t> mem_data;
@@ -3682,6 +3730,14 @@ void rt_RAF_init_SS(McjObj* self, McjObj* path_obj, McjObj* mode_obj) {
     std::string p = static_cast<McjString*>(mcj_check_null(path_obj))->to_utf8();
     std::string m = static_cast<McjString*>(mcj_check_null(mode_obj))->to_utf8();
     raf->sfd = open_raf_fd(p, m);
+}
+McjObj* rt_FOS_getChannel(McjObj* self) {
+    auto* os = static_cast<McjFileOS*>(mcj_check_null(self));
+    if (!os->channel) {
+        McjGcKeep _ko(os);
+        os->channel = mcj_alloc<McjFileChannelObj>(os->sfd);
+    }
+    return os->channel;
 }
 McjObj* rt_RAF_getChannel(McjObj* self) {
     auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));

@@ -1281,6 +1281,15 @@ void rt_Field_setInt(McjObj* self, McjObj* obj, int32_t val) {
     if (!ptr) return;
     *reinterpret_cast<int32_t*>(ptr) = val;
 }
+void rt_Field_setBoolean(McjObj* self, McjObj* obj, int32_t val) {
+    auto* rf = static_cast<McjReflectFieldObj*>(mcj_check_null(self));
+    void* ptr = resolve_field_ptr(rf, obj);
+    if (!ptr) return;
+    if (!rf->info || !rf->info->desc || rf->info->desc[0] != 'Z') {
+        mcj_throw_iae("Can not set non-boolean field to boolean");
+    }
+    *reinterpret_cast<int32_t*>(ptr) = val ? 1 : 0;
+}
 int64_t rt_Field_getLong(McjObj* self, McjObj* obj) {
     auto* rf = static_cast<McjReflectFieldObj*>(mcj_check_null(self));
     void* ptr = resolve_field_ptr(rf, obj);

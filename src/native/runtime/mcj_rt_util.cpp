@@ -9659,6 +9659,218 @@ McjObj* rt_LocaleBuilder_build(McjObj* self) {
     auto* b = static_cast<McjLocaleBuilderObj*>(mcj_check_null(self));
     return make_locale_parts(b->lang, b->script, b->country, b->variant);
 }
+
+namespace {
+struct DfsOptStr {
+    bool present = true;
+    std::u16string val;
+    DfsOptStr() = default;
+    explicit DfsOptStr(std::u16string v) : present(true), val(std::move(v)) {}
+    bool operator==(const DfsOptStr& o) const {
+        if (present != o.present) return false;
+        return !present || val == o.val;
+    }
+    McjObj* to_java() const { return present ? mcj_str_from_u16(val) : nullptr; }
+    void from_java(McjObj* s) {
+        if (!s) { present = false; val.clear(); }
+        else {
+            auto* ms = static_cast<McjString*>(s);
+            present = true;
+            val.assign(ms->data.data(), ms->data.size());
+        }
+    }
+};
+} // namespace
+
+struct McjDecimalFormatSymbolsObj : McjObj {
+    McjLocaleObj* locale = nullptr;
+    char16_t zero_digit = u'0';
+    char16_t grouping_sep = u',';
+    char16_t decimal_sep = u'.';
+    char16_t per_mill = u'\u2030';
+    char16_t percent = u'%';
+    char16_t digit = u'#';
+    char16_t pattern_sep = u';';
+    char16_t minus_sign = u'-';
+    char16_t monetary_decimal_sep = u'.';
+    char16_t monetary_grouping_sep = u',';
+    DfsOptStr infinity{u"\u221E"};
+    DfsOptStr nan{u"NaN"};
+    DfsOptStr currency_symbol{u"\u00A4"};
+    DfsOptStr intl_currency_symbol{u"XXX"};
+    std::u16string exponent_sep{u"E"};
+
+    McjDecimalFormatSymbolsObj() : McjObj(&MCJ_CLS_java_text_DecimalFormatSymbols) {}
+    void init_from_locale(McjLocaleObj* loc) {
+        locale = loc ? loc : static_cast<McjLocaleObj*>(mcj_locale_us());
+        zero_digit = u'0';
+        grouping_sep = u',';
+        decimal_sep = u'.';
+        per_mill = u'\u2030';
+        percent = u'%';
+        digit = u'#';
+        pattern_sep = u';';
+        minus_sign = u'-';
+        infinity = DfsOptStr(u"\u221E");
+        nan = DfsOptStr(u"NaN");
+        currency_symbol = DfsOptStr(u"\u00A4");
+        intl_currency_symbol = DfsOptStr(u"XXX");
+        exponent_sep = u"E";
+
+        const std::string& l = locale->lang;
+        const std::string& c = locale->country;
+        if (l == "fr" || l == "cs" || l == "sk" || l == "ru" || l == "uk" ||
+            l == "bg" || l == "pl" || l == "fi" || l == "sv" || l == "nb" ||
+            l == "nn" || l == "et" || l == "lv" || l == "lt" || l == "hu") {
+            decimal_sep = u',';
+            grouping_sep = (l == "fr") ? u'\u202F' : u'\u00A0';
+        } else if (l == "de" || l == "es" || l == "it" || l == "pt" || l == "nl" ||
+                   l == "da" || l == "tr" || l == "vi" || l == "id" || l == "ro" ||
+                   l == "el" || l == "hr" || l == "sl" || l == "sr") {
+            if (l == "es" && (c == "US" || c == "MX")) {
+                decimal_sep = u'.';
+                grouping_sep = u',';
+            } else {
+                decimal_sep = u',';
+                grouping_sep = u'.';
+            }
+        }
+        monetary_decimal_sep = decimal_sep;
+        monetary_grouping_sep = grouping_sep;
+
+        if (c == "US") {
+            currency_symbol = DfsOptStr(u"$");
+            intl_currency_symbol = DfsOptStr(u"USD");
+        } else if (c == "GB") {
+            currency_symbol = DfsOptStr(u"\u00A3");
+            intl_currency_symbol = DfsOptStr(u"GBP");
+        } else if (c == "JP") {
+            currency_symbol = DfsOptStr(u"\u00A5");
+            intl_currency_symbol = DfsOptStr(u"JPY");
+        } else if (c == "CA") {
+            currency_symbol = DfsOptStr(u"$");
+            intl_currency_symbol = DfsOptStr(u"CAD");
+        } else if (c == "CN") {
+            currency_symbol = DfsOptStr(u"\u00A5");
+            intl_currency_symbol = DfsOptStr(u"CNY");
+        } else if (c == "DE" || c == "FR" || c == "ES" || c == "IT" || c == "NL" ||
+                   c == "BE" || c == "AT" || c == "PT" || c == "FI" || c == "IE" ||
+                   c == "GR" || c == "LU" || c == "SK" || c == "SI" || c == "EE" ||
+                   c == "LV" || c == "LT" || c == "HR") {
+            currency_symbol = DfsOptStr(u"\u20AC");
+            intl_currency_symbol = DfsOptStr(u"EUR");
+        }
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        if (locale) v.visit(locale);
+    }
+    McjObj* j_clone() override {
+        McjGcKeep _ks(this);
+        auto* cp = mcj_alloc<McjDecimalFormatSymbolsObj>();
+        cp->locale = locale;
+        cp->zero_digit = zero_digit;
+        cp->grouping_sep = grouping_sep;
+        cp->decimal_sep = decimal_sep;
+        cp->per_mill = per_mill;
+        cp->percent = percent;
+        cp->digit = digit;
+        cp->pattern_sep = pattern_sep;
+        cp->minus_sign = minus_sign;
+        cp->monetary_decimal_sep = monetary_decimal_sep;
+        cp->monetary_grouping_sep = monetary_grouping_sep;
+        cp->infinity = infinity;
+        cp->nan = nan;
+        cp->currency_symbol = currency_symbol;
+        cp->intl_currency_symbol = intl_currency_symbol;
+        cp->exponent_sep = exponent_sep;
+        return cp;
+    }
+    bool j_equals(McjObj* o) override {
+        if (this == o) return true;
+        if (!o || o->klass != &MCJ_CLS_java_text_DecimalFormatSymbols) return false;
+        auto* d = static_cast<McjDecimalFormatSymbolsObj*>(o);
+        return zero_digit == d->zero_digit && grouping_sep == d->grouping_sep &&
+               decimal_sep == d->decimal_sep && per_mill == d->per_mill &&
+               percent == d->percent && digit == d->digit &&
+               pattern_sep == d->pattern_sep && minus_sign == d->minus_sign &&
+               monetary_decimal_sep == d->monetary_decimal_sep &&
+               monetary_grouping_sep == d->monetary_grouping_sep &&
+               infinity == d->infinity && nan == d->nan &&
+               currency_symbol == d->currency_symbol &&
+               intl_currency_symbol == d->intl_currency_symbol &&
+               exponent_sep == d->exponent_sep;
+    }
+    int32_t j_hashCode() override {
+        uint32_t h = zero_digit;
+        h = h * 37u + grouping_sep;
+        h = h * 37u + decimal_sep;
+        h = h * 37u + percent;
+        h = h * 37u + minus_sign;
+        h = h * 37u + static_cast<uint32_t>(std::hash<std::u16string>{}(exponent_sep));
+        if (currency_symbol.present) {
+            h = h * 37u + static_cast<uint32_t>(std::hash<std::u16string>{}(currency_symbol.val));
+        }
+        return static_cast<int32_t>(h);
+    }
+};
+
+McjObj* mcj_new_DecimalFormatSymbols() { return mcj_alloc<McjDecimalFormatSymbolsObj>(); }
+void rt_DFS_init(McjObj* self) {
+    static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))
+        ->init_from_locale(static_cast<McjLocaleObj*>(mcj_locale_us()));
+}
+void rt_DFS_init_L(McjObj* self, McjObj* locale) {
+    auto* d = static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self));
+    auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(locale));
+    d->init_from_locale(loc);
+}
+McjObj* rt_DFS_getInstance() {
+    auto* d = mcj_alloc<McjDecimalFormatSymbolsObj>();
+    d->init_from_locale(static_cast<McjLocaleObj*>(mcj_locale_us()));
+    return d;
+}
+McjObj* rt_DFS_getInstance_L(McjObj* locale) {
+    auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(locale));
+    McjGcKeep _kl(loc);
+    auto* d = mcj_alloc<McjDecimalFormatSymbolsObj>();
+    d->init_from_locale(loc);
+    return d;
+}
+McjObj* rt_DFS_getLocale(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->locale; }
+int32_t rt_DFS_getZeroDigit(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->zero_digit; }
+void rt_DFS_setZeroDigit(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->zero_digit = static_cast<char16_t>(c & 0xFFFF); }
+int32_t rt_DFS_getGroupingSeparator(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->grouping_sep; }
+void rt_DFS_setGroupingSeparator(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->grouping_sep = static_cast<char16_t>(c & 0xFFFF); }
+int32_t rt_DFS_getDecimalSeparator(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->decimal_sep; }
+void rt_DFS_setDecimalSeparator(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->decimal_sep = static_cast<char16_t>(c & 0xFFFF); }
+int32_t rt_DFS_getPerMill(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->per_mill; }
+void rt_DFS_setPerMill(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->per_mill = static_cast<char16_t>(c & 0xFFFF); }
+int32_t rt_DFS_getPercent(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->percent; }
+void rt_DFS_setPercent(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->percent = static_cast<char16_t>(c & 0xFFFF); }
+int32_t rt_DFS_getDigit(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->digit; }
+void rt_DFS_setDigit(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->digit = static_cast<char16_t>(c & 0xFFFF); }
+int32_t rt_DFS_getPatternSeparator(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->pattern_sep; }
+void rt_DFS_setPatternSeparator(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->pattern_sep = static_cast<char16_t>(c & 0xFFFF); }
+int32_t rt_DFS_getMinusSign(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->minus_sign; }
+void rt_DFS_setMinusSign(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->minus_sign = static_cast<char16_t>(c & 0xFFFF); }
+int32_t rt_DFS_getMonetaryDecimalSeparator(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->monetary_decimal_sep; }
+void rt_DFS_setMonetaryDecimalSeparator(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->monetary_decimal_sep = static_cast<char16_t>(c & 0xFFFF); }
+int32_t rt_DFS_getMonetaryGroupingSeparator(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->monetary_grouping_sep; }
+void rt_DFS_setMonetaryGroupingSeparator(McjObj* self, int32_t c) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->monetary_grouping_sep = static_cast<char16_t>(c & 0xFFFF); }
+McjObj* rt_DFS_getInfinity(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->infinity.to_java(); }
+void rt_DFS_setInfinity(McjObj* self, McjObj* s) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->infinity.from_java(s); }
+McjObj* rt_DFS_getNaN(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->nan.to_java(); }
+void rt_DFS_setNaN(McjObj* self, McjObj* s) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->nan.from_java(s); }
+McjObj* rt_DFS_getCurrencySymbol(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->currency_symbol.to_java(); }
+void rt_DFS_setCurrencySymbol(McjObj* self, McjObj* s) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->currency_symbol.from_java(s); }
+McjObj* rt_DFS_getInternationalCurrencySymbol(McjObj* self) { return static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->intl_currency_symbol.to_java(); }
+void rt_DFS_setInternationalCurrencySymbol(McjObj* self, McjObj* s) { static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->intl_currency_symbol.from_java(s); }
+McjObj* rt_DFS_getExponentSeparator(McjObj* self) { return mcj_str_from_u16(static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self))->exponent_sep); }
+void rt_DFS_setExponentSeparator(McjObj* self, McjObj* s) {
+    auto* d = static_cast<McjDecimalFormatSymbolsObj*>(mcj_check_null(self));
+    auto* ms = static_cast<McjString*>(mcj_check_null(s));
+    d->exponent_sep.assign(ms->data.data(), ms->data.size());
+}
 McjObj* rt_Locale_getBaseLocale(McjObj* self) {
     auto* loc = static_cast<McjLocaleObj*>(mcj_check_null(self));
     McjGcKeep _kl(loc);

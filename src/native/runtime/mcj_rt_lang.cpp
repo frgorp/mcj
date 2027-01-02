@@ -1180,6 +1180,17 @@ int32_t rt_String_codePointCount(McjObj* self, int32_t begin, int32_t end) {
     }
     return count;
 }
+McjObj* rt_String_chars(McjObj* self) {
+    auto* s = static_cast<McjString*>(mcj_check_null(self));
+    McjGcKeep _ks(s);
+    int32_t n = s->length();
+    auto* arr = mcj_alloc<McjIntArray>(&MCJ_CLS_ARR_I, n);
+    for (int32_t i = 0; i < n; ++i) {
+        arr->elems[static_cast<size_t>(i)] = static_cast<int32_t>(static_cast<uint16_t>(s->data[static_cast<size_t>(i)]));
+    }
+    McjGcKeep _ka(arr);
+    return rt_IntStream_of_arr(arr);
+}
 int32_t rt_String_offsetByCodePoints(McjObj* self, int32_t idx, int32_t offset) {
     auto* s = static_cast<McjString*>(mcj_check_null(self));
     int32_t n = s->length();

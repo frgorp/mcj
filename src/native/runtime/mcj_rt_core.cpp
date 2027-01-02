@@ -5569,7 +5569,8 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_LinkedBlockingQueue, MCJ_CID_
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_TimeUnit, MCJ_CID_TIME_UNIT, "java/util/concurrent/TimeUnit", "java.util.concurrent.TimeUnit", MCJ_ACC_PUBLIC | MCJ_ACC_ENUM, &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Callable, MCJ_CID_CALLABLE, "java/util/concurrent/Callable", "java.util.concurrent.Callable", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Future, MCJ_CID_FUTURE, "java/util/concurrent/Future", "java.util.concurrent.Future", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ExecutorService, MCJ_CID_EXECUTOR_SERVICE, "java/util/concurrent/ExecutorService", "java.util.concurrent.ExecutorService", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+static const McjClassInfo* const kIfExecutor[] = { &MCJ_CLS_java_util_concurrent_Executor };
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ExecutorService, MCJ_CID_EXECUTOR_SERVICE, "java/util/concurrent/ExecutorService", "java.util.concurrent.ExecutorService", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kIfExecutor, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Executors, MCJ_CID_EXECUTORS, "java/util/concurrent/Executors", "java.util.concurrent.Executors", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 
 // Math & Zip
@@ -5853,6 +5854,12 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicIntegerFieldUpda
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicLongFieldUpdater, MCJ_CID_ATOMIC_LONG_FIELD_UPDATER, "java/util/concurrent/atomic/AtomicLongFieldUpdater", "java.util.concurrent.atomic.AtomicLongFieldUpdater", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_atomic_AtomicReferenceFieldUpdater, MCJ_CID_ATOMIC_REFERENCE_FIELD_UPDATER, "java/util/concurrent/atomic/AtomicReferenceFieldUpdater", "java.util.concurrent.atomic.AtomicReferenceFieldUpdater", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_ThreadFactory, MCJ_CID_THREAD_FACTORY, "java/util/concurrent/ThreadFactory", "java.util.concurrent.ThreadFactory", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_text_DecimalFormatSymbols, MCJ_CID_DECIMAL_FORMAT_SYMBOLS, "java/text/DecimalFormatSymbols", "java.text.DecimalFormatSymbols", MCJ_ACC_PUBLIC, &MCJ_CLS_java_lang_Object, kArrayIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_DecimalFormatSymbols);
+// Leave new_fn null on security classes so mcj_rt_core.o does not pull mcj_rt_security.o into non-crypto binaries.
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_SecureRandom, MCJ_CID_SECURE_RANDOM, "java/security/SecureRandom", "java.security.SecureRandom", MCJ_ACC_PUBLIC, &MCJ_CLS_java_util_Random, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjRandom), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_KeyPair, MCJ_CID_KEY_PAIR, "java/security/KeyPair", "java.security.KeyPair", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, kSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_KeyPairGenerator, MCJ_CID_KEY_PAIR_GENERATOR, "java/security/KeyPairGenerator", "java.security.KeyPairGenerator", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_concurrent_Executor, MCJ_CID_EXECUTOR, "java/util/concurrent/Executor", "java.util.concurrent.Executor", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 #undef MCJ_DEF_EX
 
 #undef MCJ_DEFINE_CLASS_INFO
@@ -6165,6 +6172,12 @@ struct ClassRegistry {
             &MCJ_CLS_java_util_concurrent_atomic_AtomicLongFieldUpdater,
             &MCJ_CLS_java_util_concurrent_atomic_AtomicReferenceFieldUpdater,
             &MCJ_CLS_java_util_concurrent_ThreadFactory,
+            // cls_ids 661..665
+            &MCJ_CLS_java_text_DecimalFormatSymbols,
+            &MCJ_CLS_java_security_SecureRandom,
+            &MCJ_CLS_java_security_KeyPair,
+            &MCJ_CLS_java_security_KeyPairGenerator,
+            &MCJ_CLS_java_util_concurrent_Executor,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }

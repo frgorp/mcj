@@ -572,6 +572,11 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_ATOMIC_REFERENCE_FIELD_UPDATER = 658,
     MCJ_CID_THREAD_FACTORY = 659,
     MCJ_CID_DEFAULT_THREAD_FACTORY = 660,
+    MCJ_CID_DECIMAL_FORMAT_SYMBOLS = 661,
+    MCJ_CID_SECURE_RANDOM = 662,
+    MCJ_CID_KEY_PAIR = 663,
+    MCJ_CID_KEY_PAIR_GENERATOR = 664,
+    MCJ_CID_EXECUTOR = 665,
 
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
@@ -1684,6 +1689,11 @@ extern const McjClassInfo MCJ_CLS_java_util_concurrent_atomic_AtomicIntegerField
 extern const McjClassInfo MCJ_CLS_java_util_concurrent_atomic_AtomicLongFieldUpdater;
 extern const McjClassInfo MCJ_CLS_java_util_concurrent_atomic_AtomicReferenceFieldUpdater;
 extern const McjClassInfo MCJ_CLS_java_util_concurrent_ThreadFactory;
+extern const McjClassInfo MCJ_CLS_java_text_DecimalFormatSymbols;
+extern const McjClassInfo MCJ_CLS_java_security_SecureRandom;
+extern const McjClassInfo MCJ_CLS_java_security_KeyPair;
+extern const McjClassInfo MCJ_CLS_java_security_KeyPairGenerator;
+extern const McjClassInfo MCJ_CLS_java_util_concurrent_Executor;
 extern const McjClassInfo MCJ_CLS_java_nio_charset_Charset;
 extern const McjClassInfo MCJ_CLS_java_nio_charset_StandardCharsets;
 extern const McjClassInfo MCJ_CLS_java_nio_ByteOrder;

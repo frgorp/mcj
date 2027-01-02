@@ -29,11 +29,14 @@
 #  include <openssl/bn.h>
 #  include <openssl/core_names.h>
 #  include <openssl/crypto.h>
+#  include <openssl/dsa.h>
+#  include <openssl/ec.h>
 #  include <openssl/err.h>
 #  include <openssl/evp.h>
 #  include <openssl/objects.h>
 #  include <openssl/pem.h>
 #  include <openssl/pkcs12.h>
+#  include <openssl/rand.h>
 #  include <openssl/rsa.h>
 #  include <openssl/x509.h>
 #  include <openssl/x509v3.h>
@@ -49,6 +52,23 @@ __attribute__((constructor)) void mcj_openssl_disable_atexit() {
 #endif
 }
 } // namespace
+#else
+#  ifdef _WIN32
+#    ifndef WIN32_LEAN_AND_MEAN
+#      define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#      define NOMINMAX
+#    endif
+#    include <windows.h>
+#  else
+#    include <cerrno>
+#    include <fcntl.h>
+#    include <unistd.h>
+#    if defined(__linux__) || defined(__ANDROID__)
+#      include <sys/syscall.h>
+#    endif
+#  endif
 #endif
 
 namespace mcj_rt_internal {
@@ -733,6 +753,251 @@ McjObj* rt_NativeCrypto_get_cipher_names(McjObj* /*selector*/) {
 // ===========================================================================
 int32_t rt_Security_addProvider(McjObj* /*provider*/) { return -1; }
 int32_t rt_Security_insertProviderAt(McjObj* /*provider*/, int32_t /*pos*/) { return -1; }
+
+namespace {
+std::mutex& security_props_mu() { static std::mutex m; return m; }
+std::unordered_map<std::string, std::string>& security_props() {
+    static std::unordered_map<std::string, std::string> m = {
+        {"keystore.type", "pkcs12"},
+        {"securerandom.strongAlgorithms", "NativePRNGBlocking:SUN"},
+    };
+    return m;
+}
+std::string sec_upper_ascii(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - ('a' - 'A'));
+    }
+    return s;
+}
+void fill_csprng(uint8_t* out, size_t len) {
+    if (len == 0) return;
+#if MCJ_RT_HAS_OPENSSL
+    size_t off = 0;
+    while (off < len) {
+        int chunk = static_cast<int>(std::min<size_t>(len - off, static_cast<size_t>(INT_MAX)));
+        if (RAND_bytes(out + off, chunk) != 1) {
+            mcj_throw_ise("RAND_bytes failed");
+        }
+        off += static_cast<size_t>(chunk);
+    }
+#elif defined(_WIN32)
+    using BCryptGenRandomFn = long (WINAPI *)(void*, unsigned char*, unsigned long, unsigned long);
+    static BCryptGenRandomFn fn = []() -> BCryptGenRandomFn {
+        HMODULE h = ::LoadLibraryA("bcrypt.dll");
+        if (!h) return nullptr;
+        return reinterpret_cast<BCryptGenRandomFn>(
+            reinterpret_cast<void*>(::GetProcAddress(h, "BCryptGenRandom")));
+    }();
+    if (!fn) mcj_throw_ise("BCryptGenRandom unavailable");
+    size_t off = 0;
+    while (off < len) {
+        unsigned long chunk = static_cast<unsigned long>(std::min<size_t>(len - off, 0x7FFFFFFFu));
+        if (fn(nullptr, out + off, chunk, 0x00000002UL) < 0) {
+            mcj_throw_ise("BCryptGenRandom failed");
+        }
+        off += static_cast<size_t>(chunk);
+    }
+#else
+    size_t off = 0;
+#  if (defined(__linux__) || defined(__ANDROID__)) && defined(SYS_getrandom)
+    bool use_urandom = false;
+    while (off < len) {
+        long r = ::syscall(SYS_getrandom, out + off, len - off, 0u);
+        if (r > 0) { off += static_cast<size_t>(r); continue; }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno == ENOSYS) { use_urandom = true; break; }
+        mcj_throw_ise("getrandom failed");
+    }
+    if (!use_urandom) return;
+#  endif
+    int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) mcj_throw_ise("Failed to open /dev/urandom");
+    while (off < len) {
+        ssize_t r = ::read(fd, out + off, len - off);
+        if (r > 0) { off += static_cast<size_t>(r); continue; }
+        if (r < 0 && errno == EINTR) continue;
+        ::close(fd);
+        mcj_throw_ise("Failed to read /dev/urandom");
+    }
+    ::close(fd);
+#endif
+}
+struct McjSecureRandomObj : McjRandom {
+    std::string alg;
+    explicit McjSecureRandomObj(std::string a = "DRBG")
+        : McjRandom(&MCJ_CLS_java_security_SecureRandom), alg(std::move(a)) {}
+    int32_t rnd_next(int32_t bits) override {
+        if (klass && klass->hooks && klass->hooks->rnd_next) {
+            return klass->hooks->rnd_next(this, bits);
+        }
+        if (bits <= 0) return 0;
+        if (bits > 32) bits = 32;
+        uint32_t v = 0;
+        fill_csprng(reinterpret_cast<uint8_t*>(&v), sizeof(v));
+        return static_cast<int32_t>(v >> (32 - bits));
+    }
+};
+struct McjKeyPairObj : McjObj {
+    McjObj* pub = nullptr;
+    McjObj* priv = nullptr;
+    McjKeyPairObj(McjObj* pu = nullptr, McjObj* pr = nullptr)
+        : McjObj(&MCJ_CLS_java_security_KeyPair), pub(pu), priv(pr) {}
+    void mcj_trace(McjGcVisitor& v) override {
+        if (pub) v.visit(pub);
+        if (priv) v.visit(priv);
+    }
+};
+struct McjKeyPairGeneratorObj : McjObj {
+    std::string alg;
+    std::string upper_alg;
+    int32_t keysize = 0;
+    explicit McjKeyPairGeneratorObj(std::string a = "")
+        : McjObj(&MCJ_CLS_java_security_KeyPairGenerator),
+          alg(std::move(a)), upper_alg(sec_upper_ascii(alg)) {}
+};
+} // namespace
+
+McjObj* rt_Security_getProperty(McjObj* key_obj) {
+    std::string key = static_cast<McjString*>(mcj_check_null(key_obj))->to_utf8();
+    std::string val;
+    {
+        std::lock_guard<std::mutex> lk(security_props_mu());
+        auto it = security_props().find(key);
+        if (it == security_props().end()) return nullptr;
+        val = it->second;
+    }
+    return mcj_str_from_utf8(val);
+}
+void rt_Security_setProperty(McjObj* key_obj, McjObj* val_obj) {
+    std::string key = static_cast<McjString*>(mcj_check_null(key_obj))->to_utf8();
+    std::string val = static_cast<McjString*>(mcj_check_null(val_obj))->to_utf8();
+    std::lock_guard<std::mutex> lk(security_props_mu());
+    security_props()[std::move(key)] = std::move(val);
+}
+
+McjObj* mcj_new_SecureRandom() { return mcj_alloc<McjSecureRandomObj>(); }
+void rt_SecureRandom_init(McjObj* self) { mcj_check_null(self); }
+void rt_SecureRandom_setSeed_B(McjObj* self, McjObj* seed_obj) {
+    auto* sr = static_cast<McjRandom*>(mcj_check_null(self));
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(seed_obj));
+    sr->have_next_next_gaussian = false;
+#if MCJ_RT_HAS_OPENSSL
+    if (arr->length > 0) {
+        RAND_add(arr->elems.data(), arr->length, 0.0);
+    }
+#else
+    (void)arr;
+#endif
+}
+void rt_SecureRandom_init_B(McjObj* self, McjObj* seed_obj) {
+    rt_SecureRandom_setSeed_B(self, seed_obj);
+}
+void rt_SecureRandom_setSeed_J(McjObj* self, int64_t seed) {
+    auto* sr = static_cast<McjRandom*>(mcj_check_null(self));
+    sr->have_next_next_gaussian = false;
+#if MCJ_RT_HAS_OPENSSL
+    RAND_add(&seed, static_cast<int>(sizeof(seed)), 0.0);
+#else
+    (void)seed;
+#endif
+}
+McjObj* rt_SecureRandom_getInstance(McjObj* alg_obj) {
+    std::string alg = static_cast<McjString*>(mcj_check_null(alg_obj))->to_utf8();
+    std::string u = sec_upper_ascii(alg);
+    if (u != "DRBG" && u != "NATIVEPRNG" && u != "NATIVEPRNGBLOCKING" &&
+        u != "NATIVEPRNGNONBLOCKING" && u != "SHA1PRNG" && u != "WINDOWS-PRNG" &&
+        u != "DEFAULT") {
+        throw_sec_ex(mcj_new_NoSuchAlgorithmException, (alg + " SecureRandom not available").c_str());
+    }
+    return mcj_alloc<McjSecureRandomObj>(std::move(alg));
+}
+McjObj* rt_SecureRandom_getInstance_SS(McjObj* alg_obj, McjObj* prov_obj) {
+    std::string prov = static_cast<McjString*>(mcj_check_null(prov_obj))->to_utf8();
+    if (prov.empty()) mcj_throw_iae("Missing provider");
+    return rt_SecureRandom_getInstance(alg_obj);
+}
+McjObj* rt_SecureRandom_getInstanceStrong() {
+    return mcj_alloc<McjSecureRandomObj>("DRBG");
+}
+McjObj* rt_SecureRandom_getAlgorithm(McjObj* self) {
+    auto* sr = dynamic_cast<McjSecureRandomObj*>(mcj_check_null(self));
+    return mcj_str_from_utf8(sr ? sr->alg : "unknown");
+}
+void rt_SecureRandom_nextBytes(McjObj* self, McjObj* bytes_obj) {
+    mcj_check_null(self);
+    auto* arr = static_cast<McjByteArray*>(mcj_check_null(bytes_obj));
+    if (arr->length > 0) {
+        fill_csprng(reinterpret_cast<uint8_t*>(arr->elems.data()), static_cast<size_t>(arr->length));
+    }
+}
+McjObj* rt_SecureRandom_getSeed(int32_t num_bytes) {
+    if (num_bytes < 0) mcj_throw_iae("numBytes must be non-negative");
+    auto* arr = mcj_alloc<McjByteArray>(&MCJ_CLS_ARR_B, num_bytes);
+    if (num_bytes > 0) {
+        fill_csprng(reinterpret_cast<uint8_t*>(arr->elems.data()), static_cast<size_t>(num_bytes));
+    }
+    return arr;
+}
+McjObj* rt_SecureRandom_generateSeed(McjObj* self, int32_t num_bytes) {
+    mcj_check_null(self);
+    return rt_SecureRandom_getSeed(num_bytes);
+}
+void rt_SecureRandom_reseed(McjObj* self) { mcj_check_null(self); }
+
+McjObj* mcj_new_KeyPair() { return mcj_alloc<McjKeyPairObj>(); }
+void rt_KeyPair_init(McjObj* self, McjObj* pub, McjObj* priv) {
+    auto* kp = static_cast<McjKeyPairObj*>(mcj_check_null(self));
+    kp->pub = pub;
+    kp->priv = priv;
+}
+McjObj* rt_KeyPair_getPublic(McjObj* self) {
+    return static_cast<McjKeyPairObj*>(mcj_check_null(self))->pub;
+}
+McjObj* rt_KeyPair_getPrivate(McjObj* self) {
+    return static_cast<McjKeyPairObj*>(mcj_check_null(self))->priv;
+}
+
+void rt_KeyPairGenerator_init_S(McjObj* self, McjObj* alg_obj) {
+    auto* kpg = dynamic_cast<McjKeyPairGeneratorObj*>(mcj_check_null(self));
+    if (!kpg) return;
+    kpg->alg = alg_obj ? static_cast<McjString*>(alg_obj)->to_utf8() : "";
+    kpg->upper_alg = sec_upper_ascii(kpg->alg);
+}
+McjObj* rt_KeyPairGenerator_getAlgorithm(McjObj* self) {
+    auto* kpg = dynamic_cast<McjKeyPairGeneratorObj*>(mcj_check_null(self));
+    return mcj_str_from_utf8(kpg ? kpg->alg : "unknown");
+}
+void rt_KeyPairGenerator_initialize_I(McjObj* self, int32_t keysize) {
+    auto* kpg = dynamic_cast<McjKeyPairGeneratorObj*>(mcj_check_null(self));
+    if (!kpg) mcj_throw_uoe("KeyPairGenerator subclass must override initialize");
+    const std::string& u = kpg->upper_alg;
+    if (u == "RSA" || u == "RSASSA-PSS") {
+        if (keysize < 512) mcj_throw_iae("RSA key size must be >= 512");
+    } else if (u == "EC") {
+        if (keysize != 224 && keysize != 256 && keysize != 384 && keysize != 521) {
+            mcj_throw_iae("Unsupported EC key size");
+        }
+    } else if (u == "DSA") {
+        if (keysize < 512 || (keysize % 64) != 0) mcj_throw_iae("Unsupported DSA key size");
+    } else if (u == "ED25519") {
+        if (keysize != 255) mcj_throw_iae("Ed25519 key size must be 255");
+    } else if (u == "ED448") {
+        if (keysize != 448) mcj_throw_iae("Ed448 key size must be 448");
+    } else if (u == "EDDSA") {
+        if (keysize != 255 && keysize != 448) mcj_throw_iae("EdDSA key size must be 255 or 448");
+    }
+    kpg->keysize = keysize;
+}
+void rt_KeyPairGenerator_initialize_ISR(McjObj* self, int32_t keysize, McjObj* /*random*/) {
+    rt_KeyPairGenerator_initialize_I(self, keysize);
+}
+void rt_KeyPairGenerator_initialize_APS(McjObj* self, McjObj* /*params*/) {
+    mcj_check_null(self);
+    throw_sec_ex(mcj_new_InvalidAlgorithmParameterException, "Unsupported AlgorithmParameterSpec");
+}
+void rt_KeyPairGenerator_initialize_APSSR(McjObj* self, McjObj* params, McjObj* /*random*/) {
+    rt_KeyPairGenerator_initialize_APS(self, params);
+}
 void rt_Provider_init_SDS(McjObj* self, McjObj* /*name*/, double /*ver*/, McjObj* /*info*/) {
     rt_Properties_init(self);
 }
@@ -1054,6 +1319,100 @@ McjObj* rt_DSAKey_getParams(McjObj* self) {
 }
 
 // KeyFactory
+McjObj* rt_KeyPairGenerator_getInstance(McjObj* alg_obj) {
+    std::string alg = static_cast<McjString*>(mcj_check_null(alg_obj))->to_utf8();
+    std::string u = to_upper_ascii(alg);
+    if (u != "RSA" && u != "RSASSA-PSS" && u != "EC" && u != "DSA" &&
+        u != "EDDSA" && u != "ED25519" && u != "ED448") {
+        throw_sec_ex(mcj_new_NoSuchAlgorithmException, (alg + " KeyPairGenerator not available").c_str());
+    }
+    return mcj_alloc<McjKeyPairGeneratorObj>(std::move(alg));
+}
+McjObj* rt_KeyPairGenerator_getInstance_SS(McjObj* alg_obj, McjObj* prov_obj) {
+    std::string prov = static_cast<McjString*>(mcj_check_null(prov_obj))->to_utf8();
+    if (prov.empty()) mcj_throw_iae("Missing provider");
+    return rt_KeyPairGenerator_getInstance(alg_obj);
+}
+McjObj* rt_KeyPairGenerator_generateKeyPair(McjObj* self) {
+    auto* kpg = dynamic_cast<McjKeyPairGeneratorObj*>(mcj_check_null(self));
+    if (!kpg) mcj_throw_uoe("KeyPairGenerator subclass must override generateKeyPair");
+    const std::string& u = kpg->upper_alg;
+    int32_t bits = kpg->keysize;
+    struct CtxGuard {
+        EVP_PKEY_CTX* p = nullptr;
+        ~CtxGuard() { if (p) EVP_PKEY_CTX_free(p); }
+    };
+    struct KeyGuard {
+        EVP_PKEY* p = nullptr;
+        ~KeyGuard() { if (p) EVP_PKEY_free(p); }
+    };
+    KeyGuard kg;
+    if (u == "RSA" || u == "RSASSA-PSS") {
+        int b = bits > 0 ? bits : 2048;
+        CtxGuard cg{EVP_PKEY_CTX_new_id(u == "RSASSA-PSS" ? EVP_PKEY_RSA_PSS : EVP_PKEY_RSA, nullptr)};
+        if (!cg.p || EVP_PKEY_keygen_init(cg.p) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_keygen_bits(cg.p, b) <= 0 ||
+            EVP_PKEY_keygen(cg.p, &kg.p) <= 0) {
+            mcj_throw_ise(ossl_err_str().c_str());
+        }
+    } else if (u == "EC") {
+        int b = bits > 0 ? bits : 256;
+        int nid = NID_X9_62_prime256v1;
+        if (b == 224) nid = NID_secp224r1;
+        else if (b == 256) nid = NID_X9_62_prime256v1;
+        else if (b == 384) nid = NID_secp384r1;
+        else if (b == 521) nid = NID_secp521r1;
+        else mcj_throw_iae("Unsupported EC key size");
+        CtxGuard cg{EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr)};
+        if (!cg.p || EVP_PKEY_keygen_init(cg.p) <= 0 ||
+            EVP_PKEY_CTX_set_ec_paramgen_curve_nid(cg.p, nid) <= 0 ||
+            EVP_PKEY_CTX_set_ec_param_enc(cg.p, OPENSSL_EC_NAMED_CURVE) <= 0 ||
+            EVP_PKEY_keygen(cg.p, &kg.p) <= 0) {
+            mcj_throw_ise(ossl_err_str().c_str());
+        }
+    } else if (u == "DSA") {
+        int b = bits > 0 ? bits : 2048;
+        KeyGuard pg;
+        {
+            CtxGuard pcg{EVP_PKEY_CTX_new_id(EVP_PKEY_DSA, nullptr)};
+            if (!pcg.p || EVP_PKEY_paramgen_init(pcg.p) <= 0 ||
+                EVP_PKEY_CTX_set_dsa_paramgen_bits(pcg.p, b) <= 0 ||
+                EVP_PKEY_paramgen(pcg.p, &pg.p) <= 0) {
+                mcj_throw_ise(ossl_err_str().c_str());
+            }
+        }
+        CtxGuard cg{EVP_PKEY_CTX_new(pg.p, nullptr)};
+        if (!cg.p || EVP_PKEY_keygen_init(cg.p) <= 0 || EVP_PKEY_keygen(cg.p, &kg.p) <= 0) {
+            mcj_throw_ise(ossl_err_str().c_str());
+        }
+    } else if (u == "ED25519" || (u == "EDDSA" && bits != 448)) {
+        CtxGuard cg{EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr)};
+        if (!cg.p || EVP_PKEY_keygen_init(cg.p) <= 0 || EVP_PKEY_keygen(cg.p, &kg.p) <= 0) {
+            mcj_throw_ise(ossl_err_str().c_str());
+        }
+    } else if (u == "ED448" || (u == "EDDSA" && bits == 448)) {
+        CtxGuard cg{EVP_PKEY_CTX_new_id(EVP_PKEY_ED448, nullptr)};
+        if (!cg.p || EVP_PKEY_keygen_init(cg.p) <= 0 || EVP_PKEY_keygen(cg.p, &kg.p) <= 0) {
+            mcj_throw_ise(ossl_err_str().c_str());
+        }
+    } else {
+        throw_sec_ex(mcj_new_NoSuchAlgorithmException, (kpg->alg + " KeyPairGenerator not available").c_str());
+    }
+    KeyGuard kg2;
+    if (EVP_PKEY_up_ref(kg.p) != 1) mcj_throw_ise("EVP_PKEY_up_ref failed");
+    kg2.p = kg.p;
+    std::string pub_alg, priv_alg;
+    const McjClassInfo* pub_ci = key_ci_for(kg.p, false, pub_alg);
+    const McjClassInfo* priv_ci = key_ci_for(kg2.p, true, priv_alg);
+    auto* pub = mcj_alloc<McjKeyObj>(pub_ci, kg.p, false, std::move(pub_alg));
+    kg.p = nullptr;
+    McjGcKeep _kpub(pub);
+    auto* priv = mcj_alloc<McjKeyObj>(priv_ci, kg2.p, true, std::move(priv_alg));
+    kg2.p = nullptr;
+    McjGcKeep _kpriv(priv);
+    return mcj_alloc<McjKeyPairObj>(pub, priv);
+}
+
 McjObj* rt_KeyFactory_getInstance(McjObj* alg_obj) {
     std::string alg = static_cast<McjString*>(mcj_check_null(alg_obj))->to_utf8();
     std::string u = to_upper_ascii(alg);
@@ -1665,6 +2024,9 @@ McjObj* rt_Key_getEncoded(McjObj* /*s*/) { return nullptr; }
 McjObj* rt_RSAKey_getModulus(McjObj* /*s*/) { return rt_BigInteger_valueOf(0); }
 McjObj* rt_ECKey_getParams(McjObj* /*s*/) { mcj_throw_uoe(kNoOssl); }
 McjObj* rt_DSAKey_getParams(McjObj* /*s*/) { mcj_throw_uoe(kNoOssl); }
+McjObj* rt_KeyPairGenerator_getInstance(McjObj* /*a*/) { throw_sec_ex(mcj_new_NoSuchAlgorithmException, kNoOssl); }
+McjObj* rt_KeyPairGenerator_getInstance_SS(McjObj* /*a*/, McjObj* /*p*/) { throw_sec_ex(mcj_new_NoSuchAlgorithmException, kNoOssl); }
+McjObj* rt_KeyPairGenerator_generateKeyPair(McjObj* /*s*/) { mcj_throw_uoe(kNoOssl); }
 McjObj* rt_KeyFactory_getInstance(McjObj* /*a*/) { throw_sec_ex(mcj_new_NoSuchAlgorithmException, kNoOssl); }
 McjObj* rt_KeyFactory_generatePublic(McjObj* /*s*/, McjObj* /*k*/) { throw_sec_ex(mcj_new_InvalidKeySpecException, kNoOssl); }
 McjObj* rt_KeyFactory_generatePrivate(McjObj* /*s*/, McjObj* /*k*/) { throw_sec_ex(mcj_new_InvalidKeySpecException, kNoOssl); }
