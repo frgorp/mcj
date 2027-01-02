@@ -1286,6 +1286,66 @@ bool try_emit_flat_vtable(LlvmTuEmitter& em, const AotContext& ctx, size_t vi,
     return true;
 }
 
+struct BuiltinVdispArm { const char* fn; int32_t base; uint64_t mask; int32_t extra; };
+
+// Direct builtin-CID tail calls before the TLS .dispatch_cache for hot public
+// virtuals (closed world; matches McjBuiltinCid in mcj_rt.h and the first match
+// in find_all_builtin_virtuals). Excludes Scanner/StringTokenizer/PriorityQueue/
+// AbstractList and all user CIDs.
+void emit_builtin_vdisp_fast(LlvmTuEmitter& em, const ScopedVdispKey& vk,
+                             const std::vector<const BuiltinMethodSpec*>& bms,
+                             const std::string& rty, const std::string& param_sig,
+                             const std::string& call_args) {
+    constexpr auto b = [](int32_t c, int32_t lo) { return uint64_t{1} << unsigned(c - lo); };
+    constexpr uint64_t kIter = b(231, 231) | b(232, 231); // Iterator, ListIterator
+    constexpr uint64_t kCol = b(220, 220) | b(221, 220) | b(222, 220) | b(240, 220) |
+                              b(241, 220) | b(242, 220) | b(253, 220) | b(254, 220) | b(255, 220);
+    constexpr uint64_t kList = b(221, 221) | b(240, 221) | b(241, 221);
+    constexpr uint64_t kMap = b(227, 227) | b(246, 227) | b(247, 227) | b(248, 227) | b(251, 227);
+    constexpr int32_t kSing = 669, kChm = 367; // SingletonList, ConcurrentHashMap
+    static constexpr struct { std::string_view nm, dc; BuiltinVdispArm arm; } kRules[] = {
+        {"hasNext", "()Z", {"rt_Iterator_hasNext", 231, kIter, -1}},
+        {"next", "()Ljava/lang/Object;", {"rt_Iterator_next", 231, kIter, -1}},
+        {"iterator", "()Ljava/util/Iterator;", {"rt_Iterable_iterator", 220, kCol, kSing}},
+        {"contains", "(Ljava/lang/Object;)Z", {"rt_Collection_contains", 220, kCol, kSing}},
+        {"add", "(Ljava/lang/Object;)Z", {"rt_Collection_add", 220, kCol, -1}},
+        {"get", "(I)Ljava/lang/Object;", {"rt_List_get", 221, kList, kSing}},
+        {"get", "(Ljava/lang/Object;)Ljava/lang/Object;", {"rt_Map_get", 227, kMap, kChm}},
+        {"size", "()I", {"rt_Collection_size", 220, kCol, kSing}},
+        {"size", "()I", {"rt_Map_size", 227, kMap, kChm}},
+        {"isEmpty", "()Z", {"rt_Collection_isEmpty", 220, kCol, kSing}},
+        {"isEmpty", "()Z", {"rt_Map_isEmpty", 227, kMap, kChm}},
+    };
+    const BuiltinVdispArm* arms[2]{};
+    size_t n = 0;
+    for (const auto& r : kRules) if (r.nm == vk.name && r.dc == vk.desc && n < 2) arms[n++] = &r.arm;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& a = *arms[i];
+        if (std::none_of(bms.begin(), bms.end(), [&](auto* bm) { return bm->cpp_fn == a.fn; })) continue;
+        em.decl_fn(a.fn, rty, param_sig);
+        std::string off = em.next_reg(), hit = em.next_reg();
+        em.body() << "  " << off << " = sub i32 %cid, " << a.base << "\n";
+        if (a.mask != UINT64_MAX && (a.mask & (a.mask + uint64_t{1})) == 0u) {
+            uint32_t span = 0; for (uint64_t t = a.mask; t; t >>= 1) ++span;
+            em.body() << "  " << hit << " = icmp ult i32 " << off << ", " << span << "\n";
+        } else {
+            auto r0 = em.next_reg(), r1 = em.next_reg(), r2 = em.next_reg(), r3 = em.next_reg(), r4 = em.next_reg();
+            em.body() << "  " << r0 << " = icmp ult i32 " << off << ", 64\n  " << r1 << " = and i32 " << off << ", 63\n  "
+                      << r2 << " = zext i32 " << r1 << " to i64\n  " << r3 << " = lshr i64 " << a.mask << ", " << r2 << "\n  "
+                      << r4 << " = trunc i64 " << r3 << " to i1\n  " << hit << " = select i1 " << r0 << ", i1 " << r4 << ", i1 false\n";
+        }
+        if (a.extra >= 0) {
+            auto ex = em.next_reg(), both = em.next_reg();
+            em.body() << "  " << ex << " = icmp eq i32 %cid, " << a.extra << "\n  " << both << " = or i1 " << hit << ", " << ex << "\n";
+            hit = both;
+        }
+        std::string bh = "bf_h_" + std::to_string(i), bml = "bf_m_" + std::to_string(i);
+        em.body() << "  br i1 " << hit << ", label %" << bh << ", label %" << bml << (i + 1 == n ? em.cold_edge(false) : "") << "\n" << bh << ":\n";
+        emit_dispatch_tail(em, rty, std::string("@") + a.fn, call_args);
+        em.body() << bml << ":\n";
+    }
+}
+
 } // namespace
 
 void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
@@ -1502,6 +1562,9 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         // miss probe into a noinline cold helper so the fast path stays 0-spill.
         const bool only_object_bm = (bms.size() == 1 && bms[0]->owner == "java/lang/Object");
         const bool cache_builtin = ctx.opts.devirt && !bms.empty() && !only_object_bm;
+        if (cache_builtin && !ctx.open_world && !plugin && vk.scope_pkg.empty()) {
+            emit_builtin_vdisp_fast(em, vk, bms, rty, param_sig, call_args);
+        }
         const bool outline_slow = cache_builtin;
         std::string cache;
         size_t cache_slots = 8;
