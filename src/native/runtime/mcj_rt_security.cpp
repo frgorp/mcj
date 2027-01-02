@@ -1568,6 +1568,14 @@ void rt_KeyStore_load(McjObj* self, McjObj* is, McjObj* pw_obj) {
     }
     ks->initialized = true;
 }
+void rt_KeyStore_load_LSP(McjObj* self, McjObj* param) {
+    mcj_check_null(self);
+    if (!param) {
+        rt_KeyStore_load(self, nullptr, nullptr);
+        return;
+    }
+    mcj_throw_uoe("KeyStore.load(LoadStoreParameter) not supported for non-null parameter");
+}
 McjObj* rt_KeyStore_aliases(McjObj* self) {
     auto* ks = static_cast<McjKeyStoreObj*>(mcj_check_null(self));
     if (!ks->initialized) throw_sec_ex(mcj_new_KeyStoreException, "Uninitialized keystore");
@@ -1708,6 +1716,7 @@ McjObj* rt_KeyStore_getInstance_S(McjObj* /*t*/) { throw_sec_ex(mcj_new_KeyStore
 McjObj* rt_KeyStore_getInstance_SS(McjObj* /*t*/, McjObj* /*p*/) { throw_sec_ex(mcj_new_KeyStoreException, kNoOssl); }
 McjObj* rt_KeyStore_getInstance_SP(McjObj* /*t*/, McjObj* /*p*/) { throw_sec_ex(mcj_new_KeyStoreException, kNoOssl); }
 void rt_KeyStore_load(McjObj* /*s*/, McjObj* /*i*/, McjObj* /*p*/) { mcj_throw_uoe(kNoOssl); }
+void rt_KeyStore_load_LSP(McjObj* /*s*/, McjObj* /*p*/) { mcj_throw_uoe(kNoOssl); }
 McjObj* rt_KeyStore_aliases(McjObj* /*s*/) { mcj_throw_uoe(kNoOssl); }
 int32_t rt_KeyStore_isKeyEntry(McjObj* /*s*/, McjObj* /*a*/) { mcj_throw_uoe(kNoOssl); }
 int32_t rt_KeyStore_isCertificateEntry(McjObj* /*s*/, McjObj* /*a*/) { mcj_throw_uoe(kNoOssl); }

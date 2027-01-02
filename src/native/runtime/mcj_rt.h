@@ -560,6 +560,13 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_REFLECT_PROXY = 583,
     MCJ_CID_INVOCATION_HANDLER = 584,
 
+    // cls_ids 638..649 are defined in mcj_rt_util.cpp / mcj_rt_lang.cpp
+    MCJ_CID_FILE_DESCRIPTOR = 650,
+    MCJ_CID_THREAD_STATE = 651,
+    MCJ_CID_THREAD_UNCAUGHT_EXCEPTION_HANDLER = 652,
+    MCJ_CID_KEY_STORE_LOAD_STORE_PARAMETER = 653,
+    MCJ_CID_SYNC_FAILED_EXCEPTION = 654,
+
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
 };
@@ -1661,6 +1668,11 @@ extern const McjClassInfo MCJ_CLS_java_io_FileReader;
 extern const McjClassInfo MCJ_CLS_java_io_FileWriter;
 extern const McjClassInfo MCJ_CLS_java_io_PrintWriter;
 extern const McjClassInfo MCJ_CLS_java_io_File;
+extern const McjClassInfo MCJ_CLS_java_io_FileDescriptor;
+extern const McjClassInfo MCJ_CLS_java_io_SyncFailedException;
+extern const McjClassInfo MCJ_CLS_java_lang_Thread_State;
+extern const McjClassInfo MCJ_CLS_java_lang_Thread_UncaughtExceptionHandler;
+extern const McjClassInfo MCJ_CLS_java_security_KeyStore_LoadStoreParameter;
 extern const McjClassInfo MCJ_CLS_java_nio_charset_Charset;
 extern const McjClassInfo MCJ_CLS_java_nio_charset_StandardCharsets;
 extern const McjClassInfo MCJ_CLS_java_nio_ByteOrder;
@@ -3461,6 +3473,9 @@ int32_t rt_SpliteratorOfDouble_tryAdvance(McjObj* self, McjObj* action);
 void rt_SpliteratorOfDouble_forEachRemaining(McjObj* self, McjObj* action);
 McjObj* rt_StreamSupport_doubleStream(McjObj* spl, int32_t parallel);
 } // extern "C"
+
+// Fixed byte offset of McjBufferBase::address (5 x int32_t + 4 x bool after McjObj).
+inline constexpr size_t kMcjBufferAddressOff = sizeof(McjObj) + 24u;
 
 // Runtime factory & method API declarations
 #include "mcj_rt_api.h"

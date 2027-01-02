@@ -1281,6 +1281,23 @@ void rt_Field_setInt(McjObj* self, McjObj* obj, int32_t val) {
     if (!ptr) return;
     *reinterpret_cast<int32_t*>(ptr) = val;
 }
+int64_t rt_Field_getLong(McjObj* self, McjObj* obj) {
+    auto* rf = static_cast<McjReflectFieldObj*>(mcj_check_null(self));
+    void* ptr = resolve_field_ptr(rf, obj);
+    if (!ptr) return 0;
+    switch (rf->info->desc[0]) {
+        case 'B': return static_cast<int64_t>(static_cast<int8_t>(*reinterpret_cast<const int32_t*>(ptr)));
+        case 'C': return static_cast<int64_t>(static_cast<uint16_t>(*reinterpret_cast<const int32_t*>(ptr)));
+        case 'S': return static_cast<int64_t>(static_cast<int16_t>(*reinterpret_cast<const int32_t*>(ptr)));
+        case 'I': return static_cast<int64_t>(*reinterpret_cast<const int32_t*>(ptr));
+        case 'J': {
+            int64_t v = 0;
+            std::memcpy(&v, ptr, sizeof(v));
+            return v;
+        }
+        default: mcj_throw_iae("Can not get long value from non-integral field");
+    }
+}
 
 McjObj* rt_Method_getName(McjObj* self) {
     return mcj_str_from_utf8(static_cast<McjReflectMethodObj*>(mcj_check_null(self))->info->name);

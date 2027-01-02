@@ -247,8 +247,15 @@ struct McjStdInStream : McjInputStream {
     }
 };
 
+struct McjFileDescriptorObj : McjObj {
+    int32_t fd = -1;
+    McjFileDescriptorObj() : McjObj(&MCJ_CLS_java_io_FileDescriptor) {}
+    explicit McjFileDescriptorObj(int32_t f) : McjObj(&MCJ_CLS_java_io_FileDescriptor), fd(f) {}
+};
+
 struct McjFileIS : McjInputStream {
     FILE* fp = nullptr;
+    McjFileDescriptorObj* fd_obj = nullptr;
     McjFileIS() : McjInputStream(&MCJ_CLS_java_io_FileInputStream) {}
     ~McjFileIS() override { if (fp) std::fclose(fp); }
     int32_t is_read() override {
@@ -285,6 +292,11 @@ struct McjFileIS : McjInputStream {
     }
     void is_close() override {
         if (fp) { std::fclose(fp); fp = nullptr; }
+        if (fd_obj) fd_obj->fd = -1;
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        McjInputStream::mcj_trace(v);
+        if (fd_obj) v.visit(fd_obj);
     }
 };
 
@@ -334,6 +346,7 @@ struct McjDataIS : McjFilterInputStream {
 // Concrete OutputStreams
 struct McjFileOS : McjOutputStream {
     FILE* fp = nullptr;
+    McjFileDescriptorObj* fd_obj = nullptr;
     McjFileOS() : McjOutputStream(&MCJ_CLS_java_io_FileOutputStream) {}
     ~McjFileOS() override { if (fp) std::fclose(fp); }
     void os_write(int32_t b) override {
@@ -347,7 +360,14 @@ struct McjFileOS : McjOutputStream {
         }
     }
     void os_flush() override { if (fp) std::fflush(fp); }
-    void os_close() override { if (fp) { std::fclose(fp); fp = nullptr; } }
+    void os_close() override {
+        if (fp) { std::fclose(fp); fp = nullptr; }
+        if (fd_obj) fd_obj->fd = -1;
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        McjOutputStream::mcj_trace(v);
+        if (fd_obj) v.visit(fd_obj);
+    }
 };
 
 struct McjBufferedOS : McjFilterOutputStream {
@@ -575,8 +595,14 @@ struct McjBufferBase : McjObj {
     bool is_direct = false;
     bool big_endian = true;
     bool has_backing_array = false;
+    int64_t address = 0;
     McjBufferBase(const McjClassInfo* k, int32_t c) : McjObj(k), lim(c), cap(c) {}
 };
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert(offsetof(McjBufferBase, address) == kMcjBufferAddressOff,
+              "McjBufferBase::address offset mismatch");
+#pragma GCC diagnostic pop
 
 struct McjByteBufferObj : McjBufferBase {
     McjByteArray* hb; // Managed backing, including allocateDirect().
@@ -586,6 +612,8 @@ struct McjByteBufferObj : McjBufferBase {
         offset = off;
         is_direct = direct;
         has_backing_array = (!direct && arr != nullptr);
+        uint8_t* ptr = backing();
+        address = (direct && ptr) ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(ptr + off)) : 0;
     }
     // Typed views store absolute byte offsets; ByteBuffer indices are slice-relative.
     uint8_t* backing() const { return hb ? reinterpret_cast<uint8_t*>(hb->elems.data()) : raw_ptr; }
@@ -614,6 +642,8 @@ struct McjCharBufferObj : McjBufferBase {
         big_endian = be;
         is_direct = bb->is_direct;
         read_only = bb->read_only;
+        uint8_t* ptr = (is_direct && bb) ? bb->backing() : nullptr;
+        address = ptr ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(ptr + boff)) : 0;
     }
     uint16_t get_at(int32_t i) const {
         if (hb) return hb->elems[static_cast<size_t>(offset + i)];
@@ -667,6 +697,8 @@ struct McjIntBufferObj : McjBufferBase {
         big_endian = be;
         is_direct = bb->is_direct;
         read_only = bb->read_only;
+        uint8_t* ptr = (is_direct && bb) ? bb->backing() : nullptr;
+        address = ptr ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(ptr + boff)) : 0;
     }
     int32_t get_at(int32_t i) const {
         if (hb) return hb->elems[static_cast<size_t>(offset + i)];
@@ -1080,6 +1112,7 @@ McjObj* mcj_new_FileReader() { return mcj_alloc<McjISR>(&MCJ_CLS_java_io_FileRea
 McjObj* mcj_new_FileWriter() { return mcj_alloc<McjOSW>(&MCJ_CLS_java_io_FileWriter); }
 McjObj* mcj_new_PrintWriter() { return mcj_alloc<McjPrintWr>(); }
 McjObj* mcj_new_File() { return mcj_alloc<McjFileObj>(); }
+McjObj* mcj_new_FileDescriptor() { return mcj_alloc<McjFileDescriptorObj>(); }
 
 #ifdef _WIN32
 McjObj* mcj_file_separator() { static McjString* s = nullptr; if (!s) { s = mcj_str_from_utf8("\\"); mcj_gc_pin_object(s); } return s; }
@@ -1180,6 +1213,16 @@ void rt_FIS_init_S(McjObj* self, McjObj* path) {
     if (!is->fp) mcj_throw_fnfe((p + " (No such file or directory)").c_str());
 }
 void rt_FIS_init_File(McjObj* self, McjObj* file) { rt_FIS_init_S(self, rt_File_getPath(file)); }
+McjObj* rt_FIS_getFD(McjObj* self) {
+    auto* is = static_cast<McjFileIS*>(mcj_check_null(self));
+    if (!is->fd_obj) {
+        McjGcKeep _ki(is);
+        is->fd_obj = mcj_alloc<McjFileDescriptorObj>(is->fp ? mcj_io_fileno(is->fp) : -1);
+    } else if (!is->fp) {
+        is->fd_obj->fd = -1;
+    }
+    return is->fd_obj;
+}
 void rt_FilterIS_init(McjObj* self, McjObj* in) { static_cast<McjFilterInputStream*>(mcj_check_null(self))->in = static_cast<McjInputStream*>(in); }
 static bool is_direct_filter_is(McjObj* self) {
     if (!self || !self->klass) return false;
@@ -1387,6 +1430,17 @@ void rt_FOS_init_SZ(McjObj* self, McjObj* path, int32_t append) {
 }
 void rt_FOS_init_File(McjObj* self, McjObj* file) { rt_FOS_init_SZ(self, rt_File_getPath(file), 0); }
 void rt_FOS_init_FileZ(McjObj* self, McjObj* file, int32_t append) { rt_FOS_init_SZ(self, rt_File_getPath(file), append); }
+McjObj* rt_FOS_getFD(McjObj* self) {
+    auto* os = static_cast<McjFileOS*>(mcj_check_null(self));
+    if (os->fp) std::fflush(os->fp);
+    if (!os->fd_obj) {
+        McjGcKeep _ko(os);
+        os->fd_obj = mcj_alloc<McjFileDescriptorObj>(os->fp ? mcj_io_fileno(os->fp) : -1);
+    } else if (!os->fp) {
+        os->fd_obj->fd = -1;
+    }
+    return os->fd_obj;
+}
 void rt_FilterOS_init(McjObj* self, McjObj* out) { static_cast<McjFilterOutputStream*>(mcj_check_null(self))->out = static_cast<McjOutputStream*>(out); }
 void rt_FilterOS_write_I(McjObj* self, int32_t b) {
     auto* f = static_cast<McjFilterOutputStream*>(mcj_check_null(self));
@@ -1908,11 +1962,107 @@ McjObj* rt_File_listFiles(McjObj* self) {
 int32_t rt_File_canRead(McjObj* self) { return ::_access(static_cast<McjFileObj*>(mcj_check_null(self))->path.c_str(), 4) == 0 ? 1 : 0; }
 int32_t rt_File_canWrite(McjObj* self) { return ::_access(static_cast<McjFileObj*>(mcj_check_null(self))->path.c_str(), 2) == 0 ? 1 : 0; }
 int32_t rt_File_canExecute(McjObj* self) { return ::_access(static_cast<McjFileObj*>(mcj_check_null(self))->path.c_str(), 0) == 0 ? 1 : 0; }
+static int32_t file_set_perm(McjObj* self, int kind, int32_t enable, int32_t /*owner_only*/) {
+    const char* p = static_cast<McjFileObj*>(mcj_check_null(self))->path.c_str();
+    DWORD attrs = ::GetFileAttributesA(p);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
+    if (kind != 1) return enable ? 1 : 0;
+    DWORD na = enable ? (attrs & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY))
+                      : (attrs | static_cast<DWORD>(FILE_ATTRIBUTE_READONLY));
+    return ::SetFileAttributesA(p, na) ? 1 : 0;
+}
 #else
 int32_t rt_File_canRead(McjObj* self) { return ::access(static_cast<McjFileObj*>(mcj_check_null(self))->path.c_str(), R_OK) == 0 ? 1 : 0; }
 int32_t rt_File_canWrite(McjObj* self) { return ::access(static_cast<McjFileObj*>(mcj_check_null(self))->path.c_str(), W_OK) == 0 ? 1 : 0; }
 int32_t rt_File_canExecute(McjObj* self) { return ::access(static_cast<McjFileObj*>(mcj_check_null(self))->path.c_str(), X_OK) == 0 ? 1 : 0; }
+static int32_t file_set_perm(McjObj* self, int kind, int32_t enable, int32_t owner_only) {
+    const char* p = static_cast<McjFileObj*>(mcj_check_null(self))->path.c_str();
+    mcj_io_stat_t st{};
+    if (mcj_io_stat(p, &st) != 0) return 0;
+    mode_t bits = 0;
+    if (kind == 0) bits = owner_only ? S_IRUSR : (S_IRUSR | S_IRGRP | S_IROTH);
+    else if (kind == 1) bits = owner_only ? S_IWUSR : (S_IWUSR | S_IWGRP | S_IWOTH);
+    else bits = owner_only ? S_IXUSR : (S_IXUSR | S_IXGRP | S_IXOTH);
+    mode_t nm = enable ? (st.st_mode | bits) : (st.st_mode & ~bits);
+    return ::chmod(p, nm & 07777) == 0 ? 1 : 0;
+}
 #endif
+int32_t rt_File_setReadable_ZZ(McjObj* self, int32_t r, int32_t o) { return file_set_perm(self, 0, r, o); }
+int32_t rt_File_setReadable_Z(McjObj* self, int32_t r) { return file_set_perm(self, 0, r, 1); }
+int32_t rt_File_setWritable_ZZ(McjObj* self, int32_t w, int32_t o) { return file_set_perm(self, 1, w, o); }
+int32_t rt_File_setWritable_Z(McjObj* self, int32_t w) { return file_set_perm(self, 1, w, 1); }
+int32_t rt_File_setExecutable_ZZ(McjObj* self, int32_t x, int32_t o) { return file_set_perm(self, 2, x, o); }
+int32_t rt_File_setExecutable_Z(McjObj* self, int32_t x) { return file_set_perm(self, 2, x, 1); }
+
+McjObj* mcj_fd_std(int32_t fd) {
+    static std::once_flag once;
+    static McjFileDescriptorObj* fds[3]{};
+    std::call_once(once, []() {
+        for (int32_t i = 0; i < 3; ++i) {
+            fds[i] = new McjFileDescriptorObj(i);
+            mcj_gc_pin_object(fds[i]);
+        }
+    });
+    return (fd >= 0 && fd < 3) ? fds[fd] : nullptr;
+}
+void rt_FileDescriptor_init(McjObj* self) { mcj_check_null(self); }
+void rt_FileDescriptor_init_I(McjObj* self, int32_t fd) {
+    static_cast<McjFileDescriptorObj*>(mcj_check_null(self))->fd = fd;
+}
+int32_t rt_FileDescriptor_valid(McjObj* self) {
+    return static_cast<McjFileDescriptorObj*>(mcj_check_null(self))->fd >= 0 ? 1 : 0;
+}
+void rt_FileDescriptor_sync(McjObj* self) {
+    int32_t fd = static_cast<McjFileDescriptorObj*>(mcj_check_null(self))->fd;
+    auto throw_sync_failed = []() {
+        mcj_throw(mcj_alloc<McjThrowable>(&MCJ_CLS_java_io_SyncFailedException,
+                                          mcj_str_literal("sync failed", 11), nullptr));
+    };
+    if (fd < 0) throw_sync_failed();
+#ifdef _WIN32
+    if (::_commit(fd) != 0) throw_sync_failed();
+#else
+    while (::fsync(fd) < 0) {
+        if (errno == EINTR) continue;
+        throw_sync_failed();
+    }
+#endif
+}
+int32_t rt_FileDescriptor_getInt(McjObj* self) {
+    return static_cast<McjFileDescriptorObj*>(mcj_check_null(self))->fd;
+}
+void rt_FileDescriptor_setInt(McjObj* self, int32_t fd) {
+    static_cast<McjFileDescriptorObj*>(mcj_check_null(self))->fd = fd;
+}
+void rt_FileDescriptor_initIDs() {}
+int64_t rt_FileDescriptor_getHandle(int32_t d) {
+#ifdef _WIN32
+    if (d < 0) return -1;
+    intptr_t h = ::_get_osfhandle(d);
+    return (h == -1) ? -1 : static_cast<int64_t>(h);
+#else
+    (void)d;
+    return -1;
+#endif
+}
+int32_t rt_FileDescriptor_getAppend(int32_t d) {
+#ifdef _WIN32
+    (void)d;
+    return 0;
+#else
+    if (d < 0) return 0;
+    int fl = ::fcntl(d, F_GETFL);
+    return (fl >= 0 && (fl & O_APPEND) != 0) ? 1 : 0;
+#endif
+}
+void rt_FileDescriptor_close0(McjObj* self) {
+    auto* fdo = static_cast<McjFileDescriptorObj*>(mcj_check_null(self));
+    if (fdo->fd >= 0) {
+        int old = fdo->fd;
+        fdo->fd = -1;
+        if (mcj_io_close(old) != 0) mcj_throw_ioe(std::strerror(errno));
+    }
+}
 McjObj* rt_File_toPath(McjObj* self) { return mcj_alloc<McjPathObj>(static_cast<McjFileObj*>(mcj_check_null(self))->path); }
 McjObj* rt_File_createTempFile_SS(McjObj* prefix, McjObj* suffix) { return rt_File_createTempFile_SSF(prefix, suffix, nullptr); }
 McjObj* rt_File_createTempFile_SSF(McjObj* prefix, McjObj* suffix, McjObj* dir) {
@@ -2106,10 +2256,24 @@ McjObj* rt_ByteBuffer_allocateDirect(int32_t cap) {
     return mcj_alloc<McjByteBufferObj>(arr, 0, cap, true);
 }
 extern "C" void* mcjc_direct_buffer_address(McjObj* obj) {
-    if (!obj || (obj->klass != &MCJ_CLS_java_nio_ByteBuffer &&
-                 obj->klass != &MCJ_CLS_java_nio_MappedByteBuffer)) return nullptr;
-    auto* b = static_cast<McjByteBufferObj*>(obj);
-    return b->is_direct ? b->data() : nullptr;
+    if (!obj || !obj->klass) return nullptr;
+    const McjClassInfo* k = obj->klass;
+    if (k == &MCJ_CLS_java_nio_ByteBuffer ||
+        k == &MCJ_CLS_java_nio_MappedByteBuffer ||
+        k == &MCJ_CLS_java_nio_CharBuffer ||
+        k == &MCJ_CLS_java_nio_IntBuffer ||
+        k == &MCJ_CLS_java_nio_ShortBuffer ||
+        k == &MCJ_CLS_java_nio_LongBuffer ||
+        k == &MCJ_CLS_java_nio_FloatBuffer ||
+        k == &MCJ_CLS_java_nio_DoubleBuffer) {
+        auto* b = static_cast<McjBufferBase*>(obj);
+        return b->is_direct ? reinterpret_cast<void*>(static_cast<uintptr_t>(b->address)) : nullptr;
+    }
+    return nullptr;
+}
+int64_t rt_Buffer_get_address(McjObj* self) {
+    mcj_check_null(self);
+    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(mcjc_direct_buffer_address(self)));
 }
 extern "C" McjObj* mcjc_wrap_direct_buffer(void* address, int32_t capacity) {
     if (!address || capacity < 0) return nullptr;
@@ -2826,6 +2990,8 @@ struct McjPrimBufferObj : McjBufferBase {
         big_endian = be;
         is_direct = bb->is_direct;
         read_only = bb->read_only;
+        uint8_t* ptr = (is_direct && bb) ? bb->backing() : nullptr;
+        address = ptr ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(ptr + boff)) : 0;
     }
     ElemT get_at(int32_t i) const {
         if (hb) return hb->elems[static_cast<size_t>(offset + i)];
@@ -3397,13 +3563,19 @@ struct McjFileChannelObj : McjObj {
 struct McjRandomAccessFileObj : McjObj {
     std::shared_ptr<McjSharedFd> sfd;
     McjFileChannelObj* channel = nullptr;
+    McjFileDescriptorObj* fd_obj = nullptr;
     McjRandomAccessFileObj() : McjObj(&MCJ_CLS_java_io_RandomAccessFile) {}
     void j_close() override {
-        if (!sfd) return;
-        std::lock_guard<std::mutex> lk(sfd->mu);
-        if (sfd->fd >= 0) { mcj_io_close(sfd->fd); sfd->fd = -1; }
+        if (sfd) {
+            std::lock_guard<std::mutex> lk(sfd->mu);
+            if (sfd->fd >= 0) { mcj_io_close(sfd->fd); sfd->fd = -1; }
+        }
+        if (fd_obj) fd_obj->fd = -1;
     }
-    void mcj_trace(McjGcVisitor& v) override { v.visit(channel); }
+    void mcj_trace(McjGcVisitor& v) override {
+        if (channel) v.visit(channel);
+        if (fd_obj) v.visit(fd_obj);
+    }
 };
 
 struct McjUrlObj : McjObj {
@@ -3515,6 +3687,21 @@ McjObj* rt_RAF_getChannel(McjObj* self) {
     auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
     if (!raf->channel) raf->channel = mcj_alloc<McjFileChannelObj>(raf->sfd);
     return raf->channel;
+}
+McjObj* rt_RAF_getFD(McjObj* self) {
+    auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));
+    int32_t cur_fd = -1;
+    if (raf->sfd) {
+        std::lock_guard<std::mutex> lk(raf->sfd->mu);
+        cur_fd = static_cast<int32_t>(raf->sfd->fd);
+    }
+    if (!raf->fd_obj) {
+        McjGcKeep _kr(raf);
+        raf->fd_obj = mcj_alloc<McjFileDescriptorObj>(cur_fd);
+    } else if (cur_fd < 0) {
+        raf->fd_obj->fd = -1;
+    }
+    return raf->fd_obj;
 }
 int64_t rt_RAF_length(McjObj* self) {
     auto* raf = static_cast<McjRandomAccessFileObj*>(mcj_check_null(self));

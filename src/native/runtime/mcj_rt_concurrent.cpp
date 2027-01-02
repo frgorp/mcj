@@ -51,6 +51,7 @@ struct ThreadRegistry {
     std::unordered_set<McjObj*> live_threads;
     std::unordered_set<McjObj*> live_executors;
     std::unordered_set<std::unordered_map<uint64_t, McjObj*>*> local_maps;
+    McjObj* default_uncaught_handler = nullptr;
 };
 
 ThreadRegistry& thread_registry() {
@@ -379,6 +380,67 @@ int32_t rt_Thread_isAlive(McjObj* self) {
     McjGcKeep _kt(t);
     std::lock_guard<std::mutex> lk(t->impl->mu);
     return t->impl->alive ? 1 : 0;
+}
+
+static constexpr const char* kThreadStateNames[6] = {
+    "NEW", "RUNNABLE", "BLOCKED", "WAITING", "TIMED_WAITING", "TERMINATED"
+};
+
+McjObj* mcj_thread_state(int32_t ord) {
+    static std::once_flag once;
+    static McjEnumBase* vals[6]{};
+    std::call_once(once, []() {
+        for (int32_t i = 0; i < 6; ++i) {
+            auto* e = new McjEnumBase(&MCJ_CLS_java_lang_Thread_State);
+            e->enum_name = mcj_str_literal(kThreadStateNames[i], std::strlen(kThreadStateNames[i]));
+            e->enum_ordinal = i;
+            mcj_gc_pin_object(e);
+            vals[i] = e;
+        }
+    });
+    return (ord >= 0 && ord < 6) ? vals[ord] : vals[0];
+}
+
+McjObj* rt_ThreadState_values() {
+    (void)mcj_thread_state(0);
+    auto* arr = mcj_new_obj_array(&MCJ_CLS_java_lang_Thread_State, 6);
+    for (int32_t i = 0; i < 6; ++i) arr->elems[static_cast<size_t>(i)] = mcj_thread_state(i);
+    return arr;
+}
+
+McjObj* rt_ThreadState_valueOf(McjObj* name_obj) {
+    std::string nm = static_cast<McjString*>(mcj_check_null(name_obj))->to_utf8();
+    for (int32_t i = 0; i < 6; ++i) {
+        if (nm == kThreadStateNames[i]) return mcj_thread_state(i);
+    }
+    mcj_throw_iae(("No enum constant java.lang.Thread.State." + nm).c_str());
+}
+
+McjObj* rt_Thread_getState(McjObj* self) {
+    auto* t = static_cast<McjThread*>(mcj_check_null(self));
+    McjGcKeep _kt(t);
+    McjThreadImpl* imp = t->impl;
+    if (!imp) return mcj_thread_state(0);
+    std::lock_guard<std::mutex> lk(imp->mu);
+    if (!imp->started) return mcj_thread_state(0);
+    if (imp->finished) return mcj_thread_state(5);
+    if (imp->waiting_cv_ptr && imp->waiting_cv_ptr->load(std::memory_order_acquire) != nullptr) {
+        return mcj_thread_state(3);
+    }
+    return mcj_thread_state(1);
+}
+
+McjObj* rt_Thread_getDefaultUncaughtExceptionHandler() {
+    auto& reg = thread_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    return reg.default_uncaught_handler;
+}
+
+void rt_Thread_setDefaultUncaughtExceptionHandler(McjObj* handler) {
+    McjGcKeep _kh(handler);
+    auto& reg = thread_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.default_uncaught_handler = handler;
 }
 
 McjObj* rt_Thread_getName(McjObj* self) {
@@ -2105,6 +2167,7 @@ void visit_thread_roots_locked(McjGcVisitor& v) {
     for (auto* m : reg.local_maps) {
         for (const auto& kv : *m) v.visit(kv.second);
     }
+    if (reg.default_uncaught_handler) v.visit(reg.default_uncaught_handler);
 }
 void wait_for_non_daemon_threads() {
     while (true) {

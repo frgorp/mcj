@@ -5536,7 +5536,15 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_File, MCJ_CID_FILE, "java/io/File", "java.
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_charset_Charset, MCJ_CID_CHARSET, "java/nio/charset/Charset", "java.nio.charset.Charset", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_charset_StandardCharsets, MCJ_CID_STANDARD_CHARSETS, "java/nio/charset/StandardCharsets", "java.nio.charset.StandardCharsets", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_ByteOrder, MCJ_CID_BYTE_ORDER, "java/nio/ByteOrder", "java.nio.ByteOrder", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
-MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_Buffer, MCJ_CID_BUFFER, "java/nio/Buffer", "java.nio.Buffer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+static const McjFieldInfo kBufferFields[1] = {
+    {"address", "J", 0, kMcjBufferAddressOff, nullptr},
+};
+const McjClassInfo MCJ_CLS_java_nio_Buffer = {
+    MCJ_CID_BUFFER, "java/nio/Buffer", "java.nio.Buffer",
+    MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_lang_Object,
+    nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj),
+    nullptr, nullptr, kBufferFields, 1, nullptr, 0, nullptr, nullptr
+};
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_ByteBuffer, MCJ_CID_BYTE_BUFFER, "java/nio/ByteBuffer", "java.nio.ByteBuffer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_nio_Buffer, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_CharBuffer, MCJ_CID_CHAR_BUFFER, "java/nio/CharBuffer", "java.nio.CharBuffer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_nio_Buffer, kStrIfaces, 2, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_IntBuffer, MCJ_CID_INT_BUFFER, "java/nio/IntBuffer", "java.nio.IntBuffer", MCJ_ACC_PUBLIC | MCJ_ACC_ABSTRACT, &MCJ_CLS_java_nio_Buffer, kCmpSerIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
@@ -5835,6 +5843,11 @@ MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_nio_file_attribute_FileTime, 604, "java/nio/f
 static const McjClassInfo* const kProviderIfaces[] = {&MCJ_CLS_java_util_function_Supplier};
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_util_ServiceLoader_Provider, 605, "java/util/ServiceLoader$Provider", "java.util.ServiceLoader$Provider", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, kProviderIfaces, 1, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
 MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_reflect_Parameter, 606, "java/lang/reflect/Parameter", "java.lang.reflect.Parameter", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_io_FileDescriptor, MCJ_CID_FILE_DESCRIPTOR, "java/io/FileDescriptor", "java.io.FileDescriptor", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjObj), nullptr, mcj_new_FileDescriptor);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Thread_State, MCJ_CID_THREAD_STATE, "java/lang/Thread$State", "java.lang.Thread$State", MCJ_ACC_PUBLIC | MCJ_ACC_FINAL | MCJ_ACC_ENUM | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Enum, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, sizeof(McjEnumBase), nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_lang_Thread_UncaughtExceptionHandler, MCJ_CID_THREAD_UNCAUGHT_EXCEPTION_HANDLER, "java/lang/Thread$UncaughtExceptionHandler", "java.lang.Thread$UncaughtExceptionHandler", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEFINE_CLASS_INFO(MCJ_CLS_java_security_KeyStore_LoadStoreParameter, MCJ_CID_KEY_STORE_LOAD_STORE_PARAMETER, "java/security/KeyStore$LoadStoreParameter", "java.security.KeyStore$LoadStoreParameter", MCJ_ACC_PUBLIC | MCJ_ACC_INTERFACE | MCJ_ACC_ABSTRACT | MCJ_ACC_STATIC, &MCJ_CLS_java_lang_Object, nullptr, 0, nullptr, nullptr, 0, MCJ_PRIM_REF, 0, nullptr, nullptr);
+MCJ_DEF_EX(MCJ_CLS_java_io_SyncFailedException, MCJ_CID_SYNC_FAILED_EXCEPTION, "java/io/SyncFailedException", "java.io.SyncFailedException", MCJ_CLS_java_io_IOException, mcj_new_SyncFailedException);
 #undef MCJ_DEF_EX
 
 #undef MCJ_DEFINE_CLASS_INFO
@@ -6135,6 +6148,12 @@ struct ClassRegistry {
             &MCJ_CLS_java_net_URLConnection,
             &MCJ_CLS_java_net_HttpURLConnection,
             &MCJ_CLS_java_lang_Readable,
+            // cls_ids 650..654
+            &MCJ_CLS_java_io_FileDescriptor,
+            &MCJ_CLS_java_lang_Thread_State,
+            &MCJ_CLS_java_lang_Thread_UncaughtExceptionHandler,
+            &MCJ_CLS_java_security_KeyStore_LoadStoreParameter,
+            &MCJ_CLS_java_io_SyncFailedException,
         };
         for (const McjClassInfo* ci : builtins) reg(ci);
     }
@@ -7102,6 +7121,7 @@ MCJ_EX_FACTORY(InterruptedException, MCJ_CLS_java_lang_InterruptedException)
 MCJ_EX_FACTORY(CloneNotSupportedException, MCJ_CLS_java_lang_CloneNotSupportedException)
 MCJ_EX_FACTORY(IOException, MCJ_CLS_java_io_IOException)
 MCJ_EX_FACTORY(FileNotFoundException, MCJ_CLS_java_io_FileNotFoundException)
+MCJ_EX_FACTORY(SyncFailedException, MCJ_CLS_java_io_SyncFailedException)
 MCJ_EX_FACTORY(EOFException, MCJ_CLS_java_io_EOFException)
 MCJ_EX_FACTORY(UnsupportedEncodingException, MCJ_CLS_java_io_UnsupportedEncodingException)
 MCJ_EX_FACTORY(ZipException, MCJ_CLS_java_util_zip_ZipException)
