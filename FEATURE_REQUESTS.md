@@ -130,6 +130,9 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
      - `Thread.getState()` and `Thread.getDefaultUncaughtExceptionHandler()` missing.
      - `File.setReadable`/`setWritable`/`setExecutable` missing.
      - `KeyStore.load(KeyStore.LoadStoreParameter)` missing (only `load(InputStream, char[])` exists).
+   - Live `ChromePublic.apk` (147) & Milestone 5 follow-ups:
+     - Missing/compat-shimmed JDK APIs: `File.listFiles(FilenameFilter)`, `FileOutputStream.getChannel()`, `Security.getProperty`, `String.chars()`, `KeyPairGenerator`, `SecureRandom`, `DecimalFormatSymbols`, `Field.setBoolean`, and `Thread.setDefaultUncaughtExceptionHandler` (plus `FutureTask` above).
+     - `mcj --shake-methods` RTA edge case: `invokespecial super.foo()` targets on uninstantiated stub superclasses (e.g., `android.widget.AbsSeekBar.drawableStateChanged()`, `AbsListView.{drawableStateChanged,onInterceptTouchEvent}`) can be pruned unless the superclass is explicitly `--keep`-ed.
 
 **Acceptance criteria:**
 - Runtime tests in `tests/runtime/` verify:
