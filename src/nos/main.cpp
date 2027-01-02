@@ -2,6 +2,7 @@
 #include "host.h"
 #include "pool.h"
 #include <cpuid.h>
+#include <cstddef>
 #include <cstdlib>
 #include <memory>
 #include <sys/auxv.h>
@@ -27,6 +28,12 @@ File describe(const string& path, int fd) {
 }
 namespace {
 constexpr char Magic[] = "MCJNOS\0\3";
+static_assert(sizeof(Header) == 6504, "Header layout must stay v3-compatible");
+static_assert(sizeof(File) == 4160, "File layout must stay v3-compatible");
+static_assert(offsetof(Header, maps) == 200, "Header::maps offset must stay v3-compatible");
+static_assert(offsetof(Header, cwd) == 220, "Header::cwd offset must stay v3-compatible");
+static_assert(sizeof(State) % Page == 0, "State must be page-aligned for blob placement");
+static_assert(sizeof(rlimit) == sizeof(State::guest_nofile), "rlimit64 ABI mismatch");
 constexpr Word Seed = 14695981039346656037UL;
 Word hash(const void* data, size_t size, Word h = Seed) {
     auto p = static_cast<const unsigned char*>(data);
@@ -133,24 +140,18 @@ int image_fd(int dir, const char* name) {
     check(fstat(fd, &st), name);
     require(S_ISREG(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0600,
             "image files must be private (0600)");
-    return pin(fd, 1020);
+    return fd;
 }
-void files(State& s) {
+void files(State& s, int temp_base) {
     auto& im = s.image;
-    int min = 3;
-    for (int i = 0; i < im.h.files; ++i) {
-        int n = im.files[i].target;
-        require(n < 1020, "too many open descriptors");
-        min = std::max(min, n + 1);
-    }
-    // Pin each checked inode above the exact FD slots needed by the image.
+    // Pin each checked inode at >= temp_base (strictly above max_guest_fd).
     for (int i = 0; i < im.h.files; ++i) {
         auto& f = im.files[i];
         if (!f.path[0]) {
             int pair[2];
             check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), "NIO EOF fd");
             close(pair[1]);
-            f.fd = pin(pair[0], min);
+            f.fd = pin(pair[0], temp_base);
             continue;
         }
         require(memchr(f.path, 0, sizeof f.path), "bad image file path");
@@ -177,7 +178,7 @@ void files(State& s) {
                                      " (" + why + " changed)");
         }
         if (f.target >= 0) require(lseek(fd, f.offset, SEEK_SET) == off_t(f.offset), "bad file offset");
-        f.fd = pin(fd, min);
+        f.fd = pin(fd, temp_base);
     }
 }
 void frame(Thread& t, Word len) {
@@ -272,10 +273,18 @@ string resolve_cwd(const Options& opt) {
 }
 void restore(const Options& opt) {
     string target_cwd = resolve_cwd(opt);
+    check(syscall(SYS_close_range, 3, ~0u, 0), "close_range");
     rlimit limit;
     check(getrlimit(RLIMIT_NOFILE, &limit), "getrlimit");
-    require(limit.rlim_cur >= 1022, "need at least 1022 fd slots");
-    check(syscall(SYS_close_range, 3, ~0u, 0), "close_range");
+    const Word orig_cur = limit.rlim_cur;
+    if (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < 16) {
+        require(limit.rlim_max == RLIM_INFINITY || limit.rlim_max >= 16,
+                "RLIMIT_NOFILE hard limit too low (need at least 16 fd slots)");
+        rlimit bump{limit.rlim_max == RLIM_INFINITY ? 64 : std::min<Word>(limit.rlim_max, 64),
+                    limit.rlim_max};
+        check(setrlimit(RLIMIT_NOFILE, &bump), "setrlimit(RLIMIT_NOFILE)");
+        limit = bump;
+    }
     int dir = check(open(opt.dir.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), opt.dir);
     struct stat st;
     check(fstat(dir, &st), opt.dir);
@@ -284,6 +293,7 @@ void restore(const Options& opt) {
     close(dir);
     static Image saved;
     metadata(meta, saved, false);
+    close(meta);
     const auto& h = saved.h;
     require(memchr(h.cwd, 0, sizeof h.cwd), "bad image cwd");
     Machine host = machine();
@@ -292,10 +302,61 @@ void restore(const Options& opt) {
     check(fstat(pages, &st), "pages.bin");
     require(Word(st.st_size) == h.bytes, "incorrect pages.bin length");
     validate_runs(saved, pages);
+
+    int max_guest_fd = 2;
+    std::vector<uint8_t> seen_targets;
+    for (int i = 0; i < h.files; ++i) {
+        int n = saved.files[i].target;
+        if (n < 0) continue;
+        require(n >= 3 && n < MaxFd, "invalid target descriptor");
+        if (size_t(n) >= seen_targets.size()) seen_targets.resize(size_t(n) + 1, 0);
+        require(!seen_targets[n], "duplicate target descriptor");
+        seen_targets[n] = 1;
+        max_guest_fd = std::max(max_guest_fd, n);
+    }
+
+    // Reserve all temporary restore FDs (pages.bin + opened backing files)
+    // strictly above max_guest_fd so dup3 never collides with any guest FD.
+    const int min_temp_base = std::max(5, max_guest_fd + 1);
+    const Word min_nofile = Word(min_temp_base) + Word(h.files) + 1;
+    const int pref_temp_base = std::max(1024, max_guest_fd + 16);
+    const Word pref_nofile = std::max<Word>(Word(max_guest_fd) + 64,
+                                            Word(pref_temp_base) + Word(h.files) + 16);
+    const bool hard_inf = (limit.rlim_max == RLIM_INFINITY);
+    if (!hard_inf && limit.rlim_max < min_nofile) {
+        throw std::runtime_error("RLIMIT_NOFILE hard limit (" + to_string(limit.rlim_max) +
+                                 ") too low; need at least " + to_string(min_nofile) +
+                                 " fd slots (max guest fd " + to_string(max_guest_fd) +
+                                 ", " + to_string(h.files) + " files)");
+    }
+    const bool use_pref = hard_inf || limit.rlim_max >= pref_nofile;
+    const int temp_base = use_pref ? pref_temp_base : min_temp_base;
+    const Word restore_nofile = use_pref
+        ? pref_nofile
+        : std::min<Word>(limit.rlim_max, std::max<Word>(min_nofile, Word(max_guest_fd) + 64));
+    if (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < restore_nofile) {
+        rlimit raised{restore_nofile, limit.rlim_max};
+        check(setrlimit(RLIMIT_NOFILE, &raised), "setrlimit(RLIMIT_NOFILE)");
+        limit = raised;
+    }
+
+    // Restore saved guest soft RLIMIT_NOFILE (clamped to current hard limit,
+    // and at least max_guest_fd + 1) after closing temporary restore FDs.
+    const Word saved_cur = h.handlers[0][0];
+    const Word min_guest_cur = Word(max_guest_fd) + 1;
+    Word guest_cur = saved_cur ? saved_cur : orig_cur;
+    if (guest_cur != RLIM_INFINITY && guest_cur < min_guest_cur) guest_cur = min_guest_cur;
+    if (!hard_inf && (guest_cur == RLIM_INFINITY || guest_cur > limit.rlim_max)) {
+        guest_cur = limit.rlim_max;
+    }
+
     Word code_size = Word(nos_end) - Word(nos_begin);
     Word total = sizeof(State) + ((code_size + Page-1) & -Word(Page));
     State* s = island(saved, total);
     s->island_end = Word(s) + total;
+    s->temp_base = temp_base;
+    s->guest_nofile[0] = guest_cur;
+    s->guest_nofile[1] = limit.rlim_max;
     // Copy only the validated, populated prefixes. The remainder of the
     // scratch island consumes no physical memory.
     s->image.h = h;
@@ -305,9 +366,8 @@ void restore(const Options& opt) {
     memcpy(s->image.threads, saved.threads, h.threads * sizeof(Thread));
     if (!target_cwd.empty()) copy(s->cwd, target_cwd);
     else s->cwd[0] = 0;
-    close(meta);
-    s->pages = pages;
-    files(*s);
+    s->pages = pin(pages, temp_base);
+    files(*s, temp_base);
     for (int i = 0; i < h.threads; ++i) frame(s->image.threads[i], host.xsize);
     char* code = reinterpret_cast<char*>(s+1);
     memcpy(code, nos_begin, code_size);

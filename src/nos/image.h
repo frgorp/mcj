@@ -13,7 +13,8 @@ namespace nos {
 using Word = unsigned long;
 constexpr int Page = 4096, TidOffset = 720;
 constexpr int MaxThreads = 512, StackSize = 16384, Workers = 4;
-constexpr int MaxXstate = 16384, MaxFiles = 2048, MaxMaps = 8192, MaxRuns = 262144;
+constexpr int MaxXstate = 16384, MaxFiles = 16384, MaxMaps = 16384, MaxRuns = 262144;
+constexpr int MaxFd = 1 << 20;
 struct Machine {
     char release[80], boot_id[40];
     Word cpu, vdso, xfeatures, page, xsize;
@@ -26,7 +27,7 @@ struct Header {
     unsigned mask;
     char cwd[4096];
     prctl_mm_map mm;
-    Word handlers[65][4]; // kernel sigaction: handler, flags, restorer, mask
+    Word handlers[65][4]; // kernel sigaction 1..64; slot 0 stores guest RLIMIT_NOFILE {cur, max}
 };
 struct File {
     char path[4096]; // Empty only for a verified closed-peer NIO EOF socket.
@@ -63,7 +64,8 @@ struct State {
     Image image;
     Map old[MaxMaps];
     Word island_end, next_chunk;
-    int old_count, pages, barrier, workers[Workers];
+    Word guest_nofile[2];
+    int old_count, pages, temp_base, barrier, workers[Workers];
     char cwd[sizeof(Header::cwd)];
     alignas(Page) char bounce[3][16 * Page];
     alignas(16) char stacks[MaxThreads + Workers][StackSize];

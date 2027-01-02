@@ -9,25 +9,49 @@
 #include <sstream>
 #include <string_view>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <unordered_map>
 #include <vector>
 
 namespace nos {
 namespace {
-int add_file(Image& im, const string& path, bool mapping) {
-    if (mapping) for (int i = 0; i < im.h.files; ++i)
-        if (im.files[i].target < 0 && path == im.files[i].path) return i;
+int add_file(Image& im, const string& path, bool mapping,
+             std::unordered_map<std::string_view, int>* index = nullptr) {
+    if (mapping) {
+        if (index) {
+            auto it = index->find(path);
+            if (it != index->end()) return it->second;
+        } else {
+            for (int i = 0; i < im.h.files; ++i)
+                if ((im.files[i].target < 0 || (im.files[i].flags & O_ACCMODE) == O_RDONLY) &&
+                    path == im.files[i].path)
+                    return i;
+        }
+    }
     require(im.h.files < MaxFiles, "too many files");
     int i = im.h.files++;
     im.files[i] = describe(path);
     im.files[i].target = -1;
+    if (index) index->emplace(im.files[i].path, i);
     return i;
 }
 } // namespace
 
 int maps(int pid, Map* out, Image* image) {
+    std::unordered_map<std::string_view, int> file_index;
+    if (image) {
+        file_index.reserve(size_t(image->h.files) + 256);
+        for (int i = 0; i < image->h.files; ++i) {
+            const auto& f = image->files[i];
+            if (!f.path[0]) continue;
+            if (f.target < 0 || (f.flags & O_ACCMODE) == O_RDONLY) {
+                file_index.emplace(f.path, i);
+            }
+        }
+    }
     std::ifstream in(proc(pid) + "maps");
     int n = 0;
     for (string s; getline(in, s);) {
@@ -50,7 +74,7 @@ int maps(int pid, Map* out, Image* image) {
                  path == "[vsyscall]" ? Vsyscall : Normal;
         if (!image || m.kind != Normal) continue;
         if (ino && path.starts_with('/')) {
-            m.file = add_file(*image, path, true);
+            m.file = add_file(*image, path, true, &file_index);
             auto& f = image->files[m.file];
             require(f.ino == ino && f.dev == makedev(major, minor) && !path.starts_with("/dev/"), "unsupported mapped file: " + path);
         } else {
@@ -93,7 +117,7 @@ void descriptors(int pid, Image& im) {
         string name = e.path().filename();
         int num = stoi(name);
         if (num < 3) continue;
-        require(num < 1020, "unsupported high descriptor: " + name);
+        require(num < MaxFd, "unsupported high descriptor: " + name);
         string path = fs::read_symlink(e.path());
         if (path.starts_with("socket:[")) {
             check_eof(pid, num);
@@ -306,6 +330,10 @@ void process(int pid, Header& h) {
     m.start_data = v[45]; m.end_data = v[46]; m.start_brk = v[47];
     m.arg_start = v[48]; m.arg_end = v[49]; m.env_start = v[50]; m.env_end = v[51];
     m.exe_fd = -1;
+    rlimit nofile{};
+    check(prlimit(pid, RLIMIT_NOFILE, nullptr, &nofile), "prlimit(RLIMIT_NOFILE)");
+    h.handlers[0][0] = nofile.rlim_cur;
+    h.handlers[0][1] = nofile.rlim_max;
 }
 std::vector<int> tasks(int pid) {
     std::vector<int> ids;

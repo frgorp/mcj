@@ -6,6 +6,7 @@
 #include <linux/futex.h>
 #include <linux/sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 
 #ifndef MADV_GUARD_INSTALL
@@ -197,6 +198,8 @@ extern "C" void nos_restore(State* s) {
         if (f.target >= 0) ok(raw(SYS_dup3, f.fd, f.target, f.flags & O_CLOEXEC), "dup3");
         raw(SYS_close, f.fd);
     }
+    ok(raw(SYS_close_range, Word(static_cast<unsigned int>(s->temp_base)), Word(~0U), 0), "close_range");
+    ok(raw(SYS_prlimit64, 0, RLIMIT_NOFILE, Word(s->guest_nofile), 0), "prlimit64");
     for (int sig = 1; sig <= 64; ++sig) if (sig != SIGKILL && sig != SIGSTOP)
         ok(raw(SYS_rt_sigaction, sig, Word(h.handlers[sig]), 0, 8), "sigaction");
     ok(raw(SYS_prctl, PR_SET_MM, PR_SET_MM_MAP, Word(&h.mm), sizeof h.mm), "PR_SET_MM_MAP");
