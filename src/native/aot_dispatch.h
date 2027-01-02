@@ -205,9 +205,19 @@ public:
     static bool is_pure_nothrow_static_builtin(std::string_view owner, std::string_view name, std::string_view desc);
     static uint64_t builtin_method_noescape_mask(std::string_view owner, std::string_view name,
                                                  std::string_view desc, bool is_static, bool is_ctor);
+    static uint64_t builtin_method_lambda_safe_mask(std::string_view owner, std::string_view name,
+                                                    std::string_view desc, bool is_static);
+    static bool is_passthrough_arg0_builtin(uint8_t op, std::string_view owner,
+                                            std::string_view name, std::string_view desc);
+    static bool is_std_lambda_iface(std::string_view iface);
+    static bool is_std_lambda_sam(std::string_view owner, std::string_view name, std::string_view desc);
     uint64_t noescape_params(const ParsedMethod& method) const {
         auto it = noescape_params_.find(&method);
         return it != noescape_params_.end() ? it->second : 0ULL;
+    }
+    uint64_t lambda_safe_params(const ParsedMethod& method) const {
+        auto it = lambda_safe_params_.find(&method);
+        return it != lambda_safe_params_.end() ? it->second : 0ULL;
     }
     uint64_t noescape_params_by_sym(const std::string& sym) const {
         auto it = noescape_params_by_sym_.find(sym);
@@ -216,7 +226,8 @@ public:
     uint64_t callee_noescape_mask(const ParsedClass& caller, uint8_t op,
                                   const std::string& owner, const std::string& name,
                                   const std::string& desc,
-                                  const std::string* exact_recv_cls = nullptr) const;
+                                  const std::string* exact_recv_cls = nullptr,
+                                  bool for_std_lambda = false) const;
 
     const AotProgram& program() const { return program_; }
     const std::vector<const ParsedClass*>& topo_order() const { return topo_order_; }
@@ -371,6 +382,7 @@ private:
     std::unordered_set<const ParsedMethod*> nothrow_;
     std::unordered_set<const ParsedMethod*> lazy_frame_;
     std::unordered_map<const ParsedMethod*, uint64_t> noescape_params_;
+    std::unordered_map<const ParsedMethod*, uint64_t> lambda_safe_params_;
     std::unordered_map<std::string, uint64_t> noescape_params_by_sym_;
     std::unordered_map<const ParsedMethod*, uint32_t> recursive_scc_;
     std::unordered_set<const ParsedMethod*> stack_guard_;

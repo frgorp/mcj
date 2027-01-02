@@ -966,22 +966,32 @@ std::string LlvmTuEmitter::finish() const {
             name == "rt_String_lastIndexOf_I" || name == "rt_String_lastIndexOf_II" ||
             name == "rt_String_toCharArray" || name == "rt_String_getBytes" ||
             name == "rt_String_valueOf_C_arr" || name == "rt_String_valueOf_C_arr_II" ||
-            name == "rt_String_equals" || name == "rt_SB_length" || name == "rt_SB_toString") {
+            name == "rt_String_equals" || name == "rt_SB_length" || name == "rt_SB_toString" ||
+            name == "rt_Objects_hash" || name == "rt_Arrays_hashCode_Obj" ||
+            name == "rt_Arrays_sort_Obj" || name == "rt_Arrays_sort_Obj_range" ||
+            name == "rt_Arrays_sort_Obj_Cmp" || name == "rt_Arrays_sort_Obj_range_Cmp") {
             return 0x1ULL;
         }
         if (name == "rt_String_equalsIgnoreCase" || name == "rt_String_compareTo" ||
             name == "rt_String_compareToIgnoreCase" || name == "rt_String_startsWith" ||
             name == "rt_String_startsWith_I" || name == "rt_String_endsWith" ||
             name == "rt_String_indexOf_S" || name == "rt_String_indexOf_SI" ||
-            name == "rt_String_lastIndexOf_S" || name == "rt_String_lastIndexOf_SI") {
+            name == "rt_String_lastIndexOf_S" || name == "rt_String_lastIndexOf_SI" ||
+            name == "rt_Paths_get" || name == "rt_Path_of" || name == "rt_Files_exists") {
             return 0x3ULL;
         }
         // StringBuilder append/insert return `this`, so only the copied source argument is nocapture.
-        if (name == "rt_SB_append_S" || name == "rt_SB_append_C_arr" || name == "rt_SB_append_C_arr_II") {
+        if (name == "rt_SB_append_S" || name == "rt_SB_append_C_arr" || name == "rt_SB_append_C_arr_II" ||
+            name == "rt_String_format" || name == "rt_String_formatted" ||
+            name == "rt_Collections_addAll") {
             return 0x2ULL;
         }
-        if (name == "rt_SB_insert_I_S" || name == "rt_SB_insert_I_C_arr" || name == "rt_SB_insert_I_C_arr_II") {
+        if (name == "rt_SB_insert_I_S" || name == "rt_SB_insert_I_C_arr" || name == "rt_SB_insert_I_C_arr_II" ||
+            name == "rt_String_format_L") {
             return 0x4ULL;
+        }
+        if (name == "rt_Class_getMethod" || name == "rt_Class_getDeclaredMethod") {
+            return 0x6ULL;
         }
         return 0ULL;
     };
@@ -3198,7 +3208,7 @@ std::vector<PrimArrKind> analyze_prim_array_kinds(const ParsedClass& cls,
     return arr_kind;
 }
 
-enum class EaKind : uint8_t { Obj, PrimArray, ObjArray };
+enum class EaKind : uint8_t { Obj, PrimArray, ObjArray, Lambda };
 
 struct EaSlot {
     uint32_t slot_id = 0;
@@ -3207,12 +3217,25 @@ struct EaSlot {
     uint8_t atype = 0;
     int32_t arr_len = 0;
     uint32_t hdr_sz = 0;
+    int32_t lam_id = -1;
 };
 
 struct MethodEscapePlan {
     std::unordered_map<size_t, EaSlot> by_pc;
     std::vector<EaSlot> slots;
     std::unordered_set<size_t> stack_array_access_pcs;
+};
+
+struct EaLocBits {
+    uint64_t w[4] = {};
+    bool test(int i) const { return (w[static_cast<unsigned>(i) >> 6] & (1ULL << (static_cast<unsigned>(i) & 63u))) != 0ULL; }
+    void set(int i) { w[static_cast<unsigned>(i) >> 6] |= (1ULL << (static_cast<unsigned>(i) & 63u)); }
+    void or_with(const EaLocBits& o) {
+        w[0] |= o.w[0]; w[1] |= o.w[1]; w[2] |= o.w[2]; w[3] |= o.w[3];
+    }
+    bool operator!=(const EaLocBits& o) const {
+        return w[0] != o.w[0] || w[1] != o.w[1] || w[2] != o.w[2] || w[3] != o.w[3];
+    }
 };
 
 MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTable& lay,
@@ -3228,7 +3251,7 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
     constexpr uint64_t kCandMask = ~kOtherRef;
 
     const auto& bc = m.code.bytecode;
-    if (ctx.open_world || !ctx.opts.escape_analysis || bc.empty() || nloc <= 0 || nloc > 64 || nstack <= 0) {
+    if (ctx.open_world || !ctx.opts.escape_analysis || bc.empty() || nloc <= 0 || nloc > 256 || nstack <= 0) {
         return {};
     }
 
@@ -3238,6 +3261,9 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
         while ((v & 1ULL) == 0ULL) { v >>= 1; ++n; }
         return n;
     };
+    auto is_single_cand = [&](uint64_t v) -> bool {
+        return (v & kCandMask) != 0ULL && (v & (v - 1ULL)) == 0ULL;
+    };
 
     struct EaCand {
         size_t pc = 0;
@@ -3246,6 +3272,8 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
         int32_t arr_len = 0;
         uint32_t hdr_sz = 0;
         uint32_t alloc_bytes = 0;
+        int32_t lam_id = -1;
+        bool is_std_lambda = false;
         std::string type_name;
     };
 
@@ -3278,7 +3306,7 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     cl->total_size > 0 && cl->total_size <= kEaMaxObjBytes) {
                     cand_idx[pc] = cands.size();
                     cands.push_back({pc, EaKind::Obj, 0, 0, lay.target().base_user_offset[MCJ_BK_OBJ],
-                                     align_up(cl->total_size, 16u), std::move(cn)});
+                                     align_up(cl->total_size, 16u), -1, false, std::move(cn)});
                 }
             } else if (op == 0xBC && have_prev_int && prev_int >= 0 && !label_pcs.contains(pc) &&
                        cands.size() < kEaMaxCandidates) {
@@ -3292,7 +3320,7 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                 if (esz > 0 && hdr > 0 && total <= kEaMaxObjBytes) {
                     cand_idx[pc] = cands.size();
                     cands.push_back({pc, EaKind::PrimArray, at, prev_int, hdr,
-                                     align_up(static_cast<uint32_t>(total), 16u), ""});
+                                     align_up(static_cast<uint32_t>(total), 16u), -1, false, ""});
                 }
             } else if (op == 0xBD && have_prev_int && prev_int >= 0 && !label_pcs.contains(pc) &&
                        cands.size() < kEaMaxCandidates) {
@@ -3302,7 +3330,25 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     std::string cn = cls.cp_class(rd_u2(bc, pc + 1));
                     cand_idx[pc] = cands.size();
                     cands.push_back({pc, EaKind::ObjArray, 0, prev_int, hdr,
-                                     align_up(static_cast<uint32_t>(total), 16u), std::move(cn)});
+                                     align_up(static_cast<uint32_t>(total), 16u), -1, false, std::move(cn)});
+                }
+            } else if (op == 0xBA && cands.size() < kEaMaxCandidates) {
+                auto iit = ctx.indy_site_map().find(indy_site_key(cls.name, m.name, m.descriptor, pc));
+                if (iit != ctx.indy_site_map().end()) {
+                    const auto& lam = ctx.indy_lambdas()[static_cast<size_t>(iit->second)];
+                    const auto& ll = lay.lambda_layout(lam.id);
+                    // Only capturing, non-serializable lambdas with no extra marker interfaces and
+                    // a direct McjClassInfo symbol (so no lazy dyn_ifaces init is needed).
+                    if (!lam.cap_descs.empty() && lam.extra_ifaces.empty() &&
+                        !llvm_direct_ci_sym(ctx, lam.iface_internal).empty() &&
+                        ll.total_size > 0 && ll.total_size <= kEaMaxObjBytes &&
+                        ll.cap_offsets.size() == lam.cap_descs.size()) {
+                        cand_idx[pc] = cands.size();
+                        cands.push_back({pc, EaKind::Lambda, 0, 0, lay.target().base_user_offset[MCJ_BK_OBJ],
+                                         align_up(ll.total_size, 16u), lam.id,
+                                         AotContext::is_std_lambda_iface(lam.iface_internal),
+                                         lam.iface_internal});
+                    }
                 }
             }
             if (op >= 0x02 && op <= 0x08) {
@@ -3323,16 +3369,16 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
     if (cands.empty()) return {};
 
     // Backward local-variable liveness (prevents dead loop locals from poisoning backedges).
-    std::vector<uint64_t> live_in(bc.size(), 0ULL);
+    std::vector<EaLocBits> live_in(bc.size());
     const bool has_ex = !m.code.exceptions.empty();
-    auto set_bit = [&](uint64_t& mask, int idx) -> bool {
+    auto set_bit = [&](EaLocBits& mask, int idx) -> bool {
         if (idx < 0 || idx >= nloc) return false;
-        mask |= (1ULL << static_cast<unsigned>(idx));
+        mask.set(idx);
         return true;
     };
-    auto add_succ = [&](uint64_t& out, int64_t t) -> bool {
+    auto add_succ = [&](EaLocBits& out, int64_t t) -> bool {
         if (t < 0 || static_cast<size_t>(t) >= bc.size()) return false;
-        out |= live_in[static_cast<size_t>(t)];
+        out.or_with(live_in[static_cast<size_t>(t)]);
         return true;
     };
     bool live_changed = true;
@@ -3344,7 +3390,7 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
             size_t pc = *it;
             size_t len = aot_jvm_insn_len(bc, pc);
             uint8_t op = bc[pc];
-            uint64_t use = 0ULL, def = 0ULL;
+            EaLocBits use, def;
             if (op == 0x15 || op == 0x17 || op == 0x19) {
                 if (!set_bit(use, bc[pc + 1])) return {};
             } else if (op == 0x16 || op == 0x18) {
@@ -3392,7 +3438,7 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     return {};
                 }
             }
-            uint64_t out = 0ULL;
+            EaLocBits out;
             if ((op >= 0x99 && op <= 0xA6) || op == 0xC6 || op == 0xC7) {
                 if (!add_succ(out, int64_t(pc) + rd_i2(bc, pc + 1)) ||
                     !add_succ(out, int64_t(pc + len))) return {};
@@ -3417,16 +3463,17 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
             } else if ((op >= 0xAC && op <= 0xB1) || op == 0xBF) {
                 // No normal fallthrough.
             } else if (pc + len < bc.size()) {
-                out |= live_in[pc + len];
+                out.or_with(live_in[pc + len]);
             }
             if (has_ex) {
                 for (const auto& ex : m.code.exceptions) {
                     if (pc >= ex.start_pc && pc < ex.end_pc && ex.handler_pc < bc.size()) {
-                        out |= live_in[ex.handler_pc];
+                        out.or_with(live_in[ex.handler_pc]);
                     }
                 }
             }
-            uint64_t in = use | (out & ~def);
+            EaLocBits in;
+            for (int wi = 0; wi < 4; ++wi) in.w[wi] = use.w[wi] | (out.w[wi] & ~def.w[wi]);
             if (in != live_in[pc]) {
                 live_in[pc] = in;
                 live_changed = true;
@@ -3436,9 +3483,10 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
     if (live_changed) return {};
 
     // Forward may-alias dataflow (bits 0..62 = candidates, bit 63 = non-candidate refs).
-    if (size_t(nloc + nstack) * std::max<size_t>(label_pcs.size(), 1u) > 1000000u) return {};
+    const size_t ncands = cands.size();
+    if (size_t(nloc + nstack + int(ncands)) * std::max<size_t>(label_pcs.size(), 1u) > 1000000u) return {};
     struct EaState {
-        std::vector<uint64_t> loc, stk;
+        std::vector<uint64_t> loc, stk, celems;
         int sp = -1;
         bool in_q = false;
     };
@@ -3447,24 +3495,46 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
     std::vector<size_t> work;
     size_t qh = 0;
     uint64_t escaped = 0ULL;
+    uint64_t stores_into[64] = {};
 
+    auto close_reachable = [&](uint64_t roots, const std::vector<uint64_t>& ce) -> uint64_t {
+        uint64_t reach = roots & kCandMask;
+        uint64_t frontier = reach;
+        while (frontier) {
+            size_t cid = ctz64(frontier);
+            frontier &= (frontier - 1ULL);
+            uint64_t nxt = (ce[cid] & kCandMask) & ~reach;
+            reach |= nxt;
+            frontier |= nxt;
+        }
+        return reach;
+    };
     auto note_merge = [&](uint64_t j) {
         if ((j & kCandMask) && (j & (j - 1ULL)) != 0ULL) {
             escaped |= (j & kCandMask);
         }
     };
     auto merge_into = [&](size_t t, int sp, const std::vector<uint64_t>& loc,
-                          const std::vector<uint64_t>& stk, bool is_ex) -> bool {
+                          const std::vector<uint64_t>& stk, const std::vector<uint64_t>& ce,
+                          bool is_ex) -> bool {
         if (t >= bc.size() || sp < 0 || sp > nstack) return false;
         auto [it, ins] = states.try_emplace(t);
         EaState& st = it->second;
-        uint64_t live = live_in[t];
+        const EaLocBits& live = live_in[t];
+        uint64_t inc_roots = 0ULL;
+        for (int i = 0; i < nloc; ++i) {
+            if (live.test(i)) inc_roots |= loc[size_t(i)];
+        }
+        if (!is_ex) {
+            for (int i = 0; i < sp; ++i) inc_roots |= stk[size_t(i)];
+        }
+        uint64_t inc_live_c = close_reachable(inc_roots, ce);
         bool chg = ins;
         if (ins) {
             st.sp = sp;
             st.loc.assign(size_t(nloc), 0ULL);
             for (int i = 0; i < nloc; ++i) {
-                st.loc[size_t(i)] = (live & (1ULL << static_cast<unsigned>(i))) ? loc[size_t(i)] : 0ULL;
+                st.loc[size_t(i)] = live.test(i) ? loc[size_t(i)] : 0ULL;
             }
             st.stk.assign(size_t(sp), 0ULL);
             if (is_ex) {
@@ -3472,10 +3542,14 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
             } else {
                 for (int i = 0; i < sp; ++i) st.stk[size_t(i)] = stk[size_t(i)];
             }
+            st.celems.assign(ncands, 0ULL);
+            for (size_t c = 0; c < ncands; ++c) {
+                if (inc_live_c & (1ULL << c)) st.celems[c] = ce[c];
+            }
         } else {
             if (st.sp != sp) return false;
             for (int i = 0; i < nloc; ++i) {
-                uint64_t inc = (live & (1ULL << static_cast<unsigned>(i))) ? loc[size_t(i)] : 0ULL;
+                uint64_t inc = live.test(i) ? loc[size_t(i)] : 0ULL;
                 uint64_t j = st.loc[size_t(i)] | inc;
                 note_merge(j);
                 if (j != st.loc[size_t(i)]) { st.loc[size_t(i)] = j; chg = true; }
@@ -3492,6 +3566,11 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     note_merge(j);
                     if (j != st.stk[size_t(i)]) { st.stk[size_t(i)] = j; chg = true; }
                 }
+            }
+            for (size_t c = 0; c < ncands; ++c) {
+                if (!(inc_live_c & (1ULL << c))) continue;
+                uint64_t j = st.celems[c] | ce[c];
+                if (j != st.celems[c]) { st.celems[c] = j; chg = true; }
             }
         }
         if (chg && !st.in_q) {
@@ -3512,14 +3591,15 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
         pslot += is_wide_desc(pd) ? 2 : 1;
     }
     std::vector<uint64_t> empty_stk;
-    if (!merge_into(0, 0, init_loc, empty_stk, false)) return {};
+    std::vector<uint64_t> celems(ncands, 0ULL);
+    if (!merge_into(0, 0, init_loc, empty_stk, celems, false)) return {};
 
     std::vector<uint64_t> arr_access_cand(bc.size(), 0ULL);
     std::vector<uint64_t> loc(size_t(nloc), 0ULL);
     std::vector<uint64_t> stk(size_t(nstack), 0ULL);
     const size_t max_steps = std::max<size_t>(bc.size() * 64u, 8192u);
     size_t steps = 0;
-    const uint64_t all_cands_mask = (1ULL << cands.size()) - 1ULL;
+    const uint64_t all_cands_mask = (1ULL << ncands) - 1ULL;
 
     while (qh < work.size()) {
         size_t bpc = work[qh++];
@@ -3528,38 +3608,74 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
         int sp = st.sp;
         std::copy(st.loc.begin(), st.loc.end(), loc.begin());
         for (int i = 0; i < sp; ++i) stk[size_t(i)] = st.stk[size_t(i)];
+        std::copy(st.celems.begin(), st.celems.end(), celems.begin());
 
         auto push1 = [&](uint64_t v) -> bool { if (sp >= nstack) return false; stk[size_t(sp++)] = v; return true; };
         auto pop1 = [&](uint64_t& v) -> bool { if (sp <= 0) return false; v = stk[size_t(--sp)]; return true; };
         auto popn = [&](int k) -> bool { if (sp < k) return false; sp -= k; return true; };
+        bool celems_poisoned = false;
+        auto poison_celems = [&](uint64_t mask) {
+            for (uint64_t pm = mask & kCandMask; pm;) {
+                size_t cid = ctz64(pm);
+                pm &= (pm - 1ULL);
+                if (!(celems[cid] & kOtherRef)) {
+                    celems[cid] |= kOtherRef;
+                    celems_poisoned = true;
+                }
+            }
+        };
+        auto escape_contents_of = [&](uint64_t roots) {
+            // Seed with 1-step children so cyclic candidates (>= 1 hop back to themselves) escape too,
+            // and poison celems with kOtherRef on roots and all reachable children so no untracked
+            // callee/concurrent write can later alias a pure single-candidate mask.
+            uint64_t seed = 0ULL;
+            for (uint64_t rm = roots & kCandMask; rm;) {
+                size_t cid = ctz64(rm);
+                rm &= (rm - 1ULL);
+                seed |= (celems[cid] & kCandMask);
+                if (!(celems[cid] & kOtherRef)) {
+                    celems[cid] |= kOtherRef;
+                    celems_poisoned = true;
+                }
+            }
+            if (seed) {
+                uint64_t reach = close_reachable(seed, celems);
+                escaped |= reach;
+                poison_celems(reach);
+            }
+        };
         auto check_self_live = [&](size_t apc, uint64_t bit) {
-            for (int i = 0; i < sp; ++i) {
-                if (stk[size_t(i)] & bit) escaped |= bit;
-            }
-            uint64_t live = live_in[apc];
+            uint64_t roots = 0ULL;
+            for (int i = 0; i < sp; ++i) roots |= stk[size_t(i)];
+            const EaLocBits& live = live_in[apc];
             for (int k = 0; k < nloc; ++k) {
-                if ((live & (1ULL << static_cast<unsigned>(k))) && (loc[size_t(k)] & bit)) escaped |= bit;
+                if (live.test(k)) roots |= loc[size_t(k)];
             }
+            if (close_reachable(roots, celems) & bit) escaped |= bit;
         };
 
         size_t pc = bpc;
         while (pc < bc.size()) {
             if (++steps > max_steps) return {};
             if (pc != bpc && label_pcs.contains(pc)) {
-                if (!merge_into(pc, sp, loc, stk, false)) return {};
+                if (!merge_into(pc, sp, loc, stk, celems, false)) return {};
                 break;
             }
             if (pc >= depth.size() || depth[pc] != sp) return {};
             size_t len = aot_jvm_insn_len(bc, pc);
             if (!len || pc + len > bc.size()) return {};
             uint8_t op = bc[pc];
-            if (has_ex && opcode_can_throw(op)) {
+            auto merge_ex_edges = [&]() -> bool {
                 for (const auto& ex : m.code.exceptions) {
                     if (pc >= ex.start_pc && pc < ex.end_pc) {
-                        if (!merge_into(ex.handler_pc, 1, loc, empty_stk, true)) return {};
+                        if (!merge_into(ex.handler_pc, 1, loc, empty_stk, celems, true)) return false;
                     }
                 }
-            }
+                return true;
+            };
+            const bool can_throw = has_ex && opcode_can_throw(op);
+            if (can_throw && !merge_ex_edges()) return {};
+            celems_poisoned = false;
             bool ft = true;
             uint64_t a = 0, b = 0, c = 0, d = 0;
             switch (op) {
@@ -3596,11 +3712,19 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     arr_access_cand[pc] |= b;
                     if (!push1(0ULL)) return {};
                     break;
-                case 0x32:
+                case 0x32: {
                     if (!pop1(a) || !pop1(b)) return {};
                     arr_access_cand[pc] |= b;
-                    if (!push1(kOtherRef)) return {};
+                    uint64_t res = kOtherRef;
+                    if (is_single_cand(b)) {
+                        uint64_t ev = celems[ctz64(b)];
+                        res = ev ? ev : kOtherRef;
+                    } else if (b & kCandMask) {
+                        escape_contents_of(b);
+                    }
+                    if (!push1(res)) return {};
                     break;
+                }
                 case 0x2F: case 0x31:
                     if (!pop1(a) || !pop1(b)) return {};
                     arr_access_cand[pc] |= b;
@@ -3639,7 +3763,15 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                 case 0x53:
                     if (!pop1(a) || !popn(1) || !pop1(b)) return {};
                     arr_access_cand[pc] |= b;
-                    escaped |= (a & kCandMask);
+                    if (is_single_cand(b)) {
+                        size_t cid = ctz64(b);
+                        celems[cid] |= a;
+                        stores_into[cid] |= (a & kCandMask);
+                    } else {
+                        escaped |= (a & kCandMask);
+                        escape_contents_of(a);
+                        poison_celems(b);
+                    }
                     break;
                 case 0x57: if (!popn(1)) return {}; break;
                 case 0x58: if (!popn(2)) return {}; break;
@@ -3688,41 +3820,42 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     break;
                 case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E:
                 case 0xC6: case 0xC7:
-                    if (!popn(1) || !merge_into(size_t(int64_t(pc) + rd_i2(bc, pc + 1)), sp, loc, stk, false)) return {};
+                    if (!popn(1) || !merge_into(size_t(int64_t(pc) + rd_i2(bc, pc + 1)), sp, loc, stk, celems, false)) return {};
                     break;
                 case 0x9F: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4:
-                    if (!popn(2) || !merge_into(size_t(int64_t(pc) + rd_i2(bc, pc + 1)), sp, loc, stk, false)) return {};
+                    if (!popn(2) || !merge_into(size_t(int64_t(pc) + rd_i2(bc, pc + 1)), sp, loc, stk, celems, false)) return {};
                     break;
                 case 0xA5: case 0xA6:
                     if (!pop1(a) || !pop1(b)) return {};
                     escaped |= ((a | b) & kCandMask);
-                    if (!merge_into(size_t(int64_t(pc) + rd_i2(bc, pc + 1)), sp, loc, stk, false)) return {};
+                    escape_contents_of(a | b);
+                    if (!merge_into(size_t(int64_t(pc) + rd_i2(bc, pc + 1)), sp, loc, stk, celems, false)) return {};
                     break;
                 case 0xA7:
-                    if (!merge_into(size_t(int64_t(pc) + rd_i2(bc, pc + 1)), sp, loc, stk, false)) return {};
+                    if (!merge_into(size_t(int64_t(pc) + rd_i2(bc, pc + 1)), sp, loc, stk, celems, false)) return {};
                     ft = false; break;
                 case 0xC8:
-                    if (!merge_into(size_t(int64_t(pc) + rd_i4(bc, pc + 1)), sp, loc, stk, false)) return {};
+                    if (!merge_into(size_t(int64_t(pc) + rd_i4(bc, pc + 1)), sp, loc, stk, celems, false)) return {};
                     ft = false; break;
                 case 0xAA: {
                     if (!popn(1)) return {};
                     size_t p = (pc + 4u) & ~size_t(3u);
-                    if (!merge_into(size_t(int64_t(pc) + rd_i4(bc, p)), sp, loc, stk, false)) return {};
+                    if (!merge_into(size_t(int64_t(pc) + rd_i4(bc, p)), sp, loc, stk, celems, false)) return {};
                     int32_t lo = rd_i4(bc, p + 4u), hi = rd_i4(bc, p + 8u);
                     for (int64_t k = 0; k <= int64_t(hi) - int64_t(lo); ++k) {
                         if (!merge_into(size_t(int64_t(pc) + rd_i4(bc, p + 12u + size_t(k) * 4u)),
-                                        sp, loc, stk, false)) return {};
+                                        sp, loc, stk, celems, false)) return {};
                     }
                     ft = false; break;
                 }
                 case 0xAB: {
                     if (!popn(1)) return {};
                     size_t p = (pc + 4u) & ~size_t(3u);
-                    if (!merge_into(size_t(int64_t(pc) + rd_i4(bc, p)), sp, loc, stk, false)) return {};
+                    if (!merge_into(size_t(int64_t(pc) + rd_i4(bc, p)), sp, loc, stk, celems, false)) return {};
                     int32_t np = rd_i4(bc, p + 4u);
                     for (int32_t k = 0; k < np; ++k) {
                         if (!merge_into(size_t(int64_t(pc) + rd_i4(bc, p + 8u + size_t(k) * 8u + 4u)),
-                                        sp, loc, stk, false)) return {};
+                                        sp, loc, stk, celems, false)) return {};
                     }
                     ft = false; break;
                 }
@@ -3742,20 +3875,46 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                 case 0xB3: {
                     std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
                     if (is_wide_desc(dc)) { if (!popn(2)) return {}; }
-                    else { if (!pop1(a)) return {}; escaped |= (a & kCandMask); }
+                    else { if (!pop1(a)) return {}; escaped |= (a & kCandMask); escape_contents_of(a); }
                     break;
                 }
                 case 0xB4: {
                     std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
-                    if (!popn(1)) return {};
+                    if (!pop1(b)) return {};
                     if (is_wide_desc(dc)) { if (!push1(0ULL) || !push1(0ULL)) return {}; }
-                    else if (!push1(is_ref(dc) ? kOtherRef : 0ULL)) return {};
+                    else if (!is_ref(dc)) { if (!push1(0ULL)) return {}; }
+                    else {
+                        uint64_t res = kOtherRef;
+                        if (is_single_cand(b)) {
+                            uint64_t ev = celems[ctz64(b)];
+                            res = ev ? ev : kOtherRef;
+                        } else if (b & kCandMask) {
+                            escape_contents_of(b);
+                        }
+                        if (!push1(res)) return {};
+                    }
                     break;
                 }
                 case 0xB5: {
                     std::string o, n, dc; cls.cp_member(rd_u2(bc, pc + 1), o, n, dc);
                     if (is_wide_desc(dc)) { if (!popn(3)) return {}; }
-                    else { if (!pop1(a) || !popn(1)) return {}; escaped |= (a & kCandMask); }
+                    else {
+                        if (!pop1(a) || !pop1(b)) return {};
+                        if (is_ref(dc)) {
+                            if (is_single_cand(b)) {
+                                size_t cid = ctz64(b);
+                                celems[cid] |= a;
+                                stores_into[cid] |= (a & kCandMask);
+                            } else {
+                                escaped |= (a & kCandMask);
+                                escape_contents_of(a);
+                                poison_celems(b);
+                            }
+                        } else {
+                            escaped |= (a & kCandMask);
+                            escape_contents_of(a);
+                        }
+                    }
                     break;
                 }
                 case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
@@ -3776,24 +3935,76 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                         cur += is_wide_desc(pd) ? 2 : 1;
                     }
                     sp = base;
+                    const bool passthrough0 = AotContext::is_passthrough_arg0_builtin(op, o, n, dc) &&
+                                              !arg_masks.empty();
                     bool any_cand = false;
                     for (uint64_t am : arg_masks) if (am & kCandMask) { any_cand = true; break; }
                     if (any_cand) {
                         static const std::string kArrCls = "[";
                         const std::string* exact_recv = nullptr;
-                        if (!st_call && !arg_masks.empty() && (arg_masks[0] & kCandMask) &&
-                            (arg_masks[0] & (arg_masks[0] - 1ULL)) == 0ULL) {
+                        bool direct_lam_sam = false;
+                        if (!st_call && !arg_masks.empty() && is_single_cand(arg_masks[0])) {
                             size_t cid = ctz64(arg_masks[0]);
-                            exact_recv = (cands[cid].kind == EaKind::Obj) ? &cands[cid].type_name : &kArrCls;
+                            if (cands[cid].kind == EaKind::Obj) {
+                                exact_recv = &cands[cid].type_name;
+                            } else if (cands[cid].kind == EaKind::Lambda) {
+                                if (op == 0xB6 || op == 0xB9) {
+                                    const auto& lam = ctx.indy_lambdas()[static_cast<size_t>(cands[cid].lam_id)];
+                                    if ((n == lam.sam_name && dc == lam.sam_desc) ||
+                                        (n == "getClass" && dc == "()Ljava/lang/Class;")) {
+                                        direct_lam_sam = true;
+                                    } else {
+                                        for (const auto& br : lam.bridges) {
+                                            if (br.name == n && br.desc == dc) { direct_lam_sam = true; break; }
+                                        }
+                                    }
+                                }
+                            } else {
+                                exact_recv = &kArrCls;
+                            }
                         }
-                        uint64_t cm = ctx.callee_noescape_mask(cls, op, o, n, dc, exact_recv);
+                        uint64_t cm = ctx.callee_noescape_mask(cls, op, o, n, dc, exact_recv, false);
+                        bool have_lcm = false;
+                        uint64_t lcm = 0ULL;
                         for (size_t k = 0; k < arg_masks.size(); ++k) {
                             uint64_t cmk = arg_masks[k] & kCandMask;
-                            if (cmk && (k >= 64u || !(cm & (1ULL << k)))) escaped |= cmk;
+                            if (!cmk) continue;
+                            if (passthrough0 && k == 0) continue;
+                            bool is_lam_arg = is_single_cand(arg_masks[k]) &&
+                                              cands[ctz64(arg_masks[k])].kind == EaKind::Lambda;
+                            bool is_std_lam = is_lam_arg && cands[ctz64(arg_masks[k])].is_std_lambda;
+                            bool safe = (direct_lam_sam && k == 0) || (k < 64u && (cm & (1ULL << k)) != 0ULL);
+                            if (!safe && is_std_lam && k < 64u) {
+                                if (!have_lcm) {
+                                    lcm = ctx.callee_noescape_mask(cls, op, o, n, dc, exact_recv, true);
+                                    have_lcm = true;
+                                }
+                                safe = (lcm & (1ULL << k)) != 0ULL;
+                            }
+                            if (!safe) {
+                                escaped |= cmk;
+                                escape_contents_of(cmk);
+                            } else if (!is_lam_arg) {
+                                // Callee may read/write fields/elements of a non-lambda container.
+                                bool no_field_access =
+                                    (k == 0 && ((op == 0xB7 && n == "<init>" && dc == "()V" &&
+                                                 (o == "java/lang/Object" || o == "java/lang/Record")) ||
+                                                (n == "getClass" && dc == "()Ljava/lang/Class;")));
+                                if (!no_field_access) escape_contents_of(cmk);
+                            } else {
+                                // Invoking a lambda (directly or via a lambda_safe callee) can read/write
+                                // fields of captured candidates, including stores made after 0xBA.
+                                if (!(k == 0 && n == "getClass" && dc == "()Ljava/lang/Class;")) {
+                                    if (uint64_t caps = celems[ctz64(cmk)] & kCandMask) {
+                                        escape_contents_of(caps);
+                                    }
+                                }
+                            }
                         }
                     }
                     if (rt != "V") {
                         if (is_wide_desc(rt)) { if (!push1(0ULL) || !push1(0ULL)) return {}; }
+                        else if (passthrough0) { if (!push1(arg_masks[0])) return {}; }
                         else if (!push1(is_ref(rt) ? kOtherRef : 0ULL)) return {};
                     }
                     break;
@@ -3805,11 +4016,54 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     int slots = 0;
                     for (const auto& pd : mp) slots += is_wide_desc(pd) ? 2 : 1;
                     if (sp < slots) return {};
-                    for (int k = 0; k < slots; ++k) escaped |= (stk[size_t(sp - slots + k)] & kCandMask);
-                    sp -= slots;
-                    if (rt != "V") {
-                        if (is_wide_desc(rt)) { if (!push1(0ULL) || !push1(0ULL)) return {}; }
-                        else if (!push1(is_ref(rt) ? kOtherRef : 0ULL)) return {};
+                    int base = sp - slots;
+                    auto cit = cand_idx.find(pc);
+                    if (cit != cand_idx.end() && cands[cit->second].kind == EaKind::Lambda &&
+                        mp.size() == ctx.indy_lambdas()[static_cast<size_t>(cands[cit->second].lam_id)].cap_descs.size()) {
+                        const size_t cid = cit->second;
+                        const auto& lam = ctx.indy_lambdas()[static_cast<size_t>(cands[cid].lam_id)];
+                        uint8_t impl_op = (lam.impl_ref_kind == 5) ? 0xB6
+                                        : (lam.impl_ref_kind == 6) ? 0xB8
+                                        : (lam.impl_ref_kind == 7) ? 0xB7
+                                        : (lam.impl_ref_kind == 9) ? 0xB9 : 0;
+                        uint64_t impl_ne = impl_op
+                            ? ctx.callee_noescape_mask(cls, impl_op, lam.impl_owner, lam.impl_name, lam.impl_desc)
+                            : 0ULL;
+                        std::vector<uint64_t> cap_masks;
+                        cap_masks.reserve(mp.size());
+                        int cur = base;
+                        for (const auto& pd : mp) {
+                            cap_masks.push_back(is_wide_desc(pd) ? 0ULL : stk[size_t(cur)]);
+                            cur += is_wide_desc(pd) ? 2 : 1;
+                        }
+                        uint64_t bit = 1ULL << cid;
+                        check_self_live(pc, bit);
+                        sp = base;
+                        celems[cid] = 0ULL;
+                        for (size_t i = 0; i < cap_masks.size(); ++i) {
+                            uint64_t cmk = cap_masks[i] & kCandMask;
+                            if (!cmk) continue;
+                            if (i < 64u && (impl_ne & (1ULL << i))) {
+                                celems[cid] |= cmk;
+                                stores_into[cid] |= cmk;
+                                escape_contents_of(cmk);
+                            } else {
+                                escaped |= cmk;
+                                escape_contents_of(cmk);
+                            }
+                        }
+                        if (!push1(bit)) return {};
+                    } else {
+                        for (int k = 0; k < slots; ++k) {
+                            uint64_t v = stk[size_t(base + k)];
+                            escaped |= (v & kCandMask);
+                            escape_contents_of(v);
+                        }
+                        sp = base;
+                        if (rt != "V") {
+                            if (is_wide_desc(rt)) { if (!push1(0ULL) || !push1(0ULL)) return {}; }
+                            else if (!push1(is_ref(rt) ? kOtherRef : 0ULL)) return {};
+                        }
                     }
                     break;
                 }
@@ -3818,6 +4072,7 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     if (cit != cand_idx.end()) {
                         uint64_t bit = 1ULL << cit->second;
                         check_self_live(pc, bit);
+                        celems[cit->second] = 0ULL;
                         if (!push1(bit)) return {};
                     } else if (!push1(kOtherRef)) return {};
                     break;
@@ -3828,6 +4083,7 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     if (cit != cand_idx.end()) {
                         uint64_t bit = 1ULL << cit->second;
                         check_self_live(pc, bit);
+                        celems[cit->second] = 0ULL;
                         if (!push1(bit)) return {};
                     } else if (!push1(kOtherRef)) return {};
                     break;
@@ -3850,6 +4106,7 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                 case 0xC2: case 0xC3:
                     if (!pop1(a)) return {};
                     escaped |= (a & kCandMask);
+                    escape_contents_of(a);
                     break;
                 case 0xC4: {
                     uint8_t sub = bc[pc + 1];
@@ -3873,22 +4130,50 @@ MethodEscapePlan analyze_method_escape(const AotContext& ctx, const LlvmLayoutTa
                     return {};
             }
             if ((escaped & all_cands_mask) == all_cands_mask) return {};
+            if (can_throw && celems_poisoned && !merge_ex_edges()) return {};
             if (!ft) break;
             pc += len;
         }
     }
 
-    MethodEscapePlan plan;
+    // Propagate escapes transitively through container-local stores (aastore/putfield/lambda captures).
+    {
+        uint64_t frontier = escaped & all_cands_mask;
+        while (frontier) {
+            size_t cid = ctz64(frontier);
+            frontier &= (frontier - 1ULL);
+            uint64_t nxt = (stores_into[cid] & all_cands_mask) & ~escaped;
+            escaped |= nxt;
+            frontier |= nxt;
+        }
+    }
+
     uint64_t accepted_mask = 0ULL;
     uint32_t total_bytes = 0u;
-    uint32_t next_id = 0u;
-    for (size_t i = 0; i < cands.size(); ++i) {
+    for (size_t i = 0; i < ncands; ++i) {
         if (escaped & (1ULL << i)) continue;
         if (total_bytes + cands[i].alloc_bytes > kEaMaxMethodBytes) continue;
         total_bytes += cands[i].alloc_bytes;
         accepted_mask |= (1ULL << i);
+    }
+    // Never let a cap-demoted heap container hold a pointer to a stack-allocated child.
+    {
+        uint64_t demoted = (~escaped & all_cands_mask) & ~accepted_mask;
+        uint64_t frontier = demoted;
+        while (frontier) {
+            size_t cid = ctz64(frontier);
+            frontier &= (frontier - 1ULL);
+            uint64_t nxt = (stores_into[cid] & accepted_mask);
+            accepted_mask &= ~nxt;
+            frontier |= nxt;
+        }
+    }
+    MethodEscapePlan plan;
+    uint32_t next_id = 0u;
+    for (size_t i = 0; i < ncands; ++i) {
+        if (!(accepted_mask & (1ULL << i))) continue;
         EaSlot slot{next_id++, cands[i].alloc_bytes, cands[i].kind,
-                    cands[i].atype, cands[i].arr_len, cands[i].hdr_sz};
+                    cands[i].atype, cands[i].arr_len, cands[i].hdr_sz, cands[i].lam_id};
         plan.by_pc[cands[i].pc] = slot;
         plan.slots.push_back(slot);
     }
@@ -4571,7 +4856,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
 
     auto emit_ea_init_header = [&](const EaSlot& s, const char* vtv_sym, const std::string& ci) -> std::string {
         std::string slot_ptr = "%__ea_" + std::to_string(s.slot_id);
-        em.decl_global(vtv_sym, "[1 x ptr]", true);
+        em.decl_global(vtv_sym, "[0 x ptr]", true);
         em.body() << "  call void @llvm.lifetime.end.p0(i64 " << s.alloc_bytes << ", ptr " << slot_ptr << ")\n"
                   << "  call void @llvm.lifetime.start.p0(i64 " << s.alloc_bytes << ", ptr " << slot_ptr << ")\n"
                   << "  call void @llvm.memset.p0.i64(ptr align 16 " << slot_ptr << ", i8 0, i64 "
@@ -5309,6 +5594,33 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                 break;
             }
             case 0xBA: {
+                if (auto eit = ea_plan.by_pc.find(pc);
+                    eit != ea_plan.by_pc.end() && eit->second.kind == EaKind::Lambda) {
+                    const auto& lam = ctx.indy_lambdas()[static_cast<size_t>(eit->second.lam_id)];
+                    const auto& ll = lay.lambda_layout(lam.id);
+                    int total_slots = 0;
+                    for (const auto& cd : lam.cap_descs) total_slots += is_wide_desc(cd) ? 2 : 1;
+                    int base = sp - total_slots;
+                    std::vector<std::string> cap_regs;
+                    cap_regs.reserve(lam.cap_descs.size());
+                    int cur = base;
+                    for (const auto& cd : lam.cap_descs) {
+                        cap_regs.push_back(load_slot(em, S(cur), cd));
+                        cur += is_wide_desc(cd) ? 2 : 1;
+                    }
+                    std::string lci = aot_lambda_ci_name(lam.id);
+                    em.decl_global(lci, "%McjClassInfo", false);
+                    std::string r = emit_ea_init_header(eit->second, "_ZTV6McjObj", "@" + lci);
+                    for (size_t i = 0; i < lam.cap_descs.size(); ++i) {
+                        std::string fp = em.next_reg();
+                        em.body() << "  " << fp << " = getelementptr inbounds i8, ptr " << r
+                                  << ", i64 " << ll.cap_offsets[i] << "\n"
+                                  << "  store " << llvm_type_for_desc(lam.cap_descs[i]) << " " << cap_regs[i]
+                                  << ", ptr " << fp << ", align " << llvm_align_for_desc(lam.cap_descs[i]) << "\n";
+                    }
+                    store_slot(em, S(base), "Ljava/lang/Object;", r);
+                    break;
+                }
                 if (emit_llvm_invokedynamic(em, ctx, lay, cls, m, pc, rd_u2(bc, pc + 1), sp, lp, entry_allocas)) {
                     block_terminated = true;
                 }

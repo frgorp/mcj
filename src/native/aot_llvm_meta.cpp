@@ -797,7 +797,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
 
             em.body() << "define " << (!ctx.open_world && !em.is_windows() ? "hidden " : "")
                       << llvm_type_for_desc(call_ret) << " @" << fn
-                      << (ctx.opts.ir_meta ? "(ptr nonnull %self" : "(ptr %self");
+                      << (ctx.opts.ir_meta ? "(ptr nonnull nocapture %self" : "(ptr %self");
             for (size_t i = 0; i < call_params.size(); ++i) {
                 em.body() << ", " << llvm_type_for_desc(call_params[i]) << " %a" << i;
             }

@@ -1624,10 +1624,36 @@ uint64_t AotContext::builtin_method_noescape_mask(std::string_view owner, std::s
             (desc == "([C)Ljava/lang/String;" || desc == "([CII)Ljava/lang/String;")) {
             return 0x1ULL;
         }
+        if (owner == "java/lang/String" && name == "format") {
+            if (desc == "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;") return 0x2ULL;
+            if (desc == "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;") return 0x4ULL;
+        }
+        if (owner == "java/util/Objects" && name == "hash" && desc == "([Ljava/lang/Object;)I") {
+            return 0x1ULL;
+        }
+        if ((owner == "java/nio/file/Paths" && name == "get") ||
+            (owner == "java/nio/file/Path" && name == "of")) {
+            if (desc == "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;") return 0x3ULL;
+        }
+        if (owner == "java/nio/file/Files" && name == "exists" &&
+            desc == "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z") {
+            return 0x3ULL;
+        }
+        if (owner == "java/util/Collections" && name == "addAll" &&
+            desc == "(Ljava/util/Collection;[Ljava/lang/Object;)Z") {
+            return 0x2ULL; // elems array is only read; elements are added to col
+        }
         if (owner == "java/util/Arrays") {
             if ((name == "fill" || name == "sort" || name == "hashCode") &&
                 desc.size() >= 3 && desc[1] == '[' &&
                 std::string_view("ZBCSIJFD").find(desc[2]) != std::string_view::npos) {
+                return 0x1ULL;
+            }
+            if ((name == "sort" &&
+                 (desc == "([Ljava/lang/Object;)V" || desc == "([Ljava/lang/Object;II)V" ||
+                  desc == "([Ljava/lang/Object;Ljava/util/Comparator;)V" ||
+                  desc == "([Ljava/lang/Object;IILjava/util/Comparator;)V")) ||
+                (name == "hashCode" && desc == "([Ljava/lang/Object;)I")) {
                 return 0x1ULL;
             }
             if (name == "equals" && desc.size() >= 6 && desc[1] == '[' && desc[3] == '[' &&
@@ -1657,7 +1683,12 @@ uint64_t AotContext::builtin_method_noescape_mask(std::string_view owner, std::s
             ((name == "compareTo" || name == "compareToIgnoreCase") && desc == "(Ljava/lang/String;)I")) {
             return 0x3ULL;
         }
+        if (name == "formatted" && desc == "([Ljava/lang/Object;)Ljava/lang/String;") return 0x2ULL;
         return 0ULL;
+    }
+    if (owner == "java/lang/Class" && (name == "getMethod" || name == "getDeclaredMethod") &&
+        desc == "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;") {
+        return 0x6ULL; // name is copied and paramTypes array is only indexed
     }
     if (owner == "java/lang/StringBuilder") {
         if (name == "length" || name == "isEmpty" || name == "capacity" || name == "ensureCapacity" ||
@@ -1689,6 +1720,204 @@ uint64_t AotContext::builtin_method_noescape_mask(std::string_view owner, std::s
         (owner == "java/lang/Character" && name == "charValue" && desc == "()C")) {
         return 0x1ULL;
     }
+    if (owner == "java/util/Optional" &&
+        ((name == "isPresent" && desc == "()Z") || (name == "isEmpty" && desc == "()Z") ||
+         (name == "get" && desc == "()Ljava/lang/Object;"))) {
+        return 0x1ULL;
+    }
+    // Callers gate instance builtins on !needs_vdisp, so no user override can run.
+    if (owner == "java/util/Map$Entry" &&
+        ((name == "getKey" || name == "getValue") && desc == "()Ljava/lang/Object;")) {
+        return 0x1ULL;
+    }
+    // Only mark receiver `self` (0x1) for collection/map read queries: arg1 may be passed
+    // to user equals()/hashCode()/Comparator.compare() (and getOrDefault may return arg2).
+    if (owner == "java/util/Collection" || owner == "java/util/Set" || owner == "java/util/List" ||
+        owner == "java/util/Queue" || owner == "java/util/Deque" ||
+        owner == "java/util/SortedSet" || owner == "java/util/NavigableSet" ||
+        owner == "java/util/AbstractCollection" || owner == "java/util/AbstractList" ||
+        owner == "java/util/AbstractSet" || owner == "java/util/ArrayList" ||
+        owner == "java/util/LinkedList" || owner == "java/util/ArrayDeque" ||
+        owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" ||
+        owner == "java/util/TreeSet" || owner == "java/util/EnumSet" ||
+        owner == "java/util/Vector" || owner == "java/util/Stack" ||
+        owner == "java/util/concurrent/CopyOnWriteArrayList" ||
+        owner == "java/util/concurrent/CopyOnWriteArraySet") {
+        if ((name == "size" && desc == "()I") || (name == "isEmpty" && desc == "()Z") ||
+            (name == "contains" && desc == "(Ljava/lang/Object;)Z") ||
+            (name == "remove" && (desc == "(Ljava/lang/Object;)Z" || desc == "(I)Ljava/lang/Object;")) ||
+            (name == "get" && desc == "(I)Ljava/lang/Object;") ||
+            ((name == "indexOf" || name == "lastIndexOf") && desc == "(Ljava/lang/Object;)I")) {
+            return 0x1ULL;
+        }
+        return 0ULL;
+    }
+    if (owner == "java/util/Map" || owner == "java/util/SortedMap" || owner == "java/util/NavigableMap" ||
+        owner == "java/util/AbstractMap" || owner == "java/util/HashMap" ||
+        owner == "java/util/LinkedHashMap" || owner == "java/util/IdentityHashMap" ||
+        owner == "java/util/TreeMap" || owner == "java/util/WeakHashMap" ||
+        owner == "java/util/EnumMap" || owner == "java/util/Hashtable" ||
+        owner == "java/util/concurrent/ConcurrentMap" ||
+        owner == "java/util/concurrent/ConcurrentHashMap") {
+        if ((name == "size" && desc == "()I") || (name == "isEmpty" && desc == "()Z") ||
+            ((name == "containsKey" || name == "containsValue") && desc == "(Ljava/lang/Object;)Z") ||
+            (name == "get" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;") ||
+            (name == "getOrDefault" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;") ||
+            (name == "remove" && (desc == "(Ljava/lang/Object;)Ljava/lang/Object;" ||
+                                  desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z"))) {
+            return 0x1ULL;
+        }
+        return 0ULL;
+    }
+    return 0ULL;
+}
+
+bool AotContext::is_passthrough_arg0_builtin(uint8_t op, std::string_view owner,
+                                             std::string_view name, std::string_view desc) {
+    if (op == 0xB8 && owner == "java/util/Objects" && name == "requireNonNull" &&
+        (desc == "(Ljava/lang/Object;)Ljava/lang/Object;" ||
+         desc == "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;" ||
+         desc == "(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;")) {
+        return true;
+    }
+    if (op == 0xB6 && owner == "java/lang/StringBuilder" && (name == "append" || name == "insert") &&
+        desc.size() > 26 && desc.substr(desc.size() - 26) == ")Ljava/lang/StringBuilder;") {
+        return true;
+    }
+    return false;
+}
+
+bool AotContext::is_std_lambda_iface(std::string_view iface) {
+    return iface == "java/lang/Runnable" || iface == "java/util/concurrent/Callable" ||
+           iface == "java/util/Comparator" || iface == "java/util/function/Function" ||
+           iface == "java/util/function/UnaryOperator" || iface == "java/util/function/BiFunction" ||
+           iface == "java/util/function/BinaryOperator" || iface == "java/util/function/Consumer" ||
+           iface == "java/util/function/BiConsumer" || iface == "java/util/function/Predicate" ||
+           iface == "java/util/function/BiPredicate" || iface == "java/util/function/Supplier" ||
+           iface == "java/util/function/BooleanSupplier" || iface == "java/util/function/IntSupplier" ||
+           iface == "java/util/function/LongSupplier" || iface == "java/util/function/DoubleSupplier" ||
+           iface == "java/util/function/IntConsumer" || iface == "java/util/function/LongConsumer" ||
+           iface == "java/util/function/DoubleConsumer" || iface == "java/util/function/IntPredicate" ||
+           iface == "java/util/function/LongPredicate" || iface == "java/util/function/DoublePredicate" ||
+           iface == "java/util/function/IntFunction" || iface == "java/util/function/LongFunction" ||
+           iface == "java/util/function/DoubleFunction" || iface == "java/util/function/ToIntFunction" ||
+           iface == "java/util/function/ToLongFunction" || iface == "java/util/function/ToDoubleFunction" ||
+           iface == "java/util/function/IntUnaryOperator" || iface == "java/util/function/LongUnaryOperator" ||
+           iface == "java/util/function/DoubleUnaryOperator" || iface == "java/util/function/IntBinaryOperator" ||
+           iface == "java/util/function/LongBinaryOperator" || iface == "java/util/function/DoubleBinaryOperator" ||
+           iface == "java/util/function/ObjIntConsumer" || iface == "java/util/function/ObjLongConsumer" ||
+           iface == "java/util/function/ObjDoubleConsumer" || iface == "java/util/function/ToIntBiFunction" ||
+           iface == "java/util/function/ToLongBiFunction" || iface == "java/util/function/ToDoubleBiFunction";
+}
+
+bool AotContext::is_std_lambda_sam(std::string_view owner, std::string_view name, std::string_view desc) {
+    if (!is_std_lambda_iface(owner)) return false;
+    return (owner == "java/lang/Runnable" && name == "run" && desc == "()V") ||
+           (owner == "java/util/concurrent/Callable" && name == "call" && desc == "()Ljava/lang/Object;") ||
+           (owner == "java/util/Comparator" && name == "compare" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)I") ||
+           ((owner == "java/util/function/Function" || owner == "java/util/function/UnaryOperator") &&
+            name == "apply" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;") ||
+           ((owner == "java/util/function/BiFunction" || owner == "java/util/function/BinaryOperator") &&
+            name == "apply" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;") ||
+           (owner == "java/util/function/Consumer" && name == "accept" && desc == "(Ljava/lang/Object;)V") ||
+           (owner == "java/util/function/BiConsumer" && name == "accept" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)V") ||
+           (owner == "java/util/function/Predicate" && name == "test" && desc == "(Ljava/lang/Object;)Z") ||
+           (owner == "java/util/function/BiPredicate" && name == "test" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z") ||
+           (owner == "java/util/function/Supplier" && name == "get" && desc == "()Ljava/lang/Object;") ||
+           (owner == "java/util/function/BooleanSupplier" && name == "getAsBoolean" && desc == "()Z") ||
+           (owner == "java/util/function/IntSupplier" && name == "getAsInt" && desc == "()I") ||
+           (owner == "java/util/function/LongSupplier" && name == "getAsLong" && desc == "()J") ||
+           (owner == "java/util/function/DoubleSupplier" && name == "getAsDouble" && desc == "()D") ||
+           (owner == "java/util/function/IntConsumer" && name == "accept" && desc == "(I)V") ||
+           (owner == "java/util/function/LongConsumer" && name == "accept" && desc == "(J)V") ||
+           (owner == "java/util/function/DoubleConsumer" && name == "accept" && desc == "(D)V") ||
+           (owner == "java/util/function/IntPredicate" && name == "test" && desc == "(I)Z") ||
+           (owner == "java/util/function/LongPredicate" && name == "test" && desc == "(J)Z") ||
+           (owner == "java/util/function/DoublePredicate" && name == "test" && desc == "(D)Z") ||
+           (owner == "java/util/function/IntFunction" && name == "apply" && desc == "(I)Ljava/lang/Object;") ||
+           (owner == "java/util/function/LongFunction" && name == "apply" && desc == "(J)Ljava/lang/Object;") ||
+           (owner == "java/util/function/DoubleFunction" && name == "apply" && desc == "(D)Ljava/lang/Object;") ||
+           (owner == "java/util/function/ToIntFunction" && name == "applyAsInt" && desc == "(Ljava/lang/Object;)I") ||
+           (owner == "java/util/function/ToLongFunction" && name == "applyAsLong" && desc == "(Ljava/lang/Object;)J") ||
+           (owner == "java/util/function/ToDoubleFunction" && name == "applyAsDouble" && desc == "(Ljava/lang/Object;)D") ||
+           (owner == "java/util/function/IntUnaryOperator" && name == "applyAsInt" && desc == "(I)I") ||
+           (owner == "java/util/function/LongUnaryOperator" && name == "applyAsLong" && desc == "(J)J") ||
+           (owner == "java/util/function/DoubleUnaryOperator" && name == "applyAsDouble" && desc == "(D)D") ||
+           (owner == "java/util/function/IntBinaryOperator" && name == "applyAsInt" && desc == "(II)I") ||
+           (owner == "java/util/function/LongBinaryOperator" && name == "applyAsLong" && desc == "(JJ)J") ||
+           (owner == "java/util/function/DoubleBinaryOperator" && name == "applyAsDouble" && desc == "(DD)D") ||
+           (owner == "java/util/function/ObjIntConsumer" && name == "accept" && desc == "(Ljava/lang/Object;I)V") ||
+           (owner == "java/util/function/ObjLongConsumer" && name == "accept" && desc == "(Ljava/lang/Object;J)V") ||
+           (owner == "java/util/function/ObjDoubleConsumer" && name == "accept" && desc == "(Ljava/lang/Object;D)V") ||
+           (owner == "java/util/function/ToIntBiFunction" && name == "applyAsInt" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)I") ||
+           (owner == "java/util/function/ToLongBiFunction" && name == "applyAsLong" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)J") ||
+           (owner == "java/util/function/ToDoubleBiFunction" && name == "applyAsDouble" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)D");
+}
+
+uint64_t AotContext::builtin_method_lambda_safe_mask(std::string_view owner, std::string_view name,
+                                                     std::string_view desc, bool is_static) {
+    // Strictly synchronous callbacks that invoke only the callback's standard SAM and never store/return it.
+    if (is_static) {
+        if (owner == "java/util/Objects" && name == "requireNonNull" &&
+            desc == "(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;") {
+            return 0x2ULL;
+        }
+        if (owner == "java/util/Arrays" && name == "sort") {
+            if (desc == "([Ljava/lang/Object;Ljava/util/Comparator;)V") return 0x2ULL;
+            if (desc == "([Ljava/lang/Object;IILjava/util/Comparator;)V") return 0x8ULL;
+        }
+        return 0ULL;
+    }
+    if (owner == "java/util/Optional") {
+        if ((name == "ifPresent" && desc == "(Ljava/util/function/Consumer;)V") ||
+            (name == "orElseGet" && desc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;") ||
+            (name == "filter" && desc == "(Ljava/util/function/Predicate;)Ljava/util/Optional;") ||
+            (name == "map" && desc == "(Ljava/util/function/Function;)Ljava/util/Optional;") ||
+            (name == "flatMap" && desc == "(Ljava/util/function/Function;)Ljava/util/Optional;") ||
+            (name == "orElseThrow" && desc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;")) {
+            return 0x2ULL;
+        }
+        if (name == "ifPresentOrElse" && desc == "(Ljava/util/function/Consumer;Ljava/lang/Runnable;)V") {
+            return 0x6ULL;
+        }
+        return 0ULL;
+    }
+    // Callers gate instance builtins on !needs_vdisp.
+    if (owner == "java/lang/Iterable" || owner == "java/util/Collection" || owner == "java/util/Set" ||
+        owner == "java/util/List" || owner == "java/util/Queue" || owner == "java/util/Deque" ||
+        owner == "java/util/AbstractCollection" || owner == "java/util/AbstractList" ||
+        owner == "java/util/AbstractSet" || owner == "java/util/ArrayList" ||
+        owner == "java/util/LinkedList" || owner == "java/util/ArrayDeque" ||
+        owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" ||
+        owner == "java/util/TreeSet" || owner == "java/util/Vector" || owner == "java/util/Stack") {
+        if (name == "forEach" && desc == "(Ljava/util/function/Consumer;)V") return 0x2ULL;
+        if (name == "removeIf" && desc == "(Ljava/util/function/Predicate;)Z") return 0x2ULL;
+        if (name == "sort" && desc == "(Ljava/util/Comparator;)V") return 0x2ULL;
+        if (name == "replaceAll" && desc == "(Ljava/util/function/UnaryOperator;)V") return 0x2ULL;
+        return 0ULL;
+    }
+    if (owner == "java/util/Map" || owner == "java/util/SortedMap" || owner == "java/util/NavigableMap" ||
+        owner == "java/util/AbstractMap" || owner == "java/util/HashMap" ||
+        owner == "java/util/LinkedHashMap" || owner == "java/util/IdentityHashMap" ||
+        owner == "java/util/TreeMap" || owner == "java/util/Hashtable" ||
+        owner == "java/util/concurrent/ConcurrentMap" ||
+        owner == "java/util/concurrent/ConcurrentHashMap") {
+        if (name == "forEach" && desc == "(Ljava/util/function/BiConsumer;)V") return 0x2ULL;
+        if (name == "computeIfAbsent" &&
+            desc == "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;") {
+            return 0x4ULL;
+        }
+        if ((name == "computeIfPresent" || name == "compute") &&
+            desc == "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;") {
+            return 0x4ULL;
+        }
+        if (name == "merge" &&
+            desc == "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;") {
+            return 0x8ULL;
+        }
+        if (name == "replaceAll" && desc == "(Ljava/util/function/BiFunction;)V") return 0x2ULL;
+        return 0ULL;
+    }
     return 0ULL;
 }
 
@@ -1708,14 +1937,16 @@ bool AotContext::collect_virtual_noescape_targets(const std::string& owner, cons
         }
         return nullptr;
     };
-    if (!is_sealed(*declared)) {
-        const ParsedMethod* fm = find_compiled(resolve_virtual_impl(owner, owner, name, desc));
+    if (!(declared->access_flags & ACC_INTERFACE)) {
+        std::string scope = resolve_declared_pkg_private_owner(owner, name, desc);
+        if (scope.empty()) scope = owner;
+        const ParsedMethod* fm = find_compiled(resolve_virtual_impl(owner, scope, name, desc));
         if (fm && (fm->access_flags & ACC_FINAL)) {
             out.push_back(fm);
             return true;
         }
-        return false;
     }
+    if (!is_sealed(*declared)) return false;
     MethodSigKey key{name, desc};
     if (sig_indy_lambdas_.count(key) || sig_indy_defaults_.count(key) || sig_anno_attrs_.count(key)) {
         if (declared->access_flags & ACC_INTERFACE) return false;
@@ -1746,12 +1977,22 @@ bool AotContext::collect_virtual_noescape_targets(const std::string& owner, cons
 uint64_t AotContext::callee_noescape_mask(const ParsedClass& caller, uint8_t op,
                                           const std::string& owner, const std::string& name,
                                           const std::string& desc,
-                                          const std::string* exact_recv_cls) const {
+                                          const std::string* exact_recv_cls,
+                                          bool for_std_lambda) const {
     if (open_world || (allow_unsupported_define_class && is_forbidden_api(owner, name, desc))) {
         return 0ULL;
     }
     const bool is_static = (op == 0xB8);
     if (aot_jni_loader(owner, name, desc)) return 0ULL;
+    auto param_mask = [&](const ParsedMethod* tm) -> uint64_t {
+        if (!tm) return 0ULL;
+        return for_std_lambda ? lambda_safe_params(*tm) : noescape_params(*tm);
+    };
+    auto bi_mask = [&](std::string_view bo, bool st, bool ic) -> uint64_t {
+        uint64_t m = builtin_method_noescape_mask(bo, name, desc, st, ic);
+        if (for_std_lambda && !ic) m |= builtin_method_lambda_safe_mask(bo, name, desc, st);
+        return m;
+    };
     auto find_compiled = [&](const ParsedClass* impl) -> const ParsedMethod* {
         if (!impl) return nullptr;
         for (const auto& m : impl->methods) {
@@ -1764,22 +2005,20 @@ uint64_t AotContext::callee_noescape_mask(const ParsedClass& caller, uint8_t op,
     };
     if (is_static) {
         if (const ParsedClass* impl = resolve_static_impl(owner, name, desc)) {
-            const ParsedMethod* tm = find_compiled(impl);
-            return tm ? noescape_params(*tm) : 0ULL;
+            return param_mask(find_compiled(impl));
         }
         if (const auto* bm = find_builtin_method(owner, name, desc, true, false)) {
-            return builtin_method_noescape_mask(bm->owner, name, desc, true, false);
+            return bi_mask(bm->owner, true, false);
         }
         return 0ULL;
     }
     if (op == 0xB7) {
         const bool is_ctor = (name == "<init>");
         if (const ParsedClass* impl = resolve_special_impl(caller, owner, name, desc)) {
-            const ParsedMethod* tm = find_compiled(impl);
-            return tm ? noescape_params(*tm) : 0ULL;
+            return param_mask(find_compiled(impl));
         }
         if (const auto* bm = find_builtin_method(owner, name, desc, false, is_ctor)) {
-            return builtin_method_noescape_mask(bm->owner, name, desc, false, is_ctor);
+            return bi_mask(bm->owner, false, is_ctor);
         }
         return 0ULL;
     }
@@ -1794,45 +2033,42 @@ uint64_t AotContext::callee_noescape_mask(const ParsedClass& caller, uint8_t op,
         }
         if (*exact_recv_cls == owner) {
             if (const ParsedClass* priv = find_private_method_owner(owner, name, desc)) {
-                const ParsedMethod* tm = find_compiled(priv);
-                return tm ? noescape_params(*tm) : 0ULL;
+                return param_mask(find_compiled(priv));
             }
         }
         std::string scope = resolve_declared_pkg_private_owner(owner, name, desc);
         if (scope.empty()) scope = owner;
         if (const ParsedClass* impl = resolve_virtual_impl(*exact_recv_cls, scope, name, desc)) {
-            const ParsedMethod* tm = find_compiled(impl);
-            return tm ? noescape_params(*tm) : 0ULL;
-        }
-        if (const auto* bm = find_builtin_method(owner, name, desc, false, false)) {
-            return builtin_method_noescape_mask(bm->owner, name, desc, false, false);
+            return param_mask(find_compiled(impl));
         }
         if (const auto* bm = find_builtin_method("java/lang/Object", name, desc, false, false)) {
-            return builtin_method_noescape_mask(bm->owner, name, desc, false, false);
+            return bi_mask(bm->owner, false, false);
         }
         return 0ULL;
     }
     if (const ParsedClass* priv = find_private_method_owner(owner, name, desc)) {
-        const ParsedMethod* tm = find_compiled(priv);
-        return tm ? noescape_params(*tm) : 0ULL;
+        return param_mask(find_compiled(priv));
     }
+    uint64_t sam_bit = (for_std_lambda && (op == 0xB6 || op == 0xB9) && is_std_lambda_sam(owner, name, desc))
+                           ? 0x1ULL : 0ULL;
     std::vector<const ParsedMethod*> targets;
     if (collect_virtual_noescape_targets(owner, name, desc, targets)) {
         uint64_t mask = ~0ULL;
-        for (const ParsedMethod* tm : targets) mask &= noescape_params(*tm);
-        return mask;
+        for (const ParsedMethod* tm : targets) mask &= param_mask(tm);
+        return mask | sam_bit;
     }
     std::string scope_pkg;
     if (!needs_vdisp(owner, name, desc, scope_pkg)) {
         if (const auto* bm = find_builtin_method(owner, name, desc, false, false)) {
-            return builtin_method_noescape_mask(bm->owner, name, desc, false, false);
+            return bi_mask(bm->owner, false, false) | sam_bit;
         }
     }
-    return 0ULL;
+    return sam_bit;
 }
 
 void AotContext::analyze_escape_params() {
     noescape_params_.clear();
+    lambda_safe_params_.clear();
     noescape_params_by_sym_.clear();
     if (open_world || is_plugin()) return;
 
@@ -1858,6 +2094,7 @@ void AotContext::analyze_escape_params() {
         const ParsedClass* cls;
         const ParsedMethod* m;
         std::vector<DepEdge> deps;
+        std::vector<DepEdge> lam_deps;
     };
     std::vector<MethodSummary> summaries;
 
@@ -2000,7 +2237,9 @@ void AotContext::analyze_escape_params() {
 
             std::vector<uint64_t> loc(static_cast<size_t>(nloc), 0ULL), stk(static_cast<size_t>(nstack), 0ULL);
             uint64_t escaped = 0ULL;
+            uint64_t lam_escaped = 0ULL;
             std::vector<DepEdge> deps;
+            std::vector<DepEdge> lam_deps;
             bool ok = true;
             size_t steps = 0;
             const size_t max_steps = std::max<size_t>(bc.size() * 16u, 8192u);
@@ -2074,7 +2313,7 @@ void AotContext::analyze_escape_params() {
                             ok = pop1(a) && (op - 0x4B) < nloc; if (ok) loc[op - 0x4B] = a; break;
                         case 0x4F: case 0x51: case 0x54: case 0x55: case 0x56: ok = popn(3); break;
                         case 0x50: case 0x52: ok = popn(4); break;
-                        case 0x53: ok = pop1(a) && popn(2); escaped |= a; break; // aastore value escapes
+                        case 0x53: ok = pop1(a) && popn(2); escaped |= a; lam_escaped |= a; break; // aastore value escapes
                         case 0x57: ok = popn(1); break;
                         case 0x58: ok = popn(2); break;
                         case 0x59: ok = pop1(a) && push1(a) && push1(a); break;
@@ -2110,6 +2349,7 @@ void AotContext::analyze_escape_params() {
                         case 0xA5: case 0xA6:
                             ok = pop1(a) && pop1(b);
                             escaped |= (a | b);
+                            lam_escaped |= (a | b);
                             if (ok) ok = merge_into(size_t(int64_t(pc) + rd_s2(bc, pc + 1)), sp, loc, stk, false);
                             break;
                         case 0xA7:
@@ -2140,7 +2380,7 @@ void AotContext::analyze_escape_params() {
                         }
                         case 0xAC: case 0xAE: ok = popn(1); ft = false; break;
                         case 0xAD: case 0xAF: ok = popn(2); ft = false; break;
-                        case 0xB0: ok = pop1(a); escaped |= a; ft = false; break;
+                        case 0xB0: ok = pop1(a); escaped |= a; lam_escaped |= a; ft = false; break;
                         case 0xB1: ft = false; break;
                         case 0xB2: {
                             auto ref = cls->cp_member_ref(rd_u2(bc, pc + 1));
@@ -2150,7 +2390,7 @@ void AotContext::analyze_escape_params() {
                         case 0xB3: {
                             auto ref = cls->cp_member_ref(rd_u2(bc, pc + 1));
                             if (is_wide(ref.desc)) ok = popn(2);
-                            else { ok = pop1(a); escaped |= a; }
+                            else { ok = pop1(a); escaped |= a; lam_escaped |= a; }
                             break;
                         }
                         case 0xB4: {
@@ -2161,7 +2401,7 @@ void AotContext::analyze_escape_params() {
                         case 0xB5: {
                             auto ref = cls->cp_member_ref(rd_u2(bc, pc + 1));
                             if (is_wide(ref.desc)) ok = popn(3);
-                            else { ok = pop1(a) && popn(1); escaped |= a; }
+                            else { ok = pop1(a) && popn(1); escaped |= a; lam_escaped |= a; }
                             break;
                         }
                         case 0xB6: case 0xB7: case 0xB8: case 0xB9: {
@@ -2182,12 +2422,17 @@ void AotContext::analyze_escape_params() {
                                 cur += is_wide(pd) ? 2 : 1;
                             }
                             sp = base;
+                            const bool passthrough0 = is_passthrough_arg0_builtin(op, ref.owner, ref.name, ref.desc) &&
+                                                      !arg_masks.empty();
                             bool any_tracked = false;
                             for (uint64_t am : arg_masks) if (am) { any_tracked = true; break; }
                             if (any_tracked) {
                                 std::vector<const ParsedMethod*> targets;
                                 uint64_t builtin_mask = 0ULL;
+                                uint64_t builtin_lam_mask = 0ULL;
                                 bool has_user_targets = false;
+                                const bool sam_recv = (op == 0xB6 || op == 0xB9) &&
+                                                      is_std_lambda_sam(ref.owner, ref.name, ref.desc);
                                 if (!aot_jni_loader(ref.owner, ref.name, ref.desc) &&
                                     !(allow_unsupported_define_class && is_forbidden_api(ref.owner, ref.name, ref.desc))) {
                                     if (st_call) {
@@ -2197,6 +2442,7 @@ void AotContext::analyze_escape_params() {
                                             }
                                         } else if (const auto* bm = find_builtin_method(ref.owner, ref.name, ref.desc, true, false)) {
                                             builtin_mask = builtin_method_noescape_mask(bm->owner, ref.name, ref.desc, true, false);
+                                            builtin_lam_mask = builtin_method_lambda_safe_mask(bm->owner, ref.name, ref.desc, true);
                                         }
                                     } else if (op == 0xB7) {
                                         bool ic = (ref.name == "<init>");
@@ -2206,6 +2452,7 @@ void AotContext::analyze_escape_params() {
                                             }
                                         } else if (const auto* bm = find_builtin_method(ref.owner, ref.name, ref.desc, false, ic)) {
                                             builtin_mask = builtin_method_noescape_mask(bm->owner, ref.name, ref.desc, false, ic);
+                                            if (!ic) builtin_lam_mask = builtin_method_lambda_safe_mask(bm->owner, ref.name, ref.desc, false);
                                         }
                                     } else if (!ref.owner.empty() && ref.owner[0] == '[') {
                                         if (ref.name == "getClass" && ref.desc == "()Ljava/lang/Class;") builtin_mask = 0x1ULL;
@@ -2220,6 +2467,7 @@ void AotContext::analyze_escape_params() {
                                         if (!needs_vdisp(ref.owner, ref.name, ref.desc, spkg)) {
                                             if (const auto* bm = find_builtin_method(ref.owner, ref.name, ref.desc, false, false)) {
                                                 builtin_mask = builtin_method_noescape_mask(bm->owner, ref.name, ref.desc, false, false);
+                                                builtin_lam_mask = builtin_method_lambda_safe_mask(bm->owner, ref.name, ref.desc, false);
                                             }
                                         }
                                     }
@@ -2227,17 +2475,28 @@ void AotContext::analyze_escape_params() {
                                 for (size_t k = 0; k < arg_masks.size(); ++k) {
                                     uint64_t am = arg_masks[k];
                                     if (!am) continue;
-                                    if (k >= 64u) { escaped |= am; continue; }
+                                    if (passthrough0 && k == 0) continue;
+                                    if (k >= 64u) { escaped |= am; lam_escaped |= am; continue; }
+                                    const uint64_t kb = 1ULL << k;
                                     if (has_user_targets) {
                                         for (const ParsedMethod* tm : targets) {
                                             deps.push_back({tm, static_cast<uint8_t>(k), am});
+                                            if (!(sam_recv && k == 0)) {
+                                                lam_deps.push_back({tm, static_cast<uint8_t>(k), am});
+                                            }
                                         }
-                                    } else if (!(builtin_mask & (1ULL << k))) {
-                                        escaped |= am;
+                                    } else {
+                                        if (!(builtin_mask & kb)) escaped |= am;
+                                        if (!((builtin_mask | builtin_lam_mask) & kb) && !(sam_recv && k == 0)) {
+                                            lam_escaped |= am;
+                                        }
                                     }
                                 }
                             }
-                            if (ret != "V") ok = is_wide(ret) ? (push1(0) && push1(0)) : push1(0);
+                            if (ret != "V") {
+                                if (is_wide(ret)) ok = push1(0) && push1(0);
+                                else ok = push1(passthrough0 ? arg_masks[0] : 0ULL);
+                            }
                             break;
                         }
                         case 0xBA: {
@@ -2252,16 +2511,20 @@ void AotContext::analyze_escape_params() {
                             int slots = 0;
                             for (const auto& pd : mp) slots += is_wide(pd) ? 2 : 1;
                             if (sp < slots) { ok = false; break; }
-                            for (int k = 0; k < slots; ++k) escaped |= stk[size_t(sp - slots + k)];
+                            for (int k = 0; k < slots; ++k) {
+                                uint64_t v = stk[size_t(sp - slots + k)];
+                                escaped |= v;
+                                lam_escaped |= v;
+                            }
                             sp -= slots;
                             if (ret != "V") ok = is_wide(ret) ? (push1(0) && push1(0)) : push1(0);
                             break;
                         }
                         case 0xBB: ok = push1(0); break;
                         case 0xBC: case 0xBD: case 0xBE: case 0xC1: ok = popn(1) && push1(0); break;
-                        case 0xBF: ok = pop1(a); escaped |= a; ft = false; break;
+                        case 0xBF: ok = pop1(a); escaped |= a; lam_escaped |= a; ft = false; break;
                         case 0xC0: break; // checkcast preserves alias mask on TOS
-                        case 0xC2: case 0xC3: ok = pop1(a); escaped |= a; break;
+                        case 0xC2: case 0xC3: ok = pop1(a); escaped |= a; lam_escaped |= a; break;
                         case 0xC4: {
                             uint8_t sub = bc[pc + 1];
                             uint16_t idx = rd_u2(bc, pc + 2);
@@ -2284,9 +2547,11 @@ void AotContext::analyze_escape_params() {
             }
             if (!ok) continue;
             uint64_t init_ne = ref_param_mask & ~escaped;
-            if (init_ne == 0ULL) continue;
-            noescape_params_[&m] = init_ne;
-            // Deduplicate and drop edges that cannot clear any remaining bit.
+            uint64_t init_lam = ref_param_mask & ~lam_escaped;
+            if (init_ne == 0ULL && init_lam == 0ULL) continue;
+            if (init_ne) noescape_params_[&m] = init_ne;
+            if (init_lam) lambda_safe_params_[&m] = init_lam;
+            // Drop edges that cannot clear any remaining bit.
             std::vector<DepEdge> kept;
             kept.reserve(deps.size());
             for (const auto& e : deps) {
@@ -2294,36 +2559,59 @@ void AotContext::analyze_escape_params() {
                 if (!cm) continue;
                 kept.push_back({e.callee, e.callee_param, cm});
             }
-            summaries.push_back({cls, &m, std::move(kept)});
+            std::vector<DepEdge> kept_lam;
+            kept_lam.reserve(lam_deps.size());
+            for (const auto& e : lam_deps) {
+                uint64_t cm = e.caller_mask & init_lam;
+                if (!cm) continue;
+                kept_lam.push_back({e.callee, e.callee_param, cm});
+            }
+            summaries.push_back({cls, &m, std::move(kept), std::move(kept_lam)});
         }
     }
 
-    // Monotone greatest fixed point: shrink noescape_params_ whenever a callee param escapes.
+    // Monotone greatest fixed point: shrink noescape_params_ and lambda_safe_params_ whenever a callee param escapes.
     bool changed = true;
     int iter = 0;
     constexpr int kMaxIters = 128;
     while (changed && iter++ < kMaxIters) {
         changed = false;
         for (const auto& s : summaries) {
-            auto it = noescape_params_.find(s.m);
-            if (it == noescape_params_.end() || it->second == 0ULL) continue;
-            uint64_t cur = it->second;
-            for (const auto& e : s.deps) {
-                if ((cur & e.caller_mask) == 0ULL) continue;
-                uint64_t cne = noescape_params(*e.callee);
-                if (!(cne & (1ULL << e.callee_param))) {
-                    cur &= ~e.caller_mask;
-                    if (cur == 0ULL) break;
+            if (auto it = noescape_params_.find(s.m); it != noescape_params_.end() && it->second != 0ULL) {
+                uint64_t cur = it->second;
+                for (const auto& e : s.deps) {
+                    if ((cur & e.caller_mask) == 0ULL) continue;
+                    uint64_t cne = noescape_params(*e.callee);
+                    if (!(cne & (1ULL << e.callee_param))) {
+                        cur &= ~e.caller_mask;
+                        if (cur == 0ULL) break;
+                    }
+                }
+                if (cur != it->second) {
+                    it->second = cur;
+                    changed = true;
                 }
             }
-            if (cur != it->second) {
-                it->second = cur;
-                changed = true;
+            if (auto it = lambda_safe_params_.find(s.m); it != lambda_safe_params_.end() && it->second != 0ULL) {
+                uint64_t cur = it->second;
+                for (const auto& e : s.lam_deps) {
+                    if ((cur & e.caller_mask) == 0ULL) continue;
+                    uint64_t cne = lambda_safe_params(*e.callee);
+                    if (!(cne & (1ULL << e.callee_param))) {
+                        cur &= ~e.caller_mask;
+                        if (cur == 0ULL) break;
+                    }
+                }
+                if (cur != it->second) {
+                    it->second = cur;
+                    changed = true;
+                }
             }
         }
     }
     if (changed) {
         noescape_params_.clear();
+        lambda_safe_params_.clear();
         return;
     }
     for (const auto& s : summaries) {
