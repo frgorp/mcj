@@ -8,7 +8,7 @@ namespace mcj {
 // collision nor --no-resources can replace the compiler's baked identities.
 inline void emit_baked_plugins(LlvmTuEmitter& em, const std::string& index) {
     if (!index.empty()) {
-        em.body() << "define " << (em.is_windows() ? "" : "hidden ")
+        em.body() << "define " << (em.emit_hidden_vis() ? "hidden " : "")
                   << "ptr @mcj_baked_plugins() { ret ptr "
                   << em.intern_cstr(index) << " }\n";
     }

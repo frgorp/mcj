@@ -132,7 +132,7 @@ private:
 // Self-contained per-TU opaque-pointer LLVM IR emitter (thread-safe: one instance per worker TU).
 class LlvmTuEmitter {
 public:
-    LlvmTuEmitter(std::string target_triple, const AotContext& ctx);
+    LlvmTuEmitter(std::string target_triple, const AotContext& ctx, bool no_link = false);
     const char* cold_edge(bool true_is_cold) const {
         if (!ctx_.opts.ir_meta) return "";
         ctx_.stats.cold_edges.fetch_add(1, std::memory_order_relaxed);
@@ -174,11 +174,13 @@ public:
     }
     bool is_x86_64() const { return triple_.starts_with("x86_64"); }
     bool is_windows() const { return triple_.find("windows") != std::string::npos; }
+    bool is_no_link() const { return no_link_; }
+    bool emit_hidden_vis() const { return !is_windows() && !no_link_; }
     const char* personality_sym() const {
         return is_windows() ? "__gxx_personality_seh0" : "__gxx_personality_v0";
     }
     bool supports_inline_stack_check() const {
-        return (triple_.starts_with("x86_64") || triple_.starts_with("aarch64")) &&
+        return !no_link_ && (triple_.starts_with("x86_64") || triple_.starts_with("aarch64")) &&
                triple_.find("android") == std::string::npos && !is_windows();
     }
 
@@ -225,6 +227,7 @@ public:
 private:
     const AotContext& ctx_;
     std::string triple_;
+    bool no_link_ = false;
     uint32_t reg_counter_ = 0;
     uint32_t tu_counter_ = 0;
     std::vector<std::string> module_globals_;

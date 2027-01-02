@@ -1071,8 +1071,8 @@ std::string llvm_emit_call(LlvmTuEmitter& em,
 // LlvmTuEmitter
 // ============================================================================
 
-LlvmTuEmitter::LlvmTuEmitter(std::string target_triple, const AotContext& ctx)
-    : ctx_(ctx), triple_(std::move(target_triple)) {}
+LlvmTuEmitter::LlvmTuEmitter(std::string target_triple, const AotContext& ctx, bool no_link)
+    : ctx_(ctx), triple_(std::move(target_triple)), no_link_(no_link) {}
 
 std::string LlvmTuEmitter::intern_cstr(std::string_view s) {
     std::string key(s.data(), s.size());
@@ -5127,7 +5127,7 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
     // Even cleaner: write function header + entry allocas placeholder? No: buffer body into a local stringstream by swapping?
     // Since LlvmTuEmitter::body() returns std::ostringstream&, let's capture the body instructions cleanly via a swap!
     std::ostringstream fn_hdr;
-    fn_hdr << "define " << (unwind && !em.is_windows() ? "hidden " : "") << ret_ty << " @" << fn_sym << "(";
+    fn_hdr << "define " << (unwind && em.emit_hidden_vis() ? "hidden " : "") << ret_ty << " @" << fn_sym << "(";
     {
         const uint64_t ne_mask = (ctx.opts.ir_meta && ctx.opts.escape_analysis && !ctx.open_world)
                                      ? ctx.noescape_params(m) : 0ULL;

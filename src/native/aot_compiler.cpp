@@ -18,6 +18,7 @@
 #include <numeric>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -60,6 +61,64 @@ bool is_shared_native_lib(const std::string& path) {
     std::string name = ascii_lower(fs::path(path).filename().string());
     return ends_with(name, ".so") || name.find(".so.") != std::string::npos ||
            ends_with(name, ".dll") || ends_with(name, ".dll.a");
+}
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0xFu]);
+                    out.push_back(kHex[c & 0xFu]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+bool copy_or_link_file_atomic(const fs::path& src, const fs::path& dst, std::string& err_out) {
+    std::error_code ec;
+    if (fs::is_regular_file(dst, ec) && fs::equivalent(src, dst, ec) && !ec) {
+        return true;
+    }
+    fs::path tmp = dst.string() + ".tmp." + std::to_string(::getpid());
+    fs::remove(tmp, ec);
+    ec.clear();
+    fs::create_hard_link(src, tmp, ec);
+    if (ec) {
+        ec.clear();
+        fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            err_out = "failed writing object " + dst.string() + " from " + src.string() + ": " + ec.message();
+            return false;
+        }
+    }
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        err_out = "failed renaming object into " + dst.string() + ": " + ec.message();
+        return false;
+    }
+    return true;
 }
 
 bool run_shell_cmd(const std::string& cmd, std::string& out_log) {
@@ -834,6 +893,65 @@ uint64_t hash_runtime_headers(const std::string& rt_dir, bool include_sources = 
     return h;
 }
 
+std::vector<fs::path> collect_runtime_cpps(const std::string& rt_dir) {
+    std::vector<fs::path> rt_cpps;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(rt_dir, ec)) {
+        if (!e.is_regular_file()) continue;
+        std::string p = e.path().string();
+        if (ends_with(p, ".cpp") && !ends_with(p, "_test.cpp") && !ends_with(p, "_probe.cpp")) {
+            rt_cpps.push_back(e.path());
+        }
+    }
+    std::sort(rt_cpps.begin(), rt_cpps.end());
+    return rt_cpps;
+}
+
+bool compile_runtime_objects(const std::vector<fs::path>& rt_cpps,
+                             const std::string& rt_dir,
+                             const std::string& clangxx,
+                             const std::string& gcc_dir_flag,
+                             const std::string& rt_def_flags,
+                             const AotOptions& opts,
+                             const fs::path& obj_dir,
+                             std::vector<std::string>& objs_out,
+                             std::string& err_out) {
+    // Largest-first LPT scheduling
+    std::vector<size_t> order(rt_cpps.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        std::error_code ec1, ec2;
+        return fs::file_size(rt_cpps[a], ec1) > fs::file_size(rt_cpps[b], ec2);
+    });
+
+    objs_out.assign(rt_cpps.size(), {});
+    std::atomic<bool> failed{false};
+    std::mutex err_mtx;
+    std::string first_err;
+
+    parallel_for(rt_cpps.size(), [&](size_t k) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        size_t i = order[k];
+        std::string obj = (obj_dir / (rt_cpps[i].stem().string() + ".o")).string();
+        objs_out[i] = obj;
+        std::string cmd = "\"" + clangxx + "\"" + gcc_dir_flag + " -std=c++20 -O" + std::to_string(opts.opt_level) +
+                          rt_def_flags + " -I\"" + rt_dir + "\" -c \"" + rt_cpps[i].string() +
+                          "\" -o \"" + obj + "\"";
+        std::string log;
+        if (!run_shell_cmd(cmd, log)) {
+            failed.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(err_mtx);
+            if (first_err.empty()) first_err = "Failed compiling runtime " + rt_cpps[i].filename().string() + ":\n" + log;
+        }
+    }, opts.jobs > 0 ? size_t(opts.jobs) : 0);
+
+    if (failed.load()) {
+        err_out = first_err;
+        return false;
+    }
+    return true;
+}
+
 // Compile & cache src/native/runtime/*.cpp (excluding *_test.cpp & *_probe.cpp) -> libmcj_rt_llvm_*.a
 bool ensure_runtime_static_lib(const std::string& rt_dir,
                                const std::string& clangxx,
@@ -845,16 +963,8 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
                                const AotOptions& opts,
                                std::string& lib_path_out,
                                std::string& err_out) {
-    std::vector<fs::path> rt_cpps;
+    std::vector<fs::path> rt_cpps = collect_runtime_cpps(rt_dir);
     std::error_code ec;
-    for (const auto& e : fs::directory_iterator(rt_dir, ec)) {
-        if (!e.is_regular_file()) continue;
-        std::string p = e.path().string();
-        if (ends_with(p, ".cpp") && !ends_with(p, "_test.cpp") && !ends_with(p, "_probe.cpp")) {
-            rt_cpps.push_back(e.path());
-        }
-    }
-    std::sort(rt_cpps.begin(), rt_cpps.end());
 
     uint64_t h = fnv1a_64("llvm-rt|" + backend_key + "|" + opts.target + "|" + clangxx + "|" + gcc_dir_flag +
                           "|O" + std::to_string(opts.opt_level) + "|gc=" + opts.gc_mode + "|" + rt_def_flags +
@@ -879,38 +989,10 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
     fs::path obj_dir = cache_dir / ("obj_llvm_" + hex64(h) + "_" + std::to_string(::getpid()));
     fs::create_directories(obj_dir, ec);
 
-    // Largest-first LPT scheduling
-    std::vector<size_t> order(rt_cpps.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        std::error_code ec1, ec2;
-        return fs::file_size(rt_cpps[a], ec1) > fs::file_size(rt_cpps[b], ec2);
-    });
-
-    std::vector<std::string> objs(rt_cpps.size());
-    std::atomic<bool> failed{false};
-    std::mutex err_mtx;
-    std::string first_err;
-
-    parallel_for(rt_cpps.size(), [&](size_t k) {
-        if (failed.load(std::memory_order_relaxed)) return;
-        size_t i = order[k];
-        std::string obj = (obj_dir / (rt_cpps[i].stem().string() + ".o")).string();
-        objs[i] = obj;
-        std::string cmd = "\"" + clangxx + "\"" + gcc_dir_flag + " -std=c++20 -O" + std::to_string(opts.opt_level) +
-                          rt_def_flags + " -I\"" + rt_dir + "\" -c \"" + rt_cpps[i].string() +
-                          "\" -o \"" + obj + "\"";
-        std::string log;
-        if (!run_shell_cmd(cmd, log)) {
-            failed.store(true, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lk(err_mtx);
-            if (first_err.empty()) first_err = "Failed compiling runtime " + rt_cpps[i].filename().string() + ":\n" + log;
-        }
-    }, opts.jobs > 0 ? size_t(opts.jobs) : 0);
-
-    if (failed.load()) {
+    std::vector<std::string> objs;
+    if (!compile_runtime_objects(rt_cpps, rt_dir, clangxx, gcc_dir_flag, rt_def_flags, opts,
+                                 obj_dir, objs, err_out)) {
         fs::remove_all(obj_dir, ec);
-        err_out = first_err;
         return false;
     }
 
@@ -925,6 +1007,78 @@ bool ensure_runtime_static_lib(const std::string& rt_dir,
         return false;
     }
     fs::rename(tmp_lib, lib_p, ec);
+    fs::remove_all(obj_dir, ec);
+    lib_path_out = lib_p.string();
+    return true;
+}
+
+// Compile & cache src/native/runtime/*.cpp -> shared libmcj_rt_*.so (normal host ELF TLS, -fPIC -shared)
+bool ensure_runtime_shared_lib(const std::string& rt_dir,
+                               const std::string& clangxx,
+                               const std::string& gcc_dir_flag,
+                               const std::string& rt_def_flags,
+                               const std::string& rt_so_ld_flags,
+                               const std::string& backend_key,
+                               uint64_t rt_hdr_hash,
+                               const AotOptions& opts,
+                               std::string& lib_path_out,
+                               std::string& err_out) {
+    std::vector<fs::path> rt_cpps = collect_runtime_cpps(rt_dir);
+    std::error_code ec;
+
+    uint64_t h = fnv1a_64("llvm-rt-so|" + backend_key + "|" + opts.target + "|" + clangxx + "|" + gcc_dir_flag +
+                          "|O" + std::to_string(opts.opt_level) + "|gc=" + opts.gc_mode + "|" + rt_def_flags +
+                          "|" + rt_so_ld_flags + "|" + hex64(rt_hdr_hash));
+    for (const auto& f : rt_cpps) {
+        std::string content;
+        read_file_string(f.string(), content);
+        h = fnv1a_64(f.filename().string(), h);
+        h = fnv1a_64(content, h);
+    }
+
+    fs::path cache_dir = fs::path(get_cache_dir()) / "aot-rt";
+    fs::create_directories(cache_dir, ec);
+    fs::path lib_p = cache_dir / ("libmcj_rt_" + opts.target + "_O" + std::to_string(opts.opt_level) +
+                                  "_gc" + opts.gc_mode + "_" + hex64(h) + ".so");
+    if (fs::is_regular_file(lib_p, ec) && fs::file_size(lib_p, ec) > 0) {
+        lib_path_out = lib_p.string();
+        return true;
+    }
+
+    fs::path obj_dir = cache_dir / ("obj_so_" + hex64(h) + "_" + std::to_string(::getpid()));
+    fs::create_directories(obj_dir, ec);
+
+    std::vector<std::string> objs;
+    if (!compile_runtime_objects(rt_cpps, rt_dir, clangxx, gcc_dir_flag, rt_def_flags, opts,
+                                 obj_dir, objs, err_out)) {
+        fs::remove_all(obj_dir, ec);
+        return false;
+    }
+
+    fs::path tmp_so = lib_p.string() + ".tmp." + std::to_string(::getpid());
+    std::ostringstream ld_cmd;
+    ld_cmd << "\"" << clangxx << "\"" << gcc_dir_flag << " -shared -fPIC"
+           << " -Wl,-soname," << shell_arg(lib_p.filename().string());
+    for (const auto& o : objs) ld_cmd << " " << shell_arg(o);
+    ld_cmd << rt_so_ld_flags << " -Wl,--no-as-needed -lgcc_s -Wl,--as-needed -o " << shell_arg(tmp_so.string());
+    std::string ld_log;
+    if (!run_shell_cmd(ld_cmd.str(), ld_log)) {
+        fs::remove(tmp_so, ec);
+        fs::remove_all(obj_dir, ec);
+        err_out = "Failed linking shared runtime libmcj_rt.so:\n" + ld_log;
+        return false;
+    }
+    fs::rename(tmp_so, lib_p, ec);
+    if (ec) {
+        std::error_code chk_ec;
+        if (!fs::is_regular_file(lib_p, chk_ec) || fs::file_size(lib_p, chk_ec) == 0) {
+            fs::remove(tmp_so, chk_ec);
+            fs::remove_all(obj_dir, chk_ec);
+            err_out = "Failed caching shared runtime to " + lib_p.string() + ": " + ec.message();
+            return false;
+        }
+        fs::remove(tmp_so, chk_ec);
+    }
     fs::remove_all(obj_dir, ec);
     lib_path_out = lib_p.string();
     return true;
@@ -1002,10 +1156,34 @@ bool compile_program_to_native(
 
 bool compile_program_to_native(
     const AotProgram& input,
-    const AotOptions& opts,
+    const AotOptions& opts_in,
     const AotCompileExtra& extra,
     std::string& err_out) {
     Timer t_total;
+    AotOptions opts = opts_in;
+    if (opts.no_link) {
+        if (opts.target != "host") {
+            err_out = "--no-link is only supported for --target host (got " + opts.target + ")";
+            return false;
+        }
+        if (opts.shared_lib) {
+            err_out = "--no-link cannot be used with --shared";
+            return false;
+        }
+        if (!opts.plugin_hosts.empty()) {
+            err_out = "--no-link cannot be used with --plugin-host";
+            return false;
+        }
+        if (opts.emit_llvm_only) {
+            err_out = "--no-link cannot be used with --emit-llvm";
+            return false;
+        }
+        opts.opt_flags.thinlto = false;
+        if (opts.output_path.empty()) opts.output_path = "mcj_aot_objs";
+        while (opts.output_path.size() > 1 && opts.output_path.back() == '/') {
+            opts.output_path.pop_back();
+        }
+    }
     if (input.classes.empty()) {
         err_out = "no classes provided for AOT compilation";
         return false;
@@ -1028,6 +1206,7 @@ bool compile_program_to_native(
     int gc_mode_val = 1;
     if (opts.gc_mode.empty() || opts.gc_mode == "stw") {
         gc_mode_val = 1;
+        opts.gc_mode = "stw";
     } else if (opts.gc_mode == "none") {
         gc_mode_val = 0;
     } else {
@@ -1183,7 +1362,8 @@ bool compile_program_to_native(
 
     // Resolve Clang toolchain (host, Android NDK ARM64, or Windows MinGW-w64) & on-demand deps
     std::string clang_bin, clangxx_bin, ar_tool, win_nm_tool, gcc_dir_flag, target_triple, ir_target_flag, cc_extra, ld_extra, ld_name;
-    std::string zlib_inc_flag, ossl_inc_flag;
+    std::string zlib_inc_flag, ossl_inc_flag, rt_so_ld_flags;
+    std::vector<std::string> no_link_sys_libs;
     bool has_openssl = false;
     if (opts.target == "android-arm64") {
         std::string sdk = detect_android_sdk();
@@ -1301,11 +1481,13 @@ bool compile_program_to_native(
         ar_tool = tc.ar;
         gcc_dir_flag = tc.gcc_dir_flag;
         target_triple = tc.triple;
-        cc_extra = opts.shared_lib ? " -fPIC" : "";
+        cc_extra = (opts.shared_lib || opts.no_link) ? " -fPIC" : "";
         ld_name = tc.ld_name;
         ld_extra = opts.shared_lib ? " -shared -fPIC" : "";
         if (!opts.opt_flags.thinlto) ld_extra += tc.ld_flag;
         ld_extra += " -pthread -lz";
+        rt_so_ld_flags = tc.ld_flag + " -lz";
+        no_link_sys_libs.push_back("-lz");
 
         std::error_code ossl_ec;
         bool sys_openssl = fs::is_regular_file("/usr/include/openssl/evp.h", ossl_ec);
@@ -1313,6 +1495,8 @@ bool compile_program_to_native(
             // Reuse system OpenSSL directly when installed (zero download & single shared host rt-lib cache).
             has_openssl = true;
             ld_extra += " -lcrypto";
+            rt_so_ld_flags += " -lcrypto";
+            no_link_sys_libs.push_back("-lcrypto");
         } else if (needs_openssl && !opts.emit_llvm_only) {
             // System libssl-dev missing and program uses JCA/crypto -> fetch & build static OpenSSL on demand!
             std::string ossl_inc, ossl_lib;
@@ -1323,7 +1507,13 @@ bool compile_program_to_native(
             has_openssl = true;
             ossl_inc_flag = " -I\"" + ossl_inc + "\"";
             ld_extra += " \"" + ossl_lib + "\"";
+            rt_so_ld_flags += " " + shell_arg(ossl_lib);
         }
+        rt_so_ld_flags += " -lpthread -ldl -lm";
+        no_link_sys_libs.push_back("-lpthread");
+        no_link_sys_libs.push_back("-ldl");
+        no_link_sys_libs.push_back("-lm");
+        no_link_sys_libs.push_back("-lgcc_s");
     }
 
     // Runtime C++ and generated IR use identical backend options. Include even
@@ -1349,6 +1539,12 @@ bool compile_program_to_native(
             cc_extra += " -flto=thin";
             if (!configure_thinlto(opts, clangxx_bin, ar_tool, ld_name, ld_extra, err_out)) return false;
         }
+    }
+    // Under --no-link, app IR uses -fPIC -femulated-tls while libmcj_rt.so uses normal host ELF TLS
+    // so C++ runtime std::call_once matches system libstdc++.so.6.
+    std::string ir_cc_extra = cc_extra;
+    if (opts.no_link) {
+        ir_cc_extra += " -femulated-tls";
     }
     std::string layout_def_flags = gc_flag + (has_openssl ? " -DMCJ_HAS_OPENSSL=1" : " -DMCJ_HAS_OPENSSL=0");
     if (open_world) {
@@ -1382,6 +1578,14 @@ bool compile_program_to_native(
     if (opts.emit_llvm_only || plugin) {
         layout_ok = ensure_target_layout(rt_dir, clangxx_bin, gcc_dir_flag, layout_def_flags, rt_hdr_hash,
                                          opts, target_layout, layout_err);
+    } else if (opts.no_link) {
+        std::thread lay_thr([&]() {
+            layout_ok = ensure_target_layout(rt_dir, clangxx_bin, gcc_dir_flag, layout_def_flags, rt_hdr_hash,
+                                             opts, target_layout, layout_err);
+        });
+        rt_ok = ensure_runtime_shared_lib(rt_dir, clangxx_bin, gcc_dir_flag, rt_def_flags, rt_so_ld_flags,
+                                          backend_key, rt_hdr_hash, opts, rt_lib_path, rt_err);
+        lay_thr.join();
     } else {
         std::thread lay_thr([&]() {
             layout_ok = ensure_target_layout(rt_dir, clangxx_bin, gcc_dir_flag, layout_def_flags, rt_hdr_hash,
@@ -1465,7 +1669,7 @@ bool compile_program_to_native(
 
     std::vector<GeneratedTu> tus;
     if (!multi_tu) {
-        LlvmTuEmitter em(target_triple, ctx);
+        LlvmTuEmitter em(target_triple, ctx, opts.no_link);
         llvm_emit_dispatch_preamble(em, ctx, layout_table);
         llvm_emit_vdisp_range(em, ctx, layout_table, 0, ctx.vdisp_count());
         for (const auto* c : ctx.topo_order()) {
@@ -1582,7 +1786,7 @@ bool compile_program_to_native(
         tus.resize(1 + n_disp + n_units);
 
         parallel_for(tus.size(), [&](size_t idx) {
-            LlvmTuEmitter em(target_triple, ctx);
+            LlvmTuEmitter em(target_triple, ctx, opts.no_link);
             if (idx == 0) {
                 tus[idx].name = "aot_meta.ll";
                 emit_meta(em, false);
@@ -1621,8 +1825,10 @@ bool compile_program_to_native(
     std::error_code ec;
     fs::path obj_cache_root = fs::path(get_cache_dir()) / "aot-obj-llvm" /
         (opts.target + "_O" + std::to_string(opts.opt_level) + "_gc" + opts.gc_mode);
+    const bool is_pic = opts.shared_lib || opts.no_link;
     std::string key_prefix = "llvm|" + backend_key + "|" + clang_bin + "|" + opts.target + "|O" + std::to_string(opts.opt_level) +
-                             "|gc=" + opts.gc_mode + (opts.shared_lib ? "|pic|" : "|nopic|") + ir_target_flag + cc_extra + "|";
+                             "|gc=" + opts.gc_mode + (opts.no_link ? "|nolink|" : "|link|") +
+                             (is_pic ? "|pic|" : "|nopic|") + ir_target_flag + ir_cc_extra + "|";
 
     std::vector<size_t> misses;
     size_t cache_hits = 0;
@@ -1708,7 +1914,7 @@ bool compile_program_to_native(
             }
 
             std::string cmd = "\"" + clang_bin + "\" -O" + std::to_string(opts.opt_level) +
-                              " -Wno-override-module" + ir_target_flag + cc_extra + " -c -x ir \"" + ll_path + "\" -o \"" + out_obj + "\"";
+                              " -Wno-override-module" + ir_target_flag + ir_cc_extra + " -c -x ir \"" + ll_path + "\" -o \"" + out_obj + "\"";
             std::string log;
             if (!run_shell_cmd(cmd, log)) {
                 std::error_code rm_ec;
@@ -1764,6 +1970,137 @@ bool compile_program_to_native(
         if (remove_win_def && !win_def_path.empty()) fs::remove(win_def_path, ec);
         if (created_work_dir && !keep_ir) fs::remove_all(work_dir, ec);
     };
+
+    if (opts.no_link) {
+        fs::path out_p(opts.output_path);
+        fs::path manifest_path, objs_dir;
+        if (ends_with(ascii_lower(out_p.filename().string()), ".json")) {
+            manifest_path = out_p;
+            fs::path parent = out_p.has_parent_path() ? out_p.parent_path() : fs::path(".");
+            std::string stem = out_p.stem().string();
+            objs_dir = (stem.empty() || stem == "manifest") ? (parent / "objs") : (parent / (stem + "_objs"));
+        } else {
+            objs_dir = out_p;
+            manifest_path = out_p / "manifest.json";
+        }
+        ec.clear();
+        fs::create_directories(objs_dir, ec);
+        if (ec) {
+            cleanup_build_temps();
+            err_out = "failed creating --no-link object directory " + objs_dir.string() + ": " + ec.message();
+            return false;
+        }
+        if (manifest_path.has_parent_path()) {
+            ec.clear();
+            fs::create_directories(manifest_path.parent_path(), ec);
+            if (ec) {
+                cleanup_build_temps();
+                err_out = "failed creating --no-link manifest directory " +
+                          manifest_path.parent_path().string() + ": " + ec.message();
+                return false;
+            }
+        }
+
+        std::vector<std::string> abs_objects;
+        abs_objects.reserve(tus.size());
+        std::unordered_set<std::string> wanted_names;
+        wanted_names.reserve(tus.size());
+        for (const auto& tu : tus) {
+            std::string obj_name = fs::path(tu.name).replace_extension(".o").string();
+            fs::path dst = objs_dir / obj_name;
+            if (!copy_or_link_file_atomic(fs::path(tu.obj_path), dst, err_out)) {
+                cleanup_build_temps();
+                return false;
+            }
+            wanted_names.insert(obj_name);
+            abs_objects.push_back(fs::absolute(dst).lexically_normal().string());
+        }
+        // Remove stale mcj-emitted aot_*.o objects left over from an earlier TU count.
+        ec.clear();
+        for (const auto& e : fs::directory_iterator(objs_dir, ec)) {
+            if (!e.is_regular_file()) continue;
+            std::string fname = e.path().filename().string();
+            if (starts_with(fname, "aot_") && ends_with(fname, ".o") && !wanted_names.count(fname)) {
+                std::error_code rm_ec;
+                fs::remove(e.path(), rm_ec);
+            }
+        }
+        cleanup_build_temps();
+
+        std::vector<std::string> abs_native_libs;
+        abs_native_libs.reserve(opts.native_libs.size());
+        for (const auto& lib : opts.native_libs) {
+            abs_native_libs.push_back(fs::absolute(lib).lexically_normal().string());
+        }
+        std::vector<std::string> manifest_link_args = opts.link_args;
+        if ((has_jni || !opts.native_libs.empty()) &&
+            std::find(manifest_link_args.begin(), manifest_link_args.end(), "-rdynamic") == manifest_link_args.end()) {
+            manifest_link_args.push_back("-rdynamic");
+        }
+
+        auto emit_json_str_array = [](std::ostringstream& os, const std::vector<std::string>& items) {
+            if (items.empty()) {
+                os << "[]";
+                return;
+            }
+            os << "[\n";
+            for (size_t i = 0; i < items.size(); ++i) {
+                os << "    " << json_escape(items[i]) << (i + 1 < items.size() ? ",\n" : "\n");
+            }
+            os << "  ]";
+        };
+
+        const std::string main_dot = main_cls.empty() ? "" : slash_to_dot(main_cls);
+        const std::string entry_sym = main_cls.empty() ? "" : (opts.no_main ? "mcj_aot_main" : "main");
+        const std::string abs_rt_so = fs::absolute(rt_lib_path).lexically_normal().string();
+        const std::string gc_str = (gc_mode_val != 0) ? "stw" : "none";
+
+        std::ostringstream mj;
+        mj << "{\n"
+           << "  \"version\": 1,\n"
+           << "  \"target\": " << json_escape(opts.target) << ",\n"
+           << "  \"gc\": " << json_escape(gc_str) << ",\n"
+           << "  \"main_class\": " << json_escape(main_dot) << ",\n"
+           << "  \"entry_symbol\": " << json_escape(entry_sym) << ",\n"
+           << "  \"runtime_so\": " << json_escape(abs_rt_so) << ",\n"
+           << "  \"objects\": ";
+        emit_json_str_array(mj, abs_objects);
+        mj << ",\n  \"native_libs\": ";
+        emit_json_str_array(mj, abs_native_libs);
+        mj << ",\n  \"system_libs\": ";
+        emit_json_str_array(mj, no_link_sys_libs);
+        mj << ",\n  \"link_args\": ";
+        emit_json_str_array(mj, manifest_link_args);
+        mj << "\n}\n";
+
+        std::string mj_str = mj.str();
+        if (!write_file_bytes_atomic(manifest_path.string(),
+                reinterpret_cast<const uint8_t*>(mj_str.data()), mj_str.size())) {
+            err_out = "failed to write --no-link manifest: " + manifest_path.string();
+            return false;
+        }
+        if (open_world && !write_file_bytes_atomic(opts.host_manifest,
+                reinterpret_cast<const uint8_t*>(abi.manifest.data()), abi.manifest.size())) {
+            err_out = "cannot write host manifest: " + opts.host_manifest;
+            return false;
+        }
+        if (opts.stats) {
+            std::cerr << "[mcj aot] " << nclasses << " class(es)"
+                      << " [" << tus.size() << " LLVM TU" << (tus.size() == 1 ? "" : "s")
+                      << ", cache=" << cache_hits << "/" << tus.size()
+                      << ", jobs=" << eff_jobs << "]"
+                      << " -> " << manifest_path.string() << " (" << opts.target
+                      << " no-link, gc=" << gc_str << ")"
+                      << " in " << t_total.elapsed_ms() << " ms"
+                      << " (verify=" << ms_verify << "ms, ir-gen=" << ms_gen << "ms, rt-so=" << ms_rt
+                      << "ms, tu-cc=" << ms_cc << "ms";
+            if (!straggler_name.empty()) {
+                std::cerr << " [straggler=" << straggler_name << ":" << straggler_ms << "ms]";
+            }
+            std::cerr << ")\n";
+        }
+        return true;
+    }
 
     if (opts.target == "windows-x86_64" && !plugin) {
         std::vector<std::string> exports;

@@ -795,7 +795,7 @@ void llvm_emit_indy_lambdas_range(LlvmTuEmitter& em, const AotContext& ctx, cons
             bool guard_sam = ctx.opts.unwind_frames && !ctx.open_world &&
                              ctx.is_split_vdisp_lambda(li, bridge_idx);
 
-            em.body() << "define " << (!ctx.open_world && !em.is_windows() ? "hidden " : "")
+            em.body() << "define " << (!ctx.open_world && em.emit_hidden_vis() ? "hidden " : "")
                       << llvm_type_for_desc(call_ret) << " @" << fn
                       << (ctx.opts.ir_meta ? "(ptr nonnull nocapture %self" : "(ptr %self");
             for (size_t i = 0; i < call_params.size(); ++i) {
@@ -1366,7 +1366,7 @@ void llvm_emit_vdisp_range(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
         const bool split_vd = ctx.is_split_vdisp(vi);
         if (split_vd) ctx.stats.unwind_split_vdisps.fetch_add(1, std::memory_order_relaxed);
         // Dispatchers are implementation-local wrappers and never exported.
-        em.body() << "define " << (!em.is_windows() ? "hidden " : "") << rty << " @" << vd_sym << "(ptr %self";
+        em.body() << "define " << (em.emit_hidden_vis() ? "hidden " : "") << rty << " @" << vd_sym << "(ptr %self";
         for (size_t i = 0; i < params.size(); ++i) {
             em.body() << ", " << llvm_type_for_desc(params[i]) << " %a" << i;
         }
@@ -1702,7 +1702,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
     const auto& bits = ctx.subtype_bits();
     if (!bits.empty()) {
         em.mark_defined_global("mcj_subtypes");
-        em.body() << "@mcj_subtypes = " << (!em.is_windows() ? "hidden " : "") << "constant [" << bits.size() << " x i8] "
+        em.body() << "@mcj_subtypes = " << (em.emit_hidden_vis() ? "hidden " : "") << "constant [" << bits.size() << " x i8] "
                   << llvm_escape_bytes(bits.data(), bits.size()) << ", align 64\n";
     }
     if (emit_per_class_meta) {
@@ -2086,7 +2086,8 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
         em.decl_fn(main_fn, "void", "ptr");
 
         em.mark_defined_fn("mcj_host_post_init");
-        em.body() << "define weak dso_local void @mcj_host_post_init(i32 %argc, ptr %argv) {\nentry:\n"
+        em.body() << "define weak " << (em.is_no_link() ? "" : "dso_local ")
+                  << "void @mcj_host_post_init(i32 %argc, ptr %argv) {\nentry:\n"
                   << "  ret void\n"
                   << "}\n\n";
 
@@ -2094,7 +2095,7 @@ void llvm_emit_meta_unit(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLay
             const char* entry_sym = no_main ? "mcj_aot_main" : "main";
             em.mark_defined_fn(entry_sym);
             em.decl_fn("mcjc_make_main_args", "ptr", "i32, ptr");
-            em.body() << "define " << (no_main ? "dso_local " : "")
+            em.body() << "define " << (no_main && !em.is_no_link() ? "dso_local " : "")
                       << (no_main && em.is_windows() ? "dllexport " : "")
                       << "i32 @" << entry_sym << "(i32 %argc, ptr %argv) uwtable personality ptr @"
                       << em.personality_sym() << " {\nentry:\n"

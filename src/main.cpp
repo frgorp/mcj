@@ -54,6 +54,7 @@ void print_usage() {
         "  --subsystem <kind>         Windows AOT subsystem: console (default) or windows\n"
         "  --shared                   AOT-compile as shared library (.so, or .dll on windows-x86_64)\n"
         "  --no-main                  Omit main() and emit mcj_aot_main(int argc, char** argv) for native hosts\n"
+        "  --no-link                  Emit -fPIC -femulated-tls .o files + cached libmcj_rt.so + JSON manifest (host only)\n"
         "  --native-lib <path>        Link native .a/.lib/.o/.obj/.so/.dll (repeatable; preserves archive symbols)\n"
         "  --link-arg <flag>          Forward extra flag to final AOT link command (repeatable)\n"
         "  --open-world, --allow-plugins  mcj aot: trusted Linux plugin host (retains all classes)\n"
@@ -349,6 +350,10 @@ bool try_parse_aot_target_flag(const std::vector<std::string>& args, size_t& i,
         opts.no_main = true;
         return true;
     }
+    if (a == "--no-link") {
+        opts.no_link = true;
+        return true;
+    }
     if (a == "--allow-unsupported-define-class") {
         opts.allow_unsupported_define_class = true;
         return true;
@@ -449,7 +454,31 @@ std::optional<int> resolve_aot_opts(const char* prefix, const std::vector<std::s
         std::cerr << prefix << ": native-cpu requires --target host (got " << opts.target << ")\n";
         return 1;
     }
+    if (opts.no_link) {
+        opts.opt_flags.thinlto = false;
+    }
     return std::nullopt;
+}
+
+bool validate_no_link_opts(const char* prefix, const mcj::AotOptions& opts) {
+    if (!opts.no_link) return true;
+    if (opts.target != "host") {
+        std::cerr << prefix << ": --no-link is only supported for --target host (got " << opts.target << ")\n";
+        return false;
+    }
+    if (opts.shared_lib) {
+        std::cerr << prefix << ": --no-link cannot be used with --shared\n";
+        return false;
+    }
+    if (!opts.plugin_hosts.empty()) {
+        std::cerr << prefix << ": --no-link cannot be used with --plugin-host\n";
+        return false;
+    }
+    if (opts.emit_llvm_only) {
+        std::cerr << prefix << ": --no-link cannot be used with --emit-llvm\n";
+        return false;
+    }
+    return true;
 }
 
 bool try_parse_aot_shared_flag(
@@ -716,6 +745,7 @@ int run_aot_subcommand(int argc, char** argv) {
     }
 
     if (auto exit_code = resolve_aot_opts("mcj aot", opt_specs, opts)) return *exit_code;
+    if (!validate_no_link_opts("mcj aot", opts)) return 2;
     if (java_files.empty() && kt_files.empty() && bin_inputs.empty()) {
         std::cerr << "mcj aot: no input .java/.kt/.class/.jar/.dex/.apk/directory specified\n";
         return 1;
@@ -723,10 +753,17 @@ int run_aot_subcommand(int argc, char** argv) {
     if (opts.output_path.empty()) {
         if (opts.emit_llvm_only) {
             opts.output_path = "a.out.ll";
+        } else if (opts.no_link) {
+            opts.output_path = "mcj_aot_objs";
         } else if (opts.target == "windows-x86_64") {
             opts.output_path = opts.shared_lib ? "mcj_app.dll" : "a.exe";
         } else {
             opts.output_path = opts.shared_lib ? "libmcj_app.so" : "a.out";
+        }
+    }
+    if (opts.no_link) {
+        while (opts.output_path.size() > 1 && opts.output_path.back() == '/') {
+            opts.output_path.pop_back();
         }
     }
 
@@ -1328,9 +1365,14 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (aot_opts.no_link && native_out.empty()) {
+        std::cerr << "mcj: --no-link requires --native <out>\n";
+        return 2;
+    }
     if (!native_out.empty() || !opt_specs.empty()) {
         if (auto exit_code = resolve_aot_opts("mcj", opt_specs, aot_opts)) return *exit_code;
     }
+    if (!validate_no_link_opts("mcj", aot_opts)) return 2;
     if (java_files.empty() && kt_files.empty()) {
         std::cerr << "mcj: no source files specified\n";
         return 1;

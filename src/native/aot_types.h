@@ -184,6 +184,7 @@ struct AotOptions {
     std::vector<std::string> open_packages; // slash-separated host extension prefixes
     bool shared_lib = false;         // emit .so instead of executable
     bool no_main = false;            // omit main() and emit mcj_aot_main(int argc, char** argv)
+    bool no_link = false;            // emit -fPIC -femulated-tls .o files + libmcj_rt.so + JSON manifest
     bool allow_unsupported_define_class = false; // warn on defineClass and throw UnsupportedOperationException at runtime
     bool emit_llvm_only = false;     // write merged generated LLVM IR (.ll) directly to output_path
     bool keep_ir = false;            // keep intermediate generated .ll files alongside binary
