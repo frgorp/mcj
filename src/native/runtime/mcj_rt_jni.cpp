@@ -25,6 +25,7 @@
 #endif
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 
 // Like Class.forName, never synthesize a placeholder class for a missing type.
@@ -248,9 +249,474 @@ void initialize(Class ci) {
         init->invoke(nullptr, nullptr, 0);
     else if (ci->super_class) initialize(ci->super_class);
 }
+// Builtin JDK McjClassInfo structs omit method arrays (AOT compiles calls
+// directly to rt_*). Provide static .rodata McjMethodInfo entries with
+// compile-time descriptor-checked McjSlot trampolines for JNI lookup.
+template <class T>
+consteval char slot_kind() {
+    if constexpr (std::is_void_v<T>) return 'V';
+    else if constexpr (std::is_same_v<T, McjObj*>) return 'L';
+    else if constexpr (std::is_same_v<T, int64_t>) return 'J';
+    else if constexpr (std::is_same_v<T, float>) return 'F';
+    else if constexpr (std::is_same_v<T, double>) return 'D';
+    else if constexpr (std::is_same_v<T, int32_t>) return 'I';
+    else return '?';
+}
+
+consteval char jvm_slot_kind(char c) {
+    switch (c) {
+        case 'V': return 'V';
+        case 'L': case '[': return 'L';
+        case 'J': return 'J';
+        case 'F': return 'F';
+        case 'D': return 'D';
+        case 'Z': case 'B': case 'C': case 'S': case 'I': return 'I';
+        default: return '!';
+    }
+}
+
+template <class R, class... Args>
+consteval bool desc_matches(const char* d) {
+    if (!d || d[0] != '(') return false;
+    size_t i = 1;
+    bool ok = true;
+    auto check_arg = [&](char expected) {
+        if (!ok || d[i] == ')' || d[i] == '\0') { ok = false; return; }
+        if (jvm_slot_kind(d[i]) != expected) { ok = false; return; }
+        while (d[i] == '[') ++i;
+        if (d[i] == 'L') {
+            while (d[i] && d[i] != ';') ++i;
+            if (d[i] != ';') { ok = false; return; }
+        }
+        ++i;
+    };
+    (check_arg(slot_kind<Args>()), ...);
+    if (!ok || d[i] != ')') return false;
+    ++i;
+    return d[i] != '\0' && jvm_slot_kind(d[i]) == slot_kind<R>();
+}
+
+template <class T>
+T from_slot(const McjSlot& s) noexcept {
+    if constexpr (std::is_same_v<T, McjObj*>) return s.r;
+    else if constexpr (std::is_same_v<T, int64_t>) return s.j;
+    else if constexpr (std::is_same_v<T, float>) return s.f;
+    else if constexpr (std::is_same_v<T, double>) return s.d;
+    else return static_cast<T>(s.i);
+}
+
+template <class R>
+McjSlot to_slot(R v) noexcept {
+    McjSlot s{};
+    if constexpr (std::is_same_v<R, McjObj*>) s.r = v;
+    else if constexpr (std::is_same_v<R, int64_t>) s.j = v;
+    else if constexpr (std::is_same_v<R, float>) s.f = v;
+    else if constexpr (std::is_same_v<R, double>) s.d = v;
+    else s.i = static_cast<int32_t>(v);
+    return s;
+}
+
+template <auto Fn> struct BuiltinTramp;
+template <class R, class... Args, R (*Fn)(Args...)>
+struct BuiltinTramp<Fn> {
+    static consteval bool check_static(const char* d) { return desc_matches<R, Args...>(d); }
+    template <size_t... I>
+    static McjSlot run_static(const McjSlot* a, std::index_sequence<I...>) {
+        if constexpr (std::is_void_v<R>) { Fn(from_slot<Args>(a[I])...); return McjSlot{}; }
+        else return to_slot(Fn(from_slot<Args>(a[I])...));
+    }
+    static McjSlot call_static(McjObj*, const McjSlot* a, int32_t) {
+        return run_static(a, std::index_sequence_for<Args...>{});
+    }
+};
+
+template <auto Fn> struct BuiltinVirtTramp;
+template <class R, class Self, class... Args, R (*Fn)(Self, Args...)>
+struct BuiltinVirtTramp<Fn> {
+    static consteval bool check_virt(const char* d) {
+        return std::is_same_v<Self, McjObj*> && desc_matches<R, Args...>(d);
+    }
+    template <size_t... I>
+    static McjSlot run_virt(McjObj* self, const McjSlot* a, std::index_sequence<I...>) {
+        if constexpr (std::is_void_v<R>) { Fn(self, from_slot<Args>(a[I])...); return McjSlot{}; }
+        else return to_slot(Fn(self, from_slot<Args>(a[I])...));
+    }
+    static McjSlot call_virt(McjObj* self, const McjSlot* a, int32_t) {
+        return run_virt(self, a, std::index_sequence_for<Args...>{});
+    }
+};
+
+template <auto Fn>
+consteval McjMethodInfo make_builtin_virt(const char* name, const char* desc, uint32_t flags = MCJ_ACC_PUBLIC) {
+    if (!BuiltinVirtTramp<Fn>::check_virt(desc)) std::abort();
+    return {name, desc, flags, &BuiltinVirtTramp<Fn>::call_virt};
+}
+
+template <auto Fn>
+consteval McjMethodInfo make_builtin_static(const char* name, const char* desc) {
+    if (!BuiltinTramp<Fn>::check_static(desc)) std::abort();
+    return {name, desc, MCJ_ACC_PUBLIC | MCJ_ACC_STATIC, &BuiltinTramp<Fn>::call_static};
+}
+
+#define BM_V(n, d, fn) make_builtin_virt<&fn>(n, d)
+#define BM_C(d, fn) make_builtin_virt<&fn>("<init>", d)
+#define BM_S(n, d, fn) make_builtin_static<&fn>(n, d)
+
+std::span<const McjMethodInfo> builtin_methods_for(Class ci) noexcept {
+    if (ci->cls_id >= MCJ_CID_USER_BASE) return {};
+    switch (ci->cls_id) {
+        case MCJ_CID_OBJECT: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_Object_init),
+                BM_V("toString", "()Ljava/lang/String;", rt_Object_toString),
+                BM_V("equals", "(Ljava/lang/Object;)Z", rt_Object_equals),
+                BM_V("hashCode", "()I", rt_Object_hashCode),
+                BM_V("getClass", "()Ljava/lang/Class;", rt_Object_getClass),
+                BM_V("clone", "()Ljava/lang/Object;", rt_Object_clone),
+                BM_V("notify", "()V", rt_Object_notify),
+                BM_V("notifyAll", "()V", rt_Object_notifyAll),
+                BM_V("wait", "()V", rt_Object_wait),
+                BM_V("wait", "(J)V", rt_Object_wait_J),
+                BM_V("wait", "(JI)V", rt_Object_wait_JI),
+            };
+            return k;
+        }
+        case MCJ_CID_CLASS: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("getName", "()Ljava/lang/String;", rt_Class_getName),
+                BM_V("getSimpleName", "()Ljava/lang/String;", rt_Class_getSimpleName),
+                BM_V("getCanonicalName", "()Ljava/lang/String;", rt_Class_getCanonicalName),
+                BM_V("getClassLoader", "()Ljava/lang/ClassLoader;", rt_Class_getClassLoader),
+                BM_V("getSuperclass", "()Ljava/lang/Class;", rt_Class_getSuperclass),
+                BM_V("getComponentType", "()Ljava/lang/Class;", rt_Class_getComponentType),
+                BM_V("isInterface", "()Z", rt_Class_isInterface),
+                BM_V("isArray", "()Z", rt_Class_isArray),
+                BM_V("isPrimitive", "()Z", rt_Class_isPrimitive),
+                BM_V("isInstance", "(Ljava/lang/Object;)Z", rt_Class_isInstance),
+                BM_V("isAssignableFrom", "(Ljava/lang/Class;)Z", rt_Class_isAssignableFrom),
+                BM_V("getModifiers", "()I", rt_Class_getModifiers),
+                BM_S("forName", "(Ljava/lang/String;)Ljava/lang/Class;", rt_Class_forName),
+                BM_S("forName", "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;", rt_Class_forName_ZCL),
+            };
+            return k;
+        }
+        case MCJ_CID_CLASS_LOADER: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", rt_ClassLoader_loadClass),
+                BM_V("getResource", "(Ljava/lang/String;)Ljava/net/URL;", rt_ClassLoader_getResource),
+                BM_V("getResources", "(Ljava/lang/String;)Ljava/util/Enumeration;", rt_ClassLoader_getResources),
+                BM_V("getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;", rt_ClassLoader_getResourceAsStream),
+                BM_S("getSystemClassLoader", "()Ljava/lang/ClassLoader;", rt_ClassLoader_getSystemClassLoader),
+            };
+            return k;
+        }
+        case MCJ_CID_RUNNABLE: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("run", "()V", rt_Runnable_run),
+            };
+            return k;
+        }
+        case MCJ_CID_ITERABLE: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("iterator", "()Ljava/util/Iterator;", rt_Iterable_iterator),
+                BM_V("forEach", "(Ljava/util/function/Consumer;)V", rt_Iterable_forEach),
+                BM_V("spliterator", "()Ljava/util/Spliterator;", rt_Iterable_spliterator),
+            };
+            return k;
+        }
+        case MCJ_CID_ITERATOR: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("hasNext", "()Z", rt_Iterator_hasNext),
+                BM_V("next", "()Ljava/lang/Object;", rt_Iterator_next),
+                BM_V("remove", "()V", rt_Iterator_remove),
+            };
+            return k;
+        }
+        case MCJ_CID_COLLECTION: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("size", "()I", rt_Collection_size),
+                BM_V("isEmpty", "()Z", rt_Collection_isEmpty),
+                BM_V("contains", "(Ljava/lang/Object;)Z", rt_Collection_contains),
+                BM_V("containsAll", "(Ljava/util/Collection;)Z", rt_Collection_containsAll),
+                BM_V("add", "(Ljava/lang/Object;)Z", rt_Collection_add),
+                BM_V("addAll", "(Ljava/util/Collection;)Z", rt_Collection_addAll),
+                BM_V("remove", "(Ljava/lang/Object;)Z", rt_Collection_remove_Obj),
+                BM_V("removeAll", "(Ljava/util/Collection;)Z", rt_Collection_removeAll),
+                BM_V("retainAll", "(Ljava/util/Collection;)Z", rt_Collection_retainAll),
+                BM_V("removeIf", "(Ljava/util/function/Predicate;)Z", rt_Collection_removeIf),
+                BM_V("clear", "()V", rt_Collection_clear),
+                BM_V("toArray", "()[Ljava/lang/Object;", rt_Collection_toArray),
+                BM_V("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", rt_Collection_toArray_T),
+                BM_V("toArray", "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;", rt_List_toArray_Fn),
+                BM_V("stream", "()Ljava/util/stream/Stream;", rt_Collection_stream),
+                BM_V("parallelStream", "()Ljava/util/stream/Stream;", rt_Collection_stream),
+            };
+            return k;
+        }
+        case MCJ_CID_LIST: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("get", "(I)Ljava/lang/Object;", rt_List_get),
+                BM_V("set", "(ILjava/lang/Object;)Ljava/lang/Object;", rt_List_set),
+                BM_V("add", "(ILjava/lang/Object;)V", rt_List_add_I),
+                BM_V("addAll", "(ILjava/util/Collection;)Z", rt_List_addAll_I),
+                BM_V("remove", "(I)Ljava/lang/Object;", rt_List_remove_I),
+                BM_V("indexOf", "(Ljava/lang/Object;)I", rt_List_indexOf),
+                BM_V("lastIndexOf", "(Ljava/lang/Object;)I", rt_List_lastIndexOf),
+                BM_V("subList", "(II)Ljava/util/List;", rt_List_subList),
+                BM_V("listIterator", "()Ljava/util/ListIterator;", rt_List_listIterator),
+                BM_V("listIterator", "(I)Ljava/util/ListIterator;", rt_List_listIterator_I),
+                BM_V("sort", "(Ljava/util/Comparator;)V", rt_List_sort),
+                BM_V("replaceAll", "(Ljava/util/function/UnaryOperator;)V", rt_List_replaceAll),
+                BM_S("of", "()Ljava/util/List;", rt_List_of_0),
+                BM_S("of", "(Ljava/lang/Object;)Ljava/util/List;", rt_List_of_1),
+                BM_S("of", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;", rt_List_of_2),
+                BM_S("of", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;", rt_List_of_3),
+                BM_S("of", "([Ljava/lang/Object;)Ljava/util/List;", rt_List_of_arr),
+                BM_S("copyOf", "(Ljava/util/Collection;)Ljava/util/List;", rt_List_copyOf),
+            };
+            return k;
+        }
+        case MCJ_CID_MAP: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("size", "()I", rt_Map_size),
+                BM_V("isEmpty", "()Z", rt_Map_isEmpty),
+                BM_V("containsKey", "(Ljava/lang/Object;)Z", rt_Map_containsKey),
+                BM_V("containsValue", "(Ljava/lang/Object;)Z", rt_Map_containsValue),
+                BM_V("get", "(Ljava/lang/Object;)Ljava/lang/Object;", rt_Map_get),
+                BM_V("getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", rt_Map_getOrDefault),
+                BM_V("put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", rt_Map_put),
+                BM_V("putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", rt_Map_putIfAbsent),
+                BM_V("putAll", "(Ljava/util/Map;)V", rt_Map_putAll),
+                BM_V("remove", "(Ljava/lang/Object;)Ljava/lang/Object;", rt_Map_remove),
+                BM_V("remove", "(Ljava/lang/Object;Ljava/lang/Object;)Z", rt_Map_remove_KV),
+                BM_V("replace", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", rt_Map_replace_KV),
+                BM_V("replace", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", rt_Map_replace_KVV),
+                BM_V("computeIfAbsent", "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", rt_Map_computeIfAbsent),
+                BM_V("computeIfPresent", "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", rt_Map_computeIfPresent),
+                BM_V("compute", "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", rt_Map_compute),
+                BM_V("merge", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", rt_Map_merge),
+                BM_V("forEach", "(Ljava/util/function/BiConsumer;)V", rt_Map_forEach),
+                BM_V("replaceAll", "(Ljava/util/function/BiFunction;)V", rt_Map_replaceAll),
+                BM_V("clear", "()V", rt_Map_clear),
+                BM_V("keySet", "()Ljava/util/Set;", rt_Map_keySet),
+                BM_V("values", "()Ljava/util/Collection;", rt_Map_values),
+                BM_V("entrySet", "()Ljava/util/Set;", rt_Map_entrySet),
+                BM_S("of", "()Ljava/util/Map;", rt_Map_of_0),
+                BM_S("of", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;", rt_Map_of_1),
+                BM_S("entry", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map$Entry;", rt_Map_entry),
+            };
+            return k;
+        }
+        case MCJ_CID_MAP_ENTRY: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("getKey", "()Ljava/lang/Object;", rt_MapEntry_getKey),
+                BM_V("getValue", "()Ljava/lang/Object;", rt_MapEntry_getValue),
+                BM_V("setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", rt_MapEntry_setValue),
+            };
+            return k;
+        }
+        case MCJ_CID_ARRAYS: {
+            static constexpr McjMethodInfo k[] = {
+                BM_S("asList", "([Ljava/lang/Object;)Ljava/util/List;", rt_Arrays_asList),
+            };
+            return k;
+        }
+        case MCJ_CID_BUFFER: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("capacity", "()I", rt_Buffer_capacity),
+                BM_V("position", "()I", rt_Buffer_position),
+                BM_V("limit", "()I", rt_Buffer_limit),
+                BM_V("isDirect", "()Z", rt_Buffer_isDirect),
+            };
+            return k;
+        }
+        case MCJ_CID_BYTE_BUFFER: {
+            static constexpr McjMethodInfo k[] = {
+                BM_S("allocateDirect", "(I)Ljava/nio/ByteBuffer;", rt_ByteBuffer_allocateDirect),
+                BM_S("allocate", "(I)Ljava/nio/ByteBuffer;", rt_ByteBuffer_allocate),
+                BM_S("wrap", "([B)Ljava/nio/ByteBuffer;", rt_ByteBuffer_wrap_B),
+                BM_S("wrap", "([BII)Ljava/nio/ByteBuffer;", rt_ByteBuffer_wrap_BII),
+                BM_V("array", "()[B", rt_ByteBuffer_array),
+            };
+            return k;
+        }
+        case MCJ_CID_NUMBER: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("byteValue", "()B", rt_Number_byteValue),
+                BM_V("shortValue", "()S", rt_Number_shortValue),
+                BM_V("intValue", "()I", rt_Number_intValue),
+                BM_V("longValue", "()J", rt_Number_longValue),
+                BM_V("floatValue", "()F", rt_Number_floatValue),
+                BM_V("doubleValue", "()D", rt_Number_doubleValue),
+            };
+            return k;
+        }
+        case MCJ_CID_BOOLEAN: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("booleanValue", "()Z", rt_Boolean_booleanValue),
+                BM_S("valueOf", "(Z)Ljava/lang/Boolean;", rt_Boolean_valueOf_Z),
+                BM_S("valueOf", "(Ljava/lang/String;)Ljava/lang/Boolean;", rt_Boolean_valueOf_S),
+            };
+            return k;
+        }
+        case MCJ_CID_BYTE: {
+            static constexpr McjMethodInfo k[] = {
+                BM_S("valueOf", "(B)Ljava/lang/Byte;", rt_Byte_valueOf_B),
+                BM_S("valueOf", "(Ljava/lang/String;)Ljava/lang/Byte;", rt_Byte_valueOf_S),
+                BM_S("valueOf", "(Ljava/lang/String;I)Ljava/lang/Byte;", rt_Byte_valueOf_SI),
+            };
+            return k;
+        }
+        case MCJ_CID_SHORT: {
+            static constexpr McjMethodInfo k[] = {
+                BM_S("valueOf", "(S)Ljava/lang/Short;", rt_Short_valueOf_S),
+                BM_S("valueOf", "(Ljava/lang/String;)Ljava/lang/Short;", rt_Short_valueOf_Str),
+                BM_S("valueOf", "(Ljava/lang/String;I)Ljava/lang/Short;", rt_Short_valueOf_StrI),
+            };
+            return k;
+        }
+        case MCJ_CID_CHARACTER: {
+            static constexpr McjMethodInfo k[] = {
+                BM_V("charValue", "()C", rt_Character_charValue),
+                BM_S("valueOf", "(C)Ljava/lang/Character;", rt_Character_valueOf),
+            };
+            return k;
+        }
+        case MCJ_CID_INTEGER: {
+            static constexpr McjMethodInfo k[] = {
+                BM_S("valueOf", "(I)Ljava/lang/Integer;", rt_Integer_valueOf_I),
+                BM_S("valueOf", "(Ljava/lang/String;)Ljava/lang/Integer;", rt_Integer_valueOf_S),
+                BM_S("valueOf", "(Ljava/lang/String;I)Ljava/lang/Integer;", rt_Integer_valueOf_SI),
+            };
+            return k;
+        }
+        case MCJ_CID_LONG: {
+            static constexpr McjMethodInfo k[] = {
+                BM_S("valueOf", "(J)Ljava/lang/Long;", rt_Long_valueOf_J),
+                BM_S("valueOf", "(Ljava/lang/String;)Ljava/lang/Long;", rt_Long_valueOf_S),
+                BM_S("valueOf", "(Ljava/lang/String;I)Ljava/lang/Long;", rt_Long_valueOf_SI),
+            };
+            return k;
+        }
+        case MCJ_CID_FLOAT: {
+            static constexpr McjMethodInfo k[] = {
+                BM_S("valueOf", "(F)Ljava/lang/Float;", rt_Float_valueOf_F),
+                BM_S("valueOf", "(Ljava/lang/String;)Ljava/lang/Float;", rt_Float_valueOf_S),
+            };
+            return k;
+        }
+        case MCJ_CID_DOUBLE: {
+            static constexpr McjMethodInfo k[] = {
+                BM_S("valueOf", "(D)Ljava/lang/Double;", rt_Double_valueOf_D),
+                BM_S("valueOf", "(Ljava/lang/String;)Ljava/lang/Double;", rt_Double_valueOf_S),
+            };
+            return k;
+        }
+        case MCJ_CID_ARRAYLIST: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_List_init),
+                BM_C("(I)V", rt_List_init_I),
+                BM_C("(Ljava/util/Collection;)V", rt_List_init_Col),
+            };
+            return k;
+        }
+        case MCJ_CID_LINKEDLIST: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_List_init),
+            };
+            return k;
+        }
+        case MCJ_CID_HASHMAP: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_Map_init),
+                BM_C("(I)V", rt_Map_init_I),
+                BM_C("(IF)V", rt_Map_init_IF),
+                BM_C("(Ljava/util/Map;)V", rt_Map_init_Map),
+            };
+            return k;
+        }
+        case MCJ_CID_LINKEDHASHMAP: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_Map_init),
+            };
+            return k;
+        }
+        case MCJ_CID_HASHSET: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_Set_init),
+                BM_C("(I)V", rt_Set_init_I),
+                BM_C("(Ljava/util/Collection;)V", rt_Set_init_Col),
+            };
+            return k;
+        }
+        case MCJ_CID_LINKEDHASHSET: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_Set_init),
+            };
+            return k;
+        }
+        case MCJ_CID_THROWABLE: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_Throwable_init),
+                BM_C("(Ljava/lang/String;)V", rt_Throwable_init_S),
+                BM_C("(Ljava/lang/String;Ljava/lang/Throwable;)V", rt_Throwable_init_ST),
+                BM_C("(Ljava/lang/Throwable;)V", rt_Throwable_init_T),
+                BM_V("getMessage", "()Ljava/lang/String;", rt_Throwable_getMessage),
+                BM_V("getCause", "()Ljava/lang/Throwable;", rt_Throwable_getCause),
+                BM_V("toString", "()Ljava/lang/String;", rt_Throwable_toString),
+            };
+            return k;
+        }
+        case MCJ_CID_EXCEPTION:
+        case MCJ_CID_RUNTIME_EXCEPTION: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_Throwable_init),
+                BM_C("(Ljava/lang/String;)V", rt_Throwable_init_S),
+                BM_C("(Ljava/lang/String;Ljava/lang/Throwable;)V", rt_Throwable_init_ST),
+                BM_C("(Ljava/lang/Throwable;)V", rt_Throwable_init_T),
+            };
+            return k;
+        }
+        case MCJ_CID_STRINGBUILDER: {
+            static constexpr McjMethodInfo k[] = {
+                BM_C("()V", rt_SB_init),
+                BM_C("(I)V", rt_SB_init_I),
+                BM_C("(Ljava/lang/String;)V", rt_SB_init_S),
+                BM_C("(Ljava/lang/CharSequence;)V", rt_SB_init_CS),
+                BM_V("append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", rt_SB_append_S),
+                BM_V("append", "(Ljava/lang/Object;)Ljava/lang/StringBuilder;", rt_SB_append_Obj),
+                BM_V("append", "(C)Ljava/lang/StringBuilder;", rt_SB_append_C),
+                BM_V("append", "(I)Ljava/lang/StringBuilder;", rt_SB_append_I),
+                BM_V("append", "(J)Ljava/lang/StringBuilder;", rt_SB_append_J),
+                BM_V("length", "()I", rt_SB_length),
+                BM_V("toString", "()Ljava/lang/String;", rt_SB_toString),
+            };
+            return k;
+        }
+        default:
+            return {};
+    }
+}
+
+#undef BM_V
+#undef BM_C
+#undef BM_S
+
+Method builtin_method(Class ci, const char* name, const char* desc, bool stat) noexcept {
+    for (const auto& m : builtin_methods_for(ci)) {
+        if (bool(m.flags & MCJ_ACC_STATIC) == stat &&
+            !std::strcmp(name, m.name) && !std::strcmp(desc, m.desc)) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
 Method lookup(Class ci, const char* name, const char* desc, bool stat) {
+    if (!name || !desc) return nullptr;
     for (Class c = ci; c; c = c->super_class) {
         Method m = declared(c, name, desc);
+        if (!m) m = builtin_method(c, name, desc, stat);
         if (m && bool(m->flags & MCJ_ACC_STATIC) == stat) return m;
         if (*name == '<') return nullptr;
     }
@@ -264,7 +730,7 @@ Method method_id(Env*, Obj cls, const char* name, const char* desc) {
     Class ci = info(cls);
     initialize(ci);
     Method m = lookup(ci, name, desc, Static);
-    if (!m) mcj_throw_no_such_method(name);
+    if (!m) mcj_throw_no_such_method(name ? name : "");
     return m;
 }
 template<bool Static>
@@ -609,6 +1075,8 @@ struct Registry {
     std::mutex mu;
     std::unordered_map<Method, Binding> bindings;
     std::vector<void*> handles;
+    McjJniLoadHook load_hook = nullptr;
+    McjJniResolveHook resolve_hook = nullptr;
 };
 Registry& registry() {
     static Registry value;
@@ -775,10 +1243,29 @@ void* resolve(const char* owner, const char* name, const char* desc, Int stat, v
     std::string symbol = "Java_" + escape(owner) + "_" + escape(name);
     auto end = std::strchr(desc, ')');
     std::string overload = symbol + "__" + escape(std::string_view(desc + 1, end - desc - 1));
+    McjJniResolveHook hook = nullptr;
     {
         std::lock_guard lock(r.mu);
         Binding& binding = r.bindings[m];
         binding.cache = cache;
+        if (binding.target) {
+            if (cache) __atomic_store_n(cache, binding.target, __ATOMIC_RELEASE);
+            return binding.target;
+        }
+        hook = r.resolve_hook;
+    }
+    void* hook_target = nullptr;
+    if (hook) {
+        for (const auto* candidate : {symbol.c_str(), overload.c_str()}) {
+            hook_target = hook(candidate, owner, name, desc, stat ? 1 : 0);
+            if (hook_target) break;
+        }
+    }
+    {
+        std::lock_guard lock(r.mu);
+        Binding& binding = r.bindings[m];
+        binding.cache = cache;
+        if (!binding.target && hook_target) binding.target = hook_target;
         if (!binding.target) {
             for (const auto* candidate : {symbol.c_str(), overload.c_str()}) {
                 for (auto handle : r.handles) {
@@ -790,7 +1277,7 @@ void* resolve(const char* owner, const char* name, const char* desc, Int stat, v
             }
         }
         if (binding.target) {
-            __atomic_store_n(cache, binding.target, __ATOMIC_RELEASE);
+            if (cache) __atomic_store_n(cache, binding.target, __ATOMIC_RELEASE);
             return binding.target;
         }
     }
@@ -798,6 +1285,33 @@ void* resolve(const char* owner, const char* name, const char* desc, Int stat, v
 }
 
 void load(std::string name, bool by_name) {
+    auto& r = registry();
+    std::lock_guard serial(r.load_mu);
+    McjJniLoadHook hook = nullptr;
+    {
+        std::lock_guard lock(r.mu);
+        hook = r.load_hook;
+    }
+    if (hook) {
+        char err_buf[512];
+        err_buf[0] = '\0';
+        Updates updates;
+        mcjc_jni_env();
+        Updates* parent = std::exchange(loading, &updates);
+        Int rc = hook(name.c_str(), by_name ? 0 : 1, machine(),
+                      err_buf, static_cast<Int>(sizeof(err_buf)));
+        loading = parent;
+        err_buf[sizeof(err_buf) - 1] = '\0';
+        mcjc_jni_check_exception();
+        if (rc == MCJ_JNI_HOOK_OK) {
+            std::lock_guard lock(r.mu);
+            for (auto [m, fn] : updates) r.bindings[m].set(fn);
+            return;
+        }
+        if (rc != MCJ_JNI_HOOK_FALLBACK) {
+            mcj_throw_unsatisfied_link(err_buf[0] ? err_buf : name.c_str());
+        }
+    }
     std::vector<std::string> paths;
 #ifdef _WIN32
     if (by_name) {
@@ -851,8 +1365,6 @@ void load(std::string name, bool by_name) {
     }
 #endif
     paths.push_back(name);
-    auto& r = registry();
-    std::lock_guard serial(r.load_mu);
     void* handle = nullptr;
 #ifdef _WIN32
     DWORD last_err = 0;
@@ -1043,7 +1555,13 @@ extern "C" void* mcjc_jni_env() {
     ++c.depth;
     return &c.env;
 }
-extern "C" void mcjc_jni_local(Obj arg) noexcept {
+extern "C" void mcj_jni_set_library_hooks(McjJniLoadHook load_fn, McjJniResolveHook resolve_fn) {
+    auto& r = registry();
+    std::lock_guard lock(r.mu);
+    r.load_hook = load_fn;
+    r.resolve_hook = resolve_fn;
+}
+extern "C" void mcjc_jni_local(Obj arg) {
     protect([&] { ctx.keep(arg); });
 }
 extern "C" void mcjc_jni_check_exception() {
