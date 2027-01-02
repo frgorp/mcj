@@ -16,6 +16,8 @@
 
 ## FR-52 (P1): Closed-World AOT Escape Analysis & Stack Allocation / Scalar Replacement (SROA)
 
+**Current status:** Phase 1a landed (`e4527ee`): closed-world `noescape_params`, intra-procedural escape scan, `entry:` `alloca` + `llvm.lifetime.{start,end}` for user `MCJ_BK_OBJ` and constant-length arrays (`<= 256 B` each, `<= 1024 B` per method), and `nocapture`/`dereferenceable`/`nonnull` IR attributes, opt-in via `--aot-opt=escape-analysis` and included in `all` (cutting `alloc_MB` from `60.6` to `0.3 MB` on `Fr52EscapeAnalysisTest`). `R8` `mem154` / `d8` / `javac` validation and Phase 1b (`StringBuilder`, `Optional`, `Iterator`, box-unbox) remain pending.
+
 **Goal:** Eliminate short-lived heap allocations (`Iterator`, `Optional`, `Pair`, `StringBuilder`, boxed `Integer`/`Long`, small varargs `Object[]`) at AOT compile time instead of adding a complex concurrent/generational GC. Because this runs purely in the AOT compiler / LLVM pipeline, it adds **zero runtime write barriers** and speeds up both short ephemeral CLI tools (`50 ms–2 s`) and heavy compilers (`javac`, `d8`/`CustomD8`, `ErrorProne`, `r8`).
 
 **Suggested phased approach:**
@@ -109,7 +111,7 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 
 ## FR-57 (P2): Android `libcore` Compatibility Additions & Native Library Load Hook in `libmcj_rt.a`
 
-**Current status:** Parts 1 (`Buffer.address`), 2 (`FileDescriptor`), 3 (`mcj_jni_set_library_hooks` + builtin JDK JNI `GetMethodID`/`<init>()V`), part 4 live-boot bullets (`cd0b4b7`, `8eb7edc`), and the 0-hook part 4 builtins batch (`d61c078`: `Number.<init>`, `ThreadPoolExecutor.getActiveCount`, `StringBuilder.insert`, `Locale`/`Locale$Builder`, non-scheduled `Executors`, and `Atomic*FieldUpdater`) landed; `FutureTask` and remaining on-demand part 4 items are pending.
+**Current status:** Parts 1 (`Buffer.address`), 2 (`FileDescriptor`), 3 (`mcj_jni_set_library_hooks` + builtin JDK JNI `GetMethodID`/`<init>()V`), part 4 live-boot bullets (`cd0b4b7`, `8eb7edc`, incl. `Thread.setDefaultUncaughtExceptionHandler`), the 0-hook part 4 builtins batch (`d61c078`: `Number.<init>`, `ThreadPoolExecutor.getActiveCount`, `StringBuilder.insert`, `Locale`/`Locale$Builder`, non-scheduled `Executors`, and `Atomic*FieldUpdater`), the RTA `invokespecial` `ACC_SUPER` pruning fix (`bed1c66`), and the Chrome 147 0-hook builtins batch (`a3346ef`: `FileOutputStream.getChannel`, `Security.{get,set}Property`, `String.chars`, `Field.setBoolean`, `DecimalFormatSymbols`, `SecureRandom`, `KeyPair`/`KeyPairGenerator`, and `Executor.execute`) landed; `FutureTask`, `File.listFiles(FilenameFilter)`, and remaining on-demand part 4 items are pending.
 
 **Goal:** Add targeted Android `libcore` builtin APIs and a customizable native-library loader hook in `libmcj_rt.a` so Chromium APKs (`ContentShell.apk`, `ChromePublic.apk`) + pure-Java Android framework shims compile and run cleanly, including when a host runtime intercepts `.so` loading via a custom ELF/Bionic loader.
 
