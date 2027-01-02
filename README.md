@@ -62,6 +62,7 @@ Now any tool/script/Makefile calling `javac` uses native `mcj` transparently:
 ./build/mcj test /path/to/memories                                            # full suite (245/245 in 17.6s!)
 ./build/mcj test /path/to/memories --filter ModelContractTest                 # filtered test run (340 ms)
 ./build/mcj test /path/to/memories --filter ReadmeScreenshotTest -Dmemories.recordScreenshots=true
+# Or accelerate any stock JUnit 4 / Robolectric CLI runner via mcj-nos + runner/mcj-nos-junit-wrapper.jar (see USAGE.md)
 
 # Fast native static Android lint checks
 ./build/mcj lint /path/to/memories

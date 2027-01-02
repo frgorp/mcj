@@ -105,6 +105,64 @@ mcj repack base.apk -o out.apk \
   --abi arm64-v8a --version-code 42 --version-name 2.0.42 --no-java-fallback
 ```
 
+### Drop-In JUnit 4 & Robolectric Acceleration (`mcj-nos` + `McjNosJunitWrapper`)
+
+Stock JUnit 4 and Robolectric CLI runners (such as `org.junit.runner.JUnitCore`, `McjJUnitRunner`, or repo-specific Robolectric harnesses) parse flags once, execute, and exit. `runner/mcj-nos-junit-wrapper.jar` (`McjNosJunitWrapper`, zero compile-time dependencies, rebuildable with `make nos-junit-wrapper`) adds a cooperative `--wait-stdin` checkpoint/restore boundary so you warm the JVM + Robolectric `Sandbox` + `android-all-instrumented` once and restore across repeated test edits.
+
+**1. Build `mcj-nos` (Linux `x86_64`) and checkpoint the immutable framework/dependency classpath:**
+```bash
+cmake --build build --target mcj-nos
+
+# Keep mutable test/app compile output dirs OUT of the checkpoint classpath so
+# edits never invalidate the image; pass them via --overlay on restore.
+# Use --forbid-prefix to fail fast if warmup leaves a mutable path open.
+env -i PATH=/usr/bin:/bin HOME="$PWD" ./build/mcj-nos checkpoint "$PWD/nos-junit.img" \
+  --wait-stdin "$PWD/nos-junit.ready" \
+  --key-file "$PWD/deps.key" \
+  --forbid-prefix "$PWD/build/test-classes" \
+  --timeout-ms 120000 -- \
+  "$JAVA_HOME/bin/java" -Xmx1g \
+  -XX:+UseParallelGC -XX:ParallelGCThreads=2 -XX:CICompilerCount=2 \
+  -XX:-UsePerfData -XX:+DisableAttachMechanism \
+  -cp "runner/mcj-nos-junit-wrapper.jar:$FRAMEWORK_AND_DEPS_CP" \
+  McjNosJunitWrapper \
+  --ready-file "$PWD/nos-junit.ready" \
+  --ready-marker MCJ_NOS_READY \
+  --preload-class org.junit.runner.JUnitCore \
+  --warmup-junit com.example.EmptyRobolectricWarmupTest
+```
+- Use `--warmup-junit <fqcn>` (reflective `JUnitCore.runClasses`, avoids `System.exit`) or `--warmup-main <MainClass>` + `--warmup-arg <arg>` (for warmup mains that return normally) to warm Robolectric `Sandbox` + `android-all-instrumented` + instrumentation before checkpoint.
+- Use `--preload-class <fqcn>` (loads without static `<clinit>`) or `--init-class <fqcn>` (loads + runs `<clinit>`) to pre-load additional immutable framework classes. Pass `--no-gc` to skip pre-checkpoint `System.gc()` compaction.
+
+**2. Edit-compile-restore loop with `--overlay` (single-line, newline-delimited, or `@argfile`):**
+```bash
+# Recompile only your edited test/app classes into build/test-classes/, then restore:
+printf '%s\n' \
+  --main org.junit.runner.JUnitCore \
+  --overlay "$PWD/build/test-classes" \
+  --prop robolectric.offline=true \
+  -- \
+  com.example.MyRobolectricTest \
+  | ./build/mcj-nos restore "$PWD/nos-junit.img" --key-file "$PWD/deps.key" --inherit-cwd
+
+# Or pass a long classpath / args with spaces via an @argfile:
+cat > /tmp/junit.req <<EOF
+--main org.example.CustomRobolectricMain
+--overlay "$PWD/build/app-classes"
+--overlay "$PWD/build/test-classes"
+--prop custom.flag=true
+--
+--filter "MyRobolectricTest#testSomething"
+EOF
+printf '@%s\n' /tmp/junit.req \
+  | ./build/mcj-nos restore "$PWD/nos-junit.img" --key-file "$PWD/deps.key" --inherit-cwd
+```
+
+**ClassLoader identity & `TCCL` vs. 1-arg `Class.forName(name)`:**
+- `--overlay <dir-or-jar>` (repeatable) builds an overlay-first `URLClassLoader` (`OverlayClassLoader`) that loads `.class` files and resources physically present in `--overlay` **child-first** (shadowing older versions even if they were on the checkpoint classpath) while delegating JDK and shared test-framework packages (`java.*`, `javax.*`, `jdk.*`, `sun.*`, `com.sun.*`, `org.junit.*`, `junit.*`, `org.hamcrest.*`, `org.robolectric.*`, `android.*`, `androidx.test.*`) **parent-first** so warmed `@Test`/`@RunWith` annotations and Robolectric `Sandbox` identities never split with `ClassCastException`. Customize per restore with repeatable `--parent-first-prefix <pfx>` and `--child-first-prefix <pfx>`.
+- `McjNosJunitWrapper` sets `Thread.currentThread().setContextClassLoader(overlayLoader)`. Runners that load test classes via `TCCL` (such as `JUnitCore` and `McjJUnitRunner`) pick up `--overlay` classes automatically.
+- If a stock runner on the base classpath resolves test classes using 1-arg `Class.forName(name)` (which uses the caller's defining `ClassLoader`, not `TCCL`), pass `--reload-main` on the restore request so `McjNosJunitWrapper` defines `<TargetMainClass>` (and `<TargetMainClass>$*`) in `OverlayClassLoader` while keeping framework packages parent-first. Keep mutable test/app modules out of the base checkpoint `-cp` (and pass the full edited module dir/JAR in `--overlay`) to avoid split-package access errors and stale-file exit `42` invalidations.
+
 ---
 
 ## 4. Accurate CLI Flags & Defaults

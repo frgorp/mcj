@@ -1,8 +1,10 @@
-.PHONY: all build test jdk tarball install clean
+.PHONY: all build test jdk tarball install nos-junit-wrapper clean
 
 PREFIX ?= $(HOME)/.local
 JDK_DIR ?= $(CURDIR)/dist/mcj-jdk
 TAR_FILE ?= $(CURDIR)/dist/mcj-jdk-linux-$(shell uname -m).tar.gz
+JAVAC ?= $(if $(JAVA_HOME),$(JAVA_HOME)/bin/javac,javac)
+JAR ?= $(if $(JAVA_HOME),$(JAVA_HOME)/bin/jar,jar)
 
 all: build
 
@@ -28,6 +30,13 @@ install: jdk
 	@echo "Installed mcj     -> $(PREFIX)/bin/mcj"
 	@echo "Activate drop-in JDK with:"
 	@echo "  source $(PREFIX)/share/mcj-jdk/env.sh"
+
+nos-junit-wrapper: runner/mcj-nos-junit-wrapper.jar
+
+runner/mcj-nos-junit-wrapper.jar: runner/McjNosJunitWrapper.java
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+		"$(JAVAC)" --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$$tmp" runner/McjNosJunitWrapper.java && \
+		"$(JAR)" cfe $@ McjNosJunitWrapper -C "$$tmp" .
 
 clean:
 	rm -rf build dist
