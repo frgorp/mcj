@@ -102,31 +102,8 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 - `realart build HelloRealArt.apk -o /tmp/win_smoke/HelloRealArt.exe --target windows-x86_64` **PASSED** (`PE32+ x86-64`, `17,644,911` B, OS-only DLLs: `ADVAPI32`, `CRYPT32`, `KERNEL32`, `msvcrt`, `USER32`, `WS2_32`, valid trailing APK ZIP overlay).
 - `ContentShell.exe` compiled 100% of `43,023` classes to COFF with zero undefined symbols; sole link error: `x86_64-w64-mingw32-ld.bfd: error: export ordinal too large: 151916` (PE32+ export table hard cap is `65,535`, triggered by `-Wl,--export-all-symbols`).
 - Suggested fix: omit `--export-all-symbols` for Windows executables or emit a selective `.def` / `__declspec(dllexport)` exporting only `Java_*` / `JNI_*` / `mcj_*`.
-- **Regression test (`135bdee`):** `tests/aot_windows/test_win64_cross.sh` landed and passed bare (`12/12` PE32+ binaries; SEH, IR, Win64 JNI narrow ABI, static `zlib`, OS-only DLL imports, and trailing ZIP overlay verified); both the PE32+ `65,535` export-ordinal cap (fix in flight) and external Wine/Windows runtime execution remain open to close FR-54.
-
----
-
-## FR-56 (P1): Host Framework Linking & APK Reflection / Dynamic-Loader Ergonomics (`--link-arg`, `--native-lib`, `--keep-annotated`, Soft `defineClass`)
-
-**Current status:** Parts 1 (`--native-lib`, `--link-arg`, weak `mcj_host_post_init`, `--no-main`) and 3 (`--allow-unsupported-define-class`) landed (`9923d9f`); Part 2 (`--keep-annotated`) remains open.
-
-**Goal:** Allow native host frameworks (e.g., `realart`'s `librealart_win32.a` + Win32/ANGLE/EGL system libraries) to link directly into `mcj aot` binaries, keep JNI/manifest entrypoints alive under tree-shaking, and tolerate guarded `defineClass`/`DexClassLoader` references found in real Android APKs.
-
-**Implementation scope:**
-1. **Native host linking (`src/main.cpp`, `src/native/aot_types.h`, `src/native/aot_compiler.cpp:1315-1355`):**
-   - Add repeatable `--native-lib <path>` (static archives `.a`/`.lib`, object files `.o`/`.obj`, or shared libraries `.so`/`.dll`) and repeatable `--link-arg <flag>` (forwarded to the final link command, e.g., `--link-arg=-luser32 --link-arg=-lgdi32 --link-arg=-lopengl32`).
-   - Preserve statically linked `Java_*` / `JNI_OnLoad` symbols from `--native-lib` inputs and ensure `mcjc_jni_resolve` discovers them without `dlopen`/`LoadLibrary` (`-rdynamic` + `RTLD_DEFAULT` on Linux; `-Wl,--export-all-symbols` + `GetModuleHandleA(nullptr)` on Windows), working identically across `--target host` and `--target windows-x86_64`.
-   - Provide a clean post-init native host hook (e.g., a weak `extern "C" void mcj_host_post_init(int argc, char** argv)` called right after `mcj_program_init()` in `src/native/aot_llvm_meta.cpp:1975`, or `--no-main` emitting `mcj_aot_main(int argc, char** argv)` so the host owns `main()`/`WinMain()`) allowing the host runtime to open a self-exe trailing ZIP overlay, install the FR-57 `System.loadLibrary` hook, and call `RegisterNatives` before Java `main` runs.
-2. **Annotation-driven RTA roots (`--keep-annotated <desc|name>`, repeatable, in `src/native/aot_loader.cpp` / `aot_dispatch.cpp`):**
-   - Retain classes, methods, and fields annotated with matching runtime-visible or runtime-invisible annotations (e.g., `--keep-annotated=org/jni_zero/CalledByNative`, `--keep-annotated=org/chromium/base/annotations/CalledByNative`) and seed annotated methods/constructors as RTA roots + JNI/reflection-callable metadata, avoiding `--all-classes` bloat while preserving native callbacks and manifest-declared components.
-3. **Soft dynamic-classloader fallback (`--allow-unsupported-define-class`, in `src/native/aot_dispatch.cpp:2770-2860` & `aot_llvm_bc.cpp`):**
-   - Currently `check_forbidden_apis` (`aot_dispatch.cpp:2773-2860`) hard-aborts closed-world AOT builds whenever any reachable bytecode calls `ClassLoader.defineClass`, `MethodHandles.Lookup.defineClass`/`defineHiddenClass`, or `Unsafe.defineClass` (or APK fallback paths referencing `DexClassLoader`/`InMemoryDexClassLoader`).
-   - Add opt-in `--allow-unsupported-define-class`: keep fail-closed as the default, but when enabled, emit a compile-time warning listing the sites and lower those calls to throw `java.lang.UnsupportedOperationException` at runtime if executed.
-
-**Acceptance criteria:**
-- An AOT binary linked with `--native-lib` and `--link-arg` invokes statically linked C++ `Java_*` JNI functions (and `RegisterNatives`) without external `dlopen`/`LoadLibrary`, on both Linux and Windows targets.
-- Under default `--shake-methods`, an uncalled Java method annotated with `@CalledByNative` is retained when `--keep-annotated` is specified and invocable from native JNI via `GetMethodID`/`Call*Method`.
-- A fixture with a guarded `ClassLoader.defineClass` / `Lookup.defineClass` branch fails by default, compiles with a warning under `--allow-unsupported-define-class`, succeeds when the branch is skipped, and throws `UnsupportedOperationException` when executed.
+- **Regression test (`135bdee`):** `tests/aot_windows/test_win64_cross.sh` landed and passed bare (`12/12` PE32+ binaries; SEH, IR, Win64 JNI narrow ABI, static `zlib`, OS-only DLL imports, and trailing ZIP overlay verified).
+- **Export-ordinal cap fixed (`a08fb80`):** replaced `-Wl,--export-all-symbols` on `windows-x86_64` with selective `.def` exports (`mcj_aot_main` for `--shared`/`--no-main`, `mcj_jni_set_library_hooks` when JNI is active with `--shared` or `--native-lib`, and defined `Java_*` / `JNI_On{Load,Unload}*` symbols from non-shared `--native-lib` inputs, with a `65,535` export-count guard). Only external Wine/Windows runtime execution remains to close FR-54.
 
 ---
 
