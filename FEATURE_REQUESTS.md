@@ -58,3 +58,126 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 **Acceptance criteria:**
 - `286/286` targets (plus the 1,804-file Error Prone + NullAway target) pass cleanly on `javac_ep_worker_stw` without `Duration.of` or `CLDR` errors.
 - A single default arena configuration avoids both the `+47%` multi-worker clean CPU regression on small targets and GC thrashing on giant Error Prone targets.
+
+---
+
+## FR-54 (P0): Windows x86_64 (`--target windows-x86_64`) Cross-Compilation via MinGW-w64 SEH
+
+**Goal:** Enable Linux-to-Windows PE32+ `.exe` (and `.dll` with `--shared`) cross-compilation in `mcj aot` using Clang/LLVM + MinGW-w64 SEH (`x86_64-w64-windows-gnu`), enabling native Windows executables from Java/Android bytecode (specifically `realart` / Chromium APK bringup).
+
+**Implementation scope:**
+1. **Cross-toolchain & target driver (`src/native/aot_compiler.cpp`, `src/native/aot_types.h`, `src/main.cpp`):**
+   - Add `--target windows-x86_64` (triple `x86_64-w64-windows-gnu`) and `--subsystem console|windows` (default `console`, passing `-Wl,--subsystem,console|windows`).
+   - Auto-discover the MinGW-w64 sysroot (`$MCJ_MINGW_SYSROOT`, `~/.local/cross/usr`, or system `/usr/x86_64-w64-mingw32`) and invoke Clang (`--target=x86_64-w64-windows-gnu --sysroot=<sysroot>`). Confirmed on this host with Clang 19 + `~/.local/cross/usr` (GCC 15-posix MinGW sysroot) that both `mcj_rt_layout_probe.cpp` (`-S -emit-llvm`) and `mcj`'s LLVM IR compile cleanly to COFF `.obj` without executing a Windows binary.
+   - Cross-build & cache static `libz.a` on demand when absent from the MinGW sysroot; extend `ensure_openssl_static_lib` (`src/native/aot_compiler.cpp:205`) with `./Configure mingw64` when crypto APIs are used (remaining optional via `-DMCJ_HAS_OPENSSL=0`).
+   - Produce **self-contained standalone PE32+ `.exe` binaries** (zero sidecar MinGW DLLs): link MinGW runtimes statically (`-static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic`, all static `.a` archives are present in `~/.local/cross/usr`), replace POSIX link flags (`-ldl -rdynamic` at `src/native/aot_compiler.cpp:1318`, `-lpthread`) with Win32 equivalents (`-lpsapi`, `-Wl,--export-all-symbols` when JNI is present), and ensure runtime startup remains compatible with a trailing ZIP/APK overlay appended to the `.exe`.
+2. **LLVM IR codegen adjustments (`src/native/aot_llvm.h`, `src/native/aot_llvm_bc.cpp`, `src/native/aot_llvm_meta.cpp`):**
+   - Add `LlvmTuEmitter::is_windows()` (`src/native/aot_llvm.h:150`).
+   - **MinGW SEH personality (1-symbol swap):** Emit `@__gxx_personality_seh0` instead of `@__gxx_personality_v0` (`src/native/aot_llvm_bc.cpp:3606-3607`, `src/native/aot_llvm_meta.cpp:1958,1972,2007`); retain Itanium `landingpad`, `_ZTIP6McjObj`, and `__cxa_begin_catch`/`__cxa_end_catch` (verified on Clang 19).
+   - **Win64 JNI ABI fix:** `jni_type()` at `src/native/aot_llvm_bc.cpp:2548-2555` (used at `2606-2610`) attaches `signext`/`zeroext` to `i8`/`i16` whenever `em.is_x86_64()`. Win64 ABI does **not** sign/zero-extend sub-32-bit integer params/returns in registers — gate with `em.is_x86_64() && !em.is_windows()`.
+3. **Win32 memory & STW GC port (`src/native/runtime/mcj_rt_core.cpp`):**
+   - Port `mmap`/`munmap`/`madvise`/`mincore` (`494,504,509,663,873,1017-1020,1085-1110,2074,2140,2258,2941,3364-3380,3625`; `mcj_rt_io.cpp:1860`) to `VirtualAlloc`/`VirtualFree` (`MEM_DECOMMIT`/`MEM_RESET` for `MADV_DONTNEED`) and `posix_memalign` (`350,370`) to `_aligned_malloc`/`_aligned_free`.
+   - **Fix `VirtualAlloc` partial-unmap constraint:** `gc_map_arena_locked` (`mcj_rt_core.cpp:1082-1110`) trims 2 MiB alignment head/tail with partial `::munmap()`. Windows `VirtualFree(..., 0, MEM_RELEASE)` forbids partial unmapping — store `raw_base` separately from aligned `base` (or use `VirtualAlloc2` with `MEM_ADDRESS_REQUIREMENTS`).
+   - **STW GC suspend/resume** (Phase 1: `--gc=none` bringup; Phase 2: `--gc=stw`): replace `pthread_t`/`pthread_kill(SIGXCPU)`/`setjmp`/`sem_wait` (`467-470,691,883-965,2349-2445,2820-2822,3254-3267`) with Win32 thread `HANDLE` (`DuplicateHandle`), `SuspendThread`, `GetThreadContext(CONTEXT_INTEGER)` (directly captures `RAX..R15, RSP`), and `ResumeThread`, reusing the existing `defer_depth` abort-and-retry loop (`2322-2445`) so threads holding CRT/GC locks resume and retry.
+   - Replace `pthread_getattr_np`/`pthread_attr_getstack` (`952-965,4313-4337`) with `GetCurrentThreadStackLimits(&low, &high)`; verify `_Unwind_Backtrace`/`_Unwind_GetRegionStart` (`4287-4351`) on MinGW SEH (or `RtlCaptureStackBackTrace`/`RtlLookupFunctionEntry`). Note that futex paths, parallel mark workers, and `mallopt`/`malloc_trim` are already `#if __linux__`/`__GLIBC__` guarded; port `nanosleep` (`2443`) → `std::this_thread::sleep_for`, `environ` (`56,7031`) → `_environ`, `getcwd` (`6978`) → `_getcwd`, and Windows system properties (`6923-6937`).
+4. **Win32 JNI loader (`src/native/runtime/mcj_rt_jni.cpp:675-745`):**
+   - Replace `dlopen`/`dlsym`/`dlclose`/`dlerror` with `LoadLibraryA`/`GetProcAddress`/`FreeLibrary`/`GetLastError`, `RTLD_DEFAULT` (`681`) with `GetModuleHandleA(nullptr)` + `EnumProcessModules`, and `lib<name>.so` + `:` + `readlink("/proc/self/exe")` (`696-718`) with `<name>.dll` + `;` + `GetModuleFileNameA` + drive-letter/UNC absolute path handling (`715`).
+5. **Win32 File / I/O / Zip / Time portability (`src/native/runtime/mcj_rt_io.cpp`, `mcj_rt_math_zip.cpp`, `mcj_rt_security.cpp`, `mcj_rt_util.cpp`, `mcj_rt_jdk_stubs.cpp`, `mcj_rt_builtins.def`):**
+   - Add `_O_BINARY` to all `open()` calls (`mcj_rt_io.cpp:3297,3787,5017,5683`; `mcj_rt_math_zip.cpp:2623`) and drop `O_CLOEXEC`/`O_NONBLOCK`.
+   - Replace `pread` (`mcj_rt_io.cpp:3467,3732,5705`; `mcj_rt_math_zip.cpp:2457`) with `ReadFile` + `OVERLAPPED`; replace `stat`/`fstat`/`ftruncate` (`3350,3496`) with `_stat64`/`_fstat64`/`_chsize_s`; fix LLP64 `std::ftell`/`std::fseek` (`mcj_rt_io.cpp:116-126`) to `_ftelli64`/`_fseeki64` (prevents 32-bit `long` truncation on >2 GiB files).
+   - Never pass `X_OK` to MSVCRT `access()` (`mcj_rt_io.cpp:1746`, aborts on Windows); port `ZipFile` `mmap` (`mcj_rt_math_zip.cpp:2474,2635`) to `CreateFileMappingA`/`MapViewOfFile`; port `mkstemps`/`mkdtemp` (`mcj_rt_io.cpp:1757,2581`), `symlink`/`lstat` (`5863,5997`), `localtime_r` (`mcj_rt_util.cpp:15098`, `mcj_rt_math_zip.cpp:2434`) → `localtime_s`, `timegm` (`mcj_rt_security.cpp:459`) → `_mkgmtime`, `clock_gettime` (`mcj_rt_jdk_stubs.cpp:810`) → `std::chrono`.
+   - Un-hardcode `File.separatorChar` / `File.pathSeparatorChar` (`mcj_rt_builtins.def:400,402`) from compile-time `47`/`58` to runtime helpers (`\\` / `;` on Windows).
+
+**Acceptance criteria:**
+- `mcj aot --target windows-x86_64` cross-compiles `CoreTest`, `OopAndLambdaTest`, and a JNI DLL smoke test (covering `jbyte`/`jshort`/`jchar`/`jboolean` returns, exceptions, file/zip I/O, and multi-threaded GC) into valid PE32+ `.exe` binaries under both `--gc=none` and `--gc=stw`, and both `--subsystem console` and `--subsystem windows`.
+- PE import table inspection (`llvm-objdump -p`) confirms the produced `.exe` imports only standard Windows OS DLLs (zero dependencies on `libstdc++-6.dll`, `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`, or `zlib`/`openssl` DLLs), and remains runnable when trailing data (e.g., an appended ZIP/APK overlay) is concatenated onto the `.exe`.
+- Generated `.exe` binaries execute cleanly under Wine/Windows with output and exit codes matching `--target host`, with zero regressions on Linux `--target host` and `--target android-arm64`.
+
+---
+
+## FR-55 (P0): Direct `.dex` / `.apk` Input Support in `mcj aot` (`dex_reader` + Typed DEX→`ParsedClass` Lowering)
+
+**Goal:** Accept `.dex` files and `.apk` archives (including multi-DEX `classes*.dex`) directly as inputs to `mcj aot`, eliminating external JVM-based `dex2jar` while reusing 100% of `mcj`'s existing AOT verifier, dispatch analyses, LLVM IR emitter, and `libmcj_rt.a` runtime.
+
+**Implementation scope:**
+1. **Native C++20 DEX v035–v041 binary reader (`src/dex/dex_reader.{h,cpp}`):**
+   - Parse DEX header (magic `dex\n035\0`–`dex\n041\0`, endianness, checksums), `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, `class_defs`, `class_data_item`, `code_item` (`insns`, `tries`, `encoded_catch_handler_list`), `static_values_off` (`encoded_array_item`), `call_site_ids`/`method_handles` (DEX v038+), `annotations_directory_item` (class/field/method/parameter annotations), and `debug_info_item` (`LineNumberTable` and `SourceFile`).
+2. **Dalvik register type inference & lowering to `mcj::ParsedClass` (inverse of `src/dex/class_to_dex.cpp`):**
+   - Implement forward dataflow type inference over untyped Dalvik virtual registers (resolving `const/4 0` ambiguity across `int`/`float`/`null`, untyped `move`/`aget`/`aput`/`if-eq`/`if-eqz`, 64-bit register pairs, and catch-block exception types).
+   - Lower Dalvik instructions to typed JVM bytecode + constant pool entries inside `mcj::ParsedClass` (LLVM SROA/mem2reg removes trivial stack traffic):
+     - Full standard opcode set, including `fill-array-data` / `fill-array-data-payload`, `packed-switch`, `sparse-switch`, `new-array`, `filled-new-array`, `check-cast`, `instance-of`, `monitor-enter`/`exit`, and `throw`.
+     - Map DEX v038+ `invoke-custom` / `invoke-custom/range` 1:1 to JVM `0xBA` `invokedynamic` + `BootstrapMethods` (`src/native/aot_indy.cpp`).
+     - Preserve class/field/method/parameter annotations (for reflection and FR-56 `--keep-annotated`) and `debug_info_item` line numbers for stack traces.
+3. **Multi-DEX & APK loading in `src/native/aot_loader.cpp`:**
+   - Recognize `.dex` inputs and `.apk` archives (extracting all `classes.dex`, `classes2.dex`, ... in order) alongside `.jar`/`.class` inputs with standard first-wins deduplication so framework shim JARs can be compiled together with an APK.
+   - Embed non-DEX APK payloads (`AndroidManifest.xml`, `resources.arsc`, `assets/**`, `res/**`) into `AotProgram::resources` unless `--no-resources` is set (so single-file packagers like `realart` that append the APK as a trailing ZIP overlay onto the output `.exe`/ELF can skip `.rodata` duplication with `--no-resources`).
+
+**Acceptance criteria:**
+- `mcj aot` compiles single-DEX, multi-DEX, and APK inputs (including `memories` and Chromium `ContentShell.apk` DEX classes) with zero external `dex2jar`, passing `verify_aot_program` (JVMS §4.10 Pass 3).
+- Round-trip fixtures compiled via `mcj dex` / `d8` (covering lambdas via `invoke-custom`, `packed`/`sparse-switch`, `fill-array-data`, annotations, exceptions, and stack-trace line numbers) produce identical output under `mcj aot <fixture.dex>` vs. JVM and `mcj aot <fixture.jar>`.
+
+---
+
+## FR-56 (P1): Host Framework Linking & APK Reflection / Dynamic-Loader Ergonomics (`--link-arg`, `--native-lib`, `--keep-annotated`, Soft `defineClass`)
+
+**Goal:** Allow native host frameworks (e.g., `realart`'s `librealart_win32.a` + Win32/ANGLE/EGL system libraries) to link directly into `mcj aot` binaries, keep JNI/manifest entrypoints alive under tree-shaking, and tolerate guarded `defineClass`/`DexClassLoader` references found in real Android APKs.
+
+**Implementation scope:**
+1. **Native host linking (`src/main.cpp`, `src/native/aot_types.h`, `src/native/aot_compiler.cpp:1315-1355`):**
+   - Add repeatable `--native-lib <path>` (static archives `.a`/`.lib`, object files `.o`/`.obj`, or shared libraries `.so`/`.dll`) and repeatable `--link-arg <flag>` (forwarded to the final link command, e.g., `--link-arg=-luser32 --link-arg=-lgdi32 --link-arg=-lopengl32`).
+   - Preserve statically linked `Java_*` / `JNI_OnLoad` symbols from `--native-lib` inputs and ensure `mcjc_jni_resolve` discovers them without `dlopen`/`LoadLibrary` (`-rdynamic` + `RTLD_DEFAULT` on Linux; `-Wl,--export-all-symbols` + `GetModuleHandleA(nullptr)` on Windows), working identically across `--target host` and `--target windows-x86_64`.
+   - Provide a clean post-init native host hook (e.g., a weak `extern "C" void mcj_host_post_init(int argc, char** argv)` called right after `mcj_program_init()` in `src/native/aot_llvm_meta.cpp:1975`, or `--no-main` emitting `mcj_aot_main(int argc, char** argv)` so the host owns `main()`/`WinMain()`) allowing the host runtime to open a self-exe trailing ZIP overlay, install the FR-57 `System.loadLibrary` hook, and call `RegisterNatives` before Java `main` runs.
+2. **Annotation-driven RTA roots (`--keep-annotated <desc|name>`, repeatable, in `src/native/aot_loader.cpp` / `aot_dispatch.cpp`):**
+   - Retain classes, methods, and fields annotated with matching runtime-visible or runtime-invisible annotations (e.g., `--keep-annotated=org/jni_zero/CalledByNative`, `--keep-annotated=org/chromium/base/annotations/CalledByNative`) and seed annotated methods/constructors as RTA roots + JNI/reflection-callable metadata, avoiding `--all-classes` bloat while preserving native callbacks and manifest-declared components.
+3. **Soft dynamic-classloader fallback (`--allow-unsupported-define-class`, in `src/native/aot_dispatch.cpp:2770-2860` & `aot_llvm_bc.cpp`):**
+   - Currently `check_forbidden_apis` (`aot_dispatch.cpp:2773-2860`) hard-aborts closed-world AOT builds whenever any reachable bytecode calls `ClassLoader.defineClass`, `MethodHandles.Lookup.defineClass`/`defineHiddenClass`, or `Unsafe.defineClass` (or APK fallback paths referencing `DexClassLoader`/`InMemoryDexClassLoader`).
+   - Add opt-in `--allow-unsupported-define-class`: keep fail-closed as the default, but when enabled, emit a compile-time warning listing the sites and lower those calls to throw `java.lang.UnsupportedOperationException` at runtime if executed.
+
+**Acceptance criteria:**
+- An AOT binary linked with `--native-lib` and `--link-arg` invokes statically linked C++ `Java_*` JNI functions (and `RegisterNatives`) without external `dlopen`/`LoadLibrary`, on both Linux and Windows targets.
+- Under default `--shake-methods`, an uncalled Java method annotated with `@CalledByNative` is retained when `--keep-annotated` is specified and invocable from native JNI via `GetMethodID`/`Call*Method`.
+- A fixture with a guarded `ClassLoader.defineClass` / `Lookup.defineClass` branch fails by default, compiles with a warning under `--allow-unsupported-define-class`, succeeds when the branch is skipped, and throws `UnsupportedOperationException` when executed.
+
+---
+
+## FR-57 (P2): Android `libcore` Compatibility Additions & Native Library Load Hook in `libmcj_rt.a`
+
+**Goal:** Add targeted Android `libcore` builtin APIs and a customizable native-library loader hook in `libmcj_rt.a` so Chromium APKs (`ContentShell.apk`, `ChromePublic.apk`) + pure-Java Android framework shims compile and run cleanly, including when a host runtime intercepts `.so` loading via a custom ELF/Bionic loader.
+
+**Implementation scope:**
+1. **`java.nio.Buffer.address` & direct-buffer interop (`src/native/runtime/mcj_rt_io.cpp:426-445,1920-1935`, `mcj_rt_builtins.def`):**
+   - Expose Android/libcore `java.nio.Buffer.address` (`long` field/accessor returning `reinterpret_cast<int64_t>(mcjc_direct_buffer_address(this))` for direct buffers, `0` otherwise) consistently across `ByteBuffer.allocateDirect`, `NewDirectByteBuffer`, `GetDirectBufferAddress`, and typed buffer views (`IntBuffer`, `LongBuffer`, `FloatBuffer`, etc.).
+2. **`java.io.FileDescriptor` (`getInt$` / `setInt$` / `valid` / `sync`, `src/native/runtime/mcj_rt_io.cpp`, `mcj_rt_builtins.def`):**
+   - Register builtin `java/io/FileDescriptor` (currently absent from `mcj_rt_builtins.def`) with `in`/`out`/`err`, `valid()Z`, `sync()V`, Android `libcore` `getInt$()I` and `setInt$(I)V`, and `getFD()` interop on `FileInputStream`, `FileOutputStream`, and `RandomAccessFile` (required by Chromium `ParcelFileDescriptor` and IPC/shared-memory shims).
+3. **Customizable `System.loadLibrary` / `System.load` & JNI symbol hook (`src/native/runtime/mcj_rt_jni.h`, `src/native/runtime/mcj_rt_jni.cpp:675-745`):**
+   - Expose a C ABI registration hook in `libmcj_rt.a` (e.g., `mcj_jni_set_library_hooks(load_fn, resolve_fn)` invoked by `mcjc_jni_load_library`, `mcjc_jni_load`, and `mcjc_jni_resolve` prior to OS `dlopen`/`LoadLibraryA`, with a return convention indicating handled vs. fallback-to-OS).
+   - Enables host runtimes (such as `realart`'s ELF/Bionic `.so` loader) to intercept `System.loadLibrary("chrome")` / `System.load(...)`, run `JNI_OnLoad`, and resolve `Java_*` symbols from custom-loaded libraries.
+4. **On-demand `libcore` / JDK extras surfaced by Chromium 147 `ContentShell.apk` (AOT compilation audit):**
+   - Without `--jdk-home` (6,323-class core build): 48 missing `java.*` methods, notably `FutureTask.<init>`, `ThreadPoolExecutor.<init>(..., ThreadFactory)`, `Executors.*(ThreadFactory)`, `Atomic*FieldUpdater`, `StringBuilder.insert`, `FileDescriptor` (`initIDs`/`getHandle`/`getAppend`/`close0`/`getInt$`/`setInt$`), `Number.*Value`, `Checksum.*`, and `Locale.*`.
+   - With `--jdk-home` (7,147-class `content.browser.**` + `J.N` build): 40 reachable JDK native methods across 13 classes from 3 callers (`ProcessBuilder`/`ProcessImpl`, `java.net.Socket`/`AbstractPlainSocketImpl`/`PlainSocketImpl`/`sun.nio.ch.*`, `java.net.NetworkInterface`).
+
+**Acceptance criteria:**
+- Runtime tests in `tests/runtime/` verify:
+  - `Buffer.address` matches `JNIEnv::GetDirectBufferAddress` for both `ByteBuffer.allocateDirect` and `NewDirectByteBuffer`.
+  - `FileDescriptor.getInt$` / `setInt$` round-trip cleanly and interoperate with `FileInputStream` / `FileOutputStream`.
+  - A registered custom `System.loadLibrary` + symbol hook intercepts library loads and JNI symbol resolution without invoking OS `dlopen` / `LoadLibraryA`.
+- Zero missing `java.*` builtin method/field errors when AOT-compiling `ContentShell.apk` + `realart` Android framework shims.
+
+---
+
+## FR-58 (P0): Fix `ThreadPoolExecutor` Subclass Struct Layout & Missing Overloads (Blocks Chromium `PostTask`)
+
+**Problem (discovered booting Chromium 147 `ContentShell.apk`):**
+- `src/native/runtime/mcj_rt_builtins.def:3437` registers `java/util/concurrent/ThreadPoolExecutor` with C++ struct `"McjObj"` instead of `"McjExecutorObj"`.
+- As a result, Java subclasses such as `org.chromium.base.task.ChromeThreadPoolExecutor` allocate only `sizeof(McjObj)` bytes instead of `sizeof(McjExecutorObj)`, leaving the trailing `std::mutex` and executor fields out-of-bounds/uninitialized and causing an immediate deadlock in `enqueue_task` (`std::mutex::lock()`).
+- In addition, `ThreadPoolExecutor` is missing overloads required by Chromium's `PostTask` / `ChromeThreadPoolExecutor` (and standard Android/JDK callers):
+  - `ThreadPoolExecutor.<init>(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/ThreadFactory;)V` (6-arg ctor)
+  - `ThreadPoolExecutor.<init>(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/ThreadFactory;Ljava/util/concurrent/RejectedExecutionHandler;)V` (7-arg ctor)
+  - `allowCoreThreadTimeOut(Z)V`
+  - `getQueue()Ljava/util/concurrent/BlockingQueue;`
+  - `setRejectedExecutionHandler(Ljava/util/concurrent/RejectedExecutionHandler;)V`
+
+**Acceptance criteria:**
+- Change `MCJ_BUILTIN_CLASS("java/util/concurrent/ThreadPoolExecutor", ...)` in `mcj_rt_builtins.def:3437` to use `"McjExecutorObj"` (matching `mcj_new_ThreadPoolExecutor` allocation size and field layout).
+- Implement the 6-arg/7-arg constructors, `allowCoreThreadTimeOut(Z)`, `getQueue()`, and `setRejectedExecutionHandler(...)`.
+- Add a runtime test defining a Java subclass `class MyPool extends ThreadPoolExecutor` with a custom `ThreadFactory`, executing submitted tasks without deadlock/memory corruption, and calling `allowCoreThreadTimeOut(true)`, `getQueue()`, and `setRejectedExecutionHandler(...)`.
