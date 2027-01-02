@@ -121,7 +121,7 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 
 ---
 
-## FR-62 (P1): Bundled/mmapped Classpath Super-Index & Persistent `ClasspathIndex` Mode
+## FR-64 (P1): Bundled/mmapped Classpath Super-Index & Persistent `ClasspathIndex` Mode
 
 **Context (live Chromium 147 Java compile probe via `@argfile`, `--no-android --no-java-fallback --stats`):**
 Both production and test classes compiled cleanly on the first try (`rc=0`, zero errors) against full 918–1,080 JAR classpaths (`58k–125k` classes):
@@ -139,7 +139,7 @@ Both production and test classes compiled cleanly on the first try (`rc=0`, zero
 
 ---
 
-## FR-63 (P1): Cooperative `mcj-nos` Checkpoint/Restore Wrapper for JUnit 4 + Robolectric Runners
+## FR-65 (P1): Cooperative `mcj-nos` Checkpoint/Restore Wrapper for JUnit 4 + Robolectric Runners
 
 **Problem:** Stock JUnit 4 / Robolectric CLI runners (such as Chromium's `org.chromium.testing.local.JunitTestMain`) parse arguments once, run the test suite, and exit immediately with no `--wait-stdin` ready-marker loop. As a result, `mcj-nos checkpoint --wait-stdin` cannot warm the JVM + Robolectric `Sandbox` + `android-all-instrumented` once and restore across repeated test edits without modifying the target repository's Java runner.
 
