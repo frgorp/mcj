@@ -152,6 +152,23 @@ Both production and test classes compiled cleanly on the first try (`rc=0`, zero
 
 ---
 
+## FR-66 (P1): Lift Hardcoded 1,020 FD Limit in `mcj-nos` Checkpoint/Restore
+
+**Problem:** Running `mcj-nos checkpoint` with `McjNosJunitWrapper` (`FR-65`) on a real `1,285`-JAR Robolectric classpath (`chrome_junit_tests`) reached `MCJ_NOS_READY` in **`0.686 s`**, then failed immediately at checkpoint with:
+```text
+mcj-nos: unsupported high descriptor: 1020
+```
+caused by `require(num < 1020, "unsupported high descriptor: " + name);` in `src/nos/checkpoint.cpp:96`. Large Android/Chromium JUnit suites routinely keep `1,000–2,000` JAR file descriptors open after classloading.
+
+**Proposed Design:**
+1. Raise or make dynamic the open-fd table limit in `src/nos/checkpoint.cpp`, `src/nos/image.h`, and the restore stub (`src/nos/blob.cpp` / `main.cpp`) so `>= 4,096` (or dynamically sized) open descriptors round-trip cleanly across checkpoint/restore.
+2. Add a regression test in `tests/nos/` opening `>= 1,100` descriptors (e.g., JARs or read-only files) before `mcj-nos checkpoint` and verifying all descriptors remain valid after `mcj-nos restore`.
+
+**Acceptance criteria:**
+- `mcj-nos checkpoint` and `mcj-nos restore` succeed cleanly with `>= 1,285` open JAR file descriptors (zero `unsupported high descriptor` error).
+
+---
+
 ## FR-62 (P1): `mcj aot --no-link` (Unlinked `-fPIC -femulated-tls` `.o`s + Shared `libmcj_rt.so`)
 
 **Goal:** Enable running `mcj`-compiled Java/Android apps (e.g., `realart` + `ChromePublic.apk`, `ContentShell.apk`, `HelloRealArt.apk`) under `llvmvm` with zero per-app link step and no 584 MB linked binary.
