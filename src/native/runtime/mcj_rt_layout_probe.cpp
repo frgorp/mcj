@@ -69,7 +69,40 @@ static_assert(offsetof(McjArrayStorage<int32_t>, count) == 8);
 static_assert(offsetof(McjArrayStorage<McjObj*>, ptr) == 0);
 static_assert(offsetof(McjArrayStorage<McjObj*>, count) == 8);
 
-extern "C" const uint32_t mcj_rt_layout_info[45] = {
+static_assert(sizeof(McjObj) == 24u);
+static_assert(offsetof(McjObj, klass) == 8u);
+static_assert(offsetof(McjObj, monitor_bits) == 16u);
+static_assert(sizeof(decltype(McjObj::monitor_bits)) == sizeof(uint64_t));
+#if MCJ_GC_MODE != 0
+static_assert(alignof(McjGcTlsFast) == 8u);
+static_assert(sizeof(McjGcTlsFast::defer_depth) == 4u);
+static_assert(sizeof(McjGcTlsFast::bump_cur[0]) == sizeof(void*));
+static_assert(sizeof(McjGcTlsFast::bump_end[0]) == sizeof(void*));
+static_assert(sizeof(McjGcTlsFast::free_head[0]) == sizeof(void*));
+static_assert((offsetof(McjGcTlsFast, defer_depth) & 3u) == 0u);
+static_assert((offsetof(McjGcTlsFast, bump_cur) & 7u) == 0u);
+static_assert((offsetof(McjGcTlsFast, bump_end) & 7u) == 0u);
+static_assert((offsetof(McjGcTlsFast, free_head) & 7u) == 0u);
+static_assert(kMcjGcSlabSize >= 4096u && kMcjGcSlabSize < 0x80000000u &&
+              (kMcjGcSlabSize & (kMcjGcSlabSize - 1u)) == 0u);
+static_assert(kMcjGcSlabDataOff < kMcjGcSlabSize && (kMcjGcSlabDataOff & 7u) == 0u);
+static_assert(kMcjGcAllocBitsOff < kMcjGcSlabDataOff && (kMcjGcAllocBitsOff & 7u) == 0u);
+static_assert(mcj_gc_size_class(24u) == 0u && kMcjGcClassSizes[0] == 24u);
+static_assert(mcj_gc_size_class(32u) == 1u && kMcjGcClassSizes[1] == 32u);
+static_assert(mcj_gc_size_class(40u) == 2u && kMcjGcClassSizes[2] == 40u);
+static_assert(mcj_gc_size_class(48u) == 3u && kMcjGcClassSizes[3] == 48u);
+static_assert(kMcjGcClassRecips[0] < 0x80000000u && kMcjGcClassRecips[1] < 0x80000000u &&
+              kMcjGcClassRecips[2] < 0x80000000u && kMcjGcClassRecips[3] < 0x80000000u);
+static_assert(((MCJ_GC_MANAGED | MCJ_GC_UNSIZED_ALLOC) & McjObj::kGcBitsMask) == 9u);
+#else
+static_assert(alignof(McjTlab) == 8u);
+static_assert(sizeof(McjTlab::cur) == sizeof(void*));
+static_assert(sizeof(McjTlab::end) == sizeof(void*));
+static_assert((offsetof(McjTlab, cur) & 7u) == 0u);
+static_assert((offsetof(McjTlab, end) & 7u) == 0u);
+#endif
+
+extern "C" const uint32_t mcj_rt_layout_info[71] = {
     ru8(sizeof(McjObj)),                  // [0]  MCJ_BASE_OBJ
     ru8(sizeof(McjThrowable)),            // [1]  MCJ_BASE_THROWABLE
     ru8(sizeof(McjEnumBase)),             // [2]  MCJ_BASE_ENUM
@@ -119,6 +152,44 @@ extern "C" const uint32_t mcj_rt_layout_info[45] = {
     static_cast<uint32_t>(offsetof(McjObjArray, elems)),      // [42] elems.ptr (elems.count is +8)
     static_cast<uint32_t>(offsetof(McjObj, monitor_bits)),    // [43]
     ru8(sizeof(McjFutureTaskObj)),                            // [44] MCJ_BASE_FUTURE_TASK
+#if MCJ_GC_MODE != 0
+    1u,                                                       // [45] gc_mode (stw)
+    static_cast<uint32_t>(sizeof(McjGcTlsFast)),              // [46] gc_tls_size
+    static_cast<uint32_t>(offsetof(McjGcTlsFast, defer_depth)), // [47] off_gc_defer_depth
+    static_cast<uint32_t>(offsetof(McjGcTlsFast, bump_cur)),  // [48] off_gc_bump_cur
+    static_cast<uint32_t>(offsetof(McjGcTlsFast, bump_end)),  // [49] off_gc_bump_end
+    static_cast<uint32_t>(offsetof(McjGcTlsFast, free_head)), // [50] off_gc_free_head
+    static_cast<uint32_t>(sizeof(void*)),                     // [51] gc_tls_elem_stride
+    static_cast<uint32_t>(kMcjGcSlabSize),                    // [52] gc_slab_size
+    static_cast<uint32_t>(kMcjGcSlabDataOff),                 // [53] gc_slab_data_off
+    static_cast<uint32_t>(kMcjGcAllocBitsOff),                // [54] gc_alloc_bits_off
+    mcj_gc_size_class(24u),                                   // [55] gc_sc_idx[0]
+    mcj_gc_size_class(32u),                                   // [56] gc_sc_idx[1]
+    mcj_gc_size_class(40u),                                   // [57] gc_sc_idx[2]
+    mcj_gc_size_class(48u),                                   // [58] gc_sc_idx[3]
+    static_cast<uint32_t>(kMcjGcClassSizes[0]),               // [59] gc_sc_size[0]
+    static_cast<uint32_t>(kMcjGcClassSizes[1]),               // [60] gc_sc_size[1]
+    static_cast<uint32_t>(kMcjGcClassSizes[2]),               // [61] gc_sc_size[2]
+    static_cast<uint32_t>(kMcjGcClassSizes[3]),               // [62] gc_sc_size[3]
+    kMcjGcClassRecips[0],                                     // [63] gc_sc_recip[0]
+    kMcjGcClassRecips[1],                                     // [64] gc_sc_recip[1]
+    kMcjGcClassRecips[2],                                     // [65] gc_sc_recip[2]
+    kMcjGcClassRecips[3],                                     // [66] gc_sc_recip[3]
+    static_cast<uint32_t>((MCJ_GC_MANAGED | MCJ_GC_UNSIZED_ALLOC) & McjObj::kGcBitsMask), // [67] gc_monitor_bits_init
+    0u,                                                       // [68] tlab_size
+    0u,                                                       // [69] off_tlab_cur
+    0u,                                                       // [70] off_tlab_end
+#else
+    0u,                                                       // [45] gc_mode (none)
+    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,                       // [46..54] STW GC unused
+    0u, 0u, 0u, 0u,                                           // [55..58] gc_sc_idx unused
+    24u, 32u, 40u, 48u,                                       // [59..62] gc_sc_size
+    0u, 0u, 0u, 0u,                                           // [63..66] gc_sc_recip unused
+    0u,                                                       // [67] gc_monitor_bits_init
+    static_cast<uint32_t>(sizeof(McjTlab)),                   // [68] tlab_size
+    static_cast<uint32_t>(offsetof(McjTlab, cur)),            // [69] off_tlab_cur
+    static_cast<uint32_t>(offsetof(McjTlab, end)),            // [70] off_tlab_end
+#endif
 };
 
 #pragma GCC diagnostic pop

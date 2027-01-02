@@ -4985,6 +4985,23 @@ extern "C" [[gnu::noinline, gnu::cold, clang::preserve_most]] void mcj_stack_che
 }
 #endif
 
+#if defined(__clang__) && !defined(_WIN32) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__))
+extern "C" {
+[[gnu::noinline, gnu::cold, clang::preserve_most]] McjObj* mcjc_new_obj_24_pm(const McjClassInfo* ci) {
+    return mcjc_new_obj_24(ci);
+}
+[[gnu::noinline, gnu::cold, clang::preserve_most]] McjObj* mcjc_new_obj_32_pm(const McjClassInfo* ci) {
+    return mcjc_new_obj_32(ci);
+}
+[[gnu::noinline, gnu::cold, clang::preserve_most]] McjObj* mcjc_new_obj_40_pm(const McjClassInfo* ci) {
+    return mcjc_new_obj_40(ci);
+}
+[[gnu::noinline, gnu::cold, clang::preserve_most]] McjObj* mcjc_new_obj_48_pm(const McjClassInfo* ci) {
+    return mcjc_new_obj_48(ci);
+}
+} // extern "C"
+#endif
+
 // ===========================================================================
 // 5. McjObj Default Methods
 // ===========================================================================

@@ -66,6 +66,24 @@ struct TargetLayout {
     uint32_t off_arr_len = 24;
     uint32_t off_arr_elems = 32;
     uint32_t off_obj_monitor = 16;
+    // Inline TLS allocator layout (probed at [45..70] per MCJ_GC_MODE).
+    uint32_t gc_mode = 1;
+    uint32_t gc_tls_size = 0;
+    uint32_t off_gc_defer_depth = 0;
+    uint32_t off_gc_bump_cur = 0;
+    uint32_t off_gc_bump_end = 0;
+    uint32_t off_gc_free_head = 0;
+    uint32_t gc_tls_elem_stride = 8;
+    uint32_t gc_slab_size = 0;
+    uint32_t gc_slab_data_off = 0;
+    uint32_t gc_alloc_bits_off = 0;
+    uint32_t gc_sc_idx[4] = {0, 1, 2, 3};
+    uint32_t gc_sc_size[4] = {24, 32, 40, 48};
+    uint32_t gc_sc_recip[4] = {0, 0, 0, 0};
+    uint32_t gc_monitor_bits_init = 0;
+    uint32_t tlab_size = 0;
+    uint32_t off_tlab_cur = 0;
+    uint32_t off_tlab_end = 0;
 };
 
 struct ClassLayout {
@@ -174,6 +192,17 @@ public:
     void need_ldiv() { need_ldiv_ = true; }
     void need_lrem() { need_lrem_ = true; }
 
+    // Request emission of inline TLS allocator externs and preserve_mostcc slow wrappers.
+    void need_gc_tls(uint32_t sz) {
+        if (sz > gc_tls_size_) gc_tls_size_ = sz;
+    }
+    void need_tlab_tls(uint32_t sz) {
+        if (sz > tlab_size_) tlab_size_ = sz;
+    }
+    void need_new_obj_pm(uint32_t slot_idx) {
+        if (slot_idx < 4u) need_new_obj_pm_mask_ |= static_cast<uint8_t>(1u << slot_idx);
+    }
+
     // Allocate a fresh SSA register or label suffix inside the current function.
     std::string next_reg() { return "%r" + std::to_string(reg_counter_++); }
     void reset_regs() { reg_counter_ = 0; }
@@ -226,6 +255,9 @@ private:
     bool need_ldiv_ = false;
     bool need_lrem_ = false;
     bool need_stack_check_pm_ = false;
+    uint32_t gc_tls_size_ = 0;
+    uint32_t tlab_size_ = 0;
+    uint8_t need_new_obj_pm_mask_ = 0;
 
     std::string lazy_meta_sym_;
     size_t lazy_pc_ = 0;
@@ -260,7 +292,8 @@ std::string llvm_emit_call(LlvmTuEmitter& em,
                            const std::string& args_ir,
                            const std::string& unwind_lpad,
                            bool is_noreturn = false,
-                           bool is_nounwind = false);
+                           bool is_nounwind = false,
+                           bool is_preserve_most = false);
 
 // Emit LLVM IR adapting `val` from `from_desc` to `to_desc` (boxing, unboxing, widening/narrowing, checkcast).
 std::string llvm_emit_type_adapt(LlvmTuEmitter& em, const AotContext& ctx,
@@ -277,7 +310,7 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
                                      const std::string& res_desc,
                                      const std::string& unwind_lpad);
 
-// Parse mcj_rt_layout_info[45] from clang++ -S -emit-llvm output of mcj_rt_layout_probe.cpp.
+// Parse mcj_rt_layout_info[71] from clang++ -S -emit-llvm output of mcj_rt_layout_probe.cpp.
 bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, std::string& err_out);
 
 // Top-level pure LLVM IR unit emitters

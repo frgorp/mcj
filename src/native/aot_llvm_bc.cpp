@@ -276,9 +276,200 @@ std::string emit_cached_str_literal(LlvmTuEmitter& em, const std::string& s, con
     return vf;
 }
 
-std::string emit_new_subobj_call(LlvmTuEmitter& em, const std::string& ci,
-                                 int32_t base_kind, uint32_t total_size,
+std::string emit_new_subobj_call(LlvmTuEmitter& em, const AotContext& ctx, const LlvmLayoutTable& lay,
+                                 const std::string& ci, int32_t base_kind, uint32_t total_size,
                                  const std::string& unwind_lpad) {
+    const TargetLayout& tl = lay.target();
+    if (base_kind == MCJ_BK_OBJ && total_size <= 48u &&
+        em.supports_inline_stack_check() && ctx.opts.inline_fast_ops &&
+        !ctx.open_world && !ctx.is_plugin() &&
+        tl.base_user_offset[MCJ_BK_OBJ] == 24u &&
+        (tl.gc_mode != 0u ? (tl.gc_tls_size != 0u && tl.gc_slab_size != 0u) : (tl.tlab_size != 0u))) {
+        const uint32_t sc_slot =
+            (total_size <= 24u) ? 0u :
+            (total_size <= 32u) ? 1u :
+            (total_size <= 40u) ? 2u : 3u;
+        const uint32_t slot_sz = tl.gc_sc_size[sc_slot];
+        static constexpr const char* kPmFns[4] = {
+            "mcjc_new_obj_24_pm", "mcjc_new_obj_32_pm", "mcjc_new_obj_40_pm", "mcjc_new_obj_48_pm"
+        };
+        em.need_new_obj_pm(sc_slot);
+        em.decl_global("_ZTV6McjObj", "[0 x ptr]", true);
+
+        const std::string id = std::to_string(em.next_tu_id());
+        const std::string bb_init = "na_i_" + id;
+        const std::string bb_slow = "na_s_" + id;
+        const std::string bb_done = "na_d_" + id;
+
+        std::string p_reg;
+        if (tl.gc_mode != 0u) {
+            em.need_gc_tls(tl.gc_tls_size);
+            const uint32_t sc = tl.gc_sc_idx[sc_slot];
+            const uint32_t recip = tl.gc_sc_recip[sc_slot];
+            const uint32_t off_bcur = tl.off_gc_bump_cur + sc * tl.gc_tls_elem_stride;
+            const uint32_t off_bend = tl.off_gc_bump_end + sc * tl.gc_tls_elem_stride;
+            const uint32_t off_free = tl.off_gc_free_head + sc * tl.gc_tls_elem_stride;
+            const int64_t slab_mask = -static_cast<int64_t>(tl.gc_slab_size);
+            const uint64_t slab_off_mask = static_cast<uint64_t>(tl.gc_slab_size - 1u);
+
+            const std::string bb_bump = "na_b_" + id;
+            const std::string bb_free = "na_f_" + id;
+            const std::string bb_fhit = "na_fh_" + id;
+            std::string dp = "@g_mcj_gc_tls";
+            if (tl.off_gc_defer_depth != 0u) {
+                dp = em.next_reg();
+                em.body() << "  " << dp << " = getelementptr inbounds i8, ptr @g_mcj_gc_tls, i64 "
+                          << tl.off_gc_defer_depth << "\n";
+            }
+            std::string d = em.next_reg(), d1 = em.next_reg();
+            std::string bcp = em.next_reg(), bep = em.next_reg(), fhp = em.next_reg();
+            std::string cur = em.next_reg(), end = em.next_reg();
+            std::string curi = em.next_reg(), endi = em.next_reg(), rem = em.next_reg(), bok = em.next_reg();
+            std::string next = em.next_reg(), fh = em.next_reg(), fok = em.next_reg(), fnxt = em.next_reg();
+            p_reg = em.next_reg();
+            std::string kp = em.next_reg(), mp = em.next_reg();
+            std::string w = em.next_reg(), hdr = em.next_reg(), rel0 = em.next_reg(), rel = em.next_reg();
+            std::string prod = em.next_reg(), idx = em.next_reg(), wi = em.next_reg(), bi = em.next_reg();
+            std::string bit = em.next_reg(), hdra = em.next_reg(), hdrp = em.next_reg(), abp = em.next_reg();
+            std::string oldb = em.next_reg(), newb = em.next_reg();
+
+            // Mirror McjGcDeferGuard + mcj_gc_try_alloc_tls_sc + mcj_gc_publish_small_sc.
+            em.body() << "  " << d << " = load atomic i32, ptr " << dp << " monotonic, align 4\n"
+                      << "  " << d1 << " = add i32 " << d << ", 1\n"
+                      << "  store atomic i32 " << d1 << ", ptr " << dp << " monotonic, align 4\n"
+                      << "  fence syncscope(\"singlethread\") seq_cst\n"
+                      << "  " << bcp << " = getelementptr inbounds i8, ptr @g_mcj_gc_tls, i64 " << off_bcur << "\n"
+                      << "  " << bep << " = getelementptr inbounds i8, ptr @g_mcj_gc_tls, i64 " << off_bend << "\n"
+                      << "  " << cur << " = load ptr, ptr " << bcp << ", align 8\n"
+                      << "  " << end << " = load ptr, ptr " << bep << ", align 8\n"
+                      << "  " << curi << " = ptrtoint ptr " << cur << " to i64\n"
+                      << "  " << endi << " = ptrtoint ptr " << end << " to i64\n"
+                      << "  " << rem << " = sub i64 " << endi << ", " << curi << "\n"
+                      << "  " << bok << " = icmp uge i64 " << rem << ", " << slot_sz << "\n"
+                      << "  br i1 " << bok << ", label %" << bb_bump << ", label %" << bb_free << "\n"
+                      << bb_bump << ":\n"
+                      << "  " << next << " = getelementptr inbounds i8, ptr " << cur << ", i64 " << slot_sz << "\n"
+                      << "  store ptr " << next << ", ptr " << bcp << ", align 8\n"
+                      << "  br label %" << bb_init << "\n"
+                      << bb_free << ":\n"
+                      << "  " << fhp << " = getelementptr inbounds i8, ptr @g_mcj_gc_tls, i64 " << off_free << "\n"
+                      << "  " << fh << " = load ptr, ptr " << fhp << ", align 8\n"
+                      << "  " << fok << " = icmp ne ptr " << fh << ", null\n"
+                      << "  br i1 " << fok << ", label %" << bb_fhit << ", label %" << bb_slow
+                      << em.cold_edge(false) << "\n"
+                      << bb_fhit << ":\n"
+                      << "  " << fnxt << " = load ptr, ptr " << fh << ", align 8\n"
+                      << "  store ptr " << fnxt << ", ptr " << fhp << ", align 8\n"
+                      << "  br label %" << bb_init << "\n"
+                      << bb_init << ":\n"
+                      << "  " << p_reg << " = phi ptr [ " << cur << ", %" << bb_bump
+                      << " ], [ " << fh << ", %" << bb_fhit << " ]\n"
+                      << "  store ptr getelementptr inbounds (ptr, ptr @_ZTV6McjObj, i64 2), ptr "
+                      << p_reg << ", align 8\n"
+                      << "  " << kp << " = getelementptr inbounds i8, ptr " << p_reg << ", i64 "
+                      << tl.off_obj_klass << "\n"
+                      << "  store ptr " << ci << ", ptr " << kp << ", align 8\n"
+                      << "  " << mp << " = getelementptr inbounds i8, ptr " << p_reg << ", i64 "
+                      << tl.off_obj_monitor << "\n"
+                      << "  store atomic i64 " << tl.gc_monitor_bits_init << ", ptr " << mp
+                      << " monotonic, align 8\n";
+            for (uint32_t off = 24u; off < slot_sz; off += 8u) {
+                std::string tp = em.next_reg();
+                em.body() << "  " << tp << " = getelementptr inbounds i8, ptr " << p_reg << ", i64 " << off << "\n"
+                          << "  store i64 0, ptr " << tp << ", align 8\n";
+            }
+            em.body() << "  " << w << " = ptrtoint ptr " << p_reg << " to i64\n"
+                      << "  " << hdr << " = and i64 " << w << ", " << slab_mask << "\n"
+                      << "  " << rel0 << " = and i64 " << w << ", " << slab_off_mask << "\n"
+                      << "  " << rel << " = sub nuw nsw i64 " << rel0 << ", " << tl.gc_slab_data_off << "\n"
+                      << "  " << prod << " = mul nuw i64 " << rel << ", " << recip << "\n"
+                      << "  " << idx << " = lshr i64 " << prod << ", 32\n"
+                      << "  " << wi << " = lshr i64 " << idx << ", 6\n"
+                      << "  " << bi << " = and i64 " << idx << ", 63\n"
+                      << "  " << bit << " = shl nuw i64 1, " << bi << "\n"
+                      << "  " << hdra << " = add i64 " << hdr << ", " << tl.gc_alloc_bits_off << "\n"
+                      << "  " << hdrp << " = inttoptr i64 " << hdra << " to ptr\n"
+                      << "  " << abp << " = getelementptr inbounds i64, ptr " << hdrp << ", i64 " << wi << "\n"
+                      << "  " << oldb << " = load i64, ptr " << abp << ", align 8\n"
+                      << "  " << newb << " = or i64 " << oldb << ", " << bit << "\n"
+                      << "  store i64 " << newb << ", ptr " << abp << ", align 8\n"
+                      << "  fence syncscope(\"singlethread\") seq_cst\n"
+                      << "  store atomic i32 " << d << ", ptr " << dp << " monotonic, align 4\n"
+                      << "  br label %" << bb_done << "\n"
+                      << bb_slow << ":\n"
+                      << "  fence syncscope(\"singlethread\") seq_cst\n"
+                      << "  store atomic i32 " << d << ", ptr " << dp << " monotonic, align 4\n";
+        } else {
+            em.need_tlab_tls(tl.tlab_size);
+            const uint32_t rounded = (slot_sz + 15u) & ~15u;
+            std::string cp = "@g_mcj_tlab";
+            if (tl.off_tlab_cur != 0u) {
+                cp = em.next_reg();
+                em.body() << "  " << cp << " = getelementptr inbounds i8, ptr @g_mcj_tlab, i64 "
+                          << tl.off_tlab_cur << "\n";
+            }
+            std::string ep = em.next_reg();
+            std::string cur = em.next_reg(), end = em.next_reg(), nn = em.next_reg();
+            std::string ci0 = em.next_reg(), pa0 = em.next_reg(), pa = em.next_reg();
+            std::string nxi = em.next_reg(), ei = em.next_reg(), nw = em.next_reg();
+            std::string fit = em.next_reg(), ok0 = em.next_reg(), ok = em.next_reg();
+            p_reg = em.next_reg();
+            std::string nxp = em.next_reg(), kp = em.next_reg(), mp = em.next_reg();
+
+            // Mirror mcj_tlab_alloc(slot_sz, 16) + McjObj(ci) + tail zero-init.
+            em.body() << "  " << ep << " = getelementptr inbounds i8, ptr @g_mcj_tlab, i64 "
+                      << tl.off_tlab_end << "\n"
+                      << "  " << cur << " = load ptr, ptr " << cp << ", align 8\n"
+                      << "  " << end << " = load ptr, ptr " << ep << ", align 8\n"
+                      << "  " << nn << " = icmp ne ptr " << cur << ", null\n"
+                      << "  " << ci0 << " = ptrtoint ptr " << cur << " to i64\n"
+                      << "  " << pa0 << " = add i64 " << ci0 << ", 15\n"
+                      << "  " << pa << " = and i64 " << pa0 << ", -16\n"
+                      << "  " << nxi << " = add i64 " << pa << ", " << rounded << "\n"
+                      << "  " << ei << " = ptrtoint ptr " << end << " to i64\n"
+                      << "  " << nw << " = icmp uge i64 " << nxi << ", " << ci0 << "\n"
+                      << "  " << fit << " = icmp ule i64 " << nxi << ", " << ei << "\n"
+                      << "  " << ok0 << " = and i1 " << nn << ", " << nw << "\n"
+                      << "  " << ok << " = and i1 " << ok0 << ", " << fit << "\n"
+                      << "  br i1 " << ok << ", label %" << bb_init << ", label %" << bb_slow
+                      << em.cold_edge(false) << "\n"
+                      << bb_init << ":\n"
+                      << "  " << p_reg << " = inttoptr i64 " << pa << " to ptr\n"
+                      << "  " << nxp << " = inttoptr i64 " << nxi << " to ptr\n"
+                      << "  store ptr " << nxp << ", ptr " << cp << ", align 8\n"
+                      << "  store ptr getelementptr inbounds (ptr, ptr @_ZTV6McjObj, i64 2), ptr "
+                      << p_reg << ", align 8\n"
+                      << "  " << kp << " = getelementptr inbounds i8, ptr " << p_reg << ", i64 "
+                      << tl.off_obj_klass << "\n"
+                      << "  store ptr " << ci << ", ptr " << kp << ", align 8\n"
+                      << "  " << mp << " = getelementptr inbounds i8, ptr " << p_reg << ", i64 "
+                      << tl.off_obj_monitor << "\n"
+                      << "  store atomic i64 0, ptr " << mp << " monotonic, align 8\n";
+            for (uint32_t off = 24u; off < slot_sz; off += 8u) {
+                std::string tp = em.next_reg();
+                em.body() << "  " << tp << " = getelementptr inbounds i8, ptr " << p_reg << ", i64 " << off << "\n"
+                          << "  store i64 0, ptr " << tp << ", align 8\n";
+            }
+            em.body() << "  br label %" << bb_done << "\n"
+                      << bb_slow << ":\n";
+        }
+
+        std::string sp = llvm_emit_call(em, "ptr", kPmFns[sc_slot], "ptr " + ci, unwind_lpad,
+                                        false, false, /*is_preserve_most=*/true);
+        std::string slow_pred = bb_slow;
+        if (!unwind_lpad.empty()) {
+            std::string bb_sd = "na_sd_" + id;
+            em.body() << "  br label %" << bb_sd << "\n"
+                      << bb_sd << ":\n";
+            slow_pred = bb_sd;
+        }
+        std::string res = em.next_reg();
+        em.body() << "  br label %" << bb_done << "\n"
+                  << bb_done << ":\n"
+                  << "  " << res << " = phi ptr [ " << p_reg << ", %" << bb_init
+                  << " ], [ " << sp << ", %" << slow_pred << " ]\n";
+        return res;
+    }
     if (base_kind == MCJ_BK_OBJ && total_size <= 128u) {
         const char* fn =
             (total_size <= 24u) ? "mcjc_new_obj_24" :
@@ -544,18 +735,20 @@ uint32_t LlvmLayoutTable::field_offset(const std::string& owner_internal,
 // ============================================================================
 
 bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, std::string& err_out) {
-    // Locate `@mcj_rt_layout_info = ... [45 x i32] [ ... ]`
+    // Locate `@mcj_rt_layout_info = ... [71 x i32] [ ... ]`
+    constexpr size_t kLayoutCount = 71;
+    constexpr std::string_view kArrTag = "[71 x i32]";
     size_t pos = ll_text.find("@mcj_rt_layout_info");
     if (pos == std::string::npos) {
         err_out = "mcj_rt_layout_info symbol not found in layout probe LLVM IR";
         return false;
     }
-    size_t arr_pos = ll_text.find("[45 x i32]", pos);
+    size_t arr_pos = ll_text.find(kArrTag, pos);
     if (arr_pos == std::string::npos) {
-        err_out = "[45 x i32] initializer not found in layout probe LLVM IR";
+        err_out = "[71 x i32] initializer not found in layout probe LLVM IR";
         return false;
     }
-    size_t lb = ll_text.find('[', arr_pos + 10);
+    size_t lb = ll_text.find('[', arr_pos + kArrTag.size());
     size_t rb = (lb != std::string::npos) ? ll_text.find(']', lb + 1) : std::string::npos;
     if (lb == std::string::npos || rb == std::string::npos) {
         err_out = "malformed mcj_rt_layout_info array in layout probe LLVM IR";
@@ -575,8 +768,9 @@ bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, 
         vals.push_back(static_cast<uint32_t>(v));
         p = static_cast<size_t>(endp - inner.c_str());
     }
-    if (vals.size() != 45) {
-        err_out = "expected 45 values in mcj_rt_layout_info, parsed " + std::to_string(vals.size());
+    if (vals.size() != kLayoutCount) {
+        err_out = "expected " + std::to_string(kLayoutCount) +
+                  " values in mcj_rt_layout_info, parsed " + std::to_string(vals.size());
         return false;
     }
     for (int i = 0; i < MCJ_BK_URL_LOADER; ++i) out.base_user_offset[i] = vals[i];
@@ -608,6 +802,58 @@ bool parse_target_layout_from_ll(const std::string& ll_text, TargetLayout& out, 
     out.off_arr_elems     = vals[42];
     out.off_obj_monitor   = vals[43];
     out.base_user_offset[MCJ_BK_FUTURE_TASK] = vals[44];
+    out.gc_mode              = vals[45];
+    out.gc_tls_size          = vals[46];
+    out.off_gc_defer_depth   = vals[47];
+    out.off_gc_bump_cur      = vals[48];
+    out.off_gc_bump_end      = vals[49];
+    out.off_gc_free_head     = vals[50];
+    out.gc_tls_elem_stride   = vals[51];
+    out.gc_slab_size         = vals[52];
+    out.gc_slab_data_off     = vals[53];
+    out.gc_alloc_bits_off    = vals[54];
+    for (int i = 0; i < 4; ++i) {
+        out.gc_sc_idx[i]   = vals[55 + i];
+        out.gc_sc_size[i]  = vals[59 + i];
+        out.gc_sc_recip[i] = vals[63 + i];
+    }
+    out.gc_monitor_bits_init = vals[67];
+    out.tlab_size            = vals[68];
+    out.off_tlab_cur         = vals[69];
+    out.off_tlab_end         = vals[70];
+    if (out.gc_mode != 0u) {
+        const bool pow2 = out.gc_slab_size >= 4096u && (out.gc_slab_size & (out.gc_slab_size - 1u)) == 0u;
+        const bool sc_ok = out.gc_sc_size[0] == 24u && out.gc_sc_size[1] == 32u &&
+                           out.gc_sc_size[2] == 40u && out.gc_sc_size[3] == 48u &&
+                           out.gc_sc_recip[0] != 0u && out.gc_sc_recip[1] != 0u &&
+                           out.gc_sc_recip[2] != 0u && out.gc_sc_recip[3] != 0u;
+        bool tls_ok = out.gc_tls_size >= 8u && out.gc_tls_elem_stride == 8u &&
+                      out.off_gc_defer_depth <= out.gc_tls_size - 4u;
+        for (int i = 0; i < 4 && tls_ok; ++i) {
+            uint64_t span = (static_cast<uint64_t>(out.gc_sc_idx[i]) + 1u) * out.gc_tls_elem_stride;
+            if (span > out.gc_tls_size ||
+                out.off_gc_bump_cur > out.gc_tls_size - span ||
+                out.off_gc_bump_end > out.gc_tls_size - span ||
+                out.off_gc_free_head > out.gc_tls_size - span) {
+                tls_ok = false;
+            }
+        }
+        if (!pow2 || !sc_ok || !tls_ok || out.gc_slab_data_off >= out.gc_slab_size ||
+            out.gc_alloc_bits_off >= out.gc_slab_data_off) {
+            err_out = "invalid STW GC allocator layout constants in mcj_rt_layout_info";
+            return false;
+        }
+    } else {
+        out.gc_sc_size[0] = 24u;
+        out.gc_sc_size[1] = 32u;
+        out.gc_sc_size[2] = 40u;
+        out.gc_sc_size[3] = 48u;
+        if (out.tlab_size < 16u || out.off_tlab_cur > out.tlab_size - 8u ||
+            out.off_tlab_end > out.tlab_size - 8u) {
+            err_out = "invalid TLAB layout constants in mcj_rt_layout_info";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -782,8 +1028,10 @@ std::string llvm_emit_call(LlvmTuEmitter& em,
                            const std::string& args_ir,
                            const std::string& unwind_lpad,
                            bool is_noreturn,
-                           bool is_nounwind) {
+                           bool is_nounwind,
+                           bool is_preserve_most) {
     bool use_invoke = !unwind_lpad.empty() && !is_nounwind;
+    const char* cc = is_preserve_most ? "preserve_mostcc " : "";
     std::string res;
     if (ret_ty != "void") res = em.next_reg();
 
@@ -799,7 +1047,7 @@ std::string llvm_emit_call(LlvmTuEmitter& em,
         std::string cont = "cont_" + std::to_string(em.next_tu_id());
         em.body() << "  ";
         if (ret_ty != "void") em.body() << res << " = ";
-        em.body() << "invoke " << ret_ty << " @" << fn_sym << "(" << args_ir << ")\n"
+        em.body() << "invoke " << cc << ret_ty << " @" << fn_sym << "(" << args_ir << ")\n"
                   << "          to label %" << cont << " unwind label %" << unwind_lpad << "\n"
                   << cont << ":\n";
         if (is_noreturn) {
@@ -811,7 +1059,7 @@ std::string llvm_emit_call(LlvmTuEmitter& em,
         em.body() << "  ";
         if (ret_ty != "void") em.body() << res << " = ";
         if (g_notail_calls && !is_noreturn && !fn_sym.starts_with("llvm.")) em.body() << "notail ";
-        em.body() << "call " << ret_ty << " @" << fn_sym << "(" << args_ir << ")\n";
+        em.body() << "call " << cc << ret_ty << " @" << fn_sym << "(" << args_ir << ")\n";
         if (is_noreturn) {
             em.body() << "  unreachable\n";
         }
@@ -942,12 +1190,31 @@ std::string LlvmTuEmitter::finish() const {
     if (need_stack_check_pm_) {
         out << "@mcj_tl_stack_limit = external thread_local global i64\n";
     }
-    if (!global_decls_.empty() || need_stack_check_pm_) out << "\n";
+    if (gc_tls_size_ != 0u) {
+        out << "@g_mcj_gc_tls = external thread_local global [" << gc_tls_size_ << " x i8], align 8\n";
+    }
+    if (tlab_size_ != 0u) {
+        out << "@g_mcj_tlab = external thread_local global [" << tlab_size_ << " x i8], align 8\n";
+    }
+    if (!global_decls_.empty() || need_stack_check_pm_ || gc_tls_size_ != 0u || tlab_size_ != 0u) out << "\n";
 
     // External function declarations (skip anything defined in this TU)
     if (need_stack_check_pm_) {
         out << "declare preserve_mostcc void @mcj_stack_check_slow_pm()"
             << (ctx_.opts.ir_meta ? " cold" : "") << "\n";
+    }
+    static constexpr uint32_t kInlineAllocSizes[4] = {24u, 32u, 40u, 48u};
+    for (uint32_t i = 0; i < 4u; ++i) {
+        if ((need_new_obj_pm_mask_ & (1u << i)) == 0u) continue;
+        const uint32_t sz = kInlineAllocSizes[i];
+        const std::string sym = "mcjc_new_obj_" + std::to_string(sz) + "_pm";
+        if (defined_fns_.count(sym)) continue;
+        out << "declare preserve_mostcc ";
+        if (ctx_.opts.ir_meta) {
+            out << "noalias nonnull dereferenceable(" << sz << ") ";
+            ctx_.stats.alloc_returns.fetch_add(1, std::memory_order_relaxed);
+        }
+        out << "ptr @" << sym << "(ptr)" << (ctx_.opts.ir_meta ? " cold" : "") << "\n";
     }
     bool need_throw_arith = (need_idiv_ || need_irem_ || need_ldiv_ || need_lrem_) && !fn_decls_.count("mcjc_throw_arith");
     if (need_throw_arith) {
@@ -1698,13 +1965,13 @@ std::string llvm_emit_direct_mh_call(LlvmTuEmitter& em, const AotContext& ctx, c
         if (const auto* cl = lay.find_class_layout(owner)) {
             emit_clinit_if_needed(em, ctx, owner, unwind_lpad);
             std::string ci = llvm_emit_ci_ptr(em, ctx, owner, unwind_lpad);
-            obj_reg = emit_new_subobj_call(em, ci, cl->base_kind, cl->total_size, unwind_lpad);
+            obj_reg = emit_new_subobj_call(em, ctx, lay, ci, cl->base_kind, cl->total_size, unwind_lpad);
         } else if (const auto* bc = ctx.find_builtin_class(owner); bc && !bc->alloc_fn.empty()) {
             em.decl_fn(bc->alloc_fn, "ptr", "");
             obj_reg = llvm_emit_call(em, "ptr", bc->alloc_fn, "", unwind_lpad);
         } else {
             std::string ci = llvm_emit_ci_ptr(em, ctx, owner, unwind_lpad);
-            obj_reg = emit_new_subobj_call(em, ci, MCJ_BK_OBJ, lay.target().base_user_offset[MCJ_BK_OBJ], unwind_lpad);
+            obj_reg = emit_new_subobj_call(em, ctx, lay, ci, MCJ_BK_OBJ, lay.target().base_user_offset[MCJ_BK_OBJ], unwind_lpad);
         }
         if (const ParsedClass* impl = ctx.find_class(owner)) {
             bool has_init = false;
@@ -5846,13 +6113,13 @@ void llvm_emit_method_body(LlvmTuEmitter& em, const AotContext& ctx, const LlvmL
                         emit_clinit_if_needed(em, ctx, cn, lp);
                     }
                     std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
-                    r = emit_new_subobj_call(em, ci, cl->base_kind, cl->total_size, lp);
+                    r = emit_new_subobj_call(em, ctx, lay, ci, cl->base_kind, cl->total_size, lp);
                 } else if (const auto* bc_spec = ctx.find_builtin_class(cn); bc_spec && !bc_spec->alloc_fn.empty()) {
                     em.decl_fn(bc_spec->alloc_fn, "ptr", "");
                     r = llvm_emit_call(em, "ptr", bc_spec->alloc_fn, "", lp);
                 } else {
                     std::string ci = llvm_emit_ci_ptr(em, ctx, cn, lp);
-                    r = emit_new_subobj_call(em, ci, MCJ_BK_OBJ, lay.target().base_user_offset[MCJ_BK_OBJ], lp);
+                    r = emit_new_subobj_call(em, ctx, lay, ci, MCJ_BK_OBJ, lay.target().base_user_offset[MCJ_BK_OBJ], lp);
                 }
                 store_slot(em, S(sp), "Ljava/lang/Object;", r);
                 break;
