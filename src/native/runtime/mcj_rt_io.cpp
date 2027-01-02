@@ -67,9 +67,6 @@ namespace {
 using mcj_io_stat_t = struct __stat64;
 static inline int mcj_io_stat(const char* p, mcj_io_stat_t* st) { return ::_stat64(p, st); }
 static inline int mcj_io_fstat(int fd, mcj_io_stat_t* st) { return ::_fstat64(fd, st); }
-static inline int mcj_io_fileno(FILE* fp) { return ::_fileno(fp); }
-static inline int64_t mcj_io_ftell(FILE* fp) { return ::_ftelli64(fp); }
-static inline int mcj_io_fseek(FILE* fp, int64_t off, int whence) { return ::_fseeki64(fp, off, whence); }
 static inline int mcj_io_open(const char* p, int flags, int mode) {
     return ::_open(p, flags | _O_BINARY, mode ? (_S_IREAD | _S_IWRITE) : 0);
 }
@@ -173,11 +170,6 @@ static bool is_abs_os_path(const std::string& p) {
 using mcj_io_stat_t = struct stat;
 static inline int mcj_io_stat(const char* p, mcj_io_stat_t* st) { return ::stat(p, st); }
 static inline int mcj_io_fstat(int fd, mcj_io_stat_t* st) { return ::fstat(fd, st); }
-static inline int mcj_io_fileno(FILE* fp) { return ::fileno(fp); }
-static inline int64_t mcj_io_ftell(FILE* fp) { return static_cast<int64_t>(std::ftell(fp)); }
-static inline int mcj_io_fseek(FILE* fp, int64_t off, int whence) {
-    return std::fseek(fp, static_cast<long>(off), whence);
-}
 static inline int mcj_io_open(const char* p, int flags, int mode) { return ::open(p, flags, mode); }
 static inline int mcj_io_close(int fd) { return ::close(fd); }
 static inline int64_t mcj_io_read(int fd, void* buf, size_t len) { return static_cast<int64_t>(::read(fd, buf, len)); }
@@ -253,50 +245,111 @@ struct McjFileDescriptorObj : McjObj {
     explicit McjFileDescriptorObj(int32_t f) : McjObj(&MCJ_CLS_java_io_FileDescriptor), fd(f) {}
 };
 
+struct McjSharedFd {
+    int fd = -1;
+    bool writable = false;
+    std::mutex mu;
+    ~McjSharedFd() {
+        if (fd >= 0) { mcj_io_close(fd); fd = -1; }
+    }
+};
+
 struct McjFileIS : McjInputStream {
-    FILE* fp = nullptr;
+    std::shared_ptr<McjSharedFd> sfd;
     McjFileDescriptorObj* fd_obj = nullptr;
+    McjObj* channel = nullptr;
     McjFileIS() : McjInputStream(&MCJ_CLS_java_io_FileInputStream) {}
-    ~McjFileIS() override { if (fp) std::fclose(fp); }
     int32_t is_read() override {
-        if (!fp) mcj_throw_ioe("Stream Closed");
-        int c = std::fgetc(fp);
-        return c == EOF ? -1 : c;
+        if (!sfd) mcj_throw_ioe("Stream Closed");
+        uint8_t byte = 0;
+        int64_t r = 0;
+        const char* err = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(sfd->mu);
+            if (sfd->fd < 0) {
+                err = "Stream Closed";
+            } else {
+                do { r = mcj_io_read(sfd->fd, &byte, 1); } while (r < 0 && errno == EINTR);
+                if (r < 0) err = "Read error";
+            }
+        }
+        if (err) mcj_throw_ioe(err);
+        return r == 0 ? -1 : static_cast<int32_t>(byte);
     }
     int32_t is_read_buf(McjByteArray* b, int32_t off, int32_t len) override {
-        if (!fp) mcj_throw_ioe("Stream Closed");
-        if (len == 0) return 0;
-        size_t n = std::fread(b->elems.data() + off, 1, static_cast<size_t>(len), fp);
-        if (n == 0) return -1;
-        return static_cast<int32_t>(n);
+        if (!sfd) mcj_throw_ioe("Stream Closed");
+        int64_t r = 0;
+        const char* err = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(sfd->mu);
+            if (sfd->fd < 0) {
+                err = "Stream Closed";
+            } else if (len > 0) {
+                do {
+                    r = mcj_io_read(sfd->fd, b->elems.data() + off, static_cast<size_t>(len));
+                } while (r < 0 && errno == EINTR);
+                if (r < 0) err = "Read error";
+            }
+        }
+        if (err) mcj_throw_ioe(err);
+        if (len <= 0) return 0;
+        return r == 0 ? -1 : static_cast<int32_t>(r);
     }
     int64_t is_skip(int64_t n) override {
-        if (!fp) mcj_throw_ioe("Bad file descriptor");
-        if (n <= 0) return 0;
-        int64_t cur = mcj_io_ftell(fp);
-        if (cur >= 0 && mcj_io_fseek(fp, n, SEEK_CUR) == 0) {
-            return mcj_io_ftell(fp) - cur;
+        if (!sfd) mcj_throw_ioe("Stream Closed");
+        const char* err = nullptr;
+        int64_t skipped = -1;
+        {
+            std::lock_guard<std::mutex> lk(sfd->mu);
+            if (sfd->fd < 0) {
+                err = "Stream Closed";
+            } else if (n <= 0) {
+                skipped = 0;
+            } else {
+                int64_t cur = mcj_io_lseek(sfd->fd, 0, SEEK_CUR);
+                if (cur >= 0) {
+                    int64_t nxt = mcj_io_lseek(sfd->fd, n, SEEK_CUR);
+                    if (nxt >= 0) skipped = nxt - cur;
+                }
+            }
         }
+        if (err) mcj_throw_ioe(err);
+        if (skipped >= 0) return skipped;
         return McjInputStream::is_skip(n);
     }
     int32_t is_available() override {
-        if (!fp) mcj_throw_ioe("Stream Closed");
-        mcj_io_stat_t st{};
-        if (mcj_io_fstat(mcj_io_fileno(fp), &st) == 0 && S_ISREG(st.st_mode)) {
-            int64_t cur = mcj_io_ftell(fp);
-            if (cur >= 0 && static_cast<int64_t>(st.st_size) > cur) {
-                return static_cast<int32_t>(std::min<int64_t>(static_cast<int64_t>(st.st_size) - cur, INT32_MAX));
+        if (!sfd) mcj_throw_ioe("Stream Closed");
+        const char* err = nullptr;
+        int32_t avail = 0;
+        {
+            std::lock_guard<std::mutex> lk(sfd->mu);
+            if (sfd->fd < 0) {
+                err = "Stream Closed";
+            } else {
+                mcj_io_stat_t st{};
+                if (mcj_io_fstat(sfd->fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    int64_t cur = mcj_io_lseek(sfd->fd, 0, SEEK_CUR);
+                    if (cur >= 0 && static_cast<int64_t>(st.st_size) > cur) {
+                        avail = static_cast<int32_t>(
+                            std::min<int64_t>(static_cast<int64_t>(st.st_size) - cur, INT32_MAX));
+                    }
+                }
             }
         }
-        return 0;
+        if (err) mcj_throw_ioe(err);
+        return avail;
     }
     void is_close() override {
-        if (fp) { std::fclose(fp); fp = nullptr; }
+        if (sfd) {
+            std::lock_guard<std::mutex> lk(sfd->mu);
+            if (sfd->fd >= 0) { mcj_io_close(sfd->fd); sfd->fd = -1; }
+        }
         if (fd_obj) fd_obj->fd = -1;
     }
     void mcj_trace(McjGcVisitor& v) override {
         McjInputStream::mcj_trace(v);
         if (fd_obj) v.visit(fd_obj);
+        if (channel) v.visit(channel);
     }
 };
 
@@ -341,15 +394,6 @@ struct McjBufferedIS : McjFilterInputStream {
 
 struct McjDataIS : McjFilterInputStream {
     McjDataIS() : McjFilterInputStream(&MCJ_CLS_java_io_DataInputStream) {}
-};
-
-struct McjSharedFd {
-    int fd = -1;
-    bool writable = false;
-    std::mutex mu;
-    ~McjSharedFd() {
-        if (fd >= 0) { mcj_io_close(fd); fd = -1; }
-    }
 };
 
 // Concrete OutputStreams
@@ -1256,17 +1300,26 @@ void rt_BAIS_init_BII(McjObj* self, McjObj* buf, int32_t off, int32_t len) {
 void rt_FIS_init_S(McjObj* self, McjObj* path) {
     auto* is = static_cast<McjFileIS*>(mcj_check_null(self));
     std::string p = static_cast<McjString*>(mcj_check_null(path))->to_utf8();
-    is->fp = std::fopen(p.c_str(), "rb");
-    if (!is->fp) mcj_throw_fnfe((p + " (No such file or directory)").c_str());
+    int fd = mcj_io_open(p.c_str(), O_RDONLY, 0);
+    if (fd < 0) mcj_throw_fnfe((p + " (No such file or directory)").c_str());
+    auto sfd = std::make_shared<McjSharedFd>();
+    sfd->fd = fd;
+    sfd->writable = false;
+    is->sfd = std::move(sfd);
 }
 void rt_FIS_init_File(McjObj* self, McjObj* file) { rt_FIS_init_S(self, rt_File_getPath(file)); }
 McjObj* rt_FIS_getFD(McjObj* self) {
     auto* is = static_cast<McjFileIS*>(mcj_check_null(self));
+    int32_t cur_fd = -1;
+    if (is->sfd) {
+        std::lock_guard<std::mutex> lk(is->sfd->mu);
+        cur_fd = static_cast<int32_t>(is->sfd->fd);
+    }
     if (!is->fd_obj) {
         McjGcKeep _ki(is);
-        is->fd_obj = mcj_alloc<McjFileDescriptorObj>(is->fp ? mcj_io_fileno(is->fp) : -1);
-    } else if (!is->fp) {
-        is->fd_obj->fd = -1;
+        is->fd_obj = mcj_alloc<McjFileDescriptorObj>(cur_fd);
+    } else {
+        is->fd_obj->fd = cur_fd;
     }
     return is->fd_obj;
 }
@@ -3812,6 +3865,14 @@ void rt_RAF_init_SS(McjObj* self, McjObj* path_obj, McjObj* mode_obj) {
     std::string m = static_cast<McjString*>(mcj_check_null(mode_obj))->to_utf8();
     raf->sfd = open_raf_fd(p, m);
 }
+McjObj* rt_FIS_getChannel(McjObj* self) {
+    auto* is = static_cast<McjFileIS*>(mcj_check_null(self));
+    if (!is->channel) {
+        McjGcKeep _ki(is);
+        is->channel = mcj_alloc<McjFileChannelObj>(is->sfd);
+    }
+    return is->channel;
+}
 McjObj* rt_FOS_getChannel(McjObj* self) {
     auto* os = static_cast<McjFileOS*>(mcj_check_null(self));
     if (!os->channel) {
@@ -3963,12 +4024,25 @@ int32_t rt_FileChannel_read_BB(McjObj* self, McjObj* bb_obj) {
         bb->pos += static_cast<int32_t>(take);
         return static_cast<int32_t>(take);
     }
-    if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    if (!fc->sfd) mcj_throw_ioe("Channel closed");
     int32_t rem = bb->lim - bb->pos;
+    int64_t r = 0;
+    bool closed = false;
+    int saved_errno = 0;
+    {
+        std::lock_guard<std::mutex> lk(fc->sfd->mu);
+        if (fc->sfd->fd < 0) {
+            closed = true;
+        } else if (rem > 0) {
+            do {
+                r = mcj_io_read(fc->sfd->fd, bb->data() + bb->pos, static_cast<size_t>(rem));
+            } while (r < 0 && errno == EINTR);
+            if (r < 0) saved_errno = errno;
+        }
+    }
+    if (closed) mcj_throw_ioe("Channel closed");
+    if (saved_errno != 0) mcj_throw_ioe(std::strerror(saved_errno));
     if (rem <= 0) return 0;
-    std::lock_guard<std::mutex> lk(fc->sfd->mu);
-    int64_t r = mcj_io_read(fc->sfd->fd, bb->data() + bb->pos, static_cast<size_t>(rem));
-    if (r < 0) mcj_throw_ioe(std::strerror(errno));
     if (r == 0) return -1;
     bb->pos += static_cast<int32_t>(r);
     return static_cast<int32_t>(r);
@@ -4000,6 +4074,7 @@ int32_t rt_FileChannel_write_BB(McjObj* self, McjObj* bb_obj) {
     auto* bb = static_cast<McjByteBufferObj*>(mcj_check_null(bb_obj));
     if (fc->is_mem) mcj_throw_ioe("Channel not writable");
     if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    if (!fc->sfd->writable) mcj_throw_ioe("Channel not writable");
     int32_t rem = bb->lim - bb->pos;
     if (rem <= 0) return 0;
     std::lock_guard<std::mutex> lk(fc->sfd->mu);
@@ -6252,9 +6327,14 @@ McjObj* rt_FileChannel_open(McjObj* path_obj, McjObj* opts_obj) {
 
 McjObj* rt_FileChannel_map(McjObj* self, McjObj* mode, int64_t pos, int64_t size) {
     auto* fc = static_cast<McjFileChannelObj*>(mcj_check_null(self));
+    mcj_check_null(mode);
     if (pos < 0 || size < 0 || size > INT32_MAX) mcj_throw_iae("Invalid map range");
     if (!fc->sfd || fc->sfd->fd < 0) mcj_throw_ioe("Channel closed");
+    bool is_ro = (mode == mcj_map_mode(0));
+    if (!is_ro && !fc->sfd->writable) mcj_throw_ioe("Channel not writable");
+    McjGcKeep _kfc(fc);
     auto* arr = static_cast<McjByteArray*>(mcj_new_prim_array(8, static_cast<int32_t>(size)));
+    McjGcKeep _karr(arr);
     size_t got = 0;
 #ifdef _WIN32
     {
@@ -6281,7 +6361,7 @@ McjObj* rt_FileChannel_map(McjObj* self, McjObj* mode, int64_t pos, int64_t size
 #endif
     auto* bb = mcj_alloc<McjByteBufferObj>(arr, 0, static_cast<int32_t>(size), true);
     bb->klass = &MCJ_CLS_java_nio_MappedByteBuffer;
-    if (mode == mcj_map_mode(0)) bb->read_only = true;
+    if (is_ro) bb->read_only = true;
     return bb;
 }
 

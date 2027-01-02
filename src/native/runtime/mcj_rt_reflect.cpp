@@ -2158,6 +2158,37 @@ McjObj* rt_Constructor_getDeclaringClass(McjObj* self) {
 void rt_Constructor_setAccessible(McjObj* self, int32_t flag) {
     static_cast<McjReflectCtorObj*>(mcj_check_null(self))->accessible = (flag != 0);
 }
+static bool* accessible_flag_ptr(McjObj* self) {
+    if (!self) return nullptr;
+    if (auto* f = dynamic_cast<McjReflectFieldObj*>(self)) return &f->accessible;
+    if (auto* m = dynamic_cast<McjReflectMethodObj*>(self)) return &m->accessible;
+    if (auto* c = dynamic_cast<McjReflectCtorObj*>(self)) return &c->accessible;
+    return nullptr;
+}
+void rt_AccessibleObject_init(McjObj* self) { (void)mcj_check_null(self); }
+void rt_AccessibleObject_setAccessible(McjObj* self, int32_t flag) {
+    if (bool* p = accessible_flag_ptr(mcj_check_null(self))) *p = (flag != 0);
+}
+int32_t rt_AccessibleObject_isAccessible(McjObj* self) {
+    bool* p = accessible_flag_ptr(mcj_check_null(self));
+    return (p && *p) ? 1 : 0;
+}
+int32_t rt_AccessibleObject_trySetAccessible(McjObj* self) {
+    bool* p = accessible_flag_ptr(mcj_check_null(self));
+    if (!p) return 0;
+    *p = true;
+    return 1;
+}
+void rt_AccessibleObject_setAccessible_Arr(McjObj* array_obj, int32_t flag) {
+    auto* arr = static_cast<McjObjArray*>(mcj_check_null(array_obj));
+    McjGcKeep _ka(arr);
+    for (int32_t i = 0; i < arr->length; ++i) {
+        McjObj* item = mcj_check_null(arr->elems[static_cast<size_t>(i)]);
+        if (bool* p = accessible_flag_ptr(item)) *p = (flag != 0);
+    }
+}
+McjObj* rt_AccessibleObject_getRoot(McjObj* self) { return mcj_check_null(self); }
+void rt_AccessibleObject_checkPermission() {}
 McjObj* rt_Constructor_newInstance(McjObj* self, McjObj* args_obj) {
     auto* rc = static_cast<McjReflectCtorObj*>(mcj_check_null(self));
 #ifdef MCJ_PROXY

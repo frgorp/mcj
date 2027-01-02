@@ -581,6 +581,7 @@ enum McjBuiltinCid : int32_t {
     MCJ_CID_FUTURE_TASK = 667,
     MCJ_CID_FILENAME_FILTER = 668,
     MCJ_CID_SINGLETON_LIST = 669,
+    MCJ_CID_ACCESSIBLE_OBJECT = 670,
 
     // User classes start at 1000
     MCJ_CID_USER_BASE = 1000,
@@ -1747,6 +1748,7 @@ extern const McjClassInfo MCJ_CLS_java_util_zip_ZipInputStream;
 extern const McjClassInfo MCJ_CLS_java_util_zip_ZipOutputStream;
 
 // Reflect & Invoke
+extern const McjClassInfo MCJ_CLS_java_lang_reflect_AccessibleObject;
 extern const McjClassInfo MCJ_CLS_java_lang_reflect_Field;
 extern const McjClassInfo MCJ_CLS_java_lang_reflect_Proxy;
 extern const McjClassInfo MCJ_CLS_java_lang_reflect_InvocationHandler;
