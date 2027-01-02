@@ -34,7 +34,7 @@ struct AotProgram {
     std::string baked_plugins; // SHA-256-indexed URL and service descriptors for sealed inputs
     std::vector<ParsedClass> classes;                            // deduplicated, MR-JAR resolved, optionally tree-shaken
     std::string main_class;                                      // internal name e.g. "com/example/App"
-    std::vector<AotResource> resources;                          // embedded non-.class JAR resources
+    std::vector<AotResource> resources;                          // embedded non-.class JAR/APK resources
     std::unordered_map<std::string, std::string> manifest_attrs; // parsed MANIFEST.MF attributes
     std::unordered_map<std::string, std::vector<std::string>> service_providers;
     std::unordered_set<std::string> reachable_methods;           // optional "owner#name#desc" filter; empty = compile all
@@ -190,7 +190,7 @@ struct AotOptions {
     int max_loc_per_tu = 3000;       // target generated LOC budget per TU (0 = class-count only)
     bool no_obj_cache = false;       // disable per-TU .o and PCH disk caches (--no-obj-cache)
     bool all_classes = false;        // disable reachability tree-shaking
-    bool embed_resources = true;     // embed non-.class JAR resources
+    bool embed_resources = true;     // embed non-.class JAR/APK resources
     std::vector<std::string> keep_patterns; // extra class/package roots to preserve (--keep)
     std::vector<std::string> classpath;     // extra -cp JARs/dirs
     std::vector<std::string> native_libs;   // extra native .a/.lib/.o/.obj/.so/.dll (--native-lib)

@@ -2,6 +2,7 @@
 #include "native/runtime/mcj_rt_bake_hash.h"
 #include "classpath/zip_reader.h"
 #include "common/util.h"
+#include "dex/dex_reader.h"
 
 #include <algorithm>
 #include <cctype>
@@ -83,6 +84,29 @@ bool is_signature_metadata(std::string_view path) {
 
 bool is_module_info_path(std::string_view path) {
     return path == "module-info.class" || ends_with(path, "/module-info.class");
+}
+
+// Match root-level APK DEX entries: "classes.dex" (index 1) and "classes<N>.dex" (N >= 2).
+bool parse_apk_dex_index(std::string_view path, uint32_t& idx_out) {
+    if (path == "classes.dex") {
+        idx_out = 1;
+        return true;
+    }
+    constexpr std::string_view kPrefix = "classes";
+    constexpr std::string_view kSuffix = ".dex";
+    if (!starts_with(path, kPrefix) || !ends_with(path, kSuffix)) return false;
+    if (path.size() <= kPrefix.size() + kSuffix.size()) return false;
+    std::string_view num = path.substr(kPrefix.size(), path.size() - kPrefix.size() - kSuffix.size());
+    if (num[0] < '1' || num[0] > '9') return false;
+    uint64_t v = 0;
+    for (char c : num) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + static_cast<uint64_t>(c - '0');
+        if (v > 1000000) return false;
+    }
+    if (v < 2) return false;
+    idx_out = static_cast<uint32_t>(v);
+    return true;
 }
 
 // Parse "META-INF/versions/<N>/<rel>" -> returns true if versioned path, setting version & rel.
@@ -956,6 +980,117 @@ struct LoaderState {
             return true;
         }
 
+        if (ends_with(low, ".apk")) {
+            ZipArchive za;
+            if (!za.open_file(raw_path)) {
+                if (strict_missing) { err = "cannot open APK archive: " + raw_path; return false; }
+                out.warnings.push_back("cannot open APK archive: " + raw_path);
+                return true;
+            }
+            struct ApkDexEntry {
+                uint32_t index = 0;
+                std::string path;
+                const ZipEntry* entry = nullptr;
+            };
+            std::vector<ApkDexEntry> dex_entries;
+            std::vector<std::pair<std::string, const ZipEntry*>> res_entries;
+            std::unordered_set<std::string> seen_apk_paths;
+            seen_apk_paths.reserve(za.entries().size());
+
+            for (const auto& e : za.entries()) {
+                if (e.is_directory()) continue;
+                std::string p = normalize_entry_path(e.name);
+                if (p.empty() || !seen_apk_paths.insert(p).second) continue;
+                uint32_t dex_idx = 0;
+                if (parse_apk_dex_index(p, dex_idx)) {
+                    dex_entries.push_back({dex_idx, std::move(p), &e});
+                } else {
+                    if (is_primary && iequals(p, "META-INF/MANIFEST.MF")) {
+                        std::vector<uint8_t> mf_bytes;
+                        if (za.extract_entry(e, mf_bytes)) {
+                            std::string_view mf_sv(reinterpret_cast<const char*>(mf_bytes.data()), mf_bytes.size());
+                            auto mf = parse_jar_manifest(mf_sv);
+                            if (!mf.empty()) {
+                                if (!captured_primary_manifest) {
+                                    out.manifest_attrs = std::move(mf);
+                                    captured_primary_manifest = true;
+                                } else if (manifest_get(out.manifest_attrs, "Main-Class").empty()) {
+                                    std::string mc = manifest_get(mf, "Main-Class");
+                                    if (!mc.empty()) out.manifest_attrs["Main-Class"] = std::move(mc);
+                                }
+                            }
+                        }
+                    }
+                    res_entries.push_back({std::move(p), &e});
+                }
+            }
+
+            std::sort(dex_entries.begin(), dex_entries.end(),
+                      [](const ApkDexEntry& a, const ApkDexEntry& b) { return a.index < b.index; });
+            std::sort(res_entries.begin(), res_entries.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+
+            for (const auto& de : dex_entries) {
+                std::vector<uint8_t> dex_bytes;
+                if (!za.extract_entry(*de.entry, dex_bytes)) {
+                    if (strict_missing) {
+                        err = "failed to extract DEX entry '" + de.path + "' from APK: " + raw_path;
+                        return false;
+                    }
+                    out.warnings.push_back("failed to extract DEX entry '" + de.path + "' from APK: " + raw_path);
+                    continue;
+                }
+                std::vector<ParsedClass> dex_classes;
+                std::string dex_err;
+                if (!parse_dex_classes(dex_bytes.data(), dex_bytes.size(), dex_classes, dex_err)) {
+                    if (strict_missing) {
+                        err = "failed to parse DEX entry '" + de.path + "' in " + raw_path + ": " + dex_err;
+                        return false;
+                    }
+                    out.warnings.push_back("failed to parse DEX entry '" + de.path + "' in " + raw_path + ": " + dex_err);
+                    continue;
+                }
+                for (auto& pc : dex_classes) {
+                    add_class(std::move(pc), is_primary);
+                }
+            }
+
+            for (const auto& re : res_entries) {
+                bool is_svc = starts_with(re.first, "META-INF/services/");
+                if (!opts.embed_resources && !is_svc) continue;
+                if (is_signature_metadata(re.first)) continue;
+                if (!is_svc && seen_resources.count(re.first)) continue;
+                std::vector<uint8_t> raw;
+                if (za.extract_entry(*re.second, raw)) {
+                    add_resource(re.first, std::move(raw));
+                }
+            }
+            return true;
+        }
+
+        if (ends_with(low, ".dex")) {
+            std::vector<uint8_t> raw;
+            if (!read_file_bytes(raw_path, raw)) {
+                if (strict_missing) { err = "cannot read DEX file: " + raw_path; return false; }
+                out.warnings.push_back("cannot read DEX file: " + raw_path);
+                return true;
+            }
+            std::vector<ParsedClass> dex_classes;
+            std::string dex_err;
+            if (!parse_dex_classes(raw.data(), raw.size(), dex_classes, dex_err)) {
+                if (strict_missing) {
+                    err = "failed to parse DEX file '" + raw_path + "': " + dex_err;
+                    return false;
+                }
+                out.warnings.push_back("failed to parse DEX file '" + raw_path + "': " + dex_err);
+                return true;
+            }
+            for (auto& pc : dex_classes) {
+                add_class(std::move(pc), is_primary);
+            }
+            return true;
+        }
+
         if (ends_with(low, ".jar") || ends_with(low, ".zip") || ends_with(low, ".jmod")) {
             ZipArchive za;
             if (!za.open_file(raw_path)) {
@@ -982,11 +1117,27 @@ struct LoaderState {
             return true;
         }
 
-        // Individual .class file
+        // Individual .class (or raw DEX magic) file
         std::vector<uint8_t> raw;
         if (!read_file_bytes(raw_path, raw)) {
             if (strict_missing) { err = "cannot read file: " + raw_path; return false; }
             out.warnings.push_back("cannot read file: " + raw_path);
+            return true;
+        }
+        if (is_dex_magic(raw.data(), raw.size())) {
+            std::vector<ParsedClass> dex_classes;
+            std::string dex_err;
+            if (!parse_dex_classes(raw.data(), raw.size(), dex_classes, dex_err)) {
+                if (strict_missing) {
+                    err = "failed to parse DEX file '" + raw_path + "': " + dex_err;
+                    return false;
+                }
+                out.warnings.push_back("failed to parse DEX file '" + raw_path + "': " + dex_err);
+                return true;
+            }
+            for (auto& pc : dex_classes) {
+                add_class(std::move(pc), is_primary);
+            }
             return true;
         }
         ParsedClass pc;

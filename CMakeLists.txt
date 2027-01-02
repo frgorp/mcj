@@ -24,6 +24,7 @@ add_executable(mcj
   src/java/sema.cpp
   src/java/codegen.cpp
   src/dex/dex_writer.cpp
+  src/dex/dex_reader.cpp
   src/dex/class_to_dex.cpp
   src/kotlin/kotlin_runner.cpp
   src/android/mcj_toml.cpp

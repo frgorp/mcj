@@ -38,7 +38,7 @@ void print_usage() {
         "  mcj lint <project-dir> [--strict] [--sdk-lint]\n"
         "  mcj dex <input.class|dir|jar ...> -o <classes.dex|out_dir>\n"
         "  mcj repack <base.apk> -o <out.apk> [--replace <apk>=<file>[:stored|:deflated]] [--replace-dir <pfx>=<dir>] [--version-code <N>] [--version-name <S>] [--abi <abis>]\n"
-        "  mcj aot <input.java|.kt|.class|.jar|dir ...> -o <out_bin> [aot options]\n"
+        "  mcj aot <input.java|.kt|.class|.jar|.dex|.apk|dir ...> -o <out_bin> [aot options]\n"
         "\n"
         "Options:\n"
         "  -d <dir>                   Output directory for .class files (default: .)\n"
@@ -70,7 +70,7 @@ void print_usage() {
         "  --all-classes              Disable AOT reachability tree-shaking\n"
         "  --shake-methods            Enable method-level RTA tree-shaking in AOT loader\n"
         "  --no-shake-methods         Disable method-level RTA tree-shaking (use class-level only)\n"
-        "  --no-resources             Do not embed non-.class JAR resources in AOT binary\n"
+        "  --no-resources             Do not embed non-.class JAR/APK resources in AOT binary\n"
         "  --release-version <N>      Target Java version for Multi-Release JARs (default: 25)\n"
         "  --gc <stw|none>            AOT GC mode: stw (default, stop-the-world) or none (block allocator)\n"
         "  -j[N], --jobs[=N]          Parallel Clang compilation jobs for AOT (0 or bare -j = auto)\n"
@@ -683,7 +683,7 @@ int run_aot_subcommand(int argc, char** argv) {
 
     if (auto exit_code = resolve_aot_opts("mcj aot", opt_specs, opts)) return *exit_code;
     if (java_files.empty() && kt_files.empty() && bin_inputs.empty()) {
-        std::cerr << "mcj aot: no input .java/.kt/.class/.jar/directory specified\n";
+        std::cerr << "mcj aot: no input .java/.kt/.class/.jar/.dex/.apk/directory specified\n";
         return 1;
     }
     if (opts.output_path.empty()) {
