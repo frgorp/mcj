@@ -1081,8 +1081,13 @@ McjObj* mcj_new_FileWriter() { return mcj_alloc<McjOSW>(&MCJ_CLS_java_io_FileWri
 McjObj* mcj_new_PrintWriter() { return mcj_alloc<McjPrintWr>(); }
 McjObj* mcj_new_File() { return mcj_alloc<McjFileObj>(); }
 
+#ifdef _WIN32
+McjObj* mcj_file_separator() { static McjString* s = nullptr; if (!s) { s = mcj_str_from_utf8("\\"); mcj_gc_pin_object(s); } return s; }
+McjObj* mcj_file_path_separator() { static McjString* s = nullptr; if (!s) { s = mcj_str_from_utf8(";"); mcj_gc_pin_object(s); } return s; }
+#else
 McjObj* mcj_file_separator() { static McjString* s = nullptr; if (!s) { s = mcj_str_from_utf8("/"); mcj_gc_pin_object(s); } return s; }
 McjObj* mcj_file_path_separator() { static McjString* s = nullptr; if (!s) { s = mcj_str_from_utf8(":"); mcj_gc_pin_object(s); } return s; }
+#endif
 McjObj* mcj_charset_utf8() { static McjCharsetObj c("UTF-8"); return &c; }
 McjObj* mcj_charset_iso8859_1() { static McjCharsetObj c("ISO-8859-1"); return &c; }
 McjObj* mcj_charset_us_ascii() { static McjCharsetObj c("US-ASCII"); return &c; }
