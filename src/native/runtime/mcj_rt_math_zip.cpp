@@ -2754,7 +2754,7 @@ McjObj* rt_ZipFile_entries(McjObj* self) {
     McjObj* list = mcj_new_ArrayList();
     McjGcKeep _kl(list);
     for (const auto& r : b->records) rt_Collection_add(list, record_to_entry(r));
-    return list->j_iterator();
+    return mcj_wrap_enumeration(list->j_iterator());
 }
 McjObj* rt_ZipFile_getEntry(McjObj* self, McjObj* name_obj) {
     auto* zf = static_cast<McjZipFileObj*>(mcj_check_null(self));

@@ -841,7 +841,10 @@ void test_milestone3_fixes() {
 
     // 6. Collections empty singletons, Hashtable.keys/elements, asLifoQueue, Base64.wrap
     CHECK(rt_Collections_emptyIterator() == rt_Collections_emptyListIterator());
-    CHECK(rt_Collections_emptyIterator() == rt_Collections_emptyEnumeration());
+    CHECK(rt_Collections_emptyEnumeration() == rt_Collections_emptyEnumeration());
+    CHECK(rt_Collections_emptyEnumeration()->klass == &MCJ_CLS_java_util_Enumeration);
+    CHECK(rt_Enumeration_hasMoreElements(rt_Collections_emptyEnumeration()) == 0);
+    CHECK_THROWS(MCJ_CID_NO_SUCH_ELEMENT_EXCEPTION, rt_Enumeration_nextElement(rt_Collections_emptyEnumeration()));
     McjObj* ht = mcj_new_Hashtable();
     CHECK(rt_Hashtable_keys(ht) == rt_Collections_emptyEnumeration());
     CHECK(rt_Hashtable_elements(ht) == rt_Collections_emptyEnumeration());

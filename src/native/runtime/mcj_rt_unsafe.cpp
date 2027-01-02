@@ -2380,7 +2380,7 @@ McjObj* rt_JarFile_entries(McjObj* self) {
         McjObj* je = wrap_jar_entry(rt_Enumeration_nextElement(en));
         if (je) rt_Collection_add(list, je);
     }
-    return list->j_iterator();
+    return mcj_wrap_enumeration(list->j_iterator());
 }
 McjObj* rt_JarFile_stream(McjObj* self) {
     check_jar_file(self);

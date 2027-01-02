@@ -1569,7 +1569,7 @@ McjObj* rt_KeyStore_aliases(McjObj* self) {
     if (!ks->initialized) throw_sec_ex(mcj_new_KeyStoreException, "Uninitialized keystore");
     McjObj* list = mcj_new_ArrayList();
     for (const auto& a : ks->alias_order) rt_Collection_add(list, mcj_str_from_utf8(a));
-    return list->j_iterator();
+    return mcj_wrap_enumeration(list->j_iterator());
 }
 int32_t rt_KeyStore_isKeyEntry(McjObj* self, McjObj* alias_obj) {
     auto* ks = static_cast<McjKeyStoreObj*>(mcj_check_null(self));

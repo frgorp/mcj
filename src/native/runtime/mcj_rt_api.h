@@ -2342,6 +2342,7 @@ int32_t rt_AbstractMap_hashCode(McjObj* self);
 int32_t rt_AbstractCollection_remove(McjObj* self, McjObj* o);
 McjObj* rt_Collections_emptyListIterator();
 McjObj* rt_Collections_emptyEnumeration();
+McjObj* mcj_wrap_enumeration(McjObj* iter);
 int32_t rt_Enumeration_hasMoreElements(McjObj* self);
 McjObj* rt_Enumeration_nextElement(McjObj* self);
 McjObj* rt_Base64Encoder_wrap(McjObj* self, McjObj* os);

@@ -736,6 +736,30 @@ static McjObj* make_empty_iterator() {
     return inst;
 }
 
+struct McjIterEnumerationObj final : McjObj {
+    using McjGcTrivialPayload = std::true_type;
+    McjObj* iter = nullptr;
+    explicit McjIterEnumerationObj(McjObj* it) noexcept
+        : McjObj(&MCJ_CLS_java_util_Enumeration), iter(it) {}
+    bool j_hasNext() override { return iter && iter->j_hasNext(); }
+    McjObj* j_next() override {
+        if (!iter) mcj_throw_nsee();
+        return iter->j_next();
+    }
+    void mcj_trace(McjGcVisitor& v) override {
+        if (iter) v.visit(iter);
+    }
+};
+
+static McjObj* make_empty_enumeration() {
+    static McjIterEnumerationObj* const inst = []() {
+        auto* p = new McjIterEnumerationObj(nullptr);
+        mcj_gc_pin_object(p);
+        return p;
+    }();
+    return inst;
+}
+
 const void* const kVptrMapEntry = mcj_init_vptr<McjMapEntryObj>();
 const void* const kVptrFastIter = mcj_init_vptr<McjFastIter>(nullptr, McjFastIter::Kind::LIST, 0u);
 const void* const kVptrVecIterator = mcj_init_vptr<McjVecIterator>();
@@ -4944,13 +4968,17 @@ void rt_EnumMap_init_Cls(McjObj* self, McjObj* key_type) {
 }
 McjObj* rt_Hashtable_keys(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
-    if (m->impl->empty()) return make_empty_iterator();
-    return rt_Map_keySet(self)->j_iterator();
+    if (m->impl->empty()) return make_empty_enumeration();
+    McjObj* ks = rt_Map_keySet(self);
+    McjGcKeep _kks(ks);
+    return mcj_wrap_enumeration(ks->j_iterator());
 }
 McjObj* rt_Hashtable_elements(McjObj* self) {
     auto* m = static_cast<McjMapBase*>(mcj_check_null(self));
-    if (m->impl->empty()) return make_empty_iterator();
-    return rt_Map_values(self)->j_iterator();
+    if (m->impl->empty()) return make_empty_enumeration();
+    McjObj* vs = rt_Map_values(self);
+    McjGcKeep _kvs(vs);
+    return mcj_wrap_enumeration(vs->j_iterator());
 }
 McjObj* mcj_new_Properties() { return mcj_alloc<McjMapBase>(&MCJ_CLS_java_util_Properties); }
 McjObj* mcj_new_IdentityHashMap() { return mcj_alloc_map_fast<&MCJ_CLS_java_util_IdentityHashMap>(); }
@@ -8483,9 +8511,36 @@ McjObj* rt_Collections_emptySet() { return mcj_collections_empty_set(); }
 McjObj* rt_Collections_emptyMap() { return mcj_collections_empty_map(); }
 McjObj* rt_Collections_emptyIterator() { return make_empty_iterator(); }
 McjObj* rt_Collections_emptyListIterator() { return make_empty_iterator(); }
-McjObj* rt_Collections_emptyEnumeration() { return make_empty_iterator(); }
-int32_t rt_Enumeration_hasMoreElements(McjObj* self) { return rt_Iterator_hasNext(self); }
-McjObj* rt_Enumeration_nextElement(McjObj* self) { return rt_Iterator_next(self); }
+McjObj* rt_Collections_emptyEnumeration() { return make_empty_enumeration(); }
+McjObj* mcj_wrap_enumeration(McjObj* iter) {
+    if (!iter || iter == make_empty_iterator()) return make_empty_enumeration();
+    if (iter->klass == &MCJ_CLS_java_util_Enumeration) return iter;
+    McjGcKeep _ki(iter);
+    return mcj_alloc<McjIterEnumerationObj>(iter);
+}
+int32_t rt_Enumeration_hasMoreElements(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass == &MCJ_CLS_java_util_Enumeration) {
+        auto* en = static_cast<McjIterEnumerationObj*>(self);
+        return (en->iter && rt_Iterator_hasNext(en->iter)) ? 1 : 0;
+    }
+    if (self->klass == &MCJ_CLS_java_util_StringTokenizer) {
+        return rt_StringTokenizer_hasMoreTokens(self);
+    }
+    return rt_Iterator_hasNext(self);
+}
+McjObj* rt_Enumeration_nextElement(McjObj* self) {
+    mcj_check_null(self);
+    if (self->klass == &MCJ_CLS_java_util_Enumeration) {
+        auto* en = static_cast<McjIterEnumerationObj*>(self);
+        if (!en->iter) mcj_throw_nsee();
+        return rt_Iterator_next(en->iter);
+    }
+    if (self->klass == &MCJ_CLS_java_util_StringTokenizer) {
+        return rt_StringTokenizer_nextToken(self);
+    }
+    return rt_Iterator_next(self);
+}
 McjObj* rt_Collections_singleton(McjObj* o) {
     auto* s = mcj_alloc<McjSetBase>(&MCJ_CLS_java_util_AbstractSet);
     s->backing->impl->put(o, mcj_bool_true());
@@ -8580,7 +8635,8 @@ McjObj* rt_Collections_unmodifiableCollection(McjObj* col) {
     return c;
 }
 McjObj* rt_Collections_enumeration(McjObj* col) {
-    return mcj_check_null(col)->j_iterator();
+    McjGcKeep _kc(mcj_check_null(col));
+    return mcj_wrap_enumeration(col->j_iterator());
 }
 McjObj* rt_Collections_unmodifiableSortedSet(McjObj* set) {
     mcj_check_null(set);

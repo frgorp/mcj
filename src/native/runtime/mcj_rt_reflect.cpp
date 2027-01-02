@@ -853,7 +853,7 @@ McjObj* rt_ClassLoader_getResources(McjObj* self, McjObj* name_obj) {
     if (static_cast<McjListBase*>(urls)->items.empty()) {
         if (auto* url = lookup_resource_url(name)) rt_Collection_add(urls, url);
     }
-    return rt_Iterable_iterator(urls);
+    return mcj_wrap_enumeration(rt_Iterable_iterator(urls));
 }
 
 namespace {

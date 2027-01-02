@@ -9,9 +9,11 @@ import java.time.temporal.Temporal;
 import java.time.temporal.TemporalUnit;
 import java.time.temporal.UnsupportedTemporalTypeException;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.Date;
 import java.util.Enumeration;
 import java.util.HashSet;
+import java.util.Hashtable;
 import java.util.ListResourceBundle;
 import java.util.Locale;
 import java.util.ResourceBundle;
@@ -297,8 +299,16 @@ public final class Fr53DurationLocaleTest {
         check(cb.containsKey("onlyParent") && cb.containsKey("onlyChild") && !cb.containsKey("missing"), "rb containsKey");
         Set<String> fromEnum = new HashSet<>();
         Enumeration<String> en = cb.getKeys();
+        check(((Object) en) instanceof Enumeration<?>, "rb getKeys instanceof Enumeration");
         while (en.hasMoreElements()) fromEnum.add(en.nextElement());
         check(fromEnum.equals(cb.keySet()) && fromEnum.size() == 4, "rb getKeys Enumeration");
+        Enumeration<String> emptyEn = Collections.emptyEnumeration();
+        check(((Object) emptyEn) instanceof Enumeration<?> && !emptyEn.hasMoreElements(), "emptyEnumeration");
+        Hashtable<String, String> ht = new Hashtable<>();
+        ht.put("k", "v");
+        Enumeration<String> htKeys = ht.keys();
+        check(((Object) htKeys) instanceof Enumeration<?> && htKeys.hasMoreElements() && "k".equals(htKeys.nextElement()),
+              "Hashtable.keys Enumeration");
 
         // Class.forName(Module, String): null on missing/array/slash, NPE on null args
         Module mod = String.class.getModule();
