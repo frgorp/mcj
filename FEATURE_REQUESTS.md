@@ -121,6 +121,37 @@ Real-world 286-target Error Prone + NullAway validation (`javac_ep_worker_stw`) 
 
 ---
 
+## FR-62 (P1): Bundled/mmapped Classpath Super-Index & Persistent `ClasspathIndex` Mode
+
+**Context (live Chromium 147 Java compile probe via `@argfile`, `--no-android --no-java-fallback --stats`):**
+Both production and test classes compiled cleanly on the first try (`rc=0`, zero errors) against full 918–1,080 JAR classpaths (`58k–125k` classes):
+- `OmahaServiceStartDelayer.java` (`918` jars, `58,672` classes → `3` `.class`): cold `3,539 ms` (`cp=3,268 ms`), warm **`903.6 ms` wall** (`cp=720.33 ms`, **`parse=0.29 ms`, `sema=0.22 ms`, `emit=1.26 ms`** — **`1.77 ms` actual compile!**).
+- `OmahaServiceStartDelayerTest.java` (`1,080` jars, `124,604` classes → `1` `.class`): cold `2,138 ms` (`cp=1,714 ms`), warm **`1,430.5 ms` wall** (`cp=1,108.35 ms`, **`parse=0.23 ms`, `sema=0.71 ms`, `emit=0.39 ms`** — **`1.33 ms` actual compile!**).
+
+**Problem:** **`99.5–99.7%`** of warm single-file compile time is spent opening, reading, and deserializing `918–1,080` separate `.mcjidx` files on every invocation (`720–1,108 ms` vs `1.33–1.77 ms` of compilation).
+
+**Proposed Design:**
+1. Add a content-keyed, `mmap`-able bundled classpath super-index (e.g. `--super-index` or automatic cache keyed on the sorted `(path, size, mtime)` / SHA-256 list of JARs in `-cp`) so warm invocations open **1** file instead of `~1,000` separate `.mcjidx` files.
+2. Optionally expose a stateless worker loop (compatible with `mcj-nos pool --exec`) keeping `ClasspathIndex` hot in RAM across incremental edits.
+
+**Acceptance criteria:**
+- Warm single-file compile against a `~1,000`-JAR (`~125k`-class) classpath drops from `720–1,430 ms` to `< 100 ms` (with identical `.class` outputs and automatic invalidation when any JAR changes).
+
+---
+
+## FR-63 (P1): Cooperative `mcj-nos` Checkpoint/Restore Wrapper for JUnit 4 + Robolectric Runners
+
+**Problem:** Stock JUnit 4 / Robolectric CLI runners (such as Chromium's `org.chromium.testing.local.JunitTestMain`) parse arguments once, run the test suite, and exit immediately with no `--wait-stdin` ready-marker loop. As a result, `mcj-nos checkpoint --wait-stdin` cannot warm the JVM + Robolectric `Sandbox` + `android-all-instrumented` once and restore across repeated test edits without modifying the target repository's Java runner.
+
+**Proposed Design:**
+1. Ship a reusable generic JVM wrapper class (e.g., `runner/McjNosJunitWrapper.java`) that pre-loads the shared classpath + Robolectric SDK/sandbox dependencies, prints the ready marker and waits on stdin for the real target main class + test args (plus optional overlay `.class`/`.jar` path to prepend via a child `URLClassLoader`), and executes the target runner cleanly on restore.
+2. Document the exact `mcj-nos checkpoint` / `mcj-nos restore` invocation for drop-in Robolectric JUnit acceleration.
+
+**Acceptance criteria:**
+- Running a 6-test Robolectric test class through the wrapper under `mcj-nos restore` reproduces exact pass/fail counts while cutting cold JVM + Robolectric startup (`~8.3 s`) down to `< 2 s` per edit cycle (with updated `.class`/`.jar` overlays taking effect immediately).
+
+---
+
 ## FR-62 (P1): `mcj aot --no-link` (Unlinked `-fPIC -femulated-tls` `.o`s + Shared `libmcj_rt.so`)
 
 **Goal:** Enable running `mcj`-compiled Java/Android apps (e.g., `realart` + `ChromePublic.apk`, `ContentShell.apk`, `HelloRealArt.apk`) under `llvmvm` with zero per-app link step and no 584 MB linked binary.
